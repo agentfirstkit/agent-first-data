@@ -44,10 +44,15 @@ stdin.
 
 ## Read safely
 
-`get` always redacts a directly targeted `_secret` leaf to `***`. Pass
-`--secret-name FIELD` for every exact legacy secret name.
-An absent (`null`) secret stays null. Targeting an `_url` field, or a child of
-an `_url` collection, retains the same URL scrubbing as whole-document reads.
+`get KEY` and `json KEY` print the value exactly as it appears inside the whole
+redacted document. Pass `--secret-name FIELD` for every exact legacy secret
+name. Any secret field on the path hides everything beneath it, so
+`vault_secret.inner.leaf` reads `***`; an absent (`null`) secret stays null. An
+`_url` field on the path keeps its URL scrubbing, for one element of an `_url`
+array as much as for the field itself. An array element named by its
+`--slug-field` value is judged by its own fields, never by that name:
+`servers.api_secret` reads the element whose `name` is `api_secret`, and only
+its real `_secret` fields are hidden.
 
 `value` writes a scalar with no envelope and no trailing newline: the output is
 the exact bytes, so two calls in a terminal run together. Use `values` when you
@@ -58,8 +63,9 @@ stderr, so shell substitution cannot capture an error as data:
 port="$(afdata value config.toml server.port --default 8080)"
 ```
 
-Secret leaves and URL values containing credentials require the explicit,
-auditable `--reveal-secret` option. Credential-free URLs remain readable.
+Values under a secret field and URL values containing credentials require the
+explicit, auditable `--reveal-secret` option, judged by the same path as `get`.
+Credential-free URLs remain readable.
 
 Build a path from free text (URLs, file paths, versions) with
 `afdata path -- SEGMENT...`, never with a hand-written replacement: it escapes
@@ -78,6 +84,13 @@ typed value from `get` and write it with the matching `set --value-type`
 CLI document file reads and edits (and `lint`) accept regular files up to
 16 MiB by default. When a `document_too_large` error names a file you mean to
 read, pass `--max-file-bytes BYTES`; stdin (`-`) is not capped.
+
+In Rust, echo one value the same way: `Document::locate(path)` (or
+`document::locate` with keyed lists) returns the value with its structural
+route, `Redactor::value_at(&located.steps, &value)` renders it as the whole
+redacted document shows it, and `Redactor::is_secret_path(&located.steps)`
+gates a raw read. `document::expand_path_pattern` turns a `*` pattern into the
+concrete paths it names.
 
 For untrusted or secret-bearing paths in Rust, prefer
 `DocumentFile::open_capped`. It opens once, checks regular-file metadata on
@@ -297,8 +310,9 @@ JSONL stream, or `afdata json -`. Both are raw-output verbs: no `--output` or
 
 `object` takes `FIELD=VALUE` strings (split at the first `=`; the key is
 literal, a `.` is not a path) and `--json FIELD=JSON` for anything that is not
-a string. Invalid JSON text is `json_parse_failed`; a repeated key is an error;
-no fields prints `{}`.
+a string. A FIELD without `=`, an empty key, or a repeated key is
+`cli_invalid_argument_value` (exit 2); invalid JSON text is
+`json_parse_failed`; no fields prints `{}`.
 
 ```bash
 # a config file
@@ -551,6 +565,14 @@ through `DocumentFile` when that must be refused. Parent directories
 must exist; inspect `AtomicError::commit_uncertain()` after a directory-sync
 failure because installation has already happened.
 
+`AtomicWrite::new(bytes)` is the same write with options, exported at the
+crate root: `.mode(0o600)` sets explicit permission bits on the new file (Unix
+only; the method does not exist on Windows, where a new file takes the
+directory's inherited ACL, so a caller writes the `cfg(unix)` itself), and
+`.new_only()` refuses an existing target of any kind without touching it —
+`AtomicError::target_exists()` is the distinguishable refusal. `.write(path)`
+runs the same sequence, including the directory fsync.
+
 For a Rust library caller's first write, use
 `DocumentFile::create_atomic(path, document, CreateOptions::new())`. It accepts
 only an already-parsed `Document`, creates a private same-directory temporary
@@ -649,10 +671,12 @@ the code and the path, never on a value you expect to see echoed back.
 Malformed invocation is `document_usage_error` with exit 2; runtime document
 errors exit 1. A `cli_*` code (also exit 2) means the arguments did not parse
 into a registered command shape — an unknown flag, a missing positional — and
-nothing was read. `document_usage_error` means the shape parsed but a value is
-unusable for the command: `-` given to a mutation, an invalid
-`--max-file-bytes`, a missing `--secret-from` source, or a bare value that would
-overwrite a non-string without `--value-type`. A successful mutation result
+nothing was read; `cli_invalid_argument_value` also covers a value outside its
+declared range (`--max-file-bytes 0`), a malformed `FIELD=VALUE`, a repeated
+field, and an empty SLUG or `--slug-field`. `document_usage_error` means the
+shape parsed but a value is unusable for the command: `-` given to a mutation,
+a malformed `--secret-from` source, or a bare value that would overwrite a
+non-string without `--value-type`. A successful mutation result
 includes the path written.
 
 ## Exit criteria

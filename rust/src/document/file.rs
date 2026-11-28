@@ -51,7 +51,8 @@ pub(crate) fn read_capped_file(
 ///
 /// [`NoFollow`](SymlinkPolicy::NoFollow) is implemented with the operating
 /// system's atomic `O_NOFOLLOW` open on unix when Cargo feature `libc` is
-/// enabled. Builds without that feature, and other platforms, return
+/// enabled. Windows opens the final component itself and rejects reparse points
+/// by inspecting that handle. Other platforms and unix builds without the feature return
 /// [`DocumentError::UnsupportedOperation`] rather than pretending a
 /// check-before-open sequence provides the same guarantee.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -306,6 +307,15 @@ impl Document {
         crate::document::get_path(&self.value, path, self.addressing())
     }
 
+    /// [`value_at`](Document::value_at) that also returns the structural route
+    /// to the value, for showing it with
+    /// [`Redactor::value_at`](crate::Redactor::value_at). With keyed lists, call
+    /// [`locate`](crate::document::locate) with
+    /// [`addressing_keyed`](Document::addressing_keyed).
+    pub fn locate(&self, path: &str) -> DocumentResult<crate::document::Located<'_>> {
+        crate::document::locate(&self.value, path, self.addressing())
+    }
+
     /// [`value_at`](Document::value_at) that also asserts the value at `path`
     /// satisfies `expected`, returning a [`DocumentError::TypeMismatch`]
     /// otherwise.
@@ -432,7 +442,7 @@ impl DocumentFile {
     /// policy.
     ///
     /// [`SymlinkPolicy::NoFollow`] requires Cargo feature `libc` on unix and is
-    /// unsupported on other platforms.
+    /// also supported on Windows.
     pub fn open_capped_with_policy(
         path: impl AsRef<Path>,
         format_override: Option<Format>,
@@ -926,6 +936,23 @@ impl DocumentFile {
         Ok(decoded)
     }
 
+    /// Edit and decode a draft before atomically replacing the backing file
+    /// with the requested permissions.
+    pub fn edit_and_validate_with<T>(
+        &mut self,
+        options: CreateOptions,
+        edit: impl FnOnce(&mut Document) -> DocumentResult<()>,
+    ) -> DocumentResult<T>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let mut draft = self.doc.clone();
+        edit(&mut draft)?;
+        let decoded = draft.decode::<T>()?;
+        *self = Self::create_atomic(&self.path, draft, options.replace())?;
+        Ok(decoded)
+    }
+
     /// Persist the document — every edit staged since [`open`](DocumentFile::open)
     /// — to its path in a single atomic write.
     ///
@@ -1027,14 +1054,11 @@ fn validate_source_text_for_write(source: &str, format: Format) -> DocumentResul
 }
 
 fn validate_create_options(options: CreateOptions) -> DocumentResult<()> {
-    if let Some(unix_mode) = options.unix_mode
-        && unix_mode & !0o777 != 0
-    {
-        return Err(DocumentError::InvalidArgument {
-            detail: format!("unix mode {unix_mode:o} contains bits outside 0o777"),
-        });
-    }
-    Ok(())
+    crate::atomic_file::validate_unix_mode(options.unix_mode).map_err(|error| {
+        DocumentError::InvalidArgument {
+            detail: error.to_string(),
+        }
+    })
 }
 
 #[cfg(test)]

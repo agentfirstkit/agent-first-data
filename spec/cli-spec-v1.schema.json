@@ -179,7 +179,8 @@
             "finite_f64",
             "enum",
             "json",
-            "uuid"
+            "uuid",
+            "key_value"
           ]
         },
         "value_name": {

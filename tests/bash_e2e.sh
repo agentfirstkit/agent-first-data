@@ -63,7 +63,7 @@ export AFDATA_OUTPUT_TO="split"
 # descendant. An inherited marker would demote afdata_result to an info log.
 # The afdata_call sections below re-establish it deliberately for the child.
 unset _AFDATA_BASH_CHILD
-[ "$AFDATA_BASH_API_VERSION" -eq 2 ] \
+[ "$AFDATA_BASH_API_VERSION" -eq 3 ] \
   || fail "unexpected Bash authoring API version"
 
 cat > "$TEST_TMP/config.toml" <<'TOML'
@@ -71,10 +71,11 @@ cat > "$TEST_TMP/config.toml" <<'TOML'
 host = "example.com"
 TOML
 
-actual="$(afdata_config_get "$TEST_TMP/config.toml" server.host)"; [ "$actual" = example.com ] \
-  || fail "afdata_config_get did not read the configured value"
-actual="$(afdata_config_get "$TEST_TMP/config.toml" server.port 8080)"; [ "$actual" = 8080 ] \
-  || fail "afdata_config_get did not apply the default"
+! declare -F afdata_config_get >/dev/null || fail "afdata_config_get must not exist; callers use afdata_cli value"
+actual="$(afdata_cli value "$TEST_TMP/config.toml" server.host)"; [ "$actual" = example.com ] \
+  || fail "afdata value did not read the configured value"
+actual="$(afdata_cli value "$TEST_TMP/config.toml" server.port --default 8080)"; [ "$actual" = 8080 ] \
+  || fail "afdata value did not apply the default"
 
 result_output="$(afdata_result "Build complete")"
 actual="$(printf '%s' "$result_output" | afdata_cli value - kind)"; [ "$actual" = result ] \
@@ -1136,25 +1137,35 @@ rmdir "$outside_dir" 2>/dev/null || rm -rf "$outside_dir"
 case "$mktemp_err" in *tmpdir_outside_platform_temp*) ;; *) fail "afdata_mktemp did not report tmpdir_outside_platform_temp: $mktemp_err" ;; esac
 [ -z "$leftovers" ] || fail "afdata_mktemp left $leftovers behind after refusing"
 
-# afdata_try keeps the status and merged output, and never trips set -e. It also
-# works with an empty array expanded under set -u on the oldest Bash.
+# afdata_try keeps the status, stdout and stderr, and never trips set -e. A
+# literal &1 as ERR_VAR merges stderr into OUT_VAR. It also works with an empty
+# array expanded under set -u on the oldest Bash.
 # shellcheck disable=SC2016
 "$legacy_bash" -c '
   set -euo pipefail
   source "$1"
   empty=()
-  afdata_try out status bash -c "echo to-out; echo to-err >&2; exit 3" ${empty[@]+"${empty[@]}"}
+  afdata_try out err status bash -c "echo to-out; echo to-err >&2; exit 3" ${empty[@]+"${empty[@]}"}
   [ "$status" -eq 3 ] || exit 31
+  [ "$out" = to-out ] || exit 32
+  [ "$err" = to-err ] || exit 37
+  afdata_try out "&1" status bash -c "echo to-out; echo to-err >&2; exit 3"
   [ "$out" = "to-out
-to-err" ] || exit 32
-  afdata_try out status true
+to-err" ] || exit 38
+  afdata_try out err status true
   [ "$status" -eq 0 ] || exit 33
-  afdata_try out status "$(command -v false)"
+  afdata_try out err status "$(command -v false)"
   [ "$status" -eq 1 ] || exit 34
-  afdata_try out status afdata_no_such_command_here
+  afdata_try out err status afdata_no_such_command_here
   [ "$status" -eq 127 ] || exit 35
-  bad_rc=0; afdata_try only 2>/dev/null || bad_rc=$?
+  bad_rc=0; afdata_try only two 2>/dev/null || bad_rc=$?
   [ "$bad_rc" -eq 2 ] || exit 36
+  for bad in "out out status" "out err out" "out err err" "out &1 out" "out bad-name status" "out _afdata_internal_err status"; do
+    bad_rc=0
+    read -r bad_out bad_err bad_status <<< "$bad"
+    afdata_try "$bad_out" "$bad_err" "$bad_status" true 2>/dev/null || bad_rc=$?
+    [ "$bad_rc" -eq 2 ] || exit 39
+  done
   echo survived
 ' bash "$ROOTPATH/bash/afdata.sh" > "$TEST_TMP/try.out" 2>&1 || fail "afdata_try case failed ($(cat "$TEST_TMP/try.out"))"
 grep -q survived "$TEST_TMP/try.out" || fail "afdata_try aborted a set -e script"

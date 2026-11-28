@@ -44,9 +44,9 @@ A **shape** is one legal set of arguments that may appear together, under a stab
 - [`afdata render`](#afdata-render) — Render JSON or JSONL through AFDATA redaction and formatting
 - [`afdata set`](#afdata-set) — Set a value at a dot-path, creating missing object parents
 - [`afdata shell bash`](#afdata-shell-bash) — Print the sourceable Bash authoring kit
-- [`afdata skill install`](#afdata-skill-install) — Install the bundled Agent Skill
-- [`afdata skill status`](#afdata-skill-status) — Report whether the bundled Agent Skill is installed and current
-- [`afdata skill uninstall`](#afdata-skill-uninstall) — Remove an afdata-managed Agent Skill
+- [`afdata skill install`](#afdata-skill-install) — Install the Agent-First Data skill
+- [`afdata skill status`](#afdata-skill-status) — Report whether the Agent-First Data skill is installed, valid, and current
+- [`afdata skill uninstall`](#afdata-skill-uninstall) — Remove the Agent-First Data skill that afdata installed
 - [`afdata skill validate`](#afdata-skill-validate) — Validate an Agent Skill
 - [`afdata unset`](#afdata-unset) — Remove one document entry
 - [`afdata validate`](#afdata-validate) — Validate protocol-v1 events or a finite event stream
@@ -455,7 +455,7 @@ Output: raw bytes on success; rejects `--output` and `--output-to`; redirect wit
 
 ### `afdata skill install`
 
-Install the bundled Agent Skill
+Install the Agent-First Data skill
 
 #### `skill-install-all` — Install into every agent that supports the scope
 
@@ -475,12 +475,12 @@ Arguments across every shape above:
 |---|---|
 | `--agent` | Target agent |
 | `--scope` | Skill scope |
-| `--skills-dir` | Explicit directory; only valid with one concrete agent |
-| `--force` | Overwrite or remove an unmanaged skill |
+| `--skills-dir` | Explicit skills directory; only valid with one named agent |
+| `--force` | Overwrite or remove a skill at the target path that afdata did not install |
 
 ### `afdata skill status`
 
-Report whether the bundled Agent Skill is installed and current
+Report whether the Agent-First Data skill is installed, valid, and current
 
 #### `skill-status-all` — Report on every agent that supports the scope
 
@@ -500,11 +500,11 @@ Arguments across every shape above:
 |---|---|
 | `--agent` | Target agent |
 | `--scope` | Skill scope |
-| `--skills-dir` | Explicit directory; only valid with one concrete agent |
+| `--skills-dir` | Explicit skills directory; only valid with one named agent |
 
 ### `afdata skill uninstall`
 
-Remove an afdata-managed Agent Skill
+Remove the Agent-First Data skill that afdata installed
 
 #### `skill-uninstall-all` — Remove from every agent that supports the scope
 
@@ -524,8 +524,8 @@ Arguments across every shape above:
 |---|---|
 | `--agent` | Target agent |
 | `--scope` | Skill scope |
-| `--skills-dir` | Explicit directory; only valid with one concrete agent |
-| `--force` | Overwrite or remove an unmanaged skill |
+| `--skills-dir` | Explicit skills directory; only valid with one named agent |
+| `--force` | Overwrite or remove a skill at the target path that afdata did not install |
 
 ### `afdata skill validate`
 

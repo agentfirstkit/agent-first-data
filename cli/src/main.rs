@@ -4,100 +4,23 @@ mod guard;
 
 use agent_first_data::document::{
     Addressing, ArrayRule, BareOverwrite, Document, DocumentError, DocumentFile,
-    Format as DocumentFormat, MatchKind, PatternSegment, Value as DocumentValue, ValueType,
-    get_path, guard_bare_overwrite, join_path, parse_path, parse_path_pattern, value_from_type,
+    Format as DocumentFormat, MatchKind, MissingContainer, Value as DocumentValue, ValueType,
+    expand_path_pattern, get_path, guard_bare_overwrite, join_path, locate, locate_with_route,
+    parse_path, value_from_type,
 };
 use agent_first_data::value_source::MAX_FILE_BYTES;
 use agent_first_data::{
-    ArgSpec, CliEmitter, CliSpec, Combination, CommandSpec, ErrorBuilder, Event, LintFinding,
-    LintOptions, LintSeverity, OutputFormat, OutputOptions, OutputPlan, OutputSpec, OutputTo,
-    PlainStyle, Redactor, ResolvedInvocation, SourceScheme, SourceSet, ValueSource,
-    build_afdata_cli, build_cli_error, cli_error_event, cli_invocation_invalid_event,
-    cli_output_setup_failed_event, cli_output_write_failed_event, json_error, json_log,
+    ArgSpec, CliHandler, CliMain, CliSpec, CliStop, Combination, CommandSpec, ErrorBuilder, Event,
+    LintFinding, LintOptions, LintSeverity, OutputFormat, OutputOptions, OutputSpec, PlainStyle,
+    ProcessEmitter, Redactor, ResolvedInvocation, SourceScheme, SourceSet, ValueSource,
+    build_afdata_cli, build_cli_error, cli_invocation_invalid_event, json_error, json_log,
     json_result, lint_value as lint_serialized_value, render, validate_protocol_event,
     validate_protocol_stream,
 };
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-
-enum EmitCommand {
-    /// Emit a diagnostic log event (stderr under the default split)
-    Log {
-        /// Log level: debug, info, warn, or error
-        level: String,
-        /// Human-readable message; do not place secrets in free text
-        message: String,
-    },
-    /// Emit a terminal result event (stdout under the default split)
-    Result {
-        /// Human-readable result message
-        message: String,
-    },
-    ResultJson {
-        payload: String,
-    },
-    /// Emit a terminal error event and exit with status 1
-    Error {
-        /// Stable machine-readable error code
-        code: String,
-        /// Human-readable error message
-        message: String,
-        /// Suggested corrective action
-        hint: Option<String>,
-        /// Mark the failure as safe to retry
-        retryable: bool,
-    },
-}
-
-enum ShellCommand {
-    /// Print the sourceable Bash authoring kit as raw Bash on stdout
-    Bash,
-}
-
-#[cfg(feature = "skill")]
-enum SkillCommand {
-    /// Validate a SKILL.md file or skill directory against the Agent Skills spec
-    Validate {
-        /// SKILL.md file or skill directory, or `-` for SKILL.md text on stdin
-        input: PathBuf,
-    },
-    /// Report whether the bundled Agent Skill is installed for each target agent
-    #[cfg(feature = "skill-admin")]
-    Status {
-        /// Agent target: all, codex, claude-code, opencode, or hermes
-        agent: String,
-        /// Skill scope: personal or workspace
-        scope: String,
-        /// Explicit skills directory; requires a single concrete --agent
-        skills_dir: Option<String>,
-    },
-    /// Install the bundled Agent Skill for each target agent
-    #[cfg(feature = "skill-admin")]
-    Install {
-        /// Agent target: all, codex, claude-code, opencode, or hermes
-        agent: String,
-        /// Skill scope: personal or workspace
-        scope: String,
-        /// Explicit skills directory; requires a single concrete --agent
-        skills_dir: Option<String>,
-        /// Overwrite a skill this tool did not manage
-        force: bool,
-    },
-    /// Uninstall the bundled Agent Skill for each target agent
-    #[cfg(feature = "skill-admin")]
-    Uninstall {
-        /// Agent target: all, codex, claude-code, opencode, or hermes
-        agent: String,
-        /// Skill scope: personal or workspace
-        scope: String,
-        /// Explicit skills directory; requires a single concrete --agent
-        skills_dir: Option<String>,
-        /// Remove a skill this tool did not manage
-        force: bool,
-    },
-}
 
 type Finding = LintFinding;
 
@@ -238,6 +161,7 @@ fn read_slug_field_arg() -> ArgSpec {
 /// (`-`) is a stream the caller already chose to send, and is not capped.
 fn max_file_bytes_arg() -> ArgSpec {
     ArgSpec::option_i64("--max-file-bytes", "BYTES")
+        .range(1, i64::MAX)
         .default_i64(MAX_FILE_BYTES as i64)
         .about("Largest document file to read, in bytes")
 }
@@ -653,11 +577,13 @@ fn afdata_cli_spec() -> Result<agent_first_data::BuiltCliSpec, agent_first_data:
                 )
                 .arg(
                     ArgSpec::positional("fields", 0, "FIELD=VALUE")
+                        .key_value()
                         .repeatable()
                         .about("String field; the key is literal and split at the first ="),
                 )
                 .arg(
                     ArgSpec::option("--json", "FIELD=JSON")
+                        .key_value()
                         .repeatable()
                         .about("Field whose value is embedded JSON text (number, bool, null, array, object)"),
                 )
@@ -805,6 +731,7 @@ fn afdata_cli_spec() -> Result<agent_first_data::BuiltCliSpec, agent_first_data:
                 .arg(positional("slug", 2, "SLUG", "New element slug"))
                 .arg(
                     ArgSpec::positional("fields", 3, "FIELD=VALUE")
+                        .key_value()
                         .repeatable()
                         .about("Additional string fields"),
                 )
@@ -843,49 +770,34 @@ fn afdata_cli_spec() -> Result<agent_first_data::BuiltCliSpec, agent_first_data:
                 ),
         );
 
+    // The standard skill verbs bring the `skill` group with them; without
+    // them, `skill validate` still needs its parent.
+    #[cfg(feature = "skill-admin")]
+    for command in agent_first_data::skill::skill_cli_commands(&SKILL_SPEC, &protocol) {
+        spec = spec.command(command);
+    }
+    #[cfg(all(feature = "skill", not(feature = "skill-admin")))]
+    {
+        spec = spec.command(CommandSpec::new(["skill"]).about("Validate an Agent Skill"));
+    }
     #[cfg(feature = "skill")]
     {
-        spec = spec
-            .command(CommandSpec::new(["skill"]).about("Validate or manage the bundled skill"))
-            .command(
-                CommandSpec::new(["skill", "validate"])
-                    .about("Validate an Agent Skill")
-                    .arg(positional(
-                        "input",
-                        0,
-                        "INPUT",
-                        "SKILL.md file, directory, or - for stdin",
-                    ))
-                    .combination(
-                        Combination::new("skill-validate")
-                            .action("skill_validate")
-                            .required(["input"])
-                            .output(protocol.clone()),
-                    ),
-            );
-    }
-
-    #[cfg(feature = "skill-admin")]
-    {
-        spec = spec
-            .command(skill_admin_command(
-                "status",
-                "skill_status",
-                false,
-                &protocol,
-            ))
-            .command(skill_admin_command(
-                "install",
-                "skill_install",
-                true,
-                &protocol,
-            ))
-            .command(skill_admin_command(
-                "uninstall",
-                "skill_uninstall",
-                true,
-                &protocol,
-            ));
+        spec = spec.command(
+            CommandSpec::new(["skill", "validate"])
+                .about("Validate an Agent Skill")
+                .arg(positional(
+                    "input",
+                    0,
+                    "INPUT",
+                    "SKILL.md file, directory, or - for stdin",
+                ))
+                .combination(
+                    Combination::new("skill-validate")
+                        .action("skill_validate")
+                        .required(["input"])
+                        .output(protocol.clone()),
+                ),
+        );
     }
 
     build_afdata_cli(spec)
@@ -943,574 +855,897 @@ fn enumerate_command(name: &str, action: &str, about: &str, output: &OutputSpec)
         )
 }
 
+/// The skill `afdata skill install` ships.
 #[cfg(feature = "skill-admin")]
-fn skill_admin_command(
-    command: &str,
-    action: &str,
-    force: bool,
-    output: &OutputSpec,
-) -> CommandSpec {
-    let mut spec = CommandSpec::new(["skill", command])
-        .about(match action {
-            "skill_status" => "Report whether the bundled Agent Skill is installed and current",
-            "skill_install" => "Install the bundled Agent Skill",
-            _ => "Remove an afdata-managed Agent Skill",
-        })
-        .arg(
-            ArgSpec::option_enum(
-                "--agent",
-                ["all", "codex", "claude-code", "opencode", "hermes"],
-            )
-            .value_name("AGENT")
-            .default("all")
-            .about("Target agent"),
-        )
-        .arg(
-            ArgSpec::option_enum("--scope", ["personal", "workspace"])
-                .value_name("SCOPE")
-                .default("personal")
-                .about("Skill scope"),
-        )
-        .arg(
-            ArgSpec::option("--skills-dir", "PATH")
-                .about("Explicit directory; only valid with one concrete agent"),
-        );
-    if force {
-        spec = spec.arg(ArgSpec::flag("--force").about("Overwrite or remove an unmanaged skill"));
-    }
-    // The two shapes differ only in which agents they target, so each must say
-    // so: the command's own description cannot distinguish them.
-    let verb = match action {
-        "skill_status" => "Report on",
-        "skill_install" => "Install into",
-        _ => "Remove from",
-    };
-    let mut common_optional = vec!["scope"];
-    let mut concrete_optional = vec!["scope", "skills_dir"];
-    if force {
-        common_optional.push("force");
-        concrete_optional.push("force");
-    }
-    spec.combination(
-        Combination::new(format!("skill-{command}-all"))
-            .action(action)
-            .about(format!("{verb} every agent that supports the scope"))
-            .fixed("agent", "all")
-            .optional(common_optional)
-            .output(output.clone()),
-    )
-    .combination(
-        Combination::new(format!("skill-{command}-agent"))
-            .action(action)
-            .about(format!(
-                "{verb} one named agent; only this shape accepts --skills-dir"
-            ))
-            .fixed_one_of("agent", ["codex", "claude-code", "opencode", "hermes"])
-            .optional(concrete_optional)
-            .output(output.clone()),
-    )
-}
+const SKILL_SPEC: agent_first_data::skill::SkillSpec = agent_first_data::skill::SkillSpec {
+    name: "agent-first-data",
+    source: include_str!("../../skills/agent-first-data/SKILL.md"),
+    title: "Agent-First Data",
+    marker_slug: "afdata",
+    // SKILL.md points agents at these bundled references, so they must install
+    // alongside it. Keep this list in step with skills/agent-first-data/references/
+    // — the package smoke installs to a temp dir and asserts the whole tree lands.
+    assets: &[
+        agent_first_data::skill::SkillAsset {
+            path: "references/bash.md",
+            contents: include_str!("../../skills/agent-first-data/references/bash.md"),
+        },
+        agent_first_data::skill::SkillAsset {
+            path: "references/cli-protocol.md",
+            contents: include_str!("../../skills/agent-first-data/references/cli-protocol.md"),
+        },
+        agent_first_data::skill::SkillAsset {
+            path: "references/documents.md",
+            contents: include_str!("../../skills/agent-first-data/references/documents.md"),
+        },
+        agent_first_data::skill::SkillAsset {
+            path: "references/naming-output.md",
+            contents: include_str!("../../skills/agent-first-data/references/naming-output.md"),
+        },
+        agent_first_data::skill::SkillAsset {
+            path: "references/registry.json",
+            contents: include_str!("../../skills/agent-first-data/references/registry.json"),
+        },
+        agent_first_data::skill::SkillAsset {
+            path: "references/protocol-v1.schema.json",
+            contents: include_str!(
+                "../../skills/agent-first-data/references/protocol-v1.schema.json"
+            ),
+        },
+        agent_first_data::skill::SkillAsset {
+            path: "references/cli-help-v2.schema.json",
+            contents: include_str!(
+                "../../skills/agent-first-data/references/cli-help-v2.schema.json"
+            ),
+        },
+        agent_first_data::skill::SkillAsset {
+            path: "references/cli-spec-v1.schema.json",
+            contents: include_str!(
+                "../../skills/agent-first-data/references/cli-spec-v1.schema.json"
+            ),
+        },
+    ],
+};
 
 fn main() -> ExitCode {
-    closed_world_main()
+    CliMain::new(afdata_cli_spec(), |_| action_handlers()).run(std::env::args_os(), execute)
 }
 
-type AfdataActionHandler = fn(&ResolvedInvocation) -> ExitCode;
-
-fn closed_world_main() -> ExitCode {
-    let cli = match afdata_cli_spec() {
-        Ok(cli) => cli,
-        Err(error) => {
-            let event = build_error_event(
-                json_error("cli_spec_invalid", &error.to_string())
-                    .hint("fix the built-in afdata cli-spec-v1 registry"),
-            );
-            return emit_event(event, OutputFormat::Json, 1);
-        }
-    };
-    let mut handlers: Vec<(&str, AfdataActionHandler)> = vec![
-        ("lint", dispatch_invocation),
-        ("values", dispatch_invocation),
-        ("validate", dispatch_invocation),
-        ("render", dispatch_invocation),
-        ("emit_log", dispatch_invocation),
-        ("emit_result", dispatch_invocation),
-        ("emit_result_json", dispatch_invocation),
-        ("emit_error", dispatch_invocation),
-        ("shell_bash", dispatch_invocation),
-        ("get", dispatch_invocation),
-        ("value", dispatch_invocation),
-        ("guard", dispatch_invocation),
-        ("json", dispatch_invocation),
-        ("has", dispatch_invocation),
-        ("count", dispatch_invocation),
-        ("path", dispatch_invocation),
-        ("object", dispatch_invocation),
-        ("array", dispatch_invocation),
-        ("paths", dispatch_invocation),
-        ("keys", dispatch_invocation),
-        ("set", dispatch_invocation),
-        ("unset", dispatch_invocation),
-        ("add", dispatch_invocation),
-        ("remove", dispatch_invocation),
+/// Every action the registry declares, each with the projection that reads its
+/// invocation into a [`Command`].
+fn action_handlers() -> Vec<(&'static str, CliHandler<Command>)> {
+    #[allow(unused_mut)]
+    let mut handlers: Vec<(&'static str, CliHandler<Command>)> = vec![
+        ("lint", project_lint),
+        ("validate", project_validate),
+        ("render", project_render),
+        ("emit_log", project_emit_log),
+        ("emit_result", project_emit_result),
+        ("emit_result_json", project_emit_result_json),
+        ("emit_error", project_emit_error),
+        ("shell_bash", |_| Ok(Command::ShellBash)),
+        ("get", project_get),
+        ("value", project_value),
+        ("values", project_values),
+        ("guard", project_guard),
+        ("json", project_json),
+        ("has", project_has),
+        ("count", project_count),
+        ("path", project_path),
+        ("object", project_object),
+        ("array", project_array),
+        ("paths", project_enumerate),
+        ("keys", project_enumerate),
+        ("set", project_set),
+        ("unset", project_unset),
+        ("add", project_add),
+        ("remove", project_remove),
     ];
     #[cfg(feature = "skill")]
-    handlers.push(("skill_validate", dispatch_invocation));
-    #[cfg(feature = "skill-admin")]
-    {
-        handlers.push(("skill_status", dispatch_invocation));
-        handlers.push(("skill_install", dispatch_invocation));
-        handlers.push(("skill_uninstall", dispatch_invocation));
-    }
-    let app = match cli.bind_actions(handlers) {
-        Ok(app) => app,
-        Err(error) => {
-            let event = build_error_event(
-                json_error("cli_actions_invalid", &error.to_string())
-                    .hint("make action handler coverage exactly match cli-spec-v1"),
-            );
-            return emit_event(event, OutputFormat::Json, 1);
-        }
-    };
-    let outcome = match app.resolve_from(std::env::args_os()) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let code = error.exit_code();
-            return emit_event(cli_error_event(&error), OutputFormat::Json, code);
-        }
-    };
-    let _stream_redirect = match install_output_redirect(outcome.output_plan()) {
-        Ok(guard) => guard,
-        Err(message) => return emit_output_setup_error(&message),
-    };
-    if let Err(message) = activate_output_plan(outcome.output_plan()) {
-        return emit_output_setup_error(&message);
-    }
-    match outcome.into_run() {
-        Ok(invocation) => invocation.run(),
-        Err(exit) => exit,
-    }
-}
-
-#[cfg(feature = "stream-redirect")]
-type OutputRedirectGuard = agent_first_data::stream_redirect::InstalledStreamRedirect;
-
-#[cfg(not(feature = "stream-redirect"))]
-struct OutputRedirectGuard;
-
-fn install_output_redirect(plan: &OutputPlan) -> Result<Option<OutputRedirectGuard>, String> {
-    #[cfg(feature = "stream-redirect")]
-    {
-        agent_first_data::stream_redirect::install_from_plan(plan)
-            .map_err(|error| error.to_string())
-    }
-    #[cfg(not(feature = "stream-redirect"))]
-    {
-        if plan.stdout_file().is_some() || plan.stderr_file().is_some() {
-            return Err("file sinks are unavailable in this build".to_string());
-        }
-        Ok(None)
-    }
-}
-
-fn activate_output_plan(plan: &OutputPlan) -> Result<OutputFormat, String> {
-    match plan {
-        OutputPlan::Raw { .. } => {
-            OUTPUT_TO
-                .set(OutputTo::Split)
-                .map_err(|_| "output plan was activated more than once".to_string())?;
-            Ok(OutputFormat::Json)
-        }
-        OutputPlan::Protocol {
-            format,
-            destination,
-            ..
-        } => {
-            OUTPUT_TO
-                .set(*destination)
-                .map_err(|_| "output plan was activated more than once".to_string())?;
-            Ok(*format)
-        }
-    }
-}
-
-/// Report a defect in this binary's own use of the resolved invocation.
-///
-/// Distinct from [`emit_output_setup_error`], which means a stdout/stderr sink
-/// could not be established: these are dispatch-table and argument-id mistakes,
-/// and `examples/agent_cli.rs` names them the same way so an agent that learned
-/// the pattern from the example reads the same code here.
-fn emit_invocation_error(message: &str) -> ExitCode {
-    emit_event_to(
-        cli_invocation_invalid_event(message),
-        OutputFormat::Json,
-        &OutputOptions::default(),
-        1,
-        Stream::Stderr,
-    )
-}
-
-fn emit_output_setup_error(message: &str) -> ExitCode {
-    let event = cli_output_setup_failed_event(message);
-    emit_event_to(
-        event,
-        OutputFormat::Json,
-        &OutputOptions::default(),
-        1,
-        Stream::Stderr,
-    )
-}
-
-fn required_invocation_string(invocation: &ResolvedInvocation, id: &str) -> Option<String> {
-    invocation.required(id).as_str().map(str::to_string)
-}
-
-macro_rules! required_string {
-    ($invocation:expr, $id:literal) => {
-        match required_invocation_string($invocation, $id) {
-            Some(value) => value,
-            None => {
-                return emit_invocation_error(concat!(
-                    "resolved invocation is missing required string `",
-                    $id,
-                    "`"
-                ));
-            }
-        }
-    };
-}
-
-fn invocation_optional_string(invocation: &ResolvedInvocation, id: &str) -> Option<String> {
-    invocation
-        .optional(id)
-        .and_then(agent_first_data::CliValue::as_str)
-        .map(str::to_string)
-}
-
-fn invocation_strings(invocation: &ResolvedInvocation, id: &str) -> Vec<String> {
-    invocation
-        .repeated(id)
-        .iter()
-        .filter_map(agent_first_data::CliValue::as_str)
-        .map(str::to_string)
-        .collect()
-}
-
-/// `--max-file-bytes` as resolved; the registry supplies the default, so a
-/// missing value only comes from a command that does not register it.
-fn invocation_max_file_bytes(invocation: &ResolvedInvocation) -> i64 {
-    invocation
-        .optional("max_file_bytes")
-        .and_then(agent_first_data::CliValue::as_i64)
-        .unwrap_or(MAX_FILE_BYTES as i64)
-}
-
-fn file_cap(max_file_bytes: i64) -> Result<u64, String> {
-    u64::try_from(max_file_bytes)
-        .ok()
-        .filter(|bytes| *bytes > 0)
-        .ok_or_else(|| {
-            format!("--max-file-bytes must be a positive byte count, got {max_file_bytes}")
+    handlers.push(("skill_validate", |invocation| {
+        Ok(Command::SkillValidate {
+            input: PathBuf::from(invocation.text("input")?),
         })
+    }));
+    #[cfg(feature = "skill-admin")]
+    handlers.extend(
+        agent_first_data::skill::SKILL_CLI_ACTIONS
+            .map(|action| (action, project_skill_admin as CliHandler<Command>)),
+    );
+    handlers
 }
 
-fn invocation_flag(invocation: &ResolvedInvocation, id: &str) -> bool {
-    invocation
-        .optional(id)
-        .and_then(agent_first_data::CliValue::as_bool)
-        .unwrap_or(false)
+/// What one resolved call asks afdata to do.
+///
+/// A projection reads the invocation into this before any output sink opens,
+/// so an argument the registry's types cannot judge — an empty message, a
+/// repeated field — is refused without leaving a redirect file behind.
+enum Command {
+    Lint {
+        input: PathBuf,
+        input_format: Option<DocumentFormat>,
+        options: LintOptions,
+        max_bytes: u64,
+    },
+    Validate {
+        input: PathBuf,
+        strict: bool,
+        per_event: bool,
+    },
+    Render {
+        input: PathBuf,
+        secret_names: Vec<String>,
+    },
+    /// `emit`: the event is the whole command.
+    Emit {
+        event: Event,
+        exit_code: u8,
+    },
+    ShellBash,
+    #[cfg(feature = "skill")]
+    SkillValidate {
+        input: PathBuf,
+    },
+    #[cfg(feature = "skill-admin")]
+    SkillAdmin(agent_first_data::skill::SkillCliRequest),
+    /// `path`/`object`/`array`: bytes computed from argv alone.
+    Raw(Vec<u8>),
+    Guard {
+        guard_type: guard::GuardType,
+        value: String,
+        under: Option<String>,
+    },
+    Get {
+        file: PathBuf,
+        key: Option<String>,
+        ctx: DocumentContext,
+    },
+    Value {
+        file: PathBuf,
+        key: String,
+        reveal_secret: bool,
+        default: Option<String>,
+        ctx: DocumentContext,
+    },
+    Values {
+        file: PathBuf,
+        keys: Vec<String>,
+        reveal_secret: bool,
+        default: Option<String>,
+        missing_ok: bool,
+        null_separated: bool,
+        ctx: DocumentContext,
+    },
+    Json {
+        file: PathBuf,
+        key: Option<String>,
+        reveal_secret: bool,
+        default: Option<String>,
+        ctx: DocumentContext,
+    },
+    Has {
+        file: PathBuf,
+        key: String,
+        ctx: DocumentContext,
+    },
+    Count {
+        file: PathBuf,
+        key: Option<String>,
+        missing_ok: bool,
+        ctx: DocumentContext,
+    },
+    Enumerate {
+        file: PathBuf,
+        key: Option<String>,
+        missing_ok: bool,
+        null_separated: bool,
+        mode: EnumerateMode,
+        ctx: DocumentContext,
+    },
+    Set {
+        file: PathBuf,
+        key: String,
+        value: SetValue,
+        ctx: DocumentContext,
+    },
+    Unset {
+        file: PathBuf,
+        key: String,
+        ctx: DocumentContext,
+    },
+    Add {
+        file: PathBuf,
+        key: String,
+        slug: String,
+        slug_field: String,
+        fields: Vec<(String, DocumentValue)>,
+        ctx: DocumentContext,
+    },
+    Remove {
+        file: PathBuf,
+        key: String,
+        slug: String,
+        slug_field: String,
+        ctx: DocumentContext,
+    },
 }
 
-fn dispatch_invocation(invocation: &ResolvedInvocation) -> ExitCode {
-    let format = invocation
-        .output_plan()
-        .output_format()
-        .unwrap_or(OutputFormat::Json);
-    match invocation.action_id() {
-        "lint" => {
-            let input = required_string!(invocation, "input");
-            let input_format = invocation_optional_string(invocation, "input_format");
-            let min_severity = required_string!(invocation, "min_severity");
-            run_lint(
-                Path::new(&input),
-                input_format.as_deref(),
-                &min_severity,
-                invocation_max_file_bytes(invocation),
-                format,
-            )
+/// What `set` writes.
+enum SetValue {
+    /// A bare VALUE: always a string, and guarded against overwriting
+    /// anything that is not already one.
+    Bare(String),
+    /// An explicit `--value-type`, with the VALUE it applies to.
+    Typed(ValueType, Option<String>),
+    /// A `--secret-from` source, classified but not yet read.
+    Secret(ValueSource),
+}
+
+fn execute(
+    command: Command,
+    _invocation: &ResolvedInvocation,
+    emitter: &mut ProcessEmitter,
+) -> Result<u8, CliStop> {
+    Ok(match command {
+        Command::Lint {
+            input,
+            input_format,
+            options,
+            max_bytes,
+        } => run_lint(&input, input_format, options, max_bytes, emitter),
+        Command::Validate {
+            input,
+            strict,
+            per_event,
+        } => run_validate(&input, strict, per_event, emitter),
+        Command::Render {
+            input,
+            secret_names,
+        } => run_render(&input, &secret_names, emitter),
+        Command::Emit { event, exit_code } => emitter.finish(event, exit_code),
+        Command::ShellBash => {
+            const BASH_SOURCE: &str = include_str!("../../bash/afdata.sh");
+            write_raw(emitter, BASH_SOURCE.as_bytes())
         }
-        "validate" => {
-            let input = required_string!(invocation, "input");
-            run_validate(
-                Path::new(&input),
-                format,
-                invocation_flag(invocation, "strict"),
-                invocation_flag(invocation, "per_event"),
-            )
-        }
-        "render" => {
-            let input = required_string!(invocation, "input");
-            run_render(
-                Path::new(&input),
-                &invocation_strings(invocation, "secret_name"),
-                format,
-                output_to(),
-            )
-        }
-        "emit_log" => run_emit(
-            EmitCommand::Log {
-                level: required_string!(invocation, "level"),
-                message: required_string!(invocation, "message"),
-            },
-            format,
-        ),
-        "emit_result_json" => {
-            let Some(payload) = invocation.required("json").as_json_str() else {
-                return emit_invocation_error("resolved invocation is missing required JSON");
-            };
-            run_emit(
-                EmitCommand::ResultJson {
-                    payload: payload.to_string(),
-                },
-                format,
-            )
-        }
-        "emit_result" => run_emit(
-            EmitCommand::Result {
-                message: required_string!(invocation, "message"),
-            },
-            format,
-        ),
-        "emit_error" => run_emit(
-            EmitCommand::Error {
-                code: required_string!(invocation, "code"),
-                message: required_string!(invocation, "message"),
-                hint: invocation_optional_string(invocation, "hint"),
-                retryable: invocation_flag(invocation, "retryable"),
-            },
-            format,
-        ),
-        "shell_bash" => run_shell(ShellCommand::Bash),
         #[cfg(feature = "skill")]
-        "skill_validate" => run_skill(
-            SkillCommand::Validate {
-                input: PathBuf::from(required_string!(invocation, "input")),
-            },
-            format,
-        ),
+        Command::SkillValidate { input } => run_skill_validate(&input, emitter),
         #[cfg(feature = "skill-admin")]
-        "skill_status" => run_skill(
-            SkillCommand::Status {
-                agent: required_string!(invocation, "agent"),
-                scope: required_string!(invocation, "scope"),
-                skills_dir: invocation_optional_string(invocation, "skills_dir"),
-            },
-            format,
+        Command::SkillAdmin(request) => request.run(&SKILL_SPEC, emitter),
+        Command::Raw(bytes) => write_raw(emitter, &bytes),
+        Command::Guard {
+            guard_type,
+            value,
+            under,
+        } => finish_guard(
+            guard::guard_from_environment(guard_type, &value, under.as_deref()),
+            emitter,
         ),
-        #[cfg(feature = "skill-admin")]
-        "skill_install" => run_skill(
-            SkillCommand::Install {
-                agent: required_string!(invocation, "agent"),
-                scope: required_string!(invocation, "scope"),
-                skills_dir: invocation_optional_string(invocation, "skills_dir"),
-                force: invocation_flag(invocation, "force"),
-            },
-            format,
-        ),
-        #[cfg(feature = "skill-admin")]
-        "skill_uninstall" => run_skill(
-            SkillCommand::Uninstall {
-                agent: required_string!(invocation, "agent"),
-                scope: required_string!(invocation, "scope"),
-                skills_dir: invocation_optional_string(invocation, "skills_dir"),
-                force: invocation_flag(invocation, "force"),
-            },
-            format,
-        ),
-        "get" => dispatch_get(invocation, format),
-        "value" => dispatch_value(invocation, format),
-        "values" => dispatch_values(invocation, format),
-        "guard" => dispatch_guard(invocation),
-        "json" => dispatch_json(invocation, format),
-        "has" => dispatch_has(invocation, format),
-        "count" => dispatch_count(invocation, format),
-        "path" => dispatch_path(invocation, format),
-        "object" => dispatch_object(invocation, format),
-        "array" => dispatch_array(invocation, format),
-        "paths" | "keys" => dispatch_enumerate(invocation, format),
-        "set" => dispatch_set(invocation, format),
-        "unset" => dispatch_unset(invocation, format),
-        "add" => dispatch_add(invocation, format),
-        "remove" => dispatch_remove(invocation, format),
-        _ => emit_event(
-            build_error_event(json_error(
-                "cli_action_unreachable",
-                "resolved action has no implementation",
-            )),
-            OutputFormat::Json,
-            1,
-        ),
-    }
-}
-
-fn dispatch_get(invocation: &ResolvedInvocation, format: OutputFormat) -> ExitCode {
-    let file = required_string!(invocation, "file");
-    let key = invocation_optional_string(invocation, "key");
-    let input_format = invocation_optional_string(invocation, "input_format");
-    let slug_field = invocation_optional_string(invocation, "slug_field");
-    let secret_names = invocation_strings(invocation, "secret_name");
-    run_get(
-        Path::new(&file),
-        key.as_deref(),
-        &DocumentContext {
-            input_format: input_format.as_deref(),
-            slug_field: slug_field.as_deref(),
-            list_slugs: None,
-            secret_names: &secret_names,
-            format,
-            max_file_bytes: invocation_max_file_bytes(invocation),
-        },
-    )
-}
-
-fn dispatch_values(invocation: &ResolvedInvocation, format: OutputFormat) -> ExitCode {
-    let file = required_string!(invocation, "file");
-    let keys = invocation_strings(invocation, "key");
-    let default = invocation_optional_string(invocation, "default");
-    let input_format = invocation_optional_string(invocation, "input_format");
-    let slug_field = invocation_optional_string(invocation, "slug_field");
-    let secret_names = invocation_strings(invocation, "secret_name");
-    let ctx = DocumentContext {
-        input_format: input_format.as_deref(),
-        slug_field: slug_field.as_deref(),
-        list_slugs: None,
-        secret_names: &secret_names,
-        format,
-        max_file_bytes: invocation_max_file_bytes(invocation),
-    };
-    finish_raw(
-        compute_values(
-            Path::new(&file),
-            &keys,
-            invocation_flag(invocation, "reveal_secret"),
-            default.as_deref(),
-            invocation_flag(invocation, "missing_ok"),
-            invocation_flag(invocation, "null"),
+        Command::Get { file, key, ctx } => {
+            finish_document(compute_get(&file, key.as_deref(), &ctx), &ctx, emitter)
+        }
+        Command::Value {
+            file,
+            key,
+            reveal_secret,
+            default,
+            ctx,
+        } => finish_raw(
+            compute_value(&file, &key, reveal_secret, default.as_deref(), &ctx),
             &ctx,
+            emitter,
         ),
-        &ctx,
-    )
+        Command::Values {
+            file,
+            keys,
+            reveal_secret,
+            default,
+            missing_ok,
+            null_separated,
+            ctx,
+        } => finish_raw(
+            compute_values(
+                &file,
+                &keys,
+                reveal_secret,
+                default.as_deref(),
+                missing_ok,
+                null_separated,
+                &ctx,
+            ),
+            &ctx,
+            emitter,
+        ),
+        Command::Json {
+            file,
+            key,
+            reveal_secret,
+            default,
+            ctx,
+        } => finish_raw(
+            compute_json(
+                &file,
+                key.as_deref(),
+                reveal_secret,
+                default.as_deref(),
+                &ctx,
+            ),
+            &ctx,
+            emitter,
+        ),
+        Command::Has { file, key, ctx } => {
+            finish_raw(compute_has(&file, &key, &ctx), &ctx, emitter)
+        }
+        Command::Count {
+            file,
+            key,
+            missing_ok,
+            ctx,
+        } => finish_raw(
+            compute_count(&file, key.as_deref(), missing_ok, &ctx),
+            &ctx,
+            emitter,
+        ),
+        Command::Enumerate {
+            file,
+            key,
+            missing_ok,
+            null_separated,
+            mode,
+            ctx,
+        } => run_enumerate(
+            &file,
+            key.as_deref(),
+            &ctx,
+            missing_ok,
+            null_separated,
+            mode,
+            emitter,
+        ),
+        Command::Set {
+            file,
+            key,
+            value,
+            ctx,
+        } => finish_document(compute_set(&file, &key, value, &ctx), &ctx, emitter),
+        Command::Unset { file, key, ctx } => {
+            finish_document(compute_unset(&file, &key, &ctx), &ctx, emitter)
+        }
+        Command::Add {
+            file,
+            key,
+            slug,
+            slug_field,
+            fields,
+            ctx,
+        } => finish_document(
+            compute_add(&file, &key, &slug, &slug_field, &fields, &ctx),
+            &ctx,
+            emitter,
+        ),
+        Command::Remove {
+            file,
+            key,
+            slug,
+            slug_field,
+            ctx,
+        } => finish_document(
+            compute_remove(&file, &key, &slug, &slug_field, &ctx),
+            &ctx,
+            emitter,
+        ),
+    })
 }
 
-fn raw_read_context<'a>(
+/// Raw bytes onto the result stream. A failed write is remembered by the
+/// emitter and settled into the exit code by [`CliMain`].
+fn write_raw(emitter: &mut ProcessEmitter, bytes: &[u8]) -> u8 {
+    let _settled_by_exit_code = emitter.write_raw(bytes);
+    0
+}
+
+// ═══════════════════════════════════════════
+// Projections: invocation → Command, before any sink opens
+// ═══════════════════════════════════════════
+
+fn owned(text: Option<&str>) -> Option<String> {
+    text.map(str::to_string)
+}
+
+fn owned_all(texts: Vec<&str>) -> Vec<String> {
+    texts.into_iter().map(str::to_string).collect()
+}
+
+/// A `document_usage_error` (exit 2) found while projecting.
+fn usage_stop(message: impl Into<String>) -> CliStop {
+    let (event, code) = document_error_event(&CliDocError::Usage(message.into()));
+    CliStop::new(event, code)
+}
+
+/// The parsed `--input-format`, when the combination takes one.
+fn read_input_format(invocation: &ResolvedInvocation) -> Result<Option<DocumentFormat>, CliStop> {
+    invocation
+        .optional_text("input_format")?
+        .map(parse_document_format)
+        .transpose()
+        .map_err(usage_stop)
+}
+
+/// `--max-file-bytes`: the registry's range keeps it positive and its default
+/// supplies it, so this is only the conversion to a byte count.
+fn read_max_bytes(invocation: &ResolvedInvocation) -> Result<u64, CliStop> {
+    Ok(invocation.integer::<u64>("max_file_bytes")?)
+}
+
+/// The context of a document command, from the arguments every combination
+/// that reads a document declares, plus whatever `slug_field` and
+/// `secret_names` the caller's combination reads.
+fn document_context(
     invocation: &ResolvedInvocation,
-    input_format: Option<&'a str>,
-    slug_field: Option<&'a str>,
-    secret_names: &'a [String],
-    format: OutputFormat,
-) -> DocumentContext<'a> {
-    DocumentContext {
-        input_format,
+    slug_field: Option<String>,
+    secret_names: Vec<String>,
+) -> Result<DocumentContext, CliStop> {
+    Ok(DocumentContext {
+        input_format: read_input_format(invocation)?,
         slug_field,
         list_slugs: None,
         secret_names,
-        format,
-        max_file_bytes: invocation_max_file_bytes(invocation),
+        max_bytes: read_max_bytes(invocation)?,
+    })
+}
+
+fn read_file(invocation: &ResolvedInvocation) -> Result<PathBuf, CliStop> {
+    Ok(PathBuf::from(invocation.text("file")?))
+}
+
+/// A text value that must not be empty, a constraint the registry's types do
+/// not express.
+fn nonempty_text<'a>(
+    invocation: &'a ResolvedInvocation,
+    id: &str,
+    message: &str,
+    hint: &str,
+) -> Result<&'a str, CliStop> {
+    match invocation.text(id)? {
+        "" => Err(CliStop::invalid_argument(message, hint)),
+        text => Ok(text),
     }
 }
 
-fn dispatch_json(invocation: &ResolvedInvocation, format: OutputFormat) -> ExitCode {
-    let file = required_string!(invocation, "file");
-    let key = invocation_optional_string(invocation, "key");
-    let input_format = invocation_optional_string(invocation, "input_format");
-    let slug_field = invocation_optional_string(invocation, "slug_field");
-    let secret_names = invocation_strings(invocation, "secret_name");
-    let ctx = raw_read_context(
+/// Repeated `KEY=VALUE` pairs, refusing a key given twice — which would
+/// otherwise keep only its last value.
+fn unique_pairs<'a>(
+    pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    seen: &mut Vec<String>,
+) -> Result<Vec<(String, String)>, CliStop> {
+    let mut out = Vec::new();
+    for (name, value) in pairs {
+        if seen.iter().any(|existing| existing == name) {
+            return Err(CliStop::invalid_argument(
+                &format!("field `{name}` is given more than once"),
+                "give each field once",
+            ));
+        }
+        seen.push(name.to_string());
+        out.push((name.to_string(), value.to_string()));
+    }
+    Ok(out)
+}
+
+fn project_lint(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    Ok(Command::Lint {
+        input: PathBuf::from(invocation.text("input")?),
+        input_format: read_input_format(invocation)?,
+        options: if invocation.text("min_severity")? == "error" {
+            LintOptions::errors_only()
+        } else {
+            LintOptions::default()
+        },
+        max_bytes: read_max_bytes(invocation)?,
+    })
+}
+
+fn project_validate(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    Ok(Command::Validate {
+        input: PathBuf::from(invocation.text("input")?),
+        strict: invocation.flag("strict")?,
+        per_event: invocation.flag("per_event")?,
+    })
+}
+
+fn project_render(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    Ok(Command::Render {
+        input: PathBuf::from(invocation.text("input")?),
+        secret_names: owned_all(invocation.texts("secret_name")?),
+    })
+}
+
+fn project_emit_log(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let message = nonempty_text(
         invocation,
-        input_format.as_deref(),
-        slug_field.as_deref(),
-        &secret_names,
-        format,
-    );
-    let default = invocation_optional_string(invocation, "default");
-    finish_raw(
-        compute_json(
-            Path::new(&file),
-            key.as_deref(),
-            invocation_flag(invocation, "reveal_secret"),
-            default.as_deref(),
-            &ctx,
+        "message",
+        "log MESSAGE must not be empty",
+        "pass a nonempty MESSAGE; `afdata emit log --help` shows the shape",
+    )?;
+    Ok(Command::Emit {
+        event: json_log(json!({
+            "level": invocation.text("level")?,
+            "message": message,
+        }))
+        .build(),
+        exit_code: 0,
+    })
+}
+
+fn project_emit_result(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let message = nonempty_text(
+        invocation,
+        "message",
+        "result MESSAGE must not be empty",
+        "pass a nonempty MESSAGE; `afdata emit result --help` shows the shape",
+    )?;
+    Ok(Command::Emit {
+        event: json_result(json!({"message": message})).build(),
+        exit_code: 0,
+    })
+}
+
+fn project_emit_result_json(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let payload = serde_json::from_str::<Value>(invocation.json_text("json")?).map_err(|_| {
+        CliStop::invalid_argument(
+            "--json must contain valid JSON",
+            "run `afdata emit result --help`",
+        )
+    })?;
+    Ok(Command::Emit {
+        event: json_result(payload).build(),
+        exit_code: 0,
+    })
+}
+
+fn project_emit_error(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let (code, message) = (invocation.text("code")?, invocation.text("message")?);
+    if code.is_empty() || message.is_empty() {
+        return Err(CliStop::invalid_argument(
+            "error CODE and MESSAGE must not be empty",
+            "pass a nonempty CODE and MESSAGE; `afdata emit error --help` shows the shape",
+        ));
+    }
+    Ok(Command::Emit {
+        event: build_error_event(
+            json_error(code, message)
+                .hint_if_some(invocation.optional_text("hint")?)
+                .retryable_if(invocation.flag("retryable")?),
         ),
-        &ctx,
-    )
+        exit_code: 1,
+    })
 }
 
-fn dispatch_has(invocation: &ResolvedInvocation, format: OutputFormat) -> ExitCode {
-    let file = required_string!(invocation, "file");
-    let key = required_string!(invocation, "key");
-    let input_format = invocation_optional_string(invocation, "input_format");
-    let slug_field = invocation_optional_string(invocation, "slug_field");
-    let ctx = raw_read_context(
-        invocation,
-        input_format.as_deref(),
-        slug_field.as_deref(),
-        &[],
-        format,
-    );
-    finish_raw(compute_has(Path::new(&file), &key, &ctx), &ctx)
+#[cfg(feature = "skill-admin")]
+fn project_skill_admin(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    agent_first_data::skill::SkillCliRequest::from_invocation(invocation).map(Command::SkillAdmin)
 }
 
-fn dispatch_count(invocation: &ResolvedInvocation, format: OutputFormat) -> ExitCode {
-    let file = required_string!(invocation, "file");
-    let key = invocation_optional_string(invocation, "key");
-    let input_format = invocation_optional_string(invocation, "input_format");
-    let slug_field = invocation_optional_string(invocation, "slug_field");
-    let ctx = raw_read_context(
-        invocation,
-        input_format.as_deref(),
-        slug_field.as_deref(),
-        &[],
-        format,
-    );
-    finish_raw(
-        compute_count(
-            Path::new(&file),
-            key.as_deref(),
-            invocation_flag(invocation, "missing_ok"),
-            &ctx,
+fn project_get(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let secret_names = owned_all(invocation.texts("secret_name")?);
+    let (key, slug_field) = match invocation.combination_id() {
+        "get-value" => (
+            Some(invocation.text("key")?.to_string()),
+            owned(invocation.optional_text("slug_field")?),
         ),
-        &ctx,
-    )
-}
-
-/// `path`: join literal segments into an escaped dot-path, the inverse of
-/// what `value`/`get` parse. An empty segment cannot be addressed, so it is
-/// refused rather than joined into a path that reads as something else.
-fn dispatch_path(invocation: &ResolvedInvocation, format: OutputFormat) -> ExitCode {
-    let segments = invocation_strings(invocation, "segment");
-    let ctx = raw_read_context(invocation, None, None, &[], format);
-    let result = if segments.is_empty() || segments.iter().any(String::is_empty) {
-        Err(CliDocError::Document(DocumentError::EmptyPath))
-    } else {
-        Ok(join_path(&segments).into_bytes())
+        _ => (None, None),
     };
-    finish_raw(result, &ctx)
+    Ok(Command::Get {
+        file: read_file(invocation)?,
+        key,
+        ctx: document_context(invocation, slug_field, secret_names)?,
+    })
 }
 
-fn dispatch_object(invocation: &ResolvedInvocation, format: OutputFormat) -> ExitCode {
-    let fields = invocation_strings(invocation, "fields");
-    let embedded = invocation_strings(invocation, "json");
-    let ctx = raw_read_context(invocation, None, None, &[], format);
-    finish_raw(compute_object(&fields, &embedded), &ctx)
+fn project_value(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    Ok(Command::Value {
+        file: read_file(invocation)?,
+        key: invocation.text("key")?.to_string(),
+        reveal_secret: invocation.flag("reveal_secret")?,
+        default: owned(invocation.optional_text("default")?),
+        ctx: document_context(
+            invocation,
+            owned(invocation.optional_text("slug_field")?),
+            owned_all(invocation.texts("secret_name")?),
+        )?,
+    })
 }
 
-fn dispatch_array(invocation: &ResolvedInvocation, format: OutputFormat) -> ExitCode {
-    let values = invocation_strings(invocation, "values");
-    let ctx = raw_read_context(invocation, None, None, &[], format);
-    finish_raw(
-        compute_array(&values, invocation_flag(invocation, "json")),
-        &ctx,
-    )
+fn project_values(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    Ok(Command::Values {
+        file: read_file(invocation)?,
+        keys: owned_all(invocation.texts("key")?),
+        reveal_secret: invocation.flag("reveal_secret")?,
+        default: owned(invocation.optional_text("default")?),
+        missing_ok: invocation.flag("missing_ok")?,
+        null_separated: invocation.flag("null")?,
+        ctx: document_context(
+            invocation,
+            owned(invocation.optional_text("slug_field")?),
+            owned_all(invocation.texts("secret_name")?),
+        )?,
+    })
+}
+
+fn project_json(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let (key, default, slug_field) = match invocation.combination_id() {
+        "json-value" => (
+            Some(invocation.text("key")?.to_string()),
+            owned(invocation.optional_text("default")?),
+            owned(invocation.optional_text("slug_field")?),
+        ),
+        _ => (None, None, None),
+    };
+    Ok(Command::Json {
+        file: read_file(invocation)?,
+        key,
+        reveal_secret: invocation.flag("reveal_secret")?,
+        default,
+        ctx: document_context(
+            invocation,
+            slug_field,
+            owned_all(invocation.texts("secret_name")?),
+        )?,
+    })
+}
+
+fn project_has(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    Ok(Command::Has {
+        file: read_file(invocation)?,
+        key: invocation.text("key")?.to_string(),
+        ctx: document_context(
+            invocation,
+            owned(invocation.optional_text("slug_field")?),
+            Vec::new(),
+        )?,
+    })
+}
+
+fn project_count(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let (key, missing_ok, slug_field) = match invocation.combination_id() {
+        "count-container" => (
+            Some(invocation.text("key")?.to_string()),
+            invocation.flag("missing_ok")?,
+            owned(invocation.optional_text("slug_field")?),
+        ),
+        _ => (None, false, None),
+    };
+    Ok(Command::Count {
+        file: read_file(invocation)?,
+        key,
+        missing_ok,
+        ctx: document_context(invocation, slug_field, Vec::new())?,
+    })
+}
+
+fn project_enumerate(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let mode = if invocation.action_id() == "paths" {
+        EnumerateMode::Paths
+    } else {
+        EnumerateMode::Keys
+    };
+    // The three shapes differ in what they declare: the root takes no KEY, and
+    // only the slug listing requires `--slug-field` with `--slugs`.
+    let combination = invocation.combination_id();
+    let (key, missing_ok, slug_field, list_slugs) = if combination.ends_with("-root") {
+        (None, false, None, false)
+    } else if combination.ends_with("-slugs") {
+        (
+            Some(invocation.text("key")?.to_string()),
+            invocation.flag("missing_ok")?,
+            Some(invocation.text("slug_field")?.to_string()),
+            invocation.flag("slugs")?,
+        )
+    } else {
+        (
+            Some(invocation.text("key")?.to_string()),
+            invocation.flag("missing_ok")?,
+            owned(invocation.optional_text("slug_field")?),
+            false,
+        )
+    };
+    let mut ctx = document_context(invocation, slug_field, Vec::new())?;
+    if list_slugs {
+        ctx.list_slugs.clone_from(&ctx.slug_field);
+    }
+    Ok(Command::Enumerate {
+        file: read_file(invocation)?,
+        key,
+        missing_ok,
+        null_separated: invocation.flag("null")?,
+        mode,
+        ctx,
+    })
+}
+
+fn project_path(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let segments = owned_all(invocation.texts("segment")?);
+    // An empty segment cannot be addressed, so it is refused rather than
+    // joined into a path that reads as something else.
+    if segments.is_empty() || segments.iter().any(String::is_empty) {
+        let (event, code) = document_error_event(&CliDocError::Document(DocumentError::EmptyPath));
+        return Err(CliStop::new(event, code));
+    }
+    Ok(Command::Raw(join_path(&segments).into_bytes()))
+}
+
+/// `object`: argv-built JSON object. `FIELD=VALUE` is a string, `--json
+/// FIELD=JSON` embeds parsed JSON; keys are literal (a `.` is not a path) and
+/// split at the first `=`, as in `add`. Nothing is redacted: every byte came
+/// from the caller's own argv. A `_secret` key is accepted exactly as `set`
+/// accepts a bare VALUE for one; only `set --secret-from` keeps a secret out
+/// of argv.
+fn project_object(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let mut seen = Vec::new();
+    let strings = unique_pairs(invocation.key_values("fields")?, &mut seen)?;
+    let embedded = unique_pairs(invocation.key_values("json")?, &mut seen)?;
+    let mut object = serde_json::Map::new();
+    for (name, value) in strings {
+        object.insert(name, Value::String(value));
+    }
+    for (name, text) in embedded {
+        let value = parse_embedded_json(&text, &format!("--json value for `{name}`"))
+            .map_err(projection_stop)?;
+        object.insert(name, value);
+    }
+    compact_json_line(&Value::Object(object))
+        .map(Command::Raw)
+        .map_err(projection_stop)
+}
+
+/// `array`: argv-built JSON array; each VALUE is a string unless `--json`
+/// parses every one as JSON text.
+fn project_array(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let as_json = invocation.flag("json")?;
+    let mut items = Vec::new();
+    for value in invocation.texts("values")? {
+        items.push(if as_json {
+            parse_embedded_json(value, "array element").map_err(projection_stop)?
+        } else {
+            Value::String(value.to_string())
+        });
+    }
+    compact_json_line(&Value::Array(items))
+        .map(Command::Raw)
+        .map_err(projection_stop)
+}
+
+fn projection_stop(err: CliDocError) -> CliStop {
+    let (event, code) = document_error_event(&err);
+    CliStop::new(event, code)
+}
+
+/// `guard`: the registry already restricts `type` to exactly the three
+/// registered spellings and `value` to exactly one positional, so the only
+/// failures possible later are the value-validation ones `guard::evaluate`
+/// itself reports.
+fn project_guard(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let guard_type = guard::GuardType::parse(invocation.text("type")?).ok_or_else(|| {
+        CliStop::new(
+            cli_invocation_invalid_event("resolved invocation has an unregistered guard TYPE"),
+            1,
+        )
+    })?;
+    Ok(Command::Guard {
+        guard_type,
+        value: invocation.text("value")?.to_string(),
+        under: owned(invocation.optional_text("under")?),
+    })
+}
+
+fn project_set(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let value = match invocation.combination_id() {
+        // Classified now, before the target is opened: a malformed `fd:` or an
+        // unknown source is an argument error and must win over file I/O. The
+        // secret itself is read only after the target passes its checks.
+        "set-secret" => SetValue::Secret(
+            parse_secret_from(invocation.text("secret_from")?).map_err(projection_stop)?,
+        ),
+        combination => {
+            let value = match combination {
+                "set-value" => Some(invocation.text("value")?.to_string()),
+                _ => None,
+            };
+            // `--value-type string` is the default; only an explicit one
+            // lifts the bare-VALUE overwrite guard.
+            if invocation.was_explicit("value_type")? {
+                let name = invocation.text("value_type")?;
+                let value_type = ValueType::parse(name).ok_or_else(|| {
+                    usage_stop(format!(
+                        "invalid --value-type `{name}`; expected string, number, bool, null, or json"
+                    ))
+                })?;
+                SetValue::Typed(value_type, value)
+            } else {
+                SetValue::Bare(value.ok_or_else(|| {
+                    usage_stop("set requires VALUE, --value-type null, or --secret-from")
+                })?)
+            }
+        }
+    };
+    Ok(Command::Set {
+        file: read_file(invocation)?,
+        key: invocation.text("key")?.to_string(),
+        value,
+        ctx: document_context(
+            invocation,
+            owned(invocation.optional_text("slug_field")?),
+            Vec::new(),
+        )?,
+    })
+}
+
+fn project_unset(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    Ok(Command::Unset {
+        file: read_file(invocation)?,
+        key: invocation.text("key")?.to_string(),
+        ctx: document_context(
+            invocation,
+            owned(invocation.optional_text("slug_field")?),
+            Vec::new(),
+        )?,
+    })
+}
+
+fn project_add(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    // An empty slug or field name would write an element keyed `""`, which no
+    // later read can address — and is how an unset shell variable arrives.
+    let slug_field = nonempty_text(
+        invocation,
+        "slug_field",
+        "--slug-field must not be empty",
+        "name the field that identifies each element",
+    )?;
+    let slug = nonempty_text(
+        invocation,
+        "slug",
+        "SLUG must not be empty",
+        "pass the identifier of the element to add",
+    )?;
+    let mut seen = Vec::new();
+    // add's FIELD=VALUE is always a string, the same zero-coercion rule as
+    // set's bare VALUE — no separate type syntax.
+    let fields = unique_pairs(invocation.key_values("fields")?, &mut seen)?
+        .into_iter()
+        .map(|(name, value)| (name, DocumentValue::String(value)))
+        .collect();
+    Ok(Command::Add {
+        file: read_file(invocation)?,
+        key: invocation.text("key")?.to_string(),
+        slug: slug.to_string(),
+        slug_field: slug_field.to_string(),
+        fields,
+        // `add`/`remove` take their own `--slug-field` as a concern of the
+        // edit; this context drives reading and output only.
+        ctx: document_context(invocation, None, Vec::new())?,
+    })
+}
+
+fn project_remove(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    Ok(Command::Remove {
+        file: read_file(invocation)?,
+        key: invocation.text("key")?.to_string(),
+        slug: invocation.text("slug")?.to_string(),
+        slug_field: invocation.text("slug_field")?.to_string(),
+        ctx: document_context(invocation, None, Vec::new())?,
+    })
+}
+
+/// Finish a `guard` invocation: like [`finish_raw`], success writes the
+/// normalized path as raw bytes with no envelope and failure writes a
+/// structured event to stderr, leaving stdout empty.
+fn finish_guard(result: Result<PathBuf, guard::GuardError>, emitter: &mut ProcessEmitter) -> u8 {
+    match result {
+        Ok(path) => write_raw(emitter, path.as_os_str().as_encoded_bytes()),
+        Err(err) => emitter.finish(
+            build_error_event(json_error(err.code(), &err.to_string())),
+            1,
+        ),
+    }
 }
 
 fn compact_json_line(value: &Value) -> Result<Vec<u8>, CliDocError> {
@@ -1529,61 +1764,6 @@ fn parse_embedded_json(text: &str, what: &str) -> Result<Value, CliDocError> {
     })
 }
 
-/// `object`: argv-built JSON object. `FIELD=VALUE` is a string, `--json
-/// FIELD=JSON` embeds parsed JSON; keys are literal (a `.` is not a path) and
-/// split at the first `=`, as in `add`. Nothing is redacted: every byte came
-/// from the caller's own argv. A `_secret` key is accepted exactly as `set`
-/// accepts a bare VALUE for one; only `set --secret-from` keeps a secret out
-/// of argv.
-fn compute_object(fields: &[String], embedded: &[String]) -> Result<Vec<u8>, CliDocError> {
-    let mut object = serde_json::Map::new();
-    let mut insert = |name: &str, value: Value| -> Result<(), CliDocError> {
-        if name.is_empty() {
-            return Err(CliDocError::Usage(
-                "field name must not be empty".to_string(),
-            ));
-        }
-        if object.insert(name.to_string(), value).is_some() {
-            return Err(CliDocError::Usage(format!(
-                "field `{name}` is given more than once"
-            )));
-        }
-        Ok(())
-    };
-    for field in fields {
-        let Some((name, value)) = field.split_once('=') else {
-            return Err(CliDocError::Usage(format!(
-                "field `{field}` must use FIELD=VALUE"
-            )));
-        };
-        insert(name, Value::String(value.to_string()))?;
-    }
-    for field in embedded {
-        let Some((name, text)) = field.split_once('=') else {
-            return Err(CliDocError::Usage(format!(
-                "--json `{field}` must use FIELD=JSON"
-            )));
-        };
-        let value = parse_embedded_json(text, &format!("--json value for `{name}`"))?;
-        insert(name, value)?;
-    }
-    compact_json_line(&Value::Object(object))
-}
-
-/// `array`: argv-built JSON array; each VALUE is a string unless `--json`
-/// parses every one as JSON text.
-fn compute_array(values: &[String], as_json: bool) -> Result<Vec<u8>, CliDocError> {
-    let mut items = Vec::with_capacity(values.len());
-    for value in values {
-        items.push(if as_json {
-            parse_embedded_json(value, "array element")?
-        } else {
-            Value::String(value.clone())
-        });
-    }
-    compact_json_line(&Value::Array(items))
-}
-
 /// `json`: the value at KEY (the whole document without KEY) as compact JSON.
 /// Redaction matches `get`; `--reveal-secret` lifts it for the whole subtree.
 /// `--default` is JSON text that replaces a missing (`is_addressing_miss`) or
@@ -1594,39 +1774,35 @@ fn compute_json(
     key: Option<&str>,
     reveal_secret: bool,
     default: Option<&str>,
-    ctx: &DocumentContext<'_>,
+    ctx: &DocumentContext,
 ) -> Result<Vec<u8>, CliDocError> {
     let fallback = default
         .map(|text| parse_embedded_json(text, "--default"))
         .transpose()?;
-    let input_format = resolve_input_format(ctx.input_format).map_err(CliDocError::Usage)?;
-    let (root, doc_format) = read_document_input(file, input_format, ctx.file_cap()?)?;
-    let mut value = match key {
-        None => Value::try_from(root)?,
-        Some(key) => match get_path(&root, key, ctx.addressing(doc_format)) {
-            Ok(target) if target.is_null() && fallback.is_some() => {
-                return compact_json_line(&fallback.unwrap_or(Value::Null));
-            }
-            Ok(target) => {
-                if reveal_secret {
-                    Value::try_from(&target)?
-                } else {
-                    redacted_document_target(&target, key, ctx.secret_names)?
+    let input_format = ctx.input_format;
+    let (root, doc_format) = read_document_input(file, input_format, ctx.max_bytes)?;
+    let (route, mut value) = match key {
+        None => (Vec::new(), Value::try_from(root)?),
+        Some(key) => {
+            let (route, found) = locate_with_route(&root, key, ctx.addressing(doc_format))?;
+            let value = match found {
+                Ok(value) if value.is_null() && fallback.is_some() => {
+                    fallback.unwrap_or(Value::Null)
                 }
-            }
-            Err(err) => {
-                let err = CliDocError::Document(err);
-                return match fallback {
-                    Some(fallback) if is_addressing_miss(&err) => compact_json_line(&fallback),
-                    _ => Err(err),
-                };
-            }
-        },
+                Ok(value) => Value::try_from(value)?,
+                Err(err) => {
+                    let err = CliDocError::Document(err);
+                    match fallback {
+                        Some(fallback) if is_addressing_miss(&err) => fallback,
+                        _ => return Err(err),
+                    }
+                }
+            };
+            (route, value)
+        }
     };
     if !reveal_secret {
-        Redactor::new()
-            .secret_names(ctx.secret_names.iter().cloned())
-            .redact_in_place(&mut value);
+        ctx.redactor().redact_in_place_at(&route, &mut value);
     }
     compact_json_line(&value)
 }
@@ -1641,10 +1817,10 @@ fn compute_count(
     file: &Path,
     key: Option<&str>,
     missing_ok: bool,
-    ctx: &DocumentContext<'_>,
+    ctx: &DocumentContext,
 ) -> Result<Vec<u8>, CliDocError> {
-    let input_format = resolve_input_format(ctx.input_format).map_err(CliDocError::Usage)?;
-    let (root, doc_format) = read_document_input(file, input_format, ctx.file_cap()?)?;
+    let input_format = ctx.input_format;
+    let (root, doc_format) = read_document_input(file, input_format, ctx.max_bytes)?;
     let target = match key {
         None => root,
         Some(key) => match get_path(&root, key, ctx.addressing(doc_format)) {
@@ -1680,9 +1856,9 @@ fn compute_count(
 /// `has`: `true`/`false` for whether KEY addresses anything. `null` is
 /// present; a missing segment or a path through a scalar is `false`. Only an
 /// unreadable document or a malformed or ambiguous path is an error.
-fn compute_has(file: &Path, key: &str, ctx: &DocumentContext<'_>) -> Result<Vec<u8>, CliDocError> {
-    let input_format = resolve_input_format(ctx.input_format).map_err(CliDocError::Usage)?;
-    let (root, doc_format) = read_document_input(file, input_format, ctx.file_cap()?)?;
+fn compute_has(file: &Path, key: &str, ctx: &DocumentContext) -> Result<Vec<u8>, CliDocError> {
+    let input_format = ctx.input_format;
+    let (root, doc_format) = read_document_input(file, input_format, ctx.max_bytes)?;
     let present = match get_path(&root, key, ctx.addressing(doc_format)) {
         Ok(_) => true,
         Err(err) => {
@@ -1701,218 +1877,17 @@ fn compute_has(file: &Path, key: &str, ctx: &DocumentContext<'_>) -> Result<Vec<
     })
 }
 
-fn dispatch_value(invocation: &ResolvedInvocation, format: OutputFormat) -> ExitCode {
-    let file = required_string!(invocation, "file");
-    let key = required_string!(invocation, "key");
-    let default = invocation_optional_string(invocation, "default");
-    let input_format = invocation_optional_string(invocation, "input_format");
-    let slug_field = invocation_optional_string(invocation, "slug_field");
-    let secret_names = invocation_strings(invocation, "secret_name");
-    run_value_get(
-        Path::new(&file),
-        &key,
-        invocation_flag(invocation, "reveal_secret"),
-        default.as_deref(),
-        &DocumentContext {
-            input_format: input_format.as_deref(),
-            slug_field: slug_field.as_deref(),
-            list_slugs: None,
-            secret_names: &secret_names,
-            format,
-            max_file_bytes: invocation_max_file_bytes(invocation),
-        },
-    )
-}
-
-/// `guard`: the registry already restricts `type` to exactly the three
-/// registered spellings and `value` to exactly one positional, so the only
-/// failures possible here are the value-validation ones `guard::evaluate`
-/// itself reports.
-fn dispatch_guard(invocation: &ResolvedInvocation) -> ExitCode {
-    let type_name = required_string!(invocation, "type");
-    let Some(guard_type) = guard::GuardType::parse(&type_name) else {
-        return emit_invocation_error("resolved invocation has an unregistered guard TYPE");
-    };
-    let value = required_string!(invocation, "value");
-    let under = invocation_optional_string(invocation, "under");
-    finish_guard(guard::guard_from_environment(
-        guard_type,
-        &value,
-        under.as_deref(),
-    ))
-}
-
-/// Finish a `guard` invocation: like [`finish_raw`], success writes the
-/// normalized path as raw bytes with no envelope and failure writes a
-/// structured event to stderr, leaving stdout empty — `guard` has no
-/// document to redact through, so this skips [`DocumentContext`] entirely.
-fn finish_guard(result: Result<PathBuf, guard::GuardError>) -> ExitCode {
-    match result {
-        Ok(path) => write_raw_exit(path.as_os_str().as_encoded_bytes()),
-        Err(err) => {
-            let event = build_error_event(json_error(err.code(), &err.to_string()));
-            emit_event_to(
-                event,
-                OutputFormat::Json,
-                &OutputOptions::default(),
-                1,
-                error_stream(output_to()),
-            )
-        }
-    }
-}
-
-fn dispatch_enumerate(invocation: &ResolvedInvocation, format: OutputFormat) -> ExitCode {
-    let file = required_string!(invocation, "file");
-    let key = invocation_optional_string(invocation, "key");
-    let input_format = invocation_optional_string(invocation, "input_format");
-    let slug_field = invocation_optional_string(invocation, "slug_field");
-    run_enumerate(
-        Path::new(&file),
-        key.as_deref(),
-        &DocumentContext {
-            input_format: input_format.as_deref(),
-            slug_field: slug_field.as_deref(),
-            list_slugs: if invocation_flag(invocation, "slugs") {
-                slug_field.as_deref()
-            } else {
-                None
-            },
-            secret_names: &[],
-            format,
-            max_file_bytes: invocation_max_file_bytes(invocation),
-        },
-        invocation_flag(invocation, "missing_ok"),
-        invocation_flag(invocation, "null"),
-        if invocation.action_id() == "paths" {
-            EnumerateMode::Paths
-        } else {
-            EnumerateMode::Keys
-        },
-    )
-}
-
-fn dispatch_set(invocation: &ResolvedInvocation, format: OutputFormat) -> ExitCode {
-    let file = required_string!(invocation, "file");
-    let key = required_string!(invocation, "key");
-    let value = invocation_optional_string(invocation, "value");
-    let value_type = invocation
-        .was_explicit("value_type")
-        .then(|| invocation_optional_string(invocation, "value_type"))
-        .flatten();
-    let secret_from = invocation_optional_string(invocation, "secret_from");
-    let input_format = invocation_optional_string(invocation, "input_format");
-    let slug_field = invocation_optional_string(invocation, "slug_field");
-    run_set(
-        Path::new(&file),
-        &key,
-        value,
-        value_type.as_deref(),
-        secret_from.as_deref(),
-        &DocumentContext {
-            input_format: input_format.as_deref(),
-            slug_field: slug_field.as_deref(),
-            list_slugs: None,
-            secret_names: &[],
-            format,
-            max_file_bytes: invocation_max_file_bytes(invocation),
-        },
-    )
-}
-
-fn dispatch_unset(invocation: &ResolvedInvocation, format: OutputFormat) -> ExitCode {
-    let file = required_string!(invocation, "file");
-    let key = required_string!(invocation, "key");
-    let input_format = invocation_optional_string(invocation, "input_format");
-    let slug_field = invocation_optional_string(invocation, "slug_field");
-    run_unset(
-        Path::new(&file),
-        &key,
-        &DocumentContext {
-            input_format: input_format.as_deref(),
-            slug_field: slug_field.as_deref(),
-            list_slugs: None,
-            secret_names: &[],
-            format,
-            max_file_bytes: invocation_max_file_bytes(invocation),
-        },
-    )
-}
-
-fn dispatch_add(invocation: &ResolvedInvocation, format: OutputFormat) -> ExitCode {
-    let file = required_string!(invocation, "file");
-    let key = required_string!(invocation, "key");
-    let slug = required_string!(invocation, "slug");
-    let slug_field = required_string!(invocation, "slug_field");
-    let fields = invocation_strings(invocation, "fields");
-    let input_format = invocation_optional_string(invocation, "input_format");
-    run_add(
-        Path::new(&file),
-        &key,
-        &slug,
-        &slug_field,
-        &fields,
-        &DocumentContext {
-            input_format: input_format.as_deref(),
-            // `add`/`remove` take their own `--slug-field` as a positional
-            // concern of the edit; this context drives output only.
-            slug_field: None,
-            list_slugs: None,
-            secret_names: &[],
-            format,
-            max_file_bytes: invocation_max_file_bytes(invocation),
-        },
-    )
-}
-
-fn dispatch_remove(invocation: &ResolvedInvocation, format: OutputFormat) -> ExitCode {
-    let file = required_string!(invocation, "file");
-    let key = required_string!(invocation, "key");
-    let slug = required_string!(invocation, "slug");
-    let slug_field = required_string!(invocation, "slug_field");
-    let input_format = invocation_optional_string(invocation, "input_format");
-    run_remove(
-        Path::new(&file),
-        &key,
-        &slug,
-        &slug_field,
-        &DocumentContext {
-            input_format: input_format.as_deref(),
-            // `add`/`remove` take their own `--slug-field` as a positional
-            // concern of the edit; this context drives output only.
-            slug_field: None,
-            list_slugs: None,
-            secret_names: &[],
-            format,
-            max_file_bytes: invocation_max_file_bytes(invocation),
-        },
-    )
-}
-
 // ═══════════════════════════════════════════
 // Protocol tools: lint, validate, render, skill
 // ═══════════════════════════════════════════
 
 fn run_lint(
     input: &Path,
-    input_format: Option<&str>,
-    min_severity: &str,
-    max_file_bytes: i64,
-    format: OutputFormat,
-) -> ExitCode {
-    let max_bytes = match file_cap(max_file_bytes) {
-        Ok(max_bytes) => max_bytes,
-        Err(message) => return emit_usage_error(&message, format),
-    };
-    let options = if min_severity == "error" {
-        LintOptions::errors_only()
-    } else {
-        LintOptions::default()
-    };
-    let resolved = match resolve_input_format(input_format) {
-        Ok(resolved) => resolved,
-        Err(message) => return emit_usage_error(&message, format),
-    };
+    resolved: Option<DocumentFormat>,
+    options: LintOptions,
+    max_bytes: u64,
+    emitter: &mut ProcessEmitter,
+) -> u8 {
     // R6: lint reuses the document input layer (extension inference +
     // `--input-format` override) so TOML/YAML/dotenv/INI documents get the
     // same AFDATA naming/suffix checks as JSON. Unlike other document
@@ -1940,11 +1915,11 @@ fn run_lint(
     if effective == DocumentFormat::Json {
         let text = match read_lint_json_input(input, max_bytes) {
             Ok(text) => text,
-            Err(builder) => return emit_event(build_error_event(*builder), format, 1),
+            Err(builder) => return emitter.finish(build_error_event(*builder), 1),
         };
         let parsed = match parse_json_or_jsonl(&text) {
             Ok(parsed) => parsed,
-            Err(err) => return emit_parse_error(err, format),
+            Err(err) => return emit_parse_error(err, emitter),
         };
         match parsed {
             ParsedInput::Single(value) => {
@@ -1960,19 +1935,19 @@ fn run_lint(
         let (value, _doc_format) = match read_document_input(input, Some(effective), max_bytes) {
             Ok(pair) => pair,
             Err(err) => {
-                return emit_event(build_error_event(document_error_builder(&err)), format, 1);
+                return emitter.finish(build_error_event(document_error_builder(&err)), 1);
             }
         };
         let json_value = match Value::try_from(value) {
             Ok(value) => value,
             Err(error) => {
                 let event = build_error_event(json_error(error.code(), &error.redacted_message()));
-                return emit_event(event, format, 1);
+                return emitter.finish(event, 1);
             }
         };
         append_lint_findings(&json_value, "", options, &mut findings);
     }
-    emit_findings("lint_failed", "lint failed", findings, format)
+    emit_findings("lint_failed", "lint failed", findings, emitter)
 }
 
 fn append_lint_findings(
@@ -1990,17 +1965,17 @@ fn append_lint_findings(
     findings.extend(nested);
 }
 
-fn run_validate(input: &Path, format: OutputFormat, strict: bool, per_event: bool) -> ExitCode {
+fn run_validate(input: &Path, strict: bool, per_event: bool, emitter: &mut ProcessEmitter) -> u8 {
     let text = match read_input_or_stdin(input) {
         Ok(text) => text,
         Err(message) => {
             let event = build_error_event(json_error("read_failed", &message));
-            return emit_event(event, format, 1);
+            return emitter.finish(event, 1);
         }
     };
     let parsed = match parse_json_or_jsonl(&text) {
         Ok(parsed) => parsed,
-        Err(err) => return emit_parse_error(err, format),
+        Err(err) => return emit_parse_error(err, emitter),
     };
     let mut findings = Vec::new();
     if per_event {
@@ -2012,7 +1987,7 @@ fn run_validate(input: &Path, format: OutputFormat, strict: bool, per_event: boo
             }
             ParsedInput::Single(value) => validate_one_event(&value, strict, "", &mut findings),
         }
-        return emit_findings("validation_failed", "validation failed", findings, format);
+        return emit_findings("validation_failed", "validation failed", findings, emitter);
     }
     match parsed {
         ParsedInput::Single(Value::Array(events)) => {
@@ -2031,7 +2006,7 @@ fn run_validate(input: &Path, format: OutputFormat, strict: bool, per_event: boo
             }
         }
     }
-    emit_findings("validation_failed", "validation failed", findings, format)
+    emit_findings("validation_failed", "validation failed", findings, emitter)
 }
 
 fn validate_single_input(value: Value, strict: bool, findings: &mut Vec<Finding>) {
@@ -2057,34 +2032,29 @@ fn validate_one_event(value: &Value, strict: bool, pointer: &str, findings: &mut
     }
 }
 
-fn run_render(
-    input: &Path,
-    secret_names: &[String],
-    format: OutputFormat,
-    destination: OutputTo,
-) -> ExitCode {
+fn run_render(input: &Path, secret_names: &[String], emitter: &mut ProcessEmitter) -> u8 {
+    let format = emitter.format();
     let text = match read_input_or_stdin(input) {
         Ok(text) => text,
         Err(message) => {
             let event = build_error_event(json_error("read_failed", &message));
-            return emit_event(event, format, 1);
+            return emitter.finish(event, 1);
         }
     };
     let parsed = match parse_json_or_jsonl(&text) {
         Ok(parsed) => parsed,
         // R5: parse-error presentation honors the negotiated `--output`
         // (previously hardcoded to JSON, inconsistent with lint/validate).
-        Err(err) => return emit_parse_error(err, format),
+        Err(err) => return emit_parse_error(err, emitter),
     };
     let output_options = OutputOptions {
         redaction: Redactor::new().secret_names(secret_names.iter().cloned()),
         style: PlainStyle::default(),
     };
     match parsed {
-        ParsedInput::Single(value) => write_text_exit_to(
-            &format_value(&value, format, false, &output_options),
-            0,
-            result_stream(destination),
+        ParsedInput::Single(value) => write_raw(
+            emitter,
+            format_value(&value, format, false, &output_options).as_bytes(),
         ),
         ParsedInput::Lines(values) => {
             let mut out = String::new();
@@ -2097,134 +2067,18 @@ fn run_render(
                     out.push('\n');
                 }
             }
-            write_text_exit_to(&out, 0, result_stream(destination))
-        }
-    }
-}
-
-fn run_emit(action: EmitCommand, format: OutputFormat) -> ExitCode {
-    match action {
-        EmitCommand::Log { level, message } => {
-            if message.is_empty() {
-                return emit_cli_usage_error(
-                    "log MESSAGE must not be empty",
-                    "pass a nonempty MESSAGE; `afdata emit log --help` shows the shape",
-                    format,
-                );
-            }
-            let event = json_log(json!({
-                "level": level,
-                "message": message,
-            }))
-            .build();
-            emit_event(event, format, 0)
-        }
-        EmitCommand::ResultJson { payload } => match serde_json::from_str::<Value>(&payload) {
-            Ok(value) => emit_event(json_result(value).build(), format, 0),
-            Err(_) => emit_cli_usage_error(
-                "--json must contain valid JSON",
-                "run `afdata emit result --help`",
-                format,
-            ),
-        },
-        EmitCommand::Result { message } => {
-            if message.is_empty() {
-                return emit_cli_usage_error(
-                    "result MESSAGE must not be empty",
-                    "pass a nonempty MESSAGE; `afdata emit result --help` shows the shape",
-                    format,
-                );
-            }
-            let event = json_result(json!({"message": message})).build();
-            emit_event(event, format, 0)
-        }
-        EmitCommand::Error {
-            code,
-            message,
-            hint,
-            retryable,
-        } => {
-            if code.is_empty() || message.is_empty() {
-                return emit_cli_usage_error(
-                    "error CODE and MESSAGE must not be empty",
-                    "pass a nonempty CODE and MESSAGE; `afdata emit error --help` shows the shape",
-                    format,
-                );
-            }
-            let event = build_error_event(
-                json_error(&code, &message)
-                    .hint_if_some(hint.as_deref())
-                    .retryable_if(retryable),
-            );
-            emit_event(event, format, 1)
-        }
-    }
-}
-
-fn run_shell(action: ShellCommand) -> ExitCode {
-    match action {
-        ShellCommand::Bash => {
-            const BASH_SOURCE: &str = include_str!("../../bash/afdata.sh");
-            write_text_exit(BASH_SOURCE, 0)
+            write_raw(emitter, out.as_bytes())
         }
     }
 }
 
 #[cfg(feature = "skill")]
-fn run_skill(action: SkillCommand, format: OutputFormat) -> ExitCode {
-    match action {
-        SkillCommand::Validate { input } => run_skill_validate(&input, format),
-        #[cfg(feature = "skill-admin")]
-        SkillCommand::Status {
-            agent,
-            scope,
-            skills_dir,
-        } => run_skill_admin_action(
-            agent_first_data::skill::SkillAction::Status,
-            &agent,
-            &scope,
-            skills_dir,
-            false,
-            format,
-        ),
-        #[cfg(feature = "skill-admin")]
-        SkillCommand::Install {
-            agent,
-            scope,
-            skills_dir,
-            force,
-        } => run_skill_admin_action(
-            agent_first_data::skill::SkillAction::Install,
-            &agent,
-            &scope,
-            skills_dir,
-            force,
-            format,
-        ),
-        #[cfg(feature = "skill-admin")]
-        SkillCommand::Uninstall {
-            agent,
-            scope,
-            skills_dir,
-            force,
-        } => run_skill_admin_action(
-            agent_first_data::skill::SkillAction::Uninstall,
-            &agent,
-            &scope,
-            skills_dir,
-            force,
-            format,
-        ),
-    }
-}
-
-#[cfg(feature = "skill")]
-fn run_skill_validate(input: &Path, format: OutputFormat) -> ExitCode {
+fn run_skill_validate(input: &Path, emitter: &mut ProcessEmitter) -> u8 {
     let (text, expected_name, display_path) = match read_skill_input(input) {
         Ok(value) => value,
         Err(message) => {
             let event = build_error_event(json_error("read_failed", &message));
-            return emit_event(event, format, 1);
+            return emitter.finish(event, 1);
         }
     };
     let validation = match expected_name.as_deref() {
@@ -2238,7 +2092,7 @@ fn run_skill_validate(input: &Path, format: OutputFormat) -> ExitCode {
                 json_error("skill_invalid", error.message())
                     .hint("make SKILL.md front matter conform to the Agent Skills specification"),
             );
-            return emit_event(event, format, 1);
+            return emitter.finish(event, 1);
         }
     };
     let event = json_result(json!({
@@ -2254,7 +2108,7 @@ fn run_skill_validate(input: &Path, format: OutputFormat) -> ExitCode {
         "user_invocable": metadata.user_invocable,
     }))
     .build();
-    emit_event(event, format, 0)
+    emitter.finish(event, 0)
 }
 
 #[cfg(feature = "skill")]
@@ -2308,148 +2162,6 @@ fn path_file_name(path: &Path) -> Result<String, String> {
         .and_then(|name| name.to_str())
         .map(str::to_string)
         .ok_or_else(|| format!("path has no UTF-8 directory name: {}", path.display()))
-}
-
-#[cfg(feature = "skill-admin")]
-fn run_skill_admin_action(
-    action: agent_first_data::skill::SkillAction,
-    agent: &str,
-    scope: &str,
-    skills_dir: Option<String>,
-    force: bool,
-    format: OutputFormat,
-) -> ExitCode {
-    use agent_first_data::skill::{SkillAsset, SkillOptions, SkillSpec, run_skill_admin};
-
-    let agent = match parse_skill_agent(agent) {
-        Ok(agent) => agent,
-        Err(message) => {
-            let event = build_cli_error(
-                &message,
-                Some("valid agents: all, codex, claude-code, opencode, hermes"),
-            );
-            return emit_event(event, format, 2);
-        }
-    };
-    let scope = match parse_skill_scope(scope) {
-        Ok(scope) => scope,
-        Err(message) => {
-            let event = build_cli_error(&message, Some("valid scopes: personal, workspace"));
-            return emit_event(event, format, 2);
-        }
-    };
-
-    const SKILL_SOURCE: &str = include_str!("../../skills/agent-first-data/SKILL.md");
-    // SKILL.md points agents at these bundled references, so they must install
-    // alongside it. Keep this list in step with skills/agent-first-data/references/
-    // — the package smoke installs to a temp dir and asserts the whole tree lands.
-    const SKILL_ASSETS: &[SkillAsset] = &[
-        SkillAsset {
-            path: "references/bash.md",
-            contents: include_str!("../../skills/agent-first-data/references/bash.md"),
-        },
-        SkillAsset {
-            path: "references/cli-protocol.md",
-            contents: include_str!("../../skills/agent-first-data/references/cli-protocol.md"),
-        },
-        SkillAsset {
-            path: "references/documents.md",
-            contents: include_str!("../../skills/agent-first-data/references/documents.md"),
-        },
-        SkillAsset {
-            path: "references/naming-output.md",
-            contents: include_str!("../../skills/agent-first-data/references/naming-output.md"),
-        },
-        SkillAsset {
-            path: "references/registry.json",
-            contents: include_str!("../../skills/agent-first-data/references/registry.json"),
-        },
-        SkillAsset {
-            path: "references/protocol-v1.schema.json",
-            contents: include_str!(
-                "../../skills/agent-first-data/references/protocol-v1.schema.json"
-            ),
-        },
-        SkillAsset {
-            path: "references/cli-help-v2.schema.json",
-            contents: include_str!(
-                "../../skills/agent-first-data/references/cli-help-v2.schema.json"
-            ),
-        },
-        SkillAsset {
-            path: "references/cli-spec-v1.schema.json",
-            contents: include_str!(
-                "../../skills/agent-first-data/references/cli-spec-v1.schema.json"
-            ),
-        },
-    ];
-    let spec = SkillSpec {
-        name: "agent-first-data",
-        source: SKILL_SOURCE,
-        title: "Agent-First Data",
-        marker_slug: "afdata",
-        assets: SKILL_ASSETS,
-    };
-    let options = SkillOptions {
-        agent,
-        scope,
-        skills_dir,
-        force,
-    };
-    match run_skill_admin(&spec, action, &options) {
-        Ok(report) => match serde_json::to_value(report) {
-            Ok(value) => {
-                let event = json_result(value).build();
-                emit_event(event, format, 0)
-            }
-            Err(err) => {
-                let event = build_error_event(json_error(
-                    "serialization_failed",
-                    &format!("failed to serialize skill report: {err}"),
-                ));
-                emit_event(event, format, 1)
-            }
-        },
-        Err(err) => {
-            let mut builder = json_error(err.kind.code(), &err.message);
-            if let Some(hint) = err.hint.as_deref() {
-                builder = builder.hint(hint);
-            }
-            if let Some(report) = err.partial_report.as_ref()
-                && let Ok(partial_report) = serde_json::to_value(report)
-            {
-                builder = builder.field("partial_report", partial_report);
-            }
-            let event = build_error_event(builder);
-            // Only a usage error is decided before any target is touched.
-            let code = match err.kind {
-                agent_first_data::skill::SkillErrorKind::Usage => 2,
-                _ => 1,
-            };
-            emit_event(event, format, code)
-        }
-    }
-}
-
-#[cfg(feature = "skill-admin")]
-fn parse_skill_agent(value: &str) -> Result<agent_first_data::skill::SkillAgentSelection, String> {
-    match value {
-        "all" => Ok(agent_first_data::skill::SkillAgentSelection::All),
-        "codex" => Ok(agent_first_data::skill::SkillAgentSelection::Codex),
-        "claude-code" => Ok(agent_first_data::skill::SkillAgentSelection::ClaudeCode),
-        "opencode" => Ok(agent_first_data::skill::SkillAgentSelection::Opencode),
-        "hermes" => Ok(agent_first_data::skill::SkillAgentSelection::Hermes),
-        other => Err(format!("invalid --agent '{other}'")),
-    }
-}
-
-#[cfg(feature = "skill-admin")]
-fn parse_skill_scope(value: &str) -> Result<agent_first_data::skill::SkillScope, String> {
-    match value {
-        "personal" => Ok(agent_first_data::skill::SkillScope::Personal),
-        "workspace" => Ok(agent_first_data::skill::SkillScope::Workspace),
-        other => Err(format!("invalid --scope '{other}'")),
-    }
 }
 
 fn format_value(
@@ -2580,7 +2292,7 @@ fn build_error_event(builder: ErrorBuilder) -> Event {
     }
 }
 
-fn emit_parse_error(err: ParseError, format: OutputFormat) -> ExitCode {
+fn emit_parse_error(err: ParseError, emitter: &mut ProcessEmitter) -> u8 {
     let mut fields = serde_json::Map::new();
     if let Some(line) = err.line {
         fields.insert("line".to_string(), json!(line));
@@ -2590,16 +2302,15 @@ fn emit_parse_error(err: ParseError, format: OutputFormat) -> ExitCode {
         builder = builder.hint(hint);
     }
     builder = builder.fields(Value::Object(fields));
-    let event = build_error_event(builder);
-    emit_event(event, format, 1)
+    emitter.finish(build_error_event(builder), 1)
 }
 
 fn emit_findings(
     error_code: &'static str,
     error_message: &'static str,
     findings: Vec<Finding>,
-    format: OutputFormat,
-) -> ExitCode {
+    emitter: &mut ProcessEmitter,
+) -> u8 {
     let findings_json = Value::Array(findings.iter().map(Finding::to_json).collect());
     if findings
         .iter()
@@ -2608,158 +2319,13 @@ fn emit_findings(
         let event = build_error_event(
             json_error(error_code, error_message).fields(json!({"findings": findings_json})),
         );
-        return emit_event(event, format, 1);
+        return emitter.finish(event, 1);
     }
     // Warnings are reported but do not fail: they are heuristic. `ok` still
     // turns false, so a caller reading one field learns there is something to
     // read, and exit 0 keeps a heuristic from breaking a pipeline.
     let event = json_result(json!({"ok": findings.is_empty(), "findings": findings_json})).build();
-    emit_event(event, format, 0)
-}
-
-/// A usage-class error (R2): the CLI invocation's own shape was wrong
-/// (an invalid `--input-format`/`--value-type` name, a malformed
-/// `FIELD=VALUE`, a mutation command given `-`, …) — distinct from a
-/// runtime document error, and always exit 2. Routed by [`emit_event`] as a
-/// `kind:"error"` envelope, so it lands on stderr under the default split (and
-/// on the chosen stream under `--output-to stdout|stderr`).
-fn emit_usage_error(message: &str, format: OutputFormat) -> ExitCode {
-    let event = build_error_event(json_error("document_usage_error", message));
-    emit_event(event, format, 2)
-}
-
-/// A value the registry accepted but this command cannot use.
-///
-/// `cli-spec-v1` has no "non-empty string" type, so emptiness is checked here —
-/// one layer after the parser, but it is the same verdict the parser would have
-/// reached, so it carries the parser's own code rather than a second spelling
-/// for it. `build_cli_error`'s generic `cli_error` stays for CLIs that have no
-/// registry to name a rule; this one has.
-fn emit_cli_usage_error(message: &str, hint: &str, format: OutputFormat) -> ExitCode {
-    let event = build_error_event(json_error("cli_invalid_argument_value", message).hint(hint));
-    emit_event(event, format, 2)
-}
-
-/// The resolved `--output-to` selector. Read through [`output_to`], which
-/// falls back to `Split` before the flag is parsed so any pre-dispatch
-/// usage/parse error still routes its `error` envelope to stderr by default.
-static OUTPUT_TO: std::sync::OnceLock<OutputTo> = std::sync::OnceLock::new();
-
-fn output_to() -> OutputTo {
-    OUTPUT_TO.get().copied().unwrap_or(OutputTo::Split)
-}
-
-/// Stream a `kind:"result"` payload lands on under `selector`.
-fn result_stream(selector: OutputTo) -> Stream {
-    match selector {
-        OutputTo::Split | OutputTo::Stdout => Stream::Stdout,
-        OutputTo::Stderr => Stream::Stderr,
-    }
-}
-
-/// Stream a `kind:"error"` (or `progress`/`log` diagnostic) lands on under
-/// `selector`.
-fn error_stream(selector: OutputTo) -> Stream {
-    match selector {
-        OutputTo::Split | OutputTo::Stderr => Stream::Stderr,
-        OutputTo::Stdout => Stream::Stdout,
-    }
-}
-
-/// Route an already-built event by its `kind`: `result` follows
-/// [`result_stream`], every other kind follows [`error_stream`].
-fn stream_for(event: &Value, selector: OutputTo) -> Stream {
-    if event.get("kind").and_then(Value::as_str) == Some("result") {
-        result_stream(selector)
-    } else {
-        error_stream(selector)
-    }
-}
-
-fn emit_event(event: impl Into<Value>, format: OutputFormat, code: u8) -> ExitCode {
-    let event: Value = event.into();
-    let stream = stream_for(&event, output_to());
-    emit_event_to(event, format, &OutputOptions::default(), code, stream)
-}
-
-enum Stream {
-    Stdout,
-    Stderr,
-}
-
-/// As [`emit_event`], but rendering through `output_options` (redaction and
-/// style) and writing to an explicit `stream`. Used by the document commands
-/// so `--secret-name` reaches the final render and so callers that already
-/// know the routing (via [`result_stream`]/[`error_stream`] under the resolved
-/// `--output-to`) can name the stream directly.
-fn emit_event_to(
-    event: impl Into<Value>,
-    format: OutputFormat,
-    output_options: &OutputOptions,
-    code: u8,
-    stream: Stream,
-) -> ExitCode {
-    let mut event: Value = event.into();
-    if event.get("trace").is_none()
-        && let Some(object) = event.as_object_mut()
-    {
-        object.insert("trace".to_string(), json!({}));
-    }
-    if let Err(violation) = validate_protocol_event(&event, true) {
-        let fallback = build_error_event(
-            json_error(
-                "internal_protocol_error",
-                "afdata attempted to emit an invalid protocol event",
-            )
-            .field("validation_message", json!(violation.to_string())),
-        );
-        let mut text = render(
-            fallback.as_value(),
-            OutputFormat::Json,
-            &OutputOptions::default(),
-        );
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        return write_text_exit_to(&text, 1, stream);
-    }
-    let mut text = render(&event, format, output_options);
-    if !text.ends_with('\n') {
-        text.push('\n');
-    }
-    write_text_exit_to(&text, code, stream)
-}
-
-fn write_text_exit(text: &str, code: u8) -> ExitCode {
-    write_text_exit_to(text, code, Stream::Stdout)
-}
-
-// Routing and the broken-pipe policy belong to the library, not to this
-// binary: every CLI compiled from a registry inherits `--docs`, plain help and
-// the other raw outcomes, so a private copy here is the first of the six that
-// drifted. `clippy.toml`'s `disallowed-methods` keeps stray stderr writes from
-// bypassing `write_raw`.
-fn write_text_exit_to(text: &str, code: u8, stream: Stream) -> ExitCode {
-    let selector = match stream {
-        Stream::Stdout => OutputTo::Stdout,
-        Stream::Stderr => OutputTo::Stderr,
-    };
-    match agent_first_data::write_raw(text, selector) {
-        Ok(()) => ExitCode::from(code),
-        // `write_raw` already forgave a closed reader; anything left is a
-        // failure the caller must be told about, exactly as for raw output.
-        Err(_) => report_output_write_failed(),
-    }
-}
-
-/// Exit 4 with `output_write_failed` on stderr: the one diagnostic for output
-/// that could not be written, whichever command produced it. Best effort — a
-/// stderr that cannot be written either leaves only the code.
-fn report_output_write_failed() -> ExitCode {
-    let mut emitter =
-        CliEmitter::from_output_to(OutputTo::Stderr, OutputFormat::Json).with_strict_protocol();
-    let _unwritable = emitter.emit(cli_output_write_failed_event());
-    ExitCode::from(4)
+    emitter.finish(event, 0)
 }
 
 // ═══════════════════════════════════════════
@@ -2767,27 +2333,25 @@ fn report_output_write_failed() -> ExitCode {
 // ═══════════════════════════════════════════
 
 /// Shared per-invocation context threaded through the document read/edit
-/// commands: the `--input-format` override, the `--secret-name` redaction
-/// list, and the negotiated `--output` rendering format.
-struct DocumentContext<'a> {
-    input_format: Option<&'a str>,
+/// commands: the `--input-format` override, how a non-numeric segment names an
+/// array element, the `--secret-name` redaction list, and the read budget.
+struct DocumentContext {
+    input_format: Option<DocumentFormat>,
     /// `--slug-field` on a read command: the element field a non-numeric path
     /// segment is matched against. See [`read_slug_field_arg`].
-    slug_field: Option<&'a str>,
+    slug_field: Option<String>,
     /// `--slugs` on `keys`/`paths`: list an array's elements by this field
     /// (the `--slug-field` value) instead of by index.
-    list_slugs: Option<&'a str>,
-    secret_names: &'a [String],
-    format: OutputFormat,
-    /// `--max-file-bytes` as given; [`file_cap`](Self::file_cap) validates it.
-    max_file_bytes: i64,
+    list_slugs: Option<String>,
+    secret_names: Vec<String>,
+    /// `--max-file-bytes`, which the registry keeps positive.
+    max_bytes: u64,
 }
 
-impl DocumentContext<'_> {
-    /// The read budget for a document FILE, or a usage error when
-    /// `--max-file-bytes` is not a positive byte count.
-    fn file_cap(&self) -> Result<u64, CliDocError> {
-        file_cap(self.max_file_bytes).map_err(CliDocError::Usage)
+impl DocumentContext {
+    /// The redactor every document read judges its output with.
+    fn redactor(&self) -> Redactor {
+        Redactor::new().secret_names(self.secret_names.iter().cloned())
     }
 
     /// How a non-numeric segment resolves for this invocation.
@@ -2796,7 +2360,7 @@ impl DocumentContext<'_> {
     /// naming a field is the more specific statement, and it is the only way
     /// to address a JSON/TOML/YAML array by content at all.
     fn addressing(&self, format: DocumentFormat) -> Addressing<'_> {
-        let rule = match self.slug_field {
+        let rule = match self.slug_field.as_deref() {
             Some(field) => Some(ArrayRule {
                 field,
                 match_kind: MatchKind::Exact,
@@ -2870,32 +2434,10 @@ fn is_null_container(err: &CliDocError) -> bool {
 }
 
 /// Whether `err` means "nothing is at that address" — the family `value
-/// --default` and `paths`/`keys --missing-ok` are allowed to swallow.
-///
-/// Two codes qualify. `document_path_not_found` is the structural miss (no such
-/// key, index past the end). `document_slug_not_found` is the same fact reached
-/// by name rather than by position — no element matched — and a caller that
-/// supplied a fallback for "the README has no synopsis" means it just as much
-/// when the address was a word as when it was an index.
-///
-/// A third shape qualifies: the path runs *through* a scalar (`b.version` when
-/// `b` is a string or number). Nothing is at that address either, and "read the
-/// `version` key if there is one, otherwise the bare value" is an ordinary
-/// config spelling, so it is the same answer as a missing key. Only
-/// `NotTraversable` counts; a `TypeMismatch` raised elsewhere is a real fault.
-///
-/// `document_ambiguous_match` deliberately does **not**: several elements
-/// matched, so the document is not missing anything — the address is. Falling
-/// back there would answer a question the caller never asked.
+/// --default` and `paths`/`keys --missing-ok` are allowed to swallow. The rule
+/// is the library's [`DocumentError::is_address_miss`].
 fn is_addressing_miss(err: &CliDocError) -> bool {
-    matches!(
-        err,
-        CliDocError::Document(doc_err)
-            if matches!(
-                doc_err.code(),
-                "document_path_not_found" | "document_slug_not_found"
-            ) || matches!(doc_err, DocumentError::NotTraversable { .. })
-    )
+    matches!(err, CliDocError::Document(doc_err) if doc_err.is_address_miss())
 }
 
 /// The error event body for a document error, carrying the corrective flag
@@ -2941,53 +2483,42 @@ fn overwrite_verb(overwrite: BareOverwrite) -> &'static str {
 /// `error` envelope to stderr (so `x=$(afdata get f k)` never captures an error
 /// as data and `afdata set f k v >/dev/null` never swallows the diagnostic);
 /// `--output-to stdout|stderr` collapses both onto the one chosen stream.
-fn finish_document(result: Result<Value, CliDocError>, ctx: &DocumentContext<'_>) -> ExitCode {
-    let selector = output_to();
+fn finish_document(
+    result: Result<Value, CliDocError>,
+    ctx: &DocumentContext,
+    emitter: &mut ProcessEmitter,
+) -> u8 {
+    emitter.set_options(document_output_options(ctx));
     match result {
-        Ok(payload) => emit_document_event(
-            json_result(payload).build(),
-            ctx,
-            0,
-            result_stream(selector),
-        ),
+        Ok(payload) => emitter.finish(json_result(payload).build(), 0),
         Err(err) => {
             let (event, code) = document_error_event(&err);
-            emit_document_event(event, ctx, code, error_stream(selector))
+            emitter.finish(event, code)
         }
     }
 }
 
-/// Finish a `value`/`paths`/`keys` invocation: success writes raw bytes
-/// straight to stdout with no envelope; failure writes the envelope to stderr,
-/// leaving stdout empty — so `x=$(afdata value f k)` never captures a JSON
-/// error as data. These commands are always split (they reject a non-default
-/// `--output-to`), so `error_stream` here always resolves to stderr.
-fn finish_raw(result: Result<Vec<u8>, CliDocError>, ctx: &DocumentContext<'_>) -> ExitCode {
+/// Finish a raw-output invocation: success writes the bytes to stdout with no
+/// envelope; failure writes the envelope to stderr, leaving stdout empty — so
+/// `x=$(afdata value f k)` never captures a JSON error as data.
+fn finish_raw(
+    result: Result<Vec<u8>, CliDocError>,
+    ctx: &DocumentContext,
+    emitter: &mut ProcessEmitter,
+) -> u8 {
     match result {
-        Ok(bytes) => write_raw_exit(&bytes),
+        Ok(bytes) => write_raw(emitter, &bytes),
         Err(err) => {
+            emitter.set_options(document_output_options(ctx));
             let (event, code) = document_error_event(&err);
-            emit_document_event(event, ctx, code, error_stream(output_to()))
+            emitter.finish(event, code)
         }
     }
 }
 
-/// Emit a document command's event to `stream`, redacting through
-/// `ctx.secret_names` in addition to the crate's default `_secret`-suffix
-/// convention.
-fn emit_document_event(
-    event: impl Into<Value>,
-    ctx: &DocumentContext<'_>,
-    code: u8,
-    stream: Stream,
-) -> ExitCode {
-    let output_options = document_output_options(ctx);
-    emit_event_to(event, ctx.format, &output_options, code, stream)
-}
-
-fn document_output_options(ctx: &DocumentContext<'_>) -> OutputOptions {
+fn document_output_options(ctx: &DocumentContext) -> OutputOptions {
     OutputOptions {
-        redaction: Redactor::new().secret_names(ctx.secret_names.iter().cloned()),
+        redaction: ctx.redactor(),
         style: PlainStyle::default(),
     }
 }
@@ -3000,12 +2531,6 @@ fn parse_document_format(name: &str) -> Result<DocumentFormat, String> {
              ini, toml-frontmatter, yaml-frontmatter, markdown, or plist"
         )
     })
-}
-
-/// Resolve an optional `--input-format` string into an optional
-/// [`DocumentFormat`], surfacing a parse error as `Err`.
-fn resolve_input_format(input_format: Option<&str>) -> Result<Option<DocumentFormat>, String> {
-    input_format.map(parse_document_format).transpose()
 }
 
 /// Resolve `(value, format)` for a document read command from `FILE`
@@ -3065,23 +2590,11 @@ fn document_scalar_bytes(value: &DocumentValue, key: &str) -> Result<Vec<u8>, St
     Ok(text.into_bytes())
 }
 
-/// Whether `key` addresses anything afdata's secret-naming convention covers:
-/// **any** segment on the path carrying an exact `_secret`/`_SECRET` suffix, or
-/// matching `secret_names` (the `--secret-name` list) exactly.
-///
-/// The whole path, not just its leaf. A name marks the subtree beneath it, so
-/// `credentials_secret.password` is exactly as secret as `credentials_secret`.
-/// Judging the leaf alone let a caller step past the marked node and read the
-/// subtree out in the clear.
-fn document_path_is_secret(key: &str, secret_names: &[String]) -> Result<bool, DocumentError> {
-    let segments = parse_path(key)?;
-    if segments.is_empty() {
-        return Err(DocumentError::EmptyPath);
-    }
-    let redactor = Redactor::new().secret_names(secret_names.iter().cloned());
-    Ok(segments
-        .iter()
-        .any(|segment| redactor.is_secret_name(segment)))
+fn secret_path_refused(key: &str) -> CliDocError {
+    CliDocError::runtime(
+        "document_secret_redacted",
+        format!("path `{key}` names a secret; pass --reveal-secret"),
+    )
 }
 
 /// Whether a string `get` would redact under a URL-named field actually
@@ -3095,16 +2608,15 @@ fn document_path_is_secret(key: &str, secret_names: &[String]) -> Result<bool, D
 /// does not read cleanly — `mailto:x@y.z`, a path with a space in it — as is.
 /// Anything this cannot read with a real URL parser still counts as carrying
 /// one: `user:pass@host/db` has no scheme to anchor on and is refused.
-fn url_value_carries_credentials(target: &DocumentValue, secret_names: &[String]) -> bool {
+fn url_value_carries_credentials(target: &DocumentValue, redactor: &Redactor) -> bool {
     let Some(text) = target.as_str() else {
         return true;
     };
-    let redactor = Redactor::new().secret_names(secret_names.iter().cloned());
     // A clean URL is redacted span by span, so any change is a credential.
     if redactor.url(text) != text {
         return true;
     }
-    url_text_carries_credentials(text, &redactor, 0)
+    url_text_carries_credentials(text, redactor, 0)
 }
 
 fn url_text_carries_credentials(text: &str, redactor: &Redactor, depth: usize) -> bool {
@@ -3137,28 +2649,6 @@ fn url_text_carries_credentials(text: &str, redactor: &Redactor, depth: usize) -
         })
 }
 
-/// A selected subtree still belongs to the named fields above it. In
-/// particular, moving an `_url` value beneath the generic `value` envelope
-/// must not remove URL scrubbing, and an absent secret remains null.
-fn redacted_document_target(
-    target: &DocumentValue,
-    key: &str,
-    secret_names: &[String],
-) -> Result<Value, DocumentError> {
-    let segments = parse_path(key)?;
-    let redactor = Redactor::new().secret_names(secret_names.iter().cloned());
-    if !target.is_null() && segments.iter().any(|name| redactor.is_secret_name(name)) {
-        return Ok(json!("***"));
-    }
-    let value = Value::try_from(target)?;
-    if let Some(name) = segments.iter().find(|name| redactor.is_url_name(name)) {
-        let mut wrapper = Value::Object([(name.clone(), value)].into_iter().collect());
-        redactor.redact_in_place(&mut wrapper);
-        return Ok(wrapper[name.as_str()].take());
-    }
-    Ok(value)
-}
-
 /// Reject a literal `-` FILE for a mutation command (D1): unlike read
 /// commands (where FILE `-` means stdin), mutation commands never read
 /// stdin, so `-` has no meaning and is a usage error rather than a silent
@@ -3173,50 +2663,28 @@ fn reject_mutation_dash(file: &Path) -> Result<(), CliDocError> {
     Ok(())
 }
 
-/// Write `bytes` directly to stdout with no AFDATA envelope and no forced
-/// trailing newline (used by `value`'s raw scalar output and `paths`/`keys`'
-/// line-oriented output).
-///
-/// The exit policy is the library's `write_raw_exit`: a closed reader is
-/// success, any other write failure is exit 4 with `output_write_failed` on
-/// stderr. That function takes `&str`; these bytes can be a non-UTF-8 path, so
-/// only the write itself is done here.
-fn write_raw_exit(bytes: &[u8]) -> ExitCode {
-    let mut stdout = std::io::stdout().lock();
-    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
-        Err(_) => report_output_write_failed(),
-    }
-}
-
 /// `get`: read a document whole, or the value at dot-path `key` (D2 — `show`
 /// no longer exists; omitting `key` is the whole-document form).
-fn run_get(file: &Path, key: Option<&str>, ctx: &DocumentContext<'_>) -> ExitCode {
-    finish_document(compute_get(file, key, ctx), ctx)
-}
-
 fn compute_get(
     file: &Path,
     key: Option<&str>,
-    ctx: &DocumentContext<'_>,
+    ctx: &DocumentContext,
 ) -> Result<Value, CliDocError> {
-    let input_format = resolve_input_format(ctx.input_format).map_err(CliDocError::Usage)?;
-    let (root, doc_format) = read_document_input(file, input_format, ctx.file_cap()?)?;
+    let input_format = ctx.input_format;
+    let (root, doc_format) = read_document_input(file, input_format, ctx.max_bytes)?;
     let mut payload = serde_json::Map::new();
     payload.insert("code".to_string(), json!("document"));
     payload.insert("format".to_string(), json!(doc_format.cli_name()));
     let json_value: Value = match key {
         None => Value::try_from(root)?,
         Some(key) => {
-            let target = get_path(&root, key, ctx.addressing(doc_format))?;
+            let located = locate(&root, key, ctx.addressing(doc_format))?;
             payload.insert("key".to_string(), json!(key));
-            // A generic whole-document redact walk (applied via the
-            // `--secret-name` output options below) only rewrites object
-            // fields it finds by name; the value here sits under the
-            // generic `"value"` wrapper key instead of its own field name,
-            // so a directly-targeted secret leaf needs this explicit check.
-            redacted_document_target(&target, key, ctx.secret_names)?
+            // Under the envelope's `value` key the node has lost the names
+            // above it, so it is redacted along its route first: exactly as
+            // it reads inside the whole redacted document.
+            ctx.redactor()
+                .value_at(&located.steps, &Value::try_from(located.value)?)
         }
     };
     payload.insert("value".to_string(), json_value);
@@ -3225,30 +2693,21 @@ fn compute_get(
 
 /// `value`: like `get` with a required KEY, but writes only the scalar's raw
 /// bytes to stdout — no AFDATA envelope, no forced trailing newline. Arrays,
-/// objects, and non-finite floats are rejected. A secret-named leaf or URL
-/// credential is rejected unless `--reveal-secret` is passed (never bypassed by default,
-/// not even by `--default`). `--default VAL` prints `VAL` instead of erroring
+/// objects, and non-finite floats are rejected. A value under a secret field,
+/// or a URL credential, is rejected unless `--reveal-secret` is passed (never
+/// bypassed by default, not even by `--default`); both are judged by the
+/// value's route, as `get` renders it. `--default VAL` prints `VAL` instead of erroring
 /// when KEY's path does not exist or its value is `null`; an empty string is
 /// a real value and does not trigger it (§2).
-fn run_value_get(
-    file: &Path,
-    key: &str,
-    reveal_secret: bool,
-    default: Option<&str>,
-    ctx: &DocumentContext<'_>,
-) -> ExitCode {
-    finish_raw(compute_value(file, key, reveal_secret, default, ctx), ctx)
-}
-
 fn compute_value(
     file: &Path,
     key: &str,
     reveal_secret: bool,
     default: Option<&str>,
-    ctx: &DocumentContext<'_>,
+    ctx: &DocumentContext,
 ) -> Result<Vec<u8>, CliDocError> {
-    let input_format = resolve_input_format(ctx.input_format).map_err(CliDocError::Usage)?;
-    let (root, doc_format) = read_document_input(file, input_format, ctx.file_cap()?)?;
+    let input_format = ctx.input_format;
+    let (root, doc_format) = read_document_input(file, input_format, ctx.max_bytes)?;
     scalar_bytes_at(
         &root,
         key,
@@ -3277,14 +2736,24 @@ fn compute_values(
     default: Option<&str>,
     missing_ok: bool,
     null_separated: bool,
-    ctx: &DocumentContext<'_>,
+    ctx: &DocumentContext,
 ) -> Result<Vec<u8>, CliDocError> {
-    let input_format = resolve_input_format(ctx.input_format).map_err(CliDocError::Usage)?;
-    let (root, doc_format) = read_document_input(file, input_format, ctx.file_cap()?)?;
+    let input_format = ctx.input_format;
+    let (root, doc_format) = read_document_input(file, input_format, ctx.max_bytes)?;
     let addressing = ctx.addressing(doc_format);
+    let missing = if missing_ok {
+        MissingContainer::Empty
+    } else {
+        MissingContainer::Error
+    };
     let mut expanded = Vec::new();
     for key in keys {
-        expanded.extend(expand_pattern(&root, key, missing_ok, addressing)?);
+        let paths =
+            expand_path_pattern(&root, key, addressing, missing).map_err(|err| match err {
+                DocumentError::NullContainer { path } => null_container_error(Some(&path)),
+                other => CliDocError::Document(other),
+            })?;
+        expanded.extend(paths);
     }
     let separator: u8 = if null_separated { 0 } else { b'\n' };
     let mut out = Vec::new();
@@ -3312,113 +2781,24 @@ fn compute_values(
     Ok(out)
 }
 
-/// Resolve one path, which may contain `*` segments, into concrete addresses.
-///
-/// A pattern with no wildcard is itself, so the common case costs nothing. A
-/// wildcard expands to every child of the container at that point, in document
-/// order, and the addresses it produces are ordinary paths — they read back
-/// through `value`, and a literal star key inside one is escaped as `\*`.
-///
-/// With `missing_ok`, a container that does not exist at a wildcard (or any
-/// segment before it) expands to nothing instead of failing; a scalar there
-/// still fails, and the leaf reads that follow are not affected.
-fn expand_pattern(
-    root: &DocumentValue,
-    pattern: &str,
-    missing_ok: bool,
-    addressing: Addressing<'_>,
-) -> Result<Vec<String>, CliDocError> {
-    let segments = parse_path_pattern(pattern)?;
-    if !segments
-        .iter()
-        .any(|segment| matches!(segment, PatternSegment::Wildcard))
-    {
-        // No wildcard: hand back the path exactly as written, so escaping and
-        // error messages stay identical to a plain `value` read.
-        return Ok(vec![pattern.to_string()]);
-    }
-    let mut frontier = vec![Vec::<String>::new()];
-    for segment in &segments {
-        let mut next = Vec::new();
-        for prefix in frontier {
-            match segment {
-                PatternSegment::Key(key) => {
-                    let mut extended = prefix;
-                    extended.push(key.clone());
-                    next.push(extended);
-                }
-                PatternSegment::Wildcard => {
-                    let here = join_path(&prefix);
-                    let found;
-                    let target = if prefix.is_empty() {
-                        root
-                    } else {
-                        found = match get_path(root, &here, addressing) {
-                            Ok(target) => target,
-                            Err(err) => {
-                                let err = CliDocError::Document(err);
-                                if missing_ok && is_addressing_miss(&err) {
-                                    continue;
-                                }
-                                return Err(err);
-                            }
-                        };
-                        &found
-                    };
-                    let names: Vec<String> = match target {
-                        DocumentValue::Null if missing_ok => continue,
-                        DocumentValue::Null => {
-                            return Err(null_container_error(Some(&here)));
-                        }
-                        DocumentValue::Object(map) => map.keys().cloned().collect(),
-                        DocumentValue::Array(items) => {
-                            (0..items.len()).map(|index| index.to_string()).collect()
-                        }
-                        _ => {
-                            return Err(CliDocError::runtime(
-                                "document_not_container",
-                                format!(
-                                    "`*` in `{pattern}` needs a container at `{}`, which is a scalar",
-                                    if here.is_empty() { "<root>" } else { &here }
-                                ),
-                            ));
-                        }
-                    };
-                    for name in names {
-                        let mut extended = prefix.clone();
-                        extended.push(name);
-                        next.push(extended);
-                    }
-                }
-            }
-        }
-        frontier = next;
-    }
-    Ok(frontier
-        .iter()
-        .map(|segments| join_path(segments))
-        .collect())
-}
-
 fn scalar_bytes_at(
     root: &DocumentValue,
     key: &str,
     reveal_secret: bool,
     default: Option<&str>,
     addressing: Addressing<'_>,
-    ctx: &DocumentContext<'_>,
+    ctx: &DocumentContext,
 ) -> Result<Vec<u8>, CliDocError> {
-    if !reveal_secret && document_path_is_secret(key, ctx.secret_names)? {
-        return Err(CliDocError::runtime(
-            "document_secret_redacted",
-            format!("path `{key}` names a secret; pass --reveal-secret"),
-        ));
+    let redactor = ctx.redactor();
+    let (route, found) = locate_with_route(root, key, addressing)?;
+    if !reveal_secret && redactor.is_secret_path(&route) {
+        return Err(secret_path_refused(key));
     }
     // A fallback printed under a protected name is checked like document
     // content, but its error must not blame the document for it.
     let mut from_default = false;
-    let mut target = match get_path(root, key, addressing) {
-        Ok(target) => target,
+    let mut target = match found {
+        Ok(value) => value.clone(),
         Err(err) => {
             let err = CliDocError::Document(err);
             if default.is_some() && is_addressing_miss(&err) {
@@ -3441,10 +2821,13 @@ fn scalar_bytes_at(
             format!("path `{key}` is null; pass --default to choose replacement output"),
         ));
     }
+    // No secret name is on the route, so anything redaction changes here is
+    // a URL field's credential scrubbing.
+    let scrubbed = |raw: Value| redactor.value_at(&route, &raw) != raw;
     if !reveal_secret
         && target.is_string()
-        && Value::try_from(&target)? != redacted_document_target(&target, key, ctx.secret_names)?
-        && url_value_carries_credentials(&target, ctx.secret_names)
+        && scrubbed(Value::try_from(&target)?)
+        && url_value_carries_credentials(&target, &redactor)
     {
         return Err(CliDocError::runtime(
             "document_secret_redacted",
@@ -3478,11 +2861,12 @@ enum EnumerateMode {
 fn run_enumerate(
     file: &Path,
     key: Option<&str>,
-    ctx: &DocumentContext<'_>,
+    ctx: &DocumentContext,
     missing_ok: bool,
     null_separated: bool,
     mode: EnumerateMode,
-) -> ExitCode {
+    emitter: &mut ProcessEmitter,
+) -> u8 {
     match compute_enumerate(file, key, ctx, mode) {
         Ok(lines) => {
             if lines
@@ -3493,7 +2877,7 @@ fn run_enumerate(
                     "document_unframeable_name",
                     "a child name cannot be represented by the selected output separator; use --null for newline-containing names, or read the parent with get".to_string(),
                 );
-                return finish_raw(Err(error), ctx);
+                return finish_raw(Err(error), ctx, emitter);
             }
             let separator: u8 = if null_separated { 0 } else { b'\n' };
             let mut bytes = Vec::new();
@@ -3501,15 +2885,10 @@ fn run_enumerate(
                 bytes.extend_from_slice(line.as_bytes());
                 bytes.push(separator);
             }
-            write_raw_exit(&bytes)
+            write_raw(emitter, &bytes)
         }
-        Err(err) if missing_ok && (is_addressing_miss(&err) || is_null_container(&err)) => {
-            write_raw_exit(&[])
-        }
-        Err(err) => {
-            let (event, code) = document_error_event(&err);
-            emit_document_event(event, ctx, code, error_stream(output_to()))
-        }
+        Err(err) if missing_ok && (is_addressing_miss(&err) || is_null_container(&err)) => 0,
+        Err(err) => finish_raw(Err(err), ctx, emitter),
     }
 }
 
@@ -3581,31 +2960,32 @@ fn array_slugs(
 fn compute_enumerate(
     file: &Path,
     key: Option<&str>,
-    ctx: &DocumentContext<'_>,
+    ctx: &DocumentContext,
     mode: EnumerateMode,
 ) -> Result<Vec<String>, CliDocError> {
-    let input_format = resolve_input_format(ctx.input_format).map_err(CliDocError::Usage)?;
-    let (root, doc_format) = read_document_input(file, input_format, ctx.file_cap()?)?;
+    let input_format = ctx.input_format;
+    let (root, doc_format) = read_document_input(file, input_format, ctx.max_bytes)?;
     let base_segments: Vec<String> = match key {
         Some(key) => parse_path(key)?,
         None => Vec::new(),
     };
-    if let Some(key) = key
-        && document_path_is_secret(key, ctx.secret_names)?
-    {
-        return Err(CliDocError::runtime(
-            "document_secret_redacted",
-            "secret subtrees cannot be enumerated".to_string(),
-        ));
-    }
     let target = match key {
-        Some(key) => get_path(&root, key, ctx.addressing(doc_format))?,
-        None => root,
+        Some(key) => {
+            let (route, found) = locate_with_route(&root, key, ctx.addressing(doc_format))?;
+            if ctx.redactor().is_secret_path(&route) {
+                return Err(CliDocError::runtime(
+                    "document_secret_redacted",
+                    "secret subtrees cannot be enumerated".to_string(),
+                ));
+            }
+            found?.clone()
+        }
+        None => root.clone(),
     };
     let names: Vec<String> = match &target {
         DocumentValue::Null => return Err(null_container_error(key)),
         DocumentValue::Object(map) => map.keys().cloned().collect(),
-        DocumentValue::Array(items) => match ctx.list_slugs {
+        DocumentValue::Array(items) => match ctx.list_slugs.as_deref() {
             Some(field) => array_slugs(items, field, key.unwrap_or("<root>"))?,
             None => (0..items.len()).map(|index| index.to_string()).collect(),
         },
@@ -3667,92 +3047,63 @@ fn compute_enumerate(
 /// of the document's source formatting. See the `Set` variant's doc comment
 /// for the bare-VALUE/`--value-type`/heterogeneous-overwrite-guard contract
 /// (§3) and `--secret-from` (D4).
-fn run_set(
-    file: &Path,
-    key: &str,
-    value: Option<String>,
-    value_type: Option<&str>,
-    secret_from: Option<&str>,
-    ctx: &DocumentContext<'_>,
-) -> ExitCode {
-    finish_document(
-        compute_set(file, key, value, value_type, secret_from, ctx),
-        ctx,
-    )
-}
-
 fn compute_set(
     file: &Path,
     key: &str,
-    value: Option<String>,
-    value_type: Option<&str>,
-    secret_from: Option<&str>,
-    ctx: &DocumentContext<'_>,
+    value: SetValue,
+    ctx: &DocumentContext,
 ) -> Result<Value, CliDocError> {
     reject_mutation_dash(file)?;
-    // Classify the source before opening the target. A malformed `fd:` or
-    // unknown source is an invocation error and must win over filesystem I/O;
-    // the value itself is still read only after the target passes mutation
-    // safety checks below.
-    let secret_source = secret_from.map(parse_secret_from).transpose()?;
-    let input_format = resolve_input_format(ctx.input_format).map_err(CliDocError::Usage)?;
-    let mut doc = DocumentFile::open_capped(file, input_format, ctx.file_cap()?)?;
+    let input_format = ctx.input_format;
+    let mut doc = DocumentFile::open_capped(file, input_format, ctx.max_bytes)?;
     // Guard the target before consuming a `--secret-from stdin`/`prompt`/`fd:N`
     // source: an unsafe target (symlink, or on unix a hardlink) must be
     // rejected before the secret is read, not after.
     doc.ensure_mutable("set")?;
 
-    let new_value = if let Some(secret_source) = secret_source.as_ref() {
-        // A secret is always a string, so it gets the bare VALUE guard — and
-        // before the source is read. Naming `db` for `db.password` used to
-        // replace the whole mapping with the secret.
-        let existing = get_path(doc.value(), key, ctx.addressing(doc.format())).ok();
-        if let Err(overwrite) = guard_bare_overwrite(existing.as_ref()) {
-            let inside = match overwrite {
-                BareOverwrite::Container(_) => "address a field inside it, or ",
-                BareOverwrite::Scalar(_) => "",
-            };
-            return Err(CliDocError::Usage(format!(
-                "--secret-from would silently {verb} the {found} at `{key}`; \
+    let new_value = match value {
+        SetValue::Secret(secret_source) => {
+            // A secret is always a string, so it gets the bare VALUE guard — and
+            // before the source is read. Naming `db` for `db.password` used to
+            // replace the whole mapping with the secret.
+            let existing = get_path(doc.value(), key, ctx.addressing(doc.format())).ok();
+            if let Err(overwrite) = guard_bare_overwrite(existing.as_ref()) {
+                let inside = match overwrite {
+                    BareOverwrite::Container(_) => "address a field inside it, or ",
+                    BareOverwrite::Scalar(_) => "",
+                };
+                return Err(CliDocError::Usage(format!(
+                    "--secret-from would silently {verb} the {found} at `{key}`; \
                  {inside}unset `{key}` first to replace it deliberately",
-                verb = overwrite_verb(overwrite),
-                found = overwrite.found(),
-            )));
+                    verb = overwrite_verb(overwrite),
+                    found = overwrite.found(),
+                )));
+            }
+            DocumentValue::String(read_secret_from(&secret_source)?)
         }
-        DocumentValue::String(read_secret_from(secret_source)?)
-    } else if let Some(type_name) = value_type {
-        let parsed_type = ValueType::parse(type_name).ok_or_else(|| {
-            CliDocError::Usage(format!(
-                "invalid --value-type `{type_name}`; expected string, number, bool, null, or json"
-            ))
-        })?;
-        value_from_type(parsed_type, value.as_deref())?
-    } else {
-        let raw = value.ok_or_else(|| {
-            CliDocError::Usage(
-                "set requires VALUE, --value-type null, or --secret-from".to_string(),
-            )
-        })?;
-        // Heterogeneous-overwrite guard: a bare VALUE is always a string, so writing one over
-        // anything that is not already a string rewrites what is there — an
-        // argument error, not a coercion decision. Only a brand-new key or an
-        // existing string is unguarded. Containers are included: replacing an
-        // array with a string used to exit 0 and discard every element.
-        let existing = get_path(doc.value(), key, ctx.addressing(doc.format())).ok();
-        if let Err(overwrite) = guard_bare_overwrite(existing.as_ref()) {
-            let verb = overwrite_verb(overwrite);
-            let keep_instruction = if overwrite.found() == "null" {
-                "pass --value-type null without VALUE to keep it".to_string()
-            } else {
-                format!("pass --value-type {} to keep it", overwrite.keeps())
-            };
-            return Err(CliDocError::Usage(format!(
-                "bare VALUE would silently {verb} the {found} at `{key}`; \
+        SetValue::Typed(value_type, value) => value_from_type(value_type, value.as_deref())?,
+        SetValue::Bare(raw) => {
+            // Heterogeneous-overwrite guard: a bare VALUE is always a string, so writing one over
+            // anything that is not already a string rewrites what is there — an
+            // argument error, not a coercion decision. Only a brand-new key or an
+            // existing string is unguarded. Containers are included: replacing an
+            // array with a string used to exit 0 and discard every element.
+            let existing = get_path(doc.value(), key, ctx.addressing(doc.format())).ok();
+            if let Err(overwrite) = guard_bare_overwrite(existing.as_ref()) {
+                let verb = overwrite_verb(overwrite);
+                let keep_instruction = if overwrite.found() == "null" {
+                    "pass --value-type null without VALUE to keep it".to_string()
+                } else {
+                    format!("pass --value-type {} to keep it", overwrite.keeps())
+                };
+                return Err(CliDocError::Usage(format!(
+                    "bare VALUE would silently {verb} the {found} at `{key}`; \
                  {keep_instruction}, or pass --value-type string to replace it explicitly",
-                found = overwrite.found(),
-            )));
+                    found = overwrite.found(),
+                )));
+            }
+            DocumentValue::String(raw)
         }
-        DocumentValue::String(raw)
     };
 
     let addressing = ctx.addressing(doc.format());
@@ -3769,61 +3120,18 @@ fn compute_set(
 /// `add`: append an element to the keyed list at dot-path `key` in `file`,
 /// preserving the rest of the document's source formatting. Idempotency:
 /// adding a `slug` that already exists is an error (`document_slug_exists`).
-fn run_add(
-    file: &Path,
-    key: &str,
-    slug: &str,
-    slug_field: &str,
-    fields: &[String],
-    ctx: &DocumentContext<'_>,
-) -> ExitCode {
-    finish_document(compute_add(file, key, slug, slug_field, fields, ctx), ctx)
-}
-
 fn compute_add(
     file: &Path,
     key: &str,
     slug: &str,
     slug_field: &str,
-    fields: &[String],
-    ctx: &DocumentContext<'_>,
+    fields: &[(String, DocumentValue)],
+    ctx: &DocumentContext,
 ) -> Result<Value, CliDocError> {
     reject_mutation_dash(file)?;
-    // An empty slug or field name would write an element keyed `""`, which no
-    // later read can address — and is how an unset shell variable arrives.
-    if slug_field.is_empty() {
-        return Err(CliDocError::Usage(
-            "--slug-field must not be empty".to_string(),
-        ));
-    }
-    if slug.is_empty() {
-        return Err(CliDocError::Usage("SLUG must not be empty".to_string()));
-    }
-    let input_format = resolve_input_format(ctx.input_format).map_err(CliDocError::Usage)?;
-    let mut field_pairs: Vec<(String, DocumentValue)> = Vec::with_capacity(fields.len());
-    for field in fields {
-        let Some((name, value)) = field.split_once('=') else {
-            return Err(CliDocError::Usage(format!(
-                "field `{field}` must use FIELD=VALUE"
-            )));
-        };
-        if name.is_empty() {
-            return Err(CliDocError::Usage(
-                "field name must not be empty".to_string(),
-            ));
-        }
-        // A repeated field would otherwise keep only its last value.
-        if field_pairs.iter().any(|(existing, _)| existing == name) {
-            return Err(CliDocError::Usage(format!(
-                "field `{name}` is given more than once"
-            )));
-        }
-        // Close the side door: add's FIELD=VALUE is always a string, the same
-        // zero-coercion rule as set's bare VALUE — no separate type syntax.
-        field_pairs.push((name.to_string(), DocumentValue::String(value.to_string())));
-    }
-    let mut doc = DocumentFile::open_capped(file, input_format, ctx.file_cap()?)?;
-    doc.add(key, slug, slug_field, &field_pairs)?;
+    let input_format = ctx.input_format;
+    let mut doc = DocumentFile::open_capped(file, input_format, ctx.max_bytes)?;
+    doc.add(key, slug, slug_field, fields)?;
     doc.save()?;
     Ok(json!({
         "code": "document_added",
@@ -3838,26 +3146,16 @@ fn compute_add(
 /// keyed list at dot-path `key` in `file`, preserving the rest of the
 /// document's source formatting. Idempotency: removing a `slug` that does
 /// not exist is an error (`document_slug_not_found`).
-fn run_remove(
-    file: &Path,
-    key: &str,
-    slug: &str,
-    slug_field: &str,
-    ctx: &DocumentContext<'_>,
-) -> ExitCode {
-    finish_document(compute_remove(file, key, slug, slug_field, ctx), ctx)
-}
-
 fn compute_remove(
     file: &Path,
     key: &str,
     slug: &str,
     slug_field: &str,
-    ctx: &DocumentContext<'_>,
+    ctx: &DocumentContext,
 ) -> Result<Value, CliDocError> {
     reject_mutation_dash(file)?;
-    let input_format = resolve_input_format(ctx.input_format).map_err(CliDocError::Usage)?;
-    let mut doc = DocumentFile::open_capped(file, input_format, ctx.file_cap()?)?;
+    let input_format = ctx.input_format;
+    let mut doc = DocumentFile::open_capped(file, input_format, ctx.max_bytes)?;
     doc.remove(key, slug, slug_field)?;
     doc.save()?;
     Ok(json!({
@@ -3872,14 +3170,10 @@ fn compute_remove(
 /// `unset`: remove the entry at dot-path `key` entirely from `file`,
 /// preserving the rest of the document's source formatting. Idempotency:
 /// unsetting an absent `key` is an error (`document_path_not_found`).
-fn run_unset(file: &Path, key: &str, ctx: &DocumentContext<'_>) -> ExitCode {
-    finish_document(compute_unset(file, key, ctx), ctx)
-}
-
-fn compute_unset(file: &Path, key: &str, ctx: &DocumentContext<'_>) -> Result<Value, CliDocError> {
+fn compute_unset(file: &Path, key: &str, ctx: &DocumentContext) -> Result<Value, CliDocError> {
     reject_mutation_dash(file)?;
-    let input_format = resolve_input_format(ctx.input_format).map_err(CliDocError::Usage)?;
-    let mut doc = DocumentFile::open_capped(file, input_format, ctx.file_cap()?)?;
+    let input_format = ctx.input_format;
+    let mut doc = DocumentFile::open_capped(file, input_format, ctx.max_bytes)?;
     // `Document::unset` is idempotent, but the `afdata unset` CLI keeps its
     // strict contract: unsetting an absent key is a caught error, so scripts
     // can tell an actual removal from a no-op.
@@ -3971,6 +3265,16 @@ mod cli_registry_tests {
         }
     }
 
+    /// Every projection reads only what its combination declares, with the
+    /// type it declares: strict reads panic on the read that is wrong.
+    #[test]
+    fn every_combination_projects_without_a_read_defect() {
+        let cli = afdata_cli_spec().unwrap();
+        let bound = cli.bind_actions(action_handlers()).unwrap();
+        let results = bound.call_every_combination();
+        assert!(!results.is_empty());
+    }
+
     #[test]
     fn set_conflicts_are_closed_world_errors() {
         let cli = afdata_cli_spec().unwrap();
@@ -4027,10 +3331,7 @@ mod skill_tests {
             panic!("expected a resolved skill validation");
         };
         assert_eq!(invocation.action_id(), "skill_validate");
-        assert_eq!(
-            invocation.required("input").as_str(),
-            Some("skills/agent-first-data")
-        );
+        assert_eq!(invocation.text("input").unwrap(), "skills/agent-first-data");
 
         let loaded = read_skill_input(Path::new("skills/agent-first-data"));
         assert!(matches!(
@@ -4060,8 +3361,9 @@ mod skill_tests {
             panic!("expected a resolved skill status");
         };
         assert_eq!(invocation.combination_id(), "skill-status-agent");
-        assert_eq!(invocation.required("agent").as_str(), Some("opencode"));
-        assert_eq!(invocation.required("scope").as_str(), Some("workspace"));
+        assert_eq!(invocation.action_id(), "skill_status");
+        assert_eq!(invocation.text("agent").unwrap(), "opencode");
+        assert_eq!(invocation.text("scope").unwrap(), "workspace");
     }
 
     #[cfg(feature = "skill-admin")]

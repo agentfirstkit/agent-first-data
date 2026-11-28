@@ -8,7 +8,9 @@
 
 use crate::cli_spec::SourceScheme;
 use crate::cli_spec::{
-    ArgValueType, BuiltCliSpec, CliError, CliSpec, CliSpecError, ResolvedHelp, ResolvedVersion,
+    ArgValueType, BoundCliSpec, BoundOutcome, BuiltCliSpec, CliError, CliErrorRule, CliSpec,
+    CliSpecError, InvocationReadError, OutputPlan, ResolvedHelp, ResolvedInvocation,
+    ResolvedVersion,
 };
 use crate::protocol::{Event, json_error, json_result};
 
@@ -35,32 +37,341 @@ pub fn cli_output_write_failed_event() -> Event {
         })
 }
 
-impl<R> crate::cli_spec::BoundOutcome<R> {
-    /// Finish registry lifecycle responses, or hand a bound domain call back.
-    /// Hosts install file sinks from `output_plan()` before calling this.
-    pub fn into_run(self) -> Result<crate::cli_spec::BoundInvocation<R>, std::process::ExitCode> {
-        let (event, plan) = match self {
-            Self::Run(invocation) => return Ok(invocation),
-            Self::Docs(docs) => {
-                return Err(crate::cli::write_raw_exit(
-                    &render_cli_reference(docs.registry()),
-                    docs.output_plan(),
-                ));
-            }
-            Self::Help(help)
-                if help.output_plan().output_format() == Some(crate::OutputFormat::Plain) =>
-            {
-                return Err(crate::cli::write_raw_exit(
-                    &help.plain(),
-                    help.output_plan(),
-                ));
-            }
-            Self::Help(help) => (cli_help_event(&help), help.output_plan().clone()),
-            Self::Version(version) => (cli_version_event(&version), version.output_plan().clone()),
-        };
-        let mut emitter = crate::cli::CliEmitter::from_plan(&plan);
-        Err(std::process::ExitCode::from(emitter.finish(event, 0)))
+/// Why a CLI run ends with a given event and exit code instead of its own
+/// outcome: an argv rejection, a refused pre-run check, a handler's projection
+/// that cannot proceed, or a defect in how the program read its invocation.
+///
+/// Built from a [`CliError`] (the registry's own usage errors, exit 2), from an
+/// [`InvocationReadError`] (`cli_invocation_invalid`, exit 1), with
+/// [`CliStop::invalid_argument`] for a value constraint the registry cannot
+/// express, or from any event and code with [`CliStop::new`].
+#[derive(Debug)]
+pub struct CliStop {
+    event: Event,
+    exit_code: u8,
+}
+
+impl CliStop {
+    pub fn new(event: Event, exit_code: u8) -> Self {
+        Self { event, exit_code }
     }
+
+    /// A value the registry's types cannot judge — exactly one character, a
+    /// well-formed address — refused under the same classification the parser
+    /// uses for its own value errors: `cli_invalid_argument_value`, exit 2.
+    pub fn invalid_argument(message: &str, hint: &str) -> Self {
+        let event = json_error(CliErrorRule::InvalidArgumentValue.code(), message)
+            .hint(hint)
+            .build()
+            .unwrap_or_else(|_| cli_invocation_invalid_event("could not construct usage error"));
+        Self::new(event, 2)
+    }
+
+    pub fn event(&self) -> &Event {
+        &self.event
+    }
+
+    pub const fn exit_code(&self) -> u8 {
+        self.exit_code
+    }
+
+    pub fn into_parts(self) -> (Event, u8) {
+        (self.event, self.exit_code)
+    }
+}
+
+impl From<CliError> for CliStop {
+    fn from(error: CliError) -> Self {
+        Self::new(cli_error_event(&error), error.exit_code())
+    }
+}
+
+impl From<InvocationReadError> for CliStop {
+    fn from(error: InvocationReadError) -> Self {
+        Self::new(cli_invocation_invalid_event(&error.to_string()), 1)
+    }
+}
+
+/// A handler bound to an action: the pure step from a resolved invocation to
+/// the program's own command value. It runs before any output sink opens, so
+/// a refusal here never leaves a redirect file behind.
+pub type CliHandler<C> = fn(&ResolvedInvocation) -> Result<C, CliStop>;
+
+/// The emitter a [`CliMain`] hands to the program, wired to the process
+/// streams as the resolved plan asks.
+pub type ProcessEmitter = crate::cli::CliEmitter<Box<dyn std::io::Write>>;
+
+type VersionHook<'a> = Box<dyn FnOnce(&ResolvedVersion) -> Event + 'a>;
+
+type CheckHook<'a, C> =
+    Box<dyn FnOnce(&BoundOutcome<Result<C, CliStop>>) -> Result<(), CliStop> + 'a>;
+
+/// The whole lifecycle of a registry-compiled CLI, from `main`.
+///
+/// ```text
+/// build registry ─ bind actions ─ resolve argv ─ check ─ project
+///     ─ install --stdout-file/--stderr-file ─ help | version | docs | run
+///     ─ settle write failures ─ exit code
+/// ```
+///
+/// Each step's failure has one report. A registry that does not build or bind
+/// is `cli_spec_invalid` / `cli_actions_invalid` (exit 1); a rejected argv is
+/// its [`CliError`] code; a [`check`](Self::check) or a handler may stop with a
+/// [`CliStop`]. All of those happen before a sink is opened and are reported as
+/// strict JSON on stderr, so a refused call never creates a redirect file.
+/// Then the sinks are installed (`output_setup_failed` if they cannot be, or if
+/// this build has no `stream-redirect` and one was asked for), and help,
+/// version and docs are answered. A run calls `execute` with the handler's
+/// command, the invocation and an emitter built from the plan; that emitter
+/// is the only route to stdout and stderr, raw bytes included. Whatever
+/// `execute` returns is settled against what the emitter wrote: a closed reader
+/// is exit 0, any other failed write exit 4 with `output_write_failed`.
+pub struct CliMain<'a, C> {
+    bound: Result<BoundCliSpec<Result<C, CliStop>>, CliStop>,
+    check: Option<CheckHook<'a, C>>,
+    version: Option<VersionHook<'a>>,
+}
+
+/// A resolved command whose output sinks stay installed until this handle drops.
+pub struct PreparedCli<C> {
+    /// The projected command, which can be moved out without dropping the sinks.
+    pub command: C,
+    /// The resolved invocation.
+    pub invocation: ResolvedInvocation,
+    _sinks: InstalledSinks,
+}
+
+impl<C> PreparedCli<C> {
+    /// Return the output plan for this process.
+    pub fn output_plan(&self) -> &OutputPlan {
+        self.invocation.output_plan()
+    }
+
+    /// Create an emitter for one command or logical request.
+    pub fn emitter(&self) -> ProcessEmitter {
+        crate::cli::CliEmitter::from_plan(self.output_plan())
+    }
+
+    /// Execute a synchronous command and settle its output status.
+    pub fn execute(
+        self,
+        execute: impl FnOnce(C, &ResolvedInvocation, &mut ProcessEmitter) -> Result<u8, CliStop>,
+    ) -> std::process::ExitCode {
+        let PreparedCli {
+            command,
+            invocation,
+            _sinks,
+        } = self;
+        let mut emitter = crate::cli::CliEmitter::from_plan(invocation.output_plan());
+        let result = execute(command, &invocation, &mut emitter);
+        settle_output(&mut emitter, result)
+    }
+}
+
+impl<'a, C> CliMain<'a, C> {
+    /// Bind `actions` — built from the registry, for a program whose handler
+    /// table depends on it — to `cli`.
+    pub fn new<I, S>(
+        cli: Result<BuiltCliSpec, CliSpecError>,
+        actions: impl FnOnce(&BuiltCliSpec) -> I,
+    ) -> Self
+    where
+        I: IntoIterator<Item = (S, CliHandler<C>)>,
+        S: Into<String>,
+    {
+        let bound = match cli {
+            Err(error) => Err(startup_stop(
+                "cli_spec_invalid",
+                &error.to_string(),
+                "fix the program's cli-spec-v1 registry",
+            )),
+            Ok(cli) => cli.bind_actions(actions(&cli)).map_err(|error| {
+                startup_stop(
+                    "cli_actions_invalid",
+                    &error.to_string(),
+                    "make the action handlers match the registry's actions exactly",
+                )
+            }),
+        };
+        Self {
+            bound,
+            check: None,
+            version: None,
+        }
+    }
+
+    /// Run `hook` on every resolved outcome before anything is projected or
+    /// opened: capability checks that depend on how the program was started,
+    /// and argument constraints that span the whole program. A refusal is
+    /// reported and no sink is created.
+    #[must_use]
+    pub fn check(
+        mut self,
+        hook: impl FnOnce(&BoundOutcome<Result<C, CliStop>>) -> Result<(), CliStop> + 'a,
+    ) -> Self {
+        self.check = Some(Box::new(hook));
+        self
+    }
+
+    /// Answer `--version` with this event instead of [`cli_version_event`]:
+    /// for a program whose version identity has more to it than the registry
+    /// carries, such as the protocol versions it speaks. Build it from
+    /// [`crate::build_cli_version`]'s fields so the standard ones stay.
+    #[must_use]
+    pub fn version(mut self, event: impl FnOnce(&ResolvedVersion) -> Event + 'a) -> Self {
+        self.version = Some(Box::new(event));
+        self
+    }
+
+    /// Resolve `argv` and carry the call through to its exit code.
+    pub fn run<A, T>(
+        self,
+        argv: A,
+        execute: impl FnOnce(C, &ResolvedInvocation, &mut ProcessEmitter) -> Result<u8, CliStop>,
+    ) -> std::process::ExitCode
+    where
+        A: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString>,
+    {
+        match self.prepare(argv) {
+            Ok(prepared) => prepared.execute(execute),
+            Err(exit) => exit,
+        }
+    }
+
+    /// Resolve argv and install output sinks, or complete a lifecycle response.
+    ///
+    /// An exit code represents a completed help, version, or documentation
+    /// response, or an error reported during preparation.
+    pub fn prepare<A, T>(self, argv: A) -> Result<PreparedCli<C>, std::process::ExitCode>
+    where
+        A: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString>,
+    {
+        let outcome = self
+            .bound
+            .and_then(|bound| bound.resolve_from(argv).map_err(CliStop::from));
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(stop) => return Err(stop_before_output(stop)),
+        };
+        if let Some(check) = self.check
+            && let Err(stop) = check(&outcome)
+        {
+            return Err(stop_before_output(stop));
+        }
+        match outcome {
+            BoundOutcome::Run(invocation) => {
+                let (projected, invocation) = invocation.run_with_invocation();
+                let command = match projected {
+                    Ok(command) => command,
+                    Err(stop) => return Err(stop_before_output(stop)),
+                };
+                let sinks = prepare_sinks(invocation.output_plan())?;
+                Ok(PreparedCli {
+                    command,
+                    invocation,
+                    _sinks: sinks,
+                })
+            }
+            BoundOutcome::Docs(docs) => Err(run_with_plan(docs.output_plan(), |emitter| {
+                Ok(emitter.finish_raw(render_cli_reference(docs.registry()).as_bytes()))
+            })),
+            BoundOutcome::Help(help) => Err(run_with_plan(help.output_plan(), |emitter| {
+                if help.output_plan().output_format() == Some(crate::OutputFormat::Plain) {
+                    Ok(emitter.finish_raw(help.plain().as_bytes()))
+                } else {
+                    Ok(emitter.finish(cli_help_event(&help), 0))
+                }
+            })),
+            BoundOutcome::Version(version) => {
+                Err(run_with_plan(version.output_plan(), |emitter| {
+                    let event = match self.version {
+                        Some(event) => event(&version),
+                        None => cli_version_event(&version),
+                    };
+                    Ok(emitter.finish(event, 0))
+                }))
+            }
+        }
+    }
+}
+
+/// The output half of [`CliMain`], for a program that arrived at its
+/// [`OutputPlan`] some other way — a translated foreign grammar, say.
+///
+/// Installs the plan's file sinks, builds the emitter the plan asks for, runs
+/// `execute`, and settles its exit code against what the emitter wrote. A
+/// [`CliStop`] from `execute` is emitted through that emitter.
+pub fn run_with_plan(
+    plan: &OutputPlan,
+    execute: impl FnOnce(&mut ProcessEmitter) -> Result<u8, CliStop>,
+) -> std::process::ExitCode {
+    let _sinks = match prepare_sinks(plan) {
+        Ok(sinks) => sinks,
+        Err(exit) => return exit,
+    };
+    let mut emitter = crate::cli::CliEmitter::from_plan(plan);
+    let result = execute(&mut emitter);
+    settle_output(&mut emitter, result)
+}
+
+fn settle_output(
+    emitter: &mut ProcessEmitter,
+    result: Result<u8, CliStop>,
+) -> std::process::ExitCode {
+    let code = match result {
+        Ok(code) => emitter.exit_code(code),
+        Err(stop) => {
+            let (event, code) = stop.into_parts();
+            emitter.finish(event, code)
+        }
+    };
+    std::process::ExitCode::from(code)
+}
+
+#[cfg(feature = "stream-redirect")]
+type InstalledSinks = Option<crate::stream_redirect::InstalledStreamRedirect>;
+#[cfg(not(feature = "stream-redirect"))]
+type InstalledSinks = ();
+
+fn prepare_sinks(plan: &OutputPlan) -> Result<InstalledSinks, std::process::ExitCode> {
+    install_sinks(plan).map_err(|detail| {
+        stop_before_output(CliStop::new(cli_output_setup_failed_event(&detail), 1))
+    })
+}
+
+#[cfg(feature = "stream-redirect")]
+fn install_sinks(plan: &OutputPlan) -> Result<InstalledSinks, String> {
+    crate::stream_redirect::install_from_plan(plan).map_err(|error| error.to_string())
+}
+
+#[cfg(not(feature = "stream-redirect"))]
+fn install_sinks(plan: &OutputPlan) -> Result<InstalledSinks, String> {
+    if plan.stdout_file().is_some() || plan.stderr_file().is_some() {
+        return Err(
+            "this build has no stream-redirect support, so file sinks are unavailable".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn startup_stop(code: &str, message: &str, hint: &str) -> CliStop {
+    let event = json_error(code, message)
+        .hint(hint)
+        .build()
+        .unwrap_or_else(|_| cli_invocation_invalid_event("could not construct startup error"));
+    CliStop::new(event, 1)
+}
+
+/// Nothing has been opened yet, so the report is strict JSON on stderr
+/// whatever the argv asked for: a refused call has no output plan to honor.
+fn stop_before_output(stop: CliStop) -> std::process::ExitCode {
+    let (event, code) = stop.into_parts();
+    let mut emitter =
+        crate::cli::CliEmitter::from_output_to(crate::OutputTo::Stderr, crate::OutputFormat::Json)
+            .with_strict_protocol();
+    std::process::ExitCode::from(emitter.finish(event, code))
 }
 
 /// Build a registry under AFDATA's naming conventions.
@@ -649,8 +960,8 @@ mod tests {
             panic!("must resolve to a run");
         };
         assert_eq!(
-            invocation.required("token_secret").as_str(),
-            Some("env:NAME")
+            invocation.source("token_secret").unwrap(),
+            &crate::cli_spec::ValueSource::Env("NAME".to_string())
         );
     }
 
@@ -812,5 +1123,60 @@ mod tests {
             .find(|argument| argument.argument_id == "dsn_secret")
             .expect("the option is registered");
         assert!(argument.sensitive, "an option with a value still counts");
+    }
+
+    #[test]
+    fn an_invalid_argument_stop_is_a_usage_error() {
+        let stop = CliStop::invalid_argument("expected one character", "pass a single character");
+        assert_eq!(stop.exit_code(), 2);
+        let value = stop.event().as_value();
+        assert_eq!(value["kind"], "error");
+        assert_eq!(value["error"]["code"], "cli_invalid_argument_value");
+        assert_eq!(value["error"]["hint"], "pass a single character");
+        let (event, code) = stop.into_parts();
+        assert_eq!(code, 2);
+        assert_eq!(
+            event.as_value()["error"]["message"],
+            "expected one character"
+        );
+    }
+
+    #[test]
+    fn a_failed_read_stops_as_a_program_defect() {
+        let built = build_afdata_cli(spec_with(ArgSpec::option("--label", "LABEL"))).unwrap();
+        let CliOutcome::Run(invocation) = built
+            .resolve_from(["demo", "--label", "a"])
+            .expect("resolves")
+        else {
+            panic!("must resolve to a run");
+        };
+        let error = invocation.text("lable").unwrap_err();
+        let stop = CliStop::from(error);
+        assert_eq!(stop.exit_code(), 1);
+        assert_eq!(
+            stop.event().as_value()["error"]["code"],
+            "cli_invocation_invalid"
+        );
+        assert!(
+            stop.event().as_value()["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("lable") && message.contains("only")),
+            "{:?}",
+            stop.event()
+        );
+    }
+
+    #[test]
+    fn an_argv_rejection_stops_with_its_rule_code_and_exit_two() {
+        let built = build_afdata_cli(spec_with(ArgSpec::option("--label", "LABEL"))).unwrap();
+        let error = built
+            .resolve_from(["demo", "--nope"])
+            .expect_err("unknown argument");
+        let stop = CliStop::from(error);
+        assert_eq!(stop.exit_code(), 2);
+        assert_eq!(
+            stop.event().as_value()["error"]["code"],
+            "cli_unknown_argument"
+        );
     }
 }

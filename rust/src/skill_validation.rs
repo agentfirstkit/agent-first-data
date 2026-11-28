@@ -12,6 +12,8 @@ use std::fmt::{Display, Formatter};
 
 #[cfg(feature = "skill-admin")]
 pub use crate::skill_admin::*;
+#[cfg(all(feature = "cli", feature = "skill-admin"))]
+pub use crate::skill_cli::*;
 
 /// Validated Agent Skill metadata.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]

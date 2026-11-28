@@ -6,11 +6,10 @@
 //! `cargo run --example agent_cli -- ping --host example.com`
 
 use agent_first_data::{
-    ArgSpec, CliEmitter, CliSpec, Combination, CommandSpec, Event, OutputFormat, OutputPlan,
-    OutputSpec, OutputTo, ResolvedInvocation, build_cli_error, cli_error_event, json_error,
-    json_result,
+    ArgSpec, CliHandler, CliMain, CliSpec, CliStop, Combination, CommandSpec, OutputSpec,
+    ProcessEmitter, ResolvedInvocation, json_result,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::process::ExitCode;
 
 fn output() -> OutputSpec {
@@ -71,84 +70,48 @@ fn cli_spec() -> Result<agent_first_data::BuiltCliSpec, agent_first_data::CliSpe
         .build()
 }
 
-fn echo(invocation: &ResolvedInvocation) -> Event {
-    let Some(message) = invocation.required("message").as_str() else {
-        return build_cli_error("resolved echo invocation is missing `message`", None);
-    };
-    json_result(json!({
+// Each handler is a pure projection of the invocation into the result
+// payload, run before any output sink opens. A read the matched combination
+// does not declare is a defect in this program, reported as
+// `cli_invocation_invalid` — never a silent `false` or empty string.
+fn echo(invocation: &ResolvedInvocation) -> Result<Value, CliStop> {
+    Ok(json!({
         "code": "echo",
-        "message": message,
-        "dry_run": invocation.optional("dry_run").and_then(|value| value.as_bool()).unwrap_or(false),
+        "message": invocation.text("message")?,
+        "dry_run": invocation.flag("dry_run")?,
     }))
-    .build()
 }
 
-fn ping(invocation: &ResolvedInvocation) -> Event {
-    let Some(host) = invocation.required("host").as_str() else {
-        return build_cli_error("resolved ping invocation is missing `host`", None);
-    };
-    json_result(json!({
+fn ping(invocation: &ResolvedInvocation) -> Result<Value, CliStop> {
+    Ok(json!({
         "code": "ping",
-        "host": host,
+        "host": invocation.text("host")?,
     }))
-    .build()
 }
 
-fn release(invocation: &ResolvedInvocation) -> Event {
-    let Some(version) = invocation.required("version").as_str() else {
-        return build_cli_error("resolved release invocation is missing `version`", None);
-    };
-    json_result(json!({
+fn release(invocation: &ResolvedInvocation) -> Result<Value, CliStop> {
+    Ok(json!({
         "code": "release",
-        "version": version,
+        "version": invocation.text("version")?,
     }))
-    .build()
-}
-
-fn emit_event(event: Event, plan: &OutputPlan, success_code: u8) -> ExitCode {
-    ExitCode::from(CliEmitter::from_plan(plan).finish(event, success_code))
-}
-
-fn write_startup_error(code: &str, message: &str) -> ExitCode {
-    let event = match json_error(code, message).build() {
-        Ok(event) => event,
-        Err(_) => return ExitCode::FAILURE,
-    };
-    let mut emitter =
-        CliEmitter::from_output_to(OutputTo::Stderr, OutputFormat::Json).with_strict_protocol();
-    ExitCode::from(emitter.finish(event, 1))
 }
 
 fn main() -> ExitCode {
-    let cli = match cli_spec() {
-        Ok(cli) => cli,
-        Err(error) => return write_startup_error("cli_spec_invalid", &error.to_string()),
-    };
-    let app = match cli.bind_actions([
-        ("echo", echo as fn(&ResolvedInvocation) -> Event),
-        ("ping", ping as fn(&ResolvedInvocation) -> Event),
-        ("release", release as fn(&ResolvedInvocation) -> Event),
-    ]) {
-        Ok(app) => app,
-        Err(error) => return write_startup_error("cli_actions_invalid", &error.to_string()),
-    };
-    let outcome = match app.resolve_from(std::env::args_os()) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let mut emitter = CliEmitter::from_output_to(OutputTo::Stderr, OutputFormat::Json)
-                .with_strict_protocol();
-            return ExitCode::from(emitter.finish(cli_error_event(&error), error.exit_code()));
-        }
-    };
-    match outcome.into_run() {
-        Ok(invocation) => {
-            let plan = invocation.output_plan().clone();
-            let event = invocation.run();
-            let code = u8::from(event.as_value()["kind"] == "error");
-            emit_event(event, &plan, code)
-        }
-        Err(exit) => exit,
-    }
+    // `CliMain` owns the lifecycle: registry and binding errors, argv errors,
+    // file sinks, help/version/docs, and the exit code of a failed write.
+    CliMain::new(cli_spec(), |_| {
+        [
+            ("echo", echo as CliHandler<Value>),
+            ("ping", ping as CliHandler<Value>),
+            ("release", release as CliHandler<Value>),
+        ]
+    })
+    .run(
+        std::env::args_os(),
+        |payload, _invocation, emitter: &mut ProcessEmitter| {
+            Ok(emitter.finish(json_result(payload).build(), 0))
+        },
+    )
 }
 
 #[cfg(test)]
@@ -181,7 +144,7 @@ mod tests {
         else {
             panic!("expected a run outcome");
         };
-        assert_eq!(invocation.required("version").as_str(), Some("1.2.0"));
+        assert_eq!(invocation.text("version").unwrap(), "1.2.0");
 
         let CliOutcome::Version(version) = cli.resolve_from(["agent-cli", "--version"]).unwrap()
         else {

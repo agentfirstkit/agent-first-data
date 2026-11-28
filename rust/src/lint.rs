@@ -80,6 +80,7 @@ impl LintFinding {
 pub struct LintOptions {
     minimum_severity: LintSeverity,
     untyped_text_scalars: bool,
+    runtime_values: bool,
 }
 
 impl LintOptions {
@@ -88,6 +89,7 @@ impl LintOptions {
         Self {
             minimum_severity: LintSeverity::Warning,
             untyped_text_scalars: false,
+            runtime_values: false,
         }
     }
 
@@ -100,6 +102,12 @@ impl LintOptions {
     /// Treat scalar strings as untyped text (for dotenv and INI).
     pub const fn untyped_text_scalars(mut self, untyped_text_scalars: bool) -> Self {
         self.untyped_text_scalars = untyped_text_scalars;
+        self
+    }
+
+    /// Treat all objects as data, including fields named `properties`.
+    pub const fn runtime_values(mut self) -> Self {
+        self.runtime_values = true;
         self
     }
 
@@ -116,8 +124,22 @@ impl Default for LintOptions {
 
 /// Lint an actual serialized JSON value in-process.
 pub fn lint_value(value: &Value, options: LintOptions) -> Vec<LintFinding> {
+    lint_value_with_key(value, None, options)
+}
+
+/// Lint a field value supplied separately from its key, as in a model update.
+/// Findings use JSON pointers relative to the supplied value.
+pub fn lint_field_value(key: &str, value: &Value, options: LintOptions) -> Vec<LintFinding> {
+    lint_value_with_key(value, Some(key), options)
+}
+
+fn lint_value_with_key(value: &Value, key: Option<&str>, options: LintOptions) -> Vec<LintFinding> {
     let mut findings = Vec::new();
-    lint_value_at(value, "", options.untyped_text_scalars, &mut findings);
+    if let Some(key) = key {
+        lint_field(key, value, "", options, &mut findings);
+    } else {
+        lint_value_at(value, "", None, options, &mut findings);
+    }
     findings.retain(|finding| finding.severity >= options.minimum_severity);
     findings
 }
@@ -301,31 +323,39 @@ fn percent_byte(rest: &[u8]) -> Option<u8> {
 fn lint_value_at(
     value: &Value,
     pointer: &str,
-    untyped_text_scalars: bool,
+    key: Option<&str>,
+    options: LintOptions,
     findings: &mut Vec<LintFinding>,
 ) {
     lint_unsafe_integer(value, pointer, findings);
+    if options.minimum_severity == LintSeverity::Warning
+        && !options.untyped_text_scalars
+        && let Some(text) = value.as_str()
+    {
+        lint_formatted_quantity(key, text, pointer, findings);
+    }
     match value {
         Value::Object(map) => {
-            if let Some(Value::Object(properties)) = map.get("properties") {
+            if !options.runtime_values
+                && let Some(Value::Object(properties)) = map.get("properties")
+            {
                 for (name, schema) in properties {
                     lint_schema_property(
                         name,
                         schema,
                         &join_pointer(pointer, "properties"),
+                        options,
                         findings,
                     );
                 }
             }
             for (key, child) in map {
                 // JSON Schema property descriptors are not runtime values.
-                if key == "properties" && child.is_object() {
+                if !options.runtime_values && key == "properties" && child.is_object() {
                     continue;
                 }
                 let child_pointer = join_pointer(pointer, key);
-                lint_suffix_type(key, child, &child_pointer, untyped_text_scalars, findings);
-                lint_missing_suffix(key, child, &child_pointer, untyped_text_scalars, findings);
-                lint_value_at(child, &child_pointer, untyped_text_scalars, findings);
+                lint_field(key, child, &child_pointer, options, findings);
             }
         }
         Value::Array(items) => {
@@ -333,7 +363,8 @@ fn lint_value_at(
                 lint_value_at(
                     item,
                     &join_pointer(pointer, &index.to_string()),
-                    untyped_text_scalars,
+                    key,
+                    options,
                     findings,
                 );
             }
@@ -342,17 +373,184 @@ fn lint_value_at(
     }
 }
 
+fn lint_field(
+    key: &str,
+    value: &Value,
+    pointer: &str,
+    options: LintOptions,
+    findings: &mut Vec<LintFinding>,
+) {
+    lint_suffix_type(key, value, pointer, options.untyped_text_scalars, findings);
+    if options.minimum_severity == LintSeverity::Warning {
+        lint_missing_suffix(key, value, pointer, options.untyped_text_scalars, findings);
+    }
+    lint_value_at(value, pointer, Some(key), options, findings);
+}
+
+fn lint_formatted_quantity(
+    key: Option<&str>,
+    text: &str,
+    pointer: &str,
+    findings: &mut Vec<LintFinding>,
+) {
+    let Some(advice) = formatted_quantity_advice(text) else {
+        return;
+    };
+    if let Some(key) = key {
+        let last_word = key.rsplit(['_', '-']).next().unwrap_or(key);
+        const TEXT_FIELDS: &[&str] = &[
+            "Version", "Id", "Code", "Zip", "Postcode", "Phone", "Sku", "Label", "Name", "Title",
+            "Sqlstate",
+        ];
+        let is_text = TEXT_FIELDS
+            .iter()
+            .any(|word| last_word.eq_ignore_ascii_case(word) || last_word.ends_with(word))
+            || last_word.ends_with("ID")
+            || last_word.ends_with("SKU");
+        let has_text_suffix = [
+            "_epoch_ns",
+            "_sats",
+            "_msats",
+            "_rfc3339",
+            "_rfc3339_date",
+            "_rfc3339_time",
+            "_bcp47",
+            "_utc_offset",
+            "_url",
+            "_secret",
+        ]
+        .iter()
+        .any(|suffix| crate::formatting::has_suffix_ci(key, suffix));
+        if is_text || has_text_suffix {
+            return;
+        }
+    }
+    findings.push(LintFinding::warning(
+        "formatted_quantity_string",
+        pointer,
+        format!("Value looks like a formatted quantity: {advice}. Format it for display at the presentation boundary"),
+    ));
+}
+
+fn ascii_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+const GROUP_SEPARATORS: [char; 5] = [',', '.', ' ', '\u{a0}', '\u{202f}'];
+
+fn grouped_digits(text: &str) -> bool {
+    GROUP_SEPARATORS.into_iter().any(|separator| {
+        let Some((first, rest)) = text.split_once(separator) else {
+            return false;
+        };
+        first.len() <= 3
+            && ascii_digits(first)
+            && rest
+                .split(separator)
+                .all(|group| group.len() == 3 && ascii_digits(group))
+    })
+}
+
+fn decimal_quantity(text: &str) -> bool {
+    ascii_digits(text)
+        || grouped_digits(text)
+        || text
+            .rsplit_once(['.', ','])
+            .is_some_and(|(whole, fractional)| {
+                (ascii_digits(whole) || grouped_digits(whole)) && ascii_digits(fractional)
+            })
+}
+
+fn formatted_quantity_advice(text: &str) -> Option<&'static str> {
+    if matches!(text, "—" | "-")
+        || text.eq_ignore_ascii_case("n/a")
+        || text.eq_ignore_ascii_case("none")
+    {
+        return Some("send null for an absent value");
+    }
+    let text = text.strip_prefix(['-', '+', '−']).unwrap_or(text);
+    if ascii_digits(text) || grouped_digits(text) {
+        return Some("send a JSON number");
+    }
+    if let Some((hours, rest)) = text.split_once(':')
+        && let Some((minutes, seconds)) = rest.split_once(':')
+        && hours.len() >= 2
+        && ascii_digits(hours)
+        && [minutes, seconds]
+            .iter()
+            .all(|part| part.len() == 2 && ascii_digits(part) && *part < "60")
+    {
+        return Some("send a numeric duration with the _s suffix");
+    }
+    let duration_units = ['d', 'h', 'm', 's'];
+    let mut units = duration_units.iter();
+    if text.contains(' ')
+        && text.split(' ').all(|part| {
+            let number = part.trim_end_matches(duration_units);
+            ascii_digits(number) && units.any(|unit| part.strip_suffix(*unit) == Some(number))
+        })
+    {
+        return Some("send a numeric duration with the _s suffix");
+    }
+    if let Some((symbol, number)) = text.split_at_checked(text.chars().next()?.len_utf8())
+        && decimal_quantity(number.trim_start_matches([' ', '\u{a0}', '\u{202f}']))
+    {
+        match symbol {
+            "$" => return Some("send integer minor units with the currency-specific suffix"),
+            "€" => return Some("send integer cents with the _eur_cents suffix"),
+            "¥" => return Some("send integer yen with the _jpy suffix for JPY"),
+            "£" => return Some("send integer pence with the _gbp_cents suffix"),
+            _ => {}
+        }
+    }
+    let split = text.find(|c: char| !c.is_ascii_digit() && !GROUP_SEPARATORS.contains(&c))?;
+    // The unit follows the number; grouping whitespace can also precede it.
+    let (number, unit) = text.split_at(split);
+    if !decimal_quantity(number.trim_end_matches([' ', '\u{a0}', '\u{202f}'])) {
+        return None;
+    }
+    match unit {
+        "B" | "byte" | "bytes" | "kB" | "KB" | "MB" | "GB" | "TB" | "PB" | "EB" | "KiB" | "MiB"
+        | "GiB" | "TiB" | "PiB" | "EiB" => Some("send integer bytes with the _bytes suffix"),
+        "ns" | "nanosecond" | "nanoseconds" => Some("send a number with the _ns suffix"),
+        "us" | "µs" | "μs" | "microsecond" | "microseconds" => {
+            Some("send a number with the _us suffix")
+        }
+        "ms" | "millisecond" | "milliseconds" => Some("send a number with the _ms suffix"),
+        "s" | "sec" | "second" | "seconds" => Some("send a number with the _s suffix"),
+        "m" | "min" | "minute" | "minutes" => Some("send a number with the _minutes suffix"),
+        "h" | "hr" | "hour" | "hours" => Some("send a number with the _hours suffix"),
+        "d" | "day" | "days" => Some("send a number with the _days suffix"),
+        "%" | "percent" => Some("send a number with the _percent suffix"),
+        "°C" | "°F" | "K" => {
+            Some("send a number and identify the temperature scale in the field name")
+        }
+        "sat" | "sats" => Some("send an integer with the _sats suffix"),
+        "msat" | "msats" => Some("send an integer with the _msats suffix"),
+        "JPY" => Some("send integer yen with the _jpy suffix"),
+        "USD" => Some("send integer cents with the _usd_cents suffix"),
+        "EUR" => Some("send integer cents with the _eur_cents suffix"),
+        _ => None,
+    }
+}
+
 fn lint_schema_property(
     name: &str,
     schema: &Value,
     properties_pointer: &str,
+    options: LintOptions,
     findings: &mut Vec<LintFinding>,
 ) {
     let property_pointer = join_pointer(properties_pointer, name);
     let normalized_name = name.to_ascii_lowercase();
     if !matches!(schema, Value::Object(_) | Value::Bool(_)) {
-        lint_suffix_type(name, schema, &property_pointer, false, findings);
-        lint_value_at(schema, &property_pointer, false, findings);
+        lint_field(
+            name,
+            schema,
+            &property_pointer,
+            options.untyped_text_scalars(false),
+            findings,
+        );
         return;
     }
     if normalized_name.ends_with("_secret")
@@ -385,7 +583,13 @@ fn lint_schema_property(
         }
     }
     lint_schema_suffix_type(name, schema, &property_pointer, findings);
-    lint_value_at(schema, &property_pointer, false, findings);
+    lint_value_at(
+        schema,
+        &property_pointer,
+        Some(name),
+        options.untyped_text_scalars(false),
+        findings,
+    );
 }
 
 fn lint_schema_suffix_type(
@@ -1042,6 +1246,18 @@ mod tests {
         assert_no_lint_findings, assert_redaction_canary_absent, assert_strict_event, lint_value,
     };
     use serde_json::{Value, json};
+
+    #[test]
+    fn lint_fields_separately_from_their_values() {
+        let options = LintOptions::default().runtime_values();
+        let findings = super::lint_field_value("total_bytes", &json!([12, "8 MB"]), options);
+        assert!(findings.iter().any(|finding| {
+            finding.rule_id == "suffix_type_mismatch" && finding.pointer == "/1"
+        }));
+        let findings = assert_no_lint_findings(&json!({"rows": "1,200"})).unwrap_err();
+        assert_eq!(findings[0].rule_id, "formatted_quantity_string");
+        assert_eq!(findings[0].pointer, "/rows");
+    }
 
     #[test]
     fn public_lint_api_reports_and_filters_findings() {

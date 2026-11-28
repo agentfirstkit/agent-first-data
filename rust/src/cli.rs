@@ -155,110 +155,101 @@ impl From<BuildError> for CliEmitterError {
     }
 }
 
-/// Where a [`CliEmitter`] sends its events, selected by `--output-to`.
+/// Stateful emitter for structured CLI executions.
 ///
-/// The stream an event lands on follows the program's *consumption mode*, not
-/// the event's shape (see the spec's CLI Event Framing):
+/// An emitter is one of two consumption modes ([`OutputTo`] selects between
+/// them, see the spec's CLI Event Framing):
 ///
-/// - [`OutputTo::Split`] (the default) is finite one-shot mode: `result` goes
-///   to `stdout`, while `error`/`progress`/`log` go to `stderr`. `stdout`
-///   therefore carries only successful payloads, so a shell capture or pipe
-///   never mistakes a failure for data.
-/// - [`OutputTo::Stdout`] / [`OutputTo::Stderr`] are event-stream mode: every
-///   event, including `error`, is collapsed onto that one stream so a consumer
-///   reading it in order (`kind`-branching) sees preserved ordering.
+/// - [`CliEmitter::finite`] — finite one-shot: `result` (and raw bytes) go to
+///   the result writer, `error`/`progress`/`log` to the diagnostic writer. The
+///   result stream then carries only successful payloads, so a shell capture
+///   or pipe never mistakes a failure for data.
+/// - [`CliEmitter::stream`] — event stream: every event, including `error`,
+///   goes to the one writer, preserving interleaved ordering for a consumer
+///   that reads in order and branches on `kind`.
 ///
 /// A command is an event stream when it produces more than one caller-needed
 /// output over time — a chunked payload, or an address the caller must act on
 /// before the command can report its outcome. Such a command defaults to
 /// [`OutputTo::Stdout`] and rejects an explicit `split`, because splitting it
-/// would strand the caller's data on the diagnostic stream. If a
-/// `kind:"progress"` event carries a payload the caller must read, the command
-/// is an event stream that has not declared itself.
-/// Stateful emitter for structured CLI executions.
+/// would strand the caller's data on the diagnostic stream.
 ///
-/// The output format, redaction policy, and stream routing are fixed when the
-/// emitter is created. Emitting after a terminal event, emitting a repeated
-/// terminal event, and writer failures all return explicit errors.
+/// [`CliEmitter::from_output_to`] and [`CliEmitter::from_plan`] build either
+/// mode wired to the process streams. Options are chained:
+/// [`with_options`](Self::with_options),
+/// [`with_strict_protocol`](Self::with_strict_protocol).
 ///
-/// Routing follows the consumption mode ([`OutputTo`]):
-///
-/// - [`CliEmitter::finite`] / [`CliEmitter::finite_with`] — finite one-shot:
-///   `result` → the primary writer (stdout), `error`/`progress`/`log` → the
-///   diagnostic writer (stderr). This is the recommended default for a
-///   one-shot CLI, so shell capture and pipelines never treat a failure as data.
-/// - [`CliEmitter::stream`] — event stream: every event, including `error`,
-///   goes to the single writer, preserving interleaved ordering.
-/// - [`CliEmitter::from_output_to`] builds either shape from a parsed
-///   [`OutputTo`] selector.
+/// Emitting after a terminal event or emitting a second terminal event is an
+/// error. A failed write is returned *and* remembered, so whoever owns the
+/// process exit can settle it once with [`exit_code`](Self::exit_code): a
+/// closed reader is success, any other failure is exit 4 with
+/// `output_write_failed` on the diagnostic stream.
 pub struct CliEmitter<W: std::io::Write> {
     writer: W,
     diagnostic: Option<Box<dyn std::io::Write>>,
+    write_failure_diagnostic: Option<Box<dyn std::io::Write>>,
+    diagnostic_failed: bool,
     format: OutputFormat,
     output_options: OutputOptions,
     strict_protocol: bool,
     terminal_emitted: bool,
+    write_failure: Option<std::io::ErrorKind>,
+    failure_reported: bool,
 }
 
 impl<W: std::io::Write> CliEmitter<W> {
-    /// Create an event-stream emitter: every event goes to `writer`.
-    ///
-    /// Alias for [`CliEmitter::stream`]. Use [`CliEmitter::finite`] for a
-    /// one-shot command that should split `result`/`error` across stdout/stderr.
-    pub fn new(writer: W, format: OutputFormat) -> Self {
-        Self::stream(writer, format)
-    }
-
-    /// Create an event-stream emitter with custom output options.
-    pub fn with_options(writer: W, format: OutputFormat, output_options: OutputOptions) -> Self {
+    /// Event-stream mode: every event, including `error`, goes to `writer`.
+    pub fn stream(writer: W, format: OutputFormat) -> Self {
         Self {
             writer,
             diagnostic: None,
+            write_failure_diagnostic: None,
+            diagnostic_failed: false,
             format,
-            output_options,
+            output_options: OutputOptions::default(),
             strict_protocol: false,
             terminal_emitted: false,
+            write_failure: None,
+            failure_reported: false,
         }
     }
 
-    /// Create an event-stream emitter: every event, including `error`, goes to
-    /// the single `writer`, preserving interleaved ordering. Pick this when the
-    /// consumer reads one ordered stream and branches on `kind`.
-    pub fn stream(writer: W, format: OutputFormat) -> Self {
-        Self::with_options(writer, format, OutputOptions::default())
-    }
-
-    /// Create a finite one-shot emitter with explicit sinks: `result` goes to
-    /// `result_writer`, while `error`/`progress`/`log` go to `diagnostic`.
-    pub fn finite_with(
+    /// Finite one-shot mode: `result` and raw bytes go to `result_writer`,
+    /// `error`/`progress`/`log` go to `diagnostic`.
+    pub fn finite(
         result_writer: W,
         diagnostic: impl std::io::Write + 'static,
         format: OutputFormat,
     ) -> Self {
-        Self::finite_with_options(result_writer, diagnostic, format, OutputOptions::default())
+        let mut emitter = Self::stream(result_writer, format);
+        emitter.diagnostic = Some(Box::new(diagnostic));
+        emitter
     }
 
-    /// Create a finite one-shot emitter with explicit sinks and output options.
-    pub fn finite_with_options(
-        result_writer: W,
-        diagnostic: impl std::io::Write + 'static,
-        format: OutputFormat,
-        output_options: OutputOptions,
-    ) -> Self {
-        Self {
-            writer: result_writer,
-            diagnostic: Some(Box::new(diagnostic)),
-            format,
-            output_options,
-            strict_protocol: false,
-            terminal_emitted: false,
-        }
+    /// Render with these redaction and formatting options.
+    #[must_use]
+    pub fn with_options(mut self, output_options: OutputOptions) -> Self {
+        self.output_options = output_options;
+        self
+    }
+
+    /// Change the options of an emitter someone else built — the one a CLI
+    /// entry hands to its handler, for a command that decides its redaction
+    /// policy from its own arguments.
+    pub fn set_options(&mut self, output_options: OutputOptions) {
+        self.output_options = output_options;
     }
 
     /// Require the AFDATA recommended strict profile for every emitted event.
+    #[must_use]
     pub fn with_strict_protocol(mut self) -> Self {
         self.strict_protocol = true;
         self
+    }
+
+    /// The format events are rendered in.
+    pub const fn format(&self) -> OutputFormat {
+        self.format
     }
 
     /// Emit a typed Event (unified entry for all event kinds).
@@ -303,49 +294,49 @@ impl<W: std::io::Write> CliEmitter<W> {
         )
     }
 
-    /// Emit `event` as the terminal event and resolve the outcome to a process
-    /// exit code, so a one-shot CLI need not hand-roll the emit-then-exit dance.
+    /// Write bytes that are not an event to the result writer, unchanged.
     ///
-    /// A successful write returns `success_code`; a broken pipe (the reader hung
-    /// up) returns `0` and says nothing. Any other write failure returns `4`
-    /// after reporting `output_write_failed` as an `error` event: on the
-    /// diagnostic sink in finite mode, on the process's stderr in event-stream
-    /// mode, whose only writer is the one that just failed. That report is best
-    /// effort — a stderr that cannot be written either leaves only the code. An
-    /// event the emitter refuses (a protocol violation or a second terminal
-    /// event) is the command's own failure, not an
-    /// output one, and returns `1`.
-    /// A library never calls `process::exit` itself — return this code from
-    /// `main` (`std::process::ExitCode::from(code)`).
+    /// Not everything a CLI emits is an event. `--docs` renders a Markdown
+    /// reference, `--output plain` help a human catalog, `shell bash` a
+    /// sourceable script, and a raw-output command its own bytes: their
+    /// consumer is `>` or `source`, so a protocol envelope would be wrong. They
+    /// still go through the emitter, so the routing and the exit policy for a
+    /// failed write are the same ones every event gets.
+    pub fn write_raw(&mut self, bytes: &[u8]) -> Result<(), CliEmitterError> {
+        if self.terminal_emitted {
+            return Err(CliEmitterError::Lifecycle(
+                "cannot write raw output after terminal output".to_string(),
+            ));
+        }
+        self.ensure_writable()?;
+        let written = self
+            .writer
+            .write_all(bytes)
+            .and_then(|()| self.writer.flush());
+        self.record(written).map_err(CliEmitterError::Write)
+    }
+
+    /// Write the invocation's final raw bytes and settle its exit code.
+    pub fn finish_raw(&mut self, bytes: &[u8]) -> u8 {
+        let result = self.write_raw(bytes);
+        self.terminal_emitted = true;
+        let intended = u8::from(matches!(result, Err(CliEmitterError::Lifecycle(_))));
+        self.exit_code(intended)
+    }
+
+    /// Emit `event` as the terminal event and resolve the process exit code.
+    ///
+    /// A refused event — a protocol violation or a second terminal event — is
+    /// the command's own failure and returns `1`. Otherwise this is
+    /// [`exit_code`](Self::exit_code) with `success_code`.
     pub fn finish(&mut self, event: Event, success_code: u8) -> u8 {
         match self.emit(event) {
-            Ok(()) => success_code,
-            Err(err) if err.io_error_kind() == Some(std::io::ErrorKind::BrokenPipe) => 0,
-            Err(CliEmitterError::Write(_)) => {
-                self.report_output_write_failed();
-                4
-            }
+            Ok(()) | Err(CliEmitterError::Write(_)) => self.exit_code(success_code),
             Err(
                 CliEmitterError::Validation(_)
                 | CliEmitterError::Build(_)
                 | CliEmitterError::Lifecycle(_),
-            ) => 1,
-        }
-    }
-
-    // Event-stream mode has no diagnostic sink, so the report goes to the
-    // process's stderr: the spec's Channel policy sanctions it here exactly as
-    // it does for the wired constructors below.
-    #[allow(clippy::disallowed_methods)]
-    fn report_output_write_failed(&mut self) {
-        let event = crate::cli_afdata::cli_output_write_failed_event();
-        if self.diagnostic.is_some() {
-            let _unwritable = self.emit(event);
-        } else {
-            let mut stderr =
-                CliEmitter::with_options(std::io::stderr(), self.format, OutputOptions::default())
-                    .with_strict_protocol();
-            let _unwritable = stderr.emit(event);
+            ) => self.exit_code(1),
         }
     }
 
@@ -354,15 +345,77 @@ impl<W: std::io::Write> CliEmitter<W> {
     ///
     /// For an error, build it with [`json_error`] (`.hint(…)`, `.retryable(…)`,
     /// `.field(…)` as needed) and pass the event to [`CliEmitter::finish`] with
-    /// the desired exit code — the builder is the error type, so no separate
-    /// error-emitting convenience is needed.
+    /// the desired exit code.
     pub fn finish_result(&mut self, payload: Value) -> u8 {
         self.finish(json_result(payload).build(), 0)
+    }
+
+    /// The exit code a command that meant to exit `intended` must use, given
+    /// everything this emitter has written.
+    ///
+    /// No failed write: `intended`. A closed reader (`tool | head`): `0`,
+    /// silently — reading part of the output is not a failure. Any other failed
+    /// write: `4`, after reporting `output_write_failed` once as an `error`
+    /// event — on the diagnostic sink in finite mode, on the process's stderr
+    /// in event-stream mode, whose only writer may be the one that failed. That
+    /// report is best effort; a stderr that cannot be written leaves only the
+    /// code. A library never calls `process::exit` itself — return this from
+    /// `main` (`std::process::ExitCode::from(code)`).
+    pub fn exit_code(&mut self, intended: u8) -> u8 {
+        match self.write_failure {
+            None => intended,
+            Some(std::io::ErrorKind::BrokenPipe) => 0,
+            Some(_) => {
+                if !self.failure_reported {
+                    self.failure_reported = true;
+                    self.report_output_write_failed();
+                }
+                4
+            }
+        }
+    }
+
+    /// The kind of the first failed write, if any.
+    pub const fn write_failure(&self) -> Option<std::io::ErrorKind> {
+        self.write_failure
+    }
+
+    fn report_output_write_failed(&mut self) {
+        if self.diagnostic_failed {
+            return;
+        }
+        if let Some(diagnostic) = self
+            .diagnostic
+            .as_mut()
+            .or(self.write_failure_diagnostic.as_mut())
+        {
+            let event = crate::cli_afdata::cli_output_write_failed_event();
+            let rendered =
+                crate::formatting::render(event.as_value(), self.format, &OutputOptions::default());
+            let _unwritable = write_event_line(diagnostic.as_mut(), &rendered);
+        }
+    }
+
+    fn ensure_writable(&self) -> Result<(), CliEmitterError> {
+        match self.write_failure {
+            Some(kind) => Err(CliEmitterError::Write(kind.into())),
+            None => Ok(()),
+        }
     }
 
     /// Access the underlying writer.
     pub fn into_inner(self) -> W {
         self.writer
+    }
+
+    /// Remember the first failed write, and hand the result back.
+    fn record(&mut self, result: std::io::Result<()>) -> std::io::Result<()> {
+        if let Err(error) = &result
+            && self.write_failure.is_none()
+        {
+            self.write_failure = Some(error.kind());
+        }
+        result
     }
 
     fn write_event(&mut self, event: Value) -> Result<(), CliEmitterError> {
@@ -398,20 +451,27 @@ impl<W: std::io::Write> CliEmitter<W> {
                 }));
             }
         }
+        self.ensure_writable()?;
+        let terminal = matches!(kind, "result" | "error");
         let rendered = crate::formatting::render(&event, self.format, &self.output_options);
         // Finite mode (a diagnostic sink is present) splits by kind: `result`
         // stays on the primary writer (stdout), while `error`/`progress`/`log`
         // are diagnostics routed to the diagnostic writer (stderr). Event-stream
         // mode (no diagnostic sink) keeps every event on the single writer.
-        match &mut self.diagnostic {
+        let written = match &mut self.diagnostic {
             Some(diagnostic) if kind != "result" => {
-                write_event_line(diagnostic.as_mut(), &rendered)
+                let written = write_event_line(diagnostic.as_mut(), &rendered);
+                self.diagnostic_failed = written.is_err();
+                written
             }
             _ => write_event_line(&mut self.writer, &rendered),
-        }?;
-        if matches!(kind, "result" | "error") {
+        };
+        // A terminal event that failed to write still ends the command: the
+        // caller's outcome is now an output failure, not a second attempt.
+        if terminal {
             self.terminal_emitted = true;
         }
+        self.record(written)?;
         Ok(())
     }
 }
@@ -423,31 +483,16 @@ fn write_event_line(writer: &mut dyn std::io::Write, rendered: &str) -> std::io:
     writer.flush()
 }
 
-// The emitter's own diagnostic sink is the spec's sanctioned exception to the
-// "no ad-hoc stderr" rule (Channel policy): a finite one-shot emitter routes
-// `error`/`progress`/`log` to `std::io::stderr` on purpose, so these wired
-// constructors are allowed to name it directly.
-#[allow(clippy::disallowed_methods)]
-impl CliEmitter<std::io::Stdout> {
-    /// Create a finite one-shot emitter wired to the process streams: `result`
-    /// → `stdout`, `error`/`progress`/`log` → `stderr`. The recommended default
-    /// for a one-shot CLI.
-    pub fn finite(format: OutputFormat) -> Self {
-        Self::finite_with(std::io::stdout(), std::io::stderr(), format)
-    }
-
-    /// Create a finite one-shot emitter wired to the process streams, with
-    /// custom output options.
-    pub fn finite_options(format: OutputFormat, output_options: OutputOptions) -> Self {
-        Self::finite_with_options(std::io::stdout(), std::io::stderr(), format, output_options)
-    }
-}
-
-// Same sanctioned exception as above: `from_output_to` wires the process
-// streams (`std::io::stderr` included) as the emitter's own sinks.
+// The emitter's own sinks are the spec's sanctioned exception to the "no
+// ad-hoc stderr" rule (Channel policy): these wired constructors name the
+// process streams directly, and `clippy.toml`'s `disallowed-methods` keeps
+// stray writes elsewhere from bypassing this routing.
 #[allow(clippy::disallowed_methods)]
 impl CliEmitter<Box<dyn std::io::Write>> {
-    /// Use the registry's typed format and routing. Raw plans use JSON diagnostics.
+    /// The emitter a resolved plan asks for, strict, wired to the process
+    /// streams. A raw-output plan gets finite mode with JSON diagnostics: its
+    /// bytes go to stdout through [`write_raw`](Self::write_raw), its failures
+    /// to stderr.
     pub fn from_plan(plan: &crate::cli_spec::OutputPlan) -> Self {
         Self::from_output_to(
             plan.output_to().unwrap_or(OutputTo::Split),
@@ -456,94 +501,19 @@ impl CliEmitter<Box<dyn std::io::Write>> {
         .with_strict_protocol()
     }
 
-    /// Build an emitter from a parsed [`OutputTo`] selector, wired to the
+    /// Build either mode from a parsed [`OutputTo`] selector, wired to the
     /// process streams: `Split` is finite mode (`result` → stdout, everything
     /// else → stderr); `Stdout`/`Stderr` are event-stream mode onto that stream.
     pub fn from_output_to(selector: OutputTo, format: OutputFormat) -> Self {
-        Self::from_output_to_with(selector, format, OutputOptions::default())
-    }
-
-    /// As [`CliEmitter::from_output_to`], with custom output options.
-    pub fn from_output_to_with(
-        selector: OutputTo,
-        format: OutputFormat,
-        output_options: OutputOptions,
-    ) -> Self {
         match selector {
-            OutputTo::Split => Self::finite_with_options(
-                Box::new(std::io::stdout()),
-                std::io::stderr(),
-                format,
-                output_options,
-            ),
+            OutputTo::Split => Self::finite(Box::new(std::io::stdout()), std::io::stderr(), format),
             OutputTo::Stdout => {
-                Self::with_options(Box::new(std::io::stdout()), format, output_options)
+                let mut emitter = Self::stream(Box::new(std::io::stdout()), format);
+                emitter.write_failure_diagnostic = Some(Box::new(std::io::stderr()));
+                emitter
             }
-            OutputTo::Stderr => {
-                Self::with_options(Box::new(std::io::stderr()), format, output_options)
-            }
+            OutputTo::Stderr => Self::stream(Box::new(std::io::stderr()), format),
         }
-    }
-}
-
-/// Write a raw document to the process stream `selector` names.
-///
-/// Not everything a CLI emits is an event. `--docs` renders a Markdown
-/// reference, `--output plain` help renders a human catalog, and `shell bash`
-/// renders a sourceable script: the consumer is `>` or `source`, so wrapping
-/// them in a protocol envelope would mean `tool --docs > cli.md` wrote JSON.
-/// Every CLI compiled from a registry inherits those outcomes, so something
-/// must write bytes to a process stream — and this is that one place. Without
-/// it each CLI hand-rolls the same dispatch, and they drift: this crate's own
-/// binary treats a broken pipe as success while other tools returned a failure
-/// exit code for it.
-///
-/// A broken pipe is success. `tool --docs | head` closes the reader early, and
-/// reading the first page of a document is not a failure to report.
-///
-/// `Split` writes to stdout: a document is the result, not a diagnostic.
-// The spec's Channel policy sanctions this sink, exactly as it does the
-// emitter's constructors above; `clippy.toml`'s `disallowed-methods` keeps
-// stray writes elsewhere from bypassing this routing.
-#[allow(clippy::disallowed_methods)]
-pub fn write_raw(text: &str, selector: OutputTo) -> std::io::Result<()> {
-    let written = match selector {
-        OutputTo::Stderr => write_raw_to(&mut std::io::stderr().lock(), text),
-        OutputTo::Split | OutputTo::Stdout => write_raw_to(&mut std::io::stdout().lock(), text),
-    };
-    forgive_broken_pipe(written)
-}
-
-// Flush even a final fragment without a newline, so a buffered write failure
-// belongs to this call rather than an ignored process-shutdown flush.
-fn write_raw_to(writer: &mut impl std::io::Write, text: &str) -> std::io::Result<()> {
-    writer.write_all(text.as_bytes())?;
-    writer.flush()
-}
-
-/// Write registry-owned raw output with the standard process exit policy.
-pub fn write_raw_exit(text: &str, plan: &crate::cli_spec::OutputPlan) -> std::process::ExitCode {
-    match write_raw(text, plan.output_to().unwrap_or(OutputTo::Stdout)) {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(_) => {
-            let mut emitter = CliEmitter::from_output_to(OutputTo::Stderr, OutputFormat::Json)
-                .with_strict_protocol();
-            let _unwritable = emitter.emit(crate::cli_afdata::cli_output_write_failed_event());
-            std::process::ExitCode::from(4)
-        }
-    }
-}
-
-/// A closed reader is not a failure to report.
-///
-/// Split out so the policy is reachable from a test: piping a document into
-/// `head` is a normal way to read one, and the exit code must not say the tool
-/// failed. Every hand-rolled copy of this write got to decide that separately,
-/// and they did not agree.
-fn forgive_broken_pipe(result: std::io::Result<()>) -> std::io::Result<()> {
-    match result {
-        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        other => other,
     }
 }
 
@@ -592,38 +562,4 @@ pub fn cli_render_version(
     }
     rendered.push('\n');
     rendered
-}
-
-#[cfg(test)]
-mod raw_write_tests {
-    use super::forgive_broken_pipe;
-    use std::io::{Error, ErrorKind};
-
-    #[test]
-    fn raw_fragments_report_a_flush_failure() {
-        struct FailsOnFlush;
-        impl std::io::Write for FailsOnFlush {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Err(std::io::ErrorKind::PermissionDenied.into())
-            }
-        }
-        assert_eq!(
-            super::write_raw_to(&mut FailsOnFlush, "fragment").map_err(|error| error.kind()),
-            Err(std::io::ErrorKind::PermissionDenied)
-        );
-    }
-
-    #[test]
-    fn a_closed_reader_is_success_and_every_other_failure_is_not() {
-        assert!(forgive_broken_pipe(Ok(())).is_ok());
-        assert!(forgive_broken_pipe(Err(Error::from(ErrorKind::BrokenPipe))).is_ok());
-        let denied = forgive_broken_pipe(Err(Error::from(ErrorKind::PermissionDenied)));
-        assert_eq!(
-            denied.map_err(|error| error.kind()),
-            Err(ErrorKind::PermissionDenied)
-        );
-    }
 }

@@ -171,114 +171,151 @@ def render(value: Any, format: OutputFormat, *, options: OutputOptions | None = 
 class CliEmitter:
     """Stateful emitter for structured CLI executions.
 
-    The output format, redaction policy, and stream routing are fixed when the
-    emitter is created. Emitting after a terminal event, emitting a repeated
-    terminal event, and writer failures all raise.
+    Build one with :meth:`stream`, :meth:`finite` or :meth:`from_output_to`;
+    the constructor itself is internal. The output format, redaction policy, and
+    stream routing are fixed when the emitter is created. Emitting after a
+    terminal event, emitting a repeated terminal event, and writer failures all
+    raise.
 
     Routing follows the consumption mode (:class:`OutputTo`):
 
-    - :meth:`finite` / :meth:`finite_with` — finite one-shot: ``result`` → the
-      primary writer (stdout), ``error``/``progress``/``log`` → the diagnostic
-      writer (stderr). The recommended default for a one-shot CLI, so shell
-      capture and pipelines never treat a failure as data.
-    - :meth:`stream` (and the plain ``CliEmitter(writer, ...)`` constructor) —
-      event stream: every event, including ``error``, goes to the single writer,
-      preserving interleaved ordering.
-    - :meth:`from_output_to` builds either shape from a parsed :class:`OutputTo`
-      selector.
+    - :meth:`finite` — finite one-shot: ``result`` and raw bytes → the result
+      writer (stdout), ``error``/``progress``/``log`` → the diagnostic writer
+      (stderr). Shell capture and pipelines never treat a failure as data.
+    - :meth:`stream` — event stream: every event, including ``error``, goes to
+      the single writer, preserving interleaved ordering.
+    - :meth:`from_output_to` picks either mode from a parsed :class:`OutputTo`
+      selector, wired to the process streams.
+
+    Options are chained: :meth:`with_options`,
+    :meth:`with_strict_protocol`.
+
+    A failed write is raised *and* remembered (the first one only), so whoever
+    owns the process exit settles it once with :meth:`exit_code`.
     """
 
-    def __init__(
-        self,
-        writer: Any,
-        format: OutputFormat,
-        output_options: OutputOptions | None = None,
-        *,
-        diagnostic: Any | None = None,
-        strict_protocol: bool = False,
-    ) -> None:
-        """Create an event-stream emitter: every event goes to ``writer``.
-
-        This is the unified/stream form (alias :meth:`stream`). Pass
-        ``diagnostic`` — or use :meth:`finite`/:meth:`finite_with` — for finite
-        one-shot mode, which routes ``result`` to ``writer`` and every diagnostic
-        (``error``/``progress``/``log``) to ``diagnostic``.
-        """
+    def __init__(self, writer: Any, diagnostic: Any | None, format: OutputFormat) -> None:
+        """Internal: use :meth:`stream`, :meth:`finite` or :meth:`from_output_to`."""
         self._writer = writer
         self._diagnostic = diagnostic
         self._format = format
-        self._output_options = output_options or OutputOptions()
-        self._strict_protocol = strict_protocol
+        self._output_options = OutputOptions()
+        self._strict_protocol = False
         self._terminal_emitted = False
-        self._write_failed = False
+        self._write_failure: BaseException | None = None
+        self._failure_reported = False
+        self._failed_sink: Any = None
+        self._write_raised = False
+
+    @classmethod
+    def stream(cls, writer: Any, format: OutputFormat, *, options: OutputOptions | None = None) -> CliEmitter:
+        """Event-stream mode: every event, including ``error``, goes to ``writer``."""
+        return cls(writer, None, format).with_options(options or OutputOptions())
+
+    @classmethod
+    def finite(cls, result_writer: Any, diagnostic_writer: Any, format: OutputFormat, *, options: OutputOptions | None = None) -> CliEmitter:
+        """Finite one-shot mode: ``result`` and raw bytes go to ``result_writer``,
+        ``error``/``progress``/``log`` go to ``diagnostic_writer``.
+        """
+        return cls(result_writer, diagnostic_writer, format).with_options(options or OutputOptions())
+
+    @classmethod
+    def from_output_to(cls, selector: OutputTo, format: OutputFormat, *, options: OutputOptions | None = None) -> CliEmitter:
+        """Build either mode from a parsed :class:`OutputTo` selector, wired to
+        the process streams: ``SPLIT`` is finite mode (``result`` → stdout,
+        everything else → stderr); ``STDOUT``/``STDERR`` are event-stream mode
+        onto that one stream.
+        """
+        if selector is OutputTo.SPLIT:
+            return cls.finite(sys.stdout, sys.stderr, format, options=options)
+        if selector is OutputTo.STDOUT:
+            return cls.stream(sys.stdout, format, options=options)
+        if selector is OutputTo.STDERR:
+            return cls.stream(sys.stderr, format, options=options)
+        raise ValueError(f"unsupported OutputTo selector: {selector!r}")
+
+    def with_options(self, options: OutputOptions) -> CliEmitter:
+        """Render with these redaction and formatting options."""
+        self._output_options = options
+        return self
 
     def with_strict_protocol(self) -> CliEmitter:
         """Opt this emitter into the AFDATA recommended strict profile."""
         self._strict_protocol = True
         return self
 
-    @classmethod
-    def stream(
-        cls,
-        writer: Any,
-        format: OutputFormat,
-        output_options: OutputOptions | None = None,
-    ) -> CliEmitter:
-        """Create an event-stream emitter: every event, including ``error``, goes
-        to the single ``writer``, preserving interleaved ordering. Pick this when
-        the consumer reads one ordered stream and branches on ``kind``.
-        """
-        return cls(writer, format, output_options)
+    def _write(self, sink: Any, data: str | bytes) -> None:
+        """Write and flush ``data`` to ``sink``, remembering the first failure."""
+        self._write_raised = False
+        if self._write_failure is not None:
+            self._write_raised = True
+            raise self._write_failure
+        destination = sink
+        try:
+            if isinstance(data, bytes):
+                flush = getattr(sink, "flush", None)
+                if flush is not None:
+                    flush()
+                sink = getattr(sink, "buffer", sink)
+            sink.write(data)
+            flush = getattr(sink, "flush", None)
+            if flush is not None:
+                flush()
+        except BrokenPipeError as error:
+            # A failed flush leaves buffered bytes for interpreter shutdown to
+            # retry. Redirect the closed descriptor before exit_code returns 0.
+            fileno = getattr(sink, "fileno", None)
+            if fileno is not None:
+                try:
+                    descriptor = fileno()
+                except (OSError, ValueError):
+                    descriptor = None
+                if descriptor is not None:
+                    null_descriptor = os.open(os.devnull, os.O_WRONLY)
+                    try:
+                        os.dup2(null_descriptor, descriptor)
+                    finally:
+                        os.close(null_descriptor)
+            self._failed_sink = destination
+            self._record(error)
+            raise
+        except Exception as error:
+            self._failed_sink = destination
+            self._record(error)
+            raise
 
-    @classmethod
-    def finite_with(
-        cls,
-        result_writer: Any,
-        diagnostic: Any,
-        format: OutputFormat,
-        output_options: OutputOptions | None = None,
-    ) -> CliEmitter:
-        """Create a finite one-shot emitter with explicit sinks: ``result`` goes
-        to ``result_writer``, while ``error``/``progress``/``log`` go to
-        ``diagnostic``.
-        """
-        return cls(result_writer, format, output_options, diagnostic=diagnostic)
+    def _record(self, error: BaseException) -> None:
+        self._write_raised = True
+        if self._write_failure is None:
+            self._write_failure = error
 
-    @classmethod
-    def finite(
-        cls,
-        format: OutputFormat,
-        output_options: OutputOptions | None = None,
-    ) -> CliEmitter:
-        """Create a finite one-shot emitter wired to the process streams:
-        ``result`` → ``sys.stdout``, ``error``/``progress``/``log`` →
-        ``sys.stderr``. The recommended default for a one-shot CLI.
-        """
-        return cls.finite_with(sys.stdout, sys.stderr, format, output_options)
+    def write_raw(self, data: str | bytes) -> None:
+        """Write text or bytes that are not an event to the result writer,
+        unchanged, and flush.
 
-    @classmethod
-    def from_output_to(
-        cls,
-        selector: OutputTo,
-        format: OutputFormat,
-        output_options: OutputOptions | None = None,
-    ) -> CliEmitter:
-        """Build an emitter from a parsed :class:`OutputTo` selector, wired to the
-        process streams: ``SPLIT`` is finite mode (``result`` → stdout,
-        everything else → stderr); ``STDOUT``/``STDERR`` are event-stream mode
-        onto that one stream.
+        A Markdown reference, a sourceable script or a raw-output command's own
+        bytes are consumed by ``>`` or ``source``, so a protocol envelope would
+        be wrong. They still go through the emitter, so routing and the exit
+        policy for a failed write are the ones every event gets.
         """
-        if selector is OutputTo.SPLIT:
-            return cls.finite_with(sys.stdout, sys.stderr, format, output_options)
-        if selector is OutputTo.STDOUT:
-            return cls.stream(sys.stdout, format, output_options)
-        if selector is OutputTo.STDERR:
-            return cls.stream(sys.stderr, format, output_options)
-        raise ValueError(f"unsupported OutputTo selector: {selector!r}")
+        if self._terminal_emitted:
+            raise RuntimeError("cannot write raw output after terminal output")
+        self._write(self._writer, data)
+
+    def finish_raw(self, data: str | bytes) -> int:
+        """Write final raw output and settle its exit code."""
+        if self._terminal_emitted:
+            return self.exit_code(1)
+        try:
+            self.write_raw(data)
+        except Exception:
+            return self.exit_code(1)
+        finally:
+            self._terminal_emitted = True
+        return self.exit_code(0)
 
     def emit(self, event: Event | dict) -> None:
         """Emit a typed Event or a dict (for compatibility)."""
-        self._write_failed = False
         if isinstance(event, Event):
             envelope = event.to_dict()
         else:
@@ -301,33 +338,11 @@ class CliEmitter:
         # mode (no diagnostic sink) keeps every event on the single writer.
         use_diagnostic = kind != "result" and self._diagnostic is not None
         sink = self._diagnostic if use_diagnostic else self._writer
-        try:
-            sink.write(render(envelope, self._format, options=self._output_options) + "\n")
-            flush = getattr(sink, "flush", None)
-            if flush is not None:
-                flush()
-        except BrokenPipeError:
-            # A failed flush leaves buffered bytes for interpreter shutdown to
-            # retry. Redirect the closed descriptor before finish returns 0.
-            fileno = getattr(sink, "fileno", None)
-            if fileno is not None:
-                try:
-                    descriptor = fileno()
-                except (OSError, ValueError):
-                    descriptor = None
-                if descriptor is not None:
-                    null_descriptor = os.open(os.devnull, os.O_WRONLY)
-                    try:
-                        os.dup2(null_descriptor, descriptor)
-                    finally:
-                        os.close(null_descriptor)
-            raise
-        except Exception:
-            # Marks the failure as output's, not the event's, for finish().
-            self._write_failed = True
-            raise
+        # A terminal event that failed to write still ends the command: the
+        # caller's outcome is now an output failure, not a second attempt.
         if kind in ("result", "error"):
             self._terminal_emitted = True
+        self._write(sink, render(envelope, self._format, options=self._output_options) + "\n")
 
     def emit_validated_value(self, value: Any) -> None:
         """Emit a dynamic JSON value after strict validation."""
@@ -365,41 +380,49 @@ class CliEmitter:
         self.emit(event)
 
     def finish(self, event: Event | dict, success_code: int) -> int:
-        """Emit ``event`` as the terminal event and resolve the outcome to a
-        process exit code, so a one-shot CLI need not hand-roll the
-        emit-then-exit dance.
-
-        Returns ``success_code`` on a successful write; ``0``, saying nothing,
-        if the write failed because the reader hung up (broken pipe). Any other
-        write failure returns ``4`` after reporting ``output_write_failed`` as
-        an ``error`` event: on the diagnostic writer in finite mode, on
-        ``sys.stderr`` in event-stream mode, whose only writer is the one that
-        just failed. That report is best effort. An event the emitter refuses
-        (a protocol violation or a second terminal event) is the command's own
-        failure, not an output one, and returns ``1``. A library never calls
-        :func:`sys.exit` itself — return this code from the program's entry
-        point.
+        """Emit ``event`` as the terminal event and resolve the process exit
+        code: :meth:`exit_code` of ``success_code`` when the event was written
+        or only its write failed, of ``1`` when the emitter refused the event
+        (a protocol violation or a second terminal event).
         """
         try:
             self.emit(event)
-        except BrokenPipeError:
-            return 0
         except Exception:
-            if not self._write_failed:
-                return 1
+            return self.exit_code(success_code if self._write_raised else 1)
+        return self.exit_code(success_code)
+
+    def exit_code(self, intended: int) -> int:
+        """The exit code a command that meant to exit ``intended`` must use,
+        given everything this emitter has written.
+
+        No failed write: ``intended``. A closed reader (``BrokenPipeError``,
+        ``tool | head``): ``0``, silently. Any other failed write: ``4``, after
+        reporting ``output_write_failed`` once as an ``error`` event, on the
+        diagnostic writer in finite mode and on ``sys.stderr`` in event-stream
+        mode, whose only writer may be the one that failed. That report is best
+        effort. A library never calls :func:`sys.exit` itself — return this code
+        from the program's entry point.
+        """
+        if self._write_failure is None:
+            return intended
+        if isinstance(self._write_failure, BrokenPipeError):
+            return 0
+        if not self._failure_reported:
+            self._failure_reported = True
             self._report_output_write_failed()
-            return 4
-        return success_code
+        return 4
 
     def _report_output_write_failed(self) -> None:
         event = json_error("output_write_failed", "could not write command output").build()
+        sink = self._diagnostic if self._diagnostic is not None else sys.stderr
+        if sink is self._failed_sink:
+            return
         try:
-            if self._diagnostic is not None:
-                self.emit(event)
-            else:
-                # Event-stream mode has no diagnostic writer, so the report
-                # goes to the process's stderr through an emitter of its own.
-                CliEmitter.stream(sys.stderr, self._format).with_strict_protocol().emit(event)
+            line = render(event.to_dict(), self._format) + "\n"
+            sink.write(line)
+            flush = getattr(sink, "flush", None)
+            if flush is not None:
+                flush()
         except Exception:
             pass
 

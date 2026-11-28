@@ -41,9 +41,12 @@ pub use coerce::{
 pub use error::{DocumentError, DocumentResult};
 pub use file::{CreateMode, CreateOptions, Document, DocumentFile, SymlinkPolicy};
 pub use keyed::{Addressing, ArrayRule, KeyedList, MatchKind, add_keyed, remove_keyed};
-pub use path::{PatternSegment, join_path, parse_path, parse_path_pattern};
+pub use path::{PathStep, PatternSegment, join_path, parse_path, parse_path_pattern};
+pub use traverse::{
+    Located, MissingContainer, expand_path_pattern, get_path, get_path_ref, locate,
+    locate_with_route, resolve_path, set_path, unset_path,
+};
 pub(crate) use traverse::{append_position_refused, keyed_prefix_matches};
-pub use traverse::{get_path, get_path_ref, resolve_path, set_path, unset_path};
 pub use typed::{from_value, to_value};
 pub use value::Value;
 

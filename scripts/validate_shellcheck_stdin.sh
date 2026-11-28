@@ -17,23 +17,8 @@ set -euo pipefail
 ROOTPATH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT_DIR="$ROOTPATH/scripts"
 
-# Prefer the binary this tree builds over whatever is installed.
-if [ -z "${AFDATA_BIN:-}" ]; then
-  if [ -x "$ROOTPATH/target/debug/afdata" ]; then
-    AFDATA_BIN="$ROOTPATH/target/debug/afdata"
-  else
-    # Falling back to an installed afdata would check an older tree than the
-    # one being edited, and pass or fail for the wrong reason.
-    printf '%s\n' "$(basename "$0"): no AFDATA_BIN and no target/debug/afdata; run scripts/test.sh, or build with: cargo build --bin afdata" >&2
-    exit 1
-  fi
-fi
-export AFDATA_BIN
-
-_AFDATA_BASH_SOURCE="$("$AFDATA_BIN" shell bash)"
-# shellcheck source=/dev/stdin
-source /dev/stdin <<<"$_AFDATA_BASH_SOURCE"
-unset _AFDATA_BASH_SOURCE
+# shellcheck source-path=SCRIPTDIR source=in_tree_afdata.sh
+. "$ROOTPATH/scripts/in_tree_afdata.sh"
 
 afdata_args_begin "validate_shellcheck_stdin.sh [OPTIONS]"
 afdata_args_parse "$@"
@@ -49,51 +34,33 @@ if [ ! -f "$FIXTURE_DIR/shellcheck-open-stdin.sh" ]; then
   afdata_error shellcheck_fixture_missing "missing the open-stdin fixture under $FIXTURE_DIR" || exit 1
 fi
 
-WORK="$(mktemp -d)"
-release_holder() {
-  if [ -s "$WORK/holder.pid" ]; then
-    kill "$(cat "$WORK/holder.pid")" 2>/dev/null || :
-  fi
-}
-cleanup() {
-  release_holder
-  afdata_remove tmp_path "$WORK" || :
-}
-trap cleanup EXIT
+afdata_mktemp -d WORK
 
 # Name the interpreter rather than relying on the shebang: Windows resolves a
 # program through `CreateProcess`, which has no idea what a `#!` line is.
 #
 # The gate's stdin is a pipe whose writer, a `sleep`, writes nothing and never
 # closes it: an interactive terminal's shape, not a redirect the gate could
-# accidentally satisfy. The sleep outlives the deadline, so its pid is kept and
-# it is killed once the verdict is in.
-{
-  sleep $((DEADLINE_S + 30)) &
-  echo $! >"$WORK/holder.pid"
-  wait
-} 2>/dev/null | bash "$INSTALLER" --check "$FIXTURE_DIR" >"$WORK/out" 2>"$WORK/err" &
-gate=$!
+# accidentally satisfy. The sleep outlives the deadline. The command is one
+# process group (afdata_timeout starts it as one): when the deadline passes
+# afdata_timeout stops the gate and the sleep together and reports 124, and
+# when the gate finishes first the group is signalled so the sleep is not left
+# behind.
+status=0
+# shellcheck disable=SC2016
+afdata_timeout "$DEADLINE_S" bash -c '
+  trap : TERM
+  gate_status=0
+  bash "$2" --check "$3" < <(sleep "$1") || gate_status=$?
+  kill -TERM -- "-$$" 2>/dev/null || :
+  exit "$gate_status"
+' _ $((DEADLINE_S + 30)) "$INSTALLER" "$FIXTURE_DIR" \
+  >"$WORK/out" 2>"$WORK/err" || status=$?
 
-waited=0
-while kill -0 "$gate" 2>/dev/null && [ "$waited" -lt "$((DEADLINE_S * 10))" ]; do
-  sleep 0.1
-  waited=$((waited + 1))
-done
-
-if kill -0 "$gate" 2>/dev/null; then
-  kill "$gate" 2>/dev/null || :
-  release_holder
-  wait "$gate" 2>/dev/null || :
+if [ "$status" -eq 124 ]; then
   afdata_error shellcheck_stdin_inherited \
     "the ShellCheck gate inherited an open stdin and did not finish within ${DEADLINE_S}s" || exit 1
 fi
-
-# `wait` on a pipeline's pid waits for the whole pipeline, sleep included, so
-# the holder goes first; the gate itself has already finished.
-release_holder
-status=0
-wait "$gate" || status=$?
 
 if [ "$status" -ne 0 ]; then
   cat "$WORK/out" "$WORK/err" >&2

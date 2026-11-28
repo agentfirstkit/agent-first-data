@@ -296,9 +296,11 @@ fn max_file_bytes_must_be_a_positive_byte_count() {
         ] {
             let output = run(&arguments);
             assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+            assert!(output.stdout.is_empty(), "{arguments:?}");
             let response = json_stderr(&output);
+            // The registry's range refuses it, before the file is opened.
             assert_eq!(
-                response["error"]["code"], "document_usage_error",
+                response["error"]["code"], "cli_invalid_argument_value",
                 "{response}"
             );
         }
@@ -1448,6 +1450,8 @@ fn test_add_field_value_is_always_string() {
     assert_eq!(response["result"]["value"], "007");
 }
 
+/// FIELD=VALUE is a registry key-value type, so a malformed one is refused by
+/// the parser like any other argument value, before the file is opened.
 #[test]
 fn test_malformed_field_value_is_usage_error() {
     let temp_dir = TempDir::new().unwrap();
@@ -1465,12 +1469,12 @@ fn test_malformed_field_value_is_usage_error() {
     assert!(output.stdout.is_empty());
     assert_eq!(
         json_stderr(&output)["error"]["code"],
-        "document_usage_error"
+        "cli_invalid_argument_value"
     );
 }
 
 /// An empty slug or slug field would write an element keyed `""` that no read
-/// can address; both are usage errors and the file is left untouched.
+/// can address; both are argument errors and the file is left untouched.
 #[test]
 fn add_rejects_an_empty_slug_or_slug_field() {
     let temp_dir = TempDir::new().unwrap();
@@ -1491,7 +1495,7 @@ fn add_rejects_an_empty_slug_or_slug_field() {
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(output.stdout.is_empty());
         let error = json_stderr(&output);
-        assert_eq!(error["error"]["code"], "document_usage_error");
+        assert_eq!(error["error"]["code"], "cli_invalid_argument_value");
         assert_eq!(error["error"]["message"], message);
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
     }
@@ -3654,11 +3658,11 @@ fn raw_output_that_cannot_be_written_exits_4_with_a_diagnostic() {
 fn event_output_that_cannot_be_written_exits_4_with_a_diagnostic() {
     let dir = TempDir::new().unwrap();
     let file = write_temp(&dir, "doc.json", r#"{"a":[1,2],"s":"text"}"#);
-    for args in [
-        vec!["get", file.as_str()],
-        vec!["get", file.as_str(), "--output", "yaml"],
-        vec!["emit", "result", "--json", "{}"],
-        vec!["--version"],
+    for (args, yaml) in [
+        (vec!["get", file.as_str()], false),
+        (vec!["get", file.as_str(), "--output", "yaml"], true),
+        (vec!["emit", "result", "--json", "{}"], false),
+        (vec!["--version"], false),
     ] {
         let output = Command::new("sh")
             .arg("-c")
@@ -3669,11 +3673,17 @@ fn event_output_that_cannot_be_written_exits_4_with_a_diagnostic() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(4), "{args:?}: {output:?}");
-        assert_eq!(
-            json_stderr(&output)["error"]["code"],
-            "output_write_failed",
-            "{args:?}"
-        );
+        // The diagnostic is rendered in the format the call asked for.
+        if yaml {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("code: \"output_write_failed\""), "{stderr}");
+        } else {
+            assert_eq!(
+                json_stderr(&output)["error"]["code"],
+                "output_write_failed",
+                "{args:?}"
+            );
+        }
     }
 }
 
@@ -3780,6 +3790,188 @@ fn targeted_get_retains_url_redaction_context_and_absent_secrets() {
             !String::from_utf8_lossy(&output.stdout).contains("canary"),
             "{key}: {output:?}"
         );
+    }
+}
+
+/// A selected node reads exactly as it does inside the whole redacted
+/// document: `get KEY` and `json KEY` judge it by its route, not by the last
+/// segment of the address. An identifier that selects an array element is data,
+/// so it never makes the element secret.
+#[test]
+fn a_selected_node_reads_as_it_does_in_the_whole_document() {
+    let source = br#"{"name":"console","endpoint_url":"https://reviewer:pw_canary@h/?token_secret=query_canary&page=2","mirror_url":["https://u:mirror_canary@a/","https://b/"],"vault_secret":{"inner":{"leaf":"vault_canary"}},"absent_secret":null,"api_token":"token_canary","servers":[{"name":"api_secret","port":1,"password_secret":"server_canary"}]}"#;
+    let configured = ["--secret-name", "api_token"];
+    let mut whole_args = vec!["get", "-"];
+    whole_args.extend(configured);
+    let whole = json_stdout(&run_with_stdin(&whole_args, source))["result"]["value"].clone();
+    assert!(!whole.to_string().contains("canary"), "{whole}");
+
+    let by_name = ["--slug-field", "name"];
+    for (key, addressing, expected) in [
+        // A plain field.
+        ("name", &[][..], whole["name"].clone()),
+        // URL credentials scrubbed, readable parts kept.
+        ("endpoint_url", &[][..], whole["endpoint_url"].clone()),
+        // One element of a URL collection.
+        ("mirror_url.0", &[][..], whole["mirror_url"][0].clone()),
+        ("mirror_url.1", &[][..], whole["mirror_url"][1].clone()),
+        // A child beneath a secret ancestor is hidden with it.
+        (
+            "vault_secret.inner.leaf",
+            &[][..],
+            whole["vault_secret"].clone(),
+        ),
+        ("vault_secret.inner", &[][..], whole["vault_secret"].clone()),
+        // A secret field that is null stays null.
+        ("absent_secret", &[][..], whole["absent_secret"].clone()),
+        // An exactly configured secret name.
+        ("api_token", &[][..], whole["api_token"].clone()),
+        // An element selected by an identifier that looks like a secret name.
+        (
+            "servers.api_secret",
+            &by_name[..],
+            whole["servers"][0].clone(),
+        ),
+        (
+            "servers.api_secret.port",
+            &by_name[..],
+            whole["servers"][0]["port"].clone(),
+        ),
+        (
+            "servers.api_secret.password_secret",
+            &by_name[..],
+            whole["servers"][0]["password_secret"].clone(),
+        ),
+        ("servers.0", &[][..], whole["servers"][0].clone()),
+    ] {
+        let mut args = vec!["get", "-", key];
+        args.extend(configured);
+        args.extend(addressing);
+        let output = run_with_stdin(&args, source);
+        assert!(output.status.success(), "{key}: {output:?}");
+        assert_eq!(
+            json_stdout(&output)["result"]["value"],
+            expected,
+            "get {key}"
+        );
+
+        let mut args = vec!["json", "-", key];
+        args.extend(configured);
+        args.extend(addressing);
+        let output = run_with_stdin(&args, source);
+        assert!(output.status.success(), "{key}: {output:?}");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+            expected,
+            "json {key}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("canary"),
+            "{key}"
+        );
+    }
+    assert_eq!(whole["vault_secret"], "***");
+    assert_eq!(whole["absent_secret"], serde_json::Value::Null);
+    assert_eq!(whole["servers"][0]["name"], "api_secret");
+
+    // The raw reads gate on the same route.
+    let output = run_with_stdin(
+        &[
+            "value",
+            "-",
+            "servers.api_secret.port",
+            "--slug-field",
+            "name",
+        ],
+        source,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"1");
+    let output = run_with_stdin(
+        &["keys", "-", "servers.api_secret", "--slug-field", "name"],
+        source,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"name\npassword_secret\nport\n");
+    for args in [
+        vec![
+            "value",
+            "-",
+            "servers.api_secret.password_secret",
+            "--slug-field",
+            "name",
+        ],
+        vec!["value", "-", "api_token", "--secret-name", "api_token"],
+        vec!["value", "-", "vault_secret.inner.leaf"],
+        vec!["values", "-", "mirror_url.*"],
+    ] {
+        let output = run_with_stdin(&args, source);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            json_stderr(&output)["error"]["code"],
+            "document_secret_redacted",
+            "{args:?}"
+        );
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("canary"));
+    }
+}
+
+/// `--max-file-bytes` carries its range in the registry: a value outside it is
+/// refused at argv, before any redirect file is created. A value inside it
+/// passes argv and reaches the sinks: on Unix they open, elsewhere stream
+/// redirection reports that it is unsupported.
+#[cfg(feature = "stream-redirect")]
+#[test]
+fn an_out_of_range_byte_budget_is_refused_before_any_sink_opens() {
+    let dir = TempDir::new().unwrap();
+    let file = write_temp(&dir, "doc.json", r#"{"a":1}"#);
+    let stdout_file = dir.path().join("out.txt");
+    let stderr_file = dir.path().join("err.txt");
+    for (bytes, accepted) in [
+        ("0", false),
+        ("1", true),
+        ("9223372036854775807", true),
+        ("9223372036854775808", false),
+    ] {
+        let output = run(&[
+            "get",
+            &file,
+            "--max-file-bytes",
+            bytes,
+            "--output",
+            "yaml",
+            "--output-to",
+            "stdout",
+            "--stdout-file",
+            stdout_file.to_str().unwrap(),
+            "--stderr-file",
+            stderr_file.to_str().unwrap(),
+        ]);
+        if accepted {
+            if cfg!(unix) {
+                assert!(stdout_file.exists(), "{bytes}: {output:?}");
+                std::fs::remove_file(&stdout_file).unwrap();
+                let _ = std::fs::remove_file(&stderr_file);
+            } else {
+                assert_eq!(output.status.code(), Some(1), "{bytes}: {output:?}");
+                assert_eq!(
+                    json_stderr(&output)["error"]["code"],
+                    "output_setup_failed",
+                    "{bytes}"
+                );
+            }
+            continue;
+        }
+        assert_eq!(output.status.code(), Some(2), "{bytes}: {output:?}");
+        assert!(output.stdout.is_empty(), "{bytes}");
+        assert_eq!(
+            json_stderr(&output)["error"]["code"],
+            "cli_invalid_argument_value",
+            "{bytes}"
+        );
+        assert!(!stdout_file.exists(), "{bytes}");
+        assert!(!stderr_file.exists(), "{bytes}");
     }
 }
 
@@ -4012,7 +4204,7 @@ fn add_rejects_a_repeated_field() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     let response = json_stderr(&output);
     assert_eq!(
-        response["error"]["code"], "document_usage_error",
+        response["error"]["code"], "cli_invalid_argument_value",
         "{response}"
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), original);

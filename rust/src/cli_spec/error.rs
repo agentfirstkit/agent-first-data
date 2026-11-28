@@ -150,3 +150,61 @@ pub(super) fn duplicate_error(command_path: &str, name: &str) -> CliError {
         format!("argument `{name}` may not be repeated"),
     )
 }
+
+/// A handler read its resolved invocation in a way the registry does not allow.
+///
+/// Never the user's mistake: resolution already proved the argv legal, so what
+/// remains is the program asking for an argument id its combination does not
+/// declare, asking for it as the wrong type, asking for a required value of an
+/// argument that may be absent, or asking for an integer type the registry's
+/// range does not fit. Retrying the same command cannot help, so this is
+/// reported as a defect in the program (`cli_invocation_invalid`, exit 1), not
+/// as a usage error.
+///
+/// The fields name the combination, the argument id and the type the handler
+/// asked for — never the argument's value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvocationReadError {
+    pub combination_id: String,
+    pub argument_id: String,
+    /// The read the handler attempted, e.g. `text`, `optional i64 as u16`.
+    pub expected: String,
+    pub problem: InvocationReadProblem,
+}
+
+/// Why an [`InvocationReadError`] read was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvocationReadProblem {
+    /// The selected combination does not declare this argument id.
+    Undeclared,
+    /// The argument is declared, but its registered type is not the one read.
+    WrongType,
+    /// A required read of an argument the combination lets the caller omit,
+    /// with no default to fall back on.
+    Absent,
+    /// The integer does not fit the type the handler asked for. The registry's
+    /// `range` is where that bound belongs.
+    OutOfRange,
+}
+
+impl std::fmt::Display for InvocationReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let problem = match self.problem {
+            InvocationReadProblem::Undeclared => "the combination does not declare it",
+            InvocationReadProblem::WrongType => "its registered type is different",
+            InvocationReadProblem::Absent => {
+                "it may be omitted and has no default; read it as optional"
+            }
+            InvocationReadProblem::OutOfRange => {
+                "the value does not fit; declare a range that does"
+            }
+        };
+        write!(
+            f,
+            "combination `{}` reads argument `{}` as {}, but {problem}",
+            self.combination_id, self.argument_id, self.expected
+        )
+    }
+}
+
+impl std::error::Error for InvocationReadError {}

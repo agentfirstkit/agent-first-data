@@ -155,22 +155,28 @@ func ParseOutputTo(value string) (OutputTo, error) {
 
 // CliEmitter is a stateful emitter for structured CLI executions.
 //
-// Routing follows the consumption mode. When a diagnostic writer is present
-// (the finite constructors), it is one-shot mode: result stays on the primary
-// writer (stdout) while error/progress/log are diagnostics routed to the
-// diagnostic writer (stderr). When no diagnostic writer is present (the stream
-// constructors), it is event-stream mode: every event, including error, goes to
-// the single writer, preserving interleaved ordering. Routing follows the
-// event kind, not the exit code.
+// It has two consumption modes. Finite mode (NewCliEmitterFinite) routes result
+// and raw bytes to the result writer and error/progress/log to the diagnostic
+// writer, so a shell capture or pipe never mistakes a failure for data. Stream
+// mode (NewCliEmitterStream) sends every event, including error, to the single
+// writer, preserving interleaved ordering. NewCliEmitterFromOutputTo picks the
+// mode from a parsed OutputTo selector and wires it to the process streams.
+// Options are chained: WithOptions, WithStrictProtocol.
+//
+// A failed write is returned and remembered (the first one only), so whoever
+// owns the process exit settles it once with ExitCode.
 type CliEmitter struct {
-	writer          io.Writer
-	diagnostic      io.Writer
-	format          OutputFormat
-	outputOptions   OutputOptions
-	strictProtocol  bool
-	terminalEmitted bool
+	writer           io.Writer
+	diagnostic       io.Writer
+	format           OutputFormat
+	outputOptions    OutputOptions
+	strictProtocol   bool
+	terminalEmitted  bool
+	writeFailure     error
+	diagnosticFailed bool
+	failureReported  bool
 	// processStderr overrides where an event-stream emitter reports a failed
-	// write; nil means the process's stderr. Tests set it.
+	// write when it is distinct from the output writer. Tests also set it.
 	processStderr io.Writer
 }
 
@@ -181,60 +187,39 @@ type emitWriteError struct{ err error }
 func (e *emitWriteError) Error() string { return fmt.Sprintf("failed to write CLI event: %v", e.err) }
 func (e *emitWriteError) Unwrap() error { return e.err }
 
-// NewCliEmitter creates an event-stream (unified) emitter: every event,
-// including error, goes to writer. Alias for the stream form. Use
-// NewCliEmitterFinite for a one-shot command that should split result/error
-// across stdout/stderr.
-func NewCliEmitter(writer io.Writer, format OutputFormat) *CliEmitter {
-	return NewCliEmitterWithOptions(writer, format, OutputOptions{})
+// NewCliEmitterStream creates an event-stream emitter: every event, including
+// error, goes to writer.
+func NewCliEmitterStream(writer io.Writer, format OutputFormat) *CliEmitter {
+	return &CliEmitter{writer: writer, format: format}
 }
 
-// NewCliEmitterWithOptions creates an event-stream (unified) emitter with
-// explicit output options.
-func NewCliEmitterWithOptions(writer io.Writer, format OutputFormat, outputOptions OutputOptions) *CliEmitter {
-	return &CliEmitter{
-		writer:        writer,
-		format:        format,
-		outputOptions: outputOptions,
-	}
-}
-
-// NewCliEmitterFinite creates a finite one-shot emitter with explicit sinks:
-// result goes to resultWriter, while error/progress/log go to diagnostic.
+// NewCliEmitterFinite creates a finite one-shot emitter: result and raw bytes go
+// to resultWriter, while error/progress/log go to diagnostic.
 func NewCliEmitterFinite(resultWriter, diagnostic io.Writer, format OutputFormat) *CliEmitter {
-	return NewCliEmitterFiniteWithOptions(resultWriter, diagnostic, format, OutputOptions{})
+	return &CliEmitter{writer: resultWriter, diagnostic: diagnostic, format: format}
 }
 
-// NewCliEmitterFiniteWithOptions creates a finite one-shot emitter with explicit
-// sinks and output options.
-func NewCliEmitterFiniteWithOptions(resultWriter, diagnostic io.Writer, format OutputFormat, outputOptions OutputOptions) *CliEmitter {
-	return &CliEmitter{
-		writer:        resultWriter,
-		diagnostic:    diagnostic,
-		format:        format,
-		outputOptions: outputOptions,
-	}
-}
-
-// NewCliEmitterFromOutputTo builds an emitter from a parsed OutputTo selector,
+// NewCliEmitterFromOutputTo builds either mode from a parsed OutputTo selector,
 // wired to the process streams: OutputToSplit is finite mode (result → stdout,
 // everything else → stderr); OutputToStdout/OutputToStderr are event-stream mode
 // onto that one stream.
 func NewCliEmitterFromOutputTo(selector OutputTo, format OutputFormat) *CliEmitter {
-	return NewCliEmitterFromOutputToWithOptions(selector, format, OutputOptions{})
-}
-
-// NewCliEmitterFromOutputToWithOptions is NewCliEmitterFromOutputTo with custom
-// output options.
-func NewCliEmitterFromOutputToWithOptions(selector OutputTo, format OutputFormat, outputOptions OutputOptions) *CliEmitter {
 	switch selector {
 	case OutputToStdout:
-		return NewCliEmitterWithOptions(os.Stdout, format, outputOptions)
+		emitter := NewCliEmitterStream(os.Stdout, format)
+		emitter.processStderr = os.Stderr
+		return emitter
 	case OutputToStderr:
-		return NewCliEmitterWithOptions(os.Stderr, format, outputOptions)
+		return NewCliEmitterStream(os.Stderr, format)
 	default: // OutputToSplit
-		return NewCliEmitterFiniteWithOptions(os.Stdout, os.Stderr, format, outputOptions)
+		return NewCliEmitterFinite(os.Stdout, os.Stderr, format)
 	}
+}
+
+// WithOptions renders with these redaction and formatting options.
+func (e *CliEmitter) WithOptions(outputOptions OutputOptions) *CliEmitter {
+	e.outputOptions = outputOptions
+	return e
 }
 
 // WithStrictProtocol opts this emitter into the AFDATA recommended strict
@@ -281,18 +266,78 @@ func (e *CliEmitter) writeEvent(envelope map[string]any) error {
 	default:
 		return fmt.Errorf("unsupported event kind %q", kind)
 	}
+	if e.writeFailure != nil {
+		return &emitWriteError{err: e.writeFailure}
+	}
 	sink := e.writer
-	if e.diagnostic != nil && kind != "result" {
+	useDiagnostic := e.diagnostic != nil && kind != "result"
+	if useDiagnostic {
 		sink = e.diagnostic
 	}
-	_, err := io.WriteString(sink, Render(envelope, e.format, e.outputOptions)+"\n")
-	if err != nil {
-		return &emitWriteError{err: err}
-	}
+	err := writeAndFlush(sink, []byte(Render(envelope, e.format, e.outputOptions)+"\n"))
+	// A terminal event that failed to write still ends the command: the
+	// caller's outcome is now an output failure, not a second attempt.
 	if kind == "result" || kind == "error" {
 		e.terminalEmitted = true
 	}
+	if err != nil {
+		e.diagnosticFailed = useDiagnostic
+		return e.record(err)
+	}
 	return nil
+}
+
+// writeAndFlush writes data and flushes the writer when it can flush.
+func writeAndFlush(w io.Writer, data []byte) error {
+	written, err := w.Write(data)
+	if err != nil {
+		return err
+	}
+	if written != len(data) {
+		return io.ErrShortWrite
+	}
+	if f, ok := w.(interface{ Flush() error }); ok {
+		return f.Flush()
+	}
+	return nil
+}
+
+// record remembers the first failed write and returns it as an emitWriteError.
+func (e *CliEmitter) record(err error) error {
+	if e.writeFailure == nil {
+		e.writeFailure = err
+	}
+	return &emitWriteError{err: err}
+}
+
+// WriteRaw writes bytes that are not an event to the result writer, unchanged.
+//
+// Not everything a CLI emits is an event: a Markdown reference, a sourceable
+// script or a raw-output command's own bytes are consumed by `>` or `source`,
+// so a protocol envelope would be wrong. They still go through the emitter, so
+// the routing and the exit policy for a failed write are the ones every event
+// gets.
+func (e *CliEmitter) WriteRaw(data []byte) error {
+	if e.terminalEmitted {
+		return errors.New("cannot write raw output after terminal output")
+	}
+	if e.writeFailure != nil {
+		return &emitWriteError{err: e.writeFailure}
+	}
+	if err := writeAndFlush(e.writer, data); err != nil {
+		return e.record(err)
+	}
+	return nil
+}
+
+// FinishRaw writes the final raw bytes and settles the process exit code.
+func (e *CliEmitter) FinishRaw(data []byte) int {
+	err := e.WriteRaw(data)
+	e.terminalEmitted = true
+	if err != nil {
+		return e.ExitCode(1)
+	}
+	return e.ExitCode(0)
 }
 
 // EmitResult emits a result event with the given payload.
@@ -323,54 +368,63 @@ func (e *CliEmitter) EmitLog(level LogLevel, message string) error {
 	return e.Emit(event)
 }
 
-// Finish emits event (routed by kind exactly like Emit) and maps the outcome to
-// a process exit code, collapsing the "emit a terminal event, then turn it into
-// an exit status" boilerplate. It returns successCode when the event is written;
-// 0 when the write failed because the reader hung up (a broken pipe, i.e.
-// errors.Is(err, syscall.EPIPE) — the conventional clean shutdown when a
-// consumer stops reading), saying nothing. Any other write failure returns 4
-// after reporting output_write_failed as an error event: on the diagnostic
-// writer in finite mode, on the process's stderr in event-stream mode, whose
-// only writer is the one that just failed. That report is best effort. An
-// event the emitter refuses (a protocol violation or a second terminal event)
-// is the command's own failure, not an output one, and returns 1.
-// For process standard output/error streams, the runtime can terminate with SIGPIPE before the
-// write returns an error; Finish does not override that process signal policy.
+// Finish emits event (routed by kind exactly like Emit) as the terminal event
+// and resolves the process exit code: ExitCode(successCode) when the event was
+// written or only its write failed, 1 (through ExitCode) when the emitter
+// refused the event (a protocol violation or a second terminal event).
 //
-// A library must not call os.Exit itself: Finish returns the code and leaves the
-// decision to the caller (typically os.Exit(code)).
+// For process standard output/error streams, the runtime can terminate with
+// SIGPIPE before the write returns an error; Finish does not override that
+// process signal policy.
 func (e *CliEmitter) Finish(event Event, successCode int) int {
 	err := e.Emit(event)
 	var writeErr *emitWriteError
-	switch {
-	case err == nil:
-		return successCode
-	case errors.Is(err, syscall.EPIPE):
-		return 0
-	case errors.As(err, &writeErr):
-		e.reportOutputWriteFailed()
-		return 4
-	default:
-		return 1
+	if err == nil || errors.As(err, &writeErr) {
+		return e.ExitCode(successCode)
 	}
+	return e.ExitCode(1)
+}
+
+// ExitCode is the exit code a command that meant to exit intended must use,
+// given everything this emitter has written.
+//
+// No failed write: intended. A closed reader (errors.Is(err, syscall.EPIPE),
+// `tool | head`): 0, silently — reading part of the output is not a failure.
+// Any other failed write: 4, after reporting output_write_failed once as an
+// error event, on the diagnostic writer in finite mode and on the process's
+// stderr in event-stream mode, whose only writer may be the one that failed.
+// That report is best effort. A library must not call os.Exit itself: return
+// this to the caller.
+func (e *CliEmitter) ExitCode(intended int) int {
+	switch {
+	case e.writeFailure == nil:
+		return intended
+	case errors.Is(e.writeFailure, syscall.EPIPE):
+		return 0
+	}
+	if !e.failureReported {
+		e.failureReported = true
+		e.reportOutputWriteFailed()
+	}
+	return 4
 }
 
 func (e *CliEmitter) reportOutputWriteFailed() {
+	if e.diagnosticFailed {
+		return
+	}
 	event, err := NewJSONError("output_write_failed", "could not write command output").Build()
 	if err != nil {
 		return
 	}
-	if e.diagnostic != nil {
-		_ = e.Emit(event)
+	sink := e.diagnostic
+	if sink == nil {
+		sink = e.processStderr
+	}
+	if sink == nil {
 		return
 	}
-	// Event-stream mode has no diagnostic writer, so the report goes to the
-	// process's stderr through an emitter of its own.
-	stderr := NewCliEmitterWithOptions(os.Stderr, e.format, OutputOptions{}).WithStrictProtocol()
-	if e.processStderr != nil {
-		stderr.writer = e.processStderr
-	}
-	_ = stderr.Emit(event)
+	_ = writeAndFlush(sink, []byte(Render(event.Value(), e.format, OutputOptions{})+"\n"))
 }
 
 // FinishResult builds a result event for payload, emits it to the primary

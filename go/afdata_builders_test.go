@@ -3,6 +3,7 @@ package afdata
 import (
 	"encoding/json"
 	"testing"
+	"time"
 )
 
 // ═══════════════════════════════════════════
@@ -257,4 +258,32 @@ func deepEqual(a, b any) bool {
 	aJSON, _ := json.Marshal(a)
 	bJSON, _ := json.Marshal(b)
 	return string(aJSON) == string(bJSON)
+}
+
+func TestTimestampNowStampsLogAndProgress(t *testing.T) {
+	before := time.Now().UnixMilli()
+	input := map[string]any{"message": "m", "timestamp_epoch_ms": int64(1)}
+	log := NewJSONLog(input).TimestampNow().Build().Value()["log"].(map[string]any)
+	progress := NewJSONProgress(map[string]any{"message": "m"}).TimestampNow().Build().Value()["progress"].(map[string]any)
+	after := time.Now().UnixMilli()
+	for name, payload := range map[string]map[string]any{"log": log, "progress": progress} {
+		stamped, ok := payload["timestamp_epoch_ms"].(int64)
+		if !ok || stamped < before || stamped > after {
+			t.Errorf("%s timestamp_epoch_ms = %v, want in [%d, %d]", name, payload["timestamp_epoch_ms"], before, after)
+		}
+		if payload["message"] != "m" {
+			t.Errorf("%s message = %v", name, payload["message"])
+		}
+	}
+	if input["timestamp_epoch_ms"] != int64(1) {
+		t.Errorf("caller's map was modified: %v", input)
+	}
+}
+
+func TestTimestampNowLeavesNonObjectPayloadUnchanged(t *testing.T) {
+	payload := []any{"custom", float64(1)}
+	got := NewJSONLog(payload).TimestampNow().Build().Value()["log"].([]any)
+	if len(got) != 2 || got[0] != "custom" {
+		t.Errorf("payload = %v", got)
+	}
 }

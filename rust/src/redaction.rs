@@ -1,6 +1,7 @@
 mod url;
 
 use self::url::{redact_url_field_value, redact_url_in_str, redact_urls_in_text_with_context};
+use crate::document::PathStep;
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -120,6 +121,87 @@ impl Redactor {
         v
     }
 
+    /// Redact `value` as the node found at `path` inside a larger value: the
+    /// result is exactly what that node looks like in [`Redactor::value`] of
+    /// the whole.
+    ///
+    /// Taking a node out of its document drops the names above it, and those
+    /// names are what redaction reads. So `path` carries them back: an object
+    /// key on it that is secret (by `_secret` suffix or `secret_names`, and not
+    /// in `reveal_names`) masks the node whole — to `***`, except that a node
+    /// which is itself the secret field and is `null` stays `null`, as it does
+    /// in the whole. A key on it that is a URL field (`_url` suffix or
+    /// `url_names`) scrubs credentials from every string the node holds. The
+    /// policy scopes the same way too: under [`RedactionPolicy::TraceOnly`]
+    /// only a path into the top-level `trace` object is redacted.
+    ///
+    /// `path` is the structural route — [`PathStep::Field`] for each object key,
+    /// [`PathStep::Element`] for each array element — as
+    /// [`document::locate`](crate::document::locate) returns it. An
+    /// identifier that selected an element is not a key on the route, so it
+    /// never makes the element secret; the element's own keys still do.
+    pub fn value_at(&self, path: &[PathStep], value: &Value) -> Value {
+        let mut v = value.clone();
+        self.redact_in_place_at(path, &mut v);
+        v
+    }
+
+    /// [`Redactor::value_at`] without the copy.
+    pub fn redact_in_place_at(&self, path: &[PathStep], value: &mut Value) {
+        // The empty route is the whole value, which the policy scopes itself.
+        if path.is_empty() {
+            return self.redact_in_place(value);
+        }
+        let Some(scope) = self.scope_of(path) else {
+            return;
+        };
+        let context = RedactionContext::from_redactor(self);
+        match judge_route(scope, &context) {
+            Route::Masked { at_node } => {
+                // The null exemption belongs to the secret field itself. A node
+                // below one was inside a value the whole render hides.
+                if !(at_node && value.is_null()) {
+                    *value = Value::String(REDACTED_MARKER.into());
+                }
+            }
+            Route::TooDeep => *value = Value::String(MAX_DEPTH_MARKER.into()),
+            Route::Url => redact_url_value_depth(value, &context, scope.len()),
+            Route::Plain => redact_secrets_with_context_depth(value, &context, scope.len()),
+        }
+    }
+
+    /// Whether the node at `path` is secret by name: some object key on the
+    /// route is secret and not revealed, within the policy's scope. This is
+    /// the gate for a caller about to print the raw node rather than its
+    /// redacted form. A URL field on the route does not count: whether its
+    /// strings carry a credential is a question about the value, which
+    /// [`Redactor::value_at`] answers.
+    pub fn is_secret_path(&self, path: &[PathStep]) -> bool {
+        let Some(scope) = self.scope_of(path) else {
+            return false;
+        };
+        let context = RedactionContext::from_redactor(self);
+        scope.iter().any(|step| match step {
+            PathStep::Field(key) => context.is_masked_key(key),
+            PathStep::Element => false,
+        })
+    }
+
+    /// The part of `path` this redactor's policy judges, measured from the
+    /// root its walk starts at; `None` when the policy leaves the node alone.
+    fn scope_of<'p>(&self, path: &'p [PathStep]) -> Option<&'p [PathStep]> {
+        match self.policy {
+            RedactionPolicy::All => Some(path),
+            // The whole render walks `trace` as its own root, so its route
+            // starts below that key.
+            RedactionPolicy::TraceOnly => match path.split_first() {
+                Some((PathStep::Field(key), rest)) if key == "trace" => Some(rest),
+                _ => None,
+            },
+            RedactionPolicy::Off => None,
+        }
+    }
+
     /// Redact secret components of a URL string using this redactor's settings.
     ///
     /// A query parameter is redacted iff its (form-decoded) name ends in
@@ -196,7 +278,7 @@ impl Redactor {
             let arg = arg.as_ref();
             if redact_next {
                 redact_next = false;
-                if !arg.starts_with('-') {
+                if !arg.starts_with("--") {
                     out.push(REDACTED_MARKER.to_string());
                     continue;
                 }
@@ -220,11 +302,11 @@ impl Redactor {
     /// redactor: an exact `_secret`/`_SECRET` suffix, or an exact match
     /// against a configured `secret_names` entry.
     ///
-    /// Exposed for callers that must gate on a single *targeted* field name
-    /// (for example a CLI dot-path leaf) rather than redact a whole value —
-    /// [`Redactor::value`] only rewrites fields it finds while walking an
-    /// object, so a bare scalar pulled out from under its field name needs
-    /// this explicit check instead.
+    /// This judges one name. A value taken out of a document is judged by its
+    /// whole route instead — a secret ancestor hides it as surely as a secret
+    /// leaf, and an identifier that selected an array element is not a name at
+    /// all — so use [`Redactor::is_secret_path`] and [`Redactor::value_at`]
+    /// there rather than testing the path's last segment with this.
     pub fn is_secret_name(&self, name: &str) -> bool {
         RedactionContext::from_redactor(self).is_secret_key(name)
     }
@@ -232,11 +314,9 @@ impl Redactor {
     /// True when `name` receives URL-aware structured-field redaction: an
     /// exact `_url`/`_URL` suffix or an exact configured `url_names` entry.
     ///
-    /// The counterpart to [`Redactor::is_secret_name`], for the same targeted
-    /// single-field case. Kept even with no in-tree caller: a consumer that
-    /// gates on one name has to ask both questions, and an API that answers
-    /// only half of a symmetric pair sends the caller back to reimplementing
-    /// the suffix rule — which is exactly how the rule drifts.
+    /// The counterpart to [`Redactor::is_secret_name`], with the same caveat:
+    /// for a value taken out of a document, [`Redactor::value_at`] applies the
+    /// URL scrubbing its route calls for.
     pub fn is_url_name(&self, name: &str) -> bool {
         RedactionContext::from_redactor(self).is_url_key(name)
     }
@@ -342,6 +422,50 @@ impl RedactionContext {
     fn is_url_key(&self, key: &str) -> bool {
         key_has_url_suffix(key) || self.url_names.contains(key)
     }
+
+    /// A field whose value the structured walk replaces: secret, and not one
+    /// of the names the caller chose to reveal.
+    fn is_masked_key(&self, key: &str) -> bool {
+        self.is_secret_key(key) && !self.reveal_names.contains(key)
+    }
+}
+
+/// How the structured walk treats the node at the end of a route, decided by
+/// the keys above it exactly as the walk itself decides on its way down.
+enum Route {
+    /// A masked key is on the route; `at_node` when it is the route's last step.
+    Masked { at_node: bool },
+    /// The walk's depth bound is reached before the route ends.
+    TooDeep,
+    /// A URL field is on the route, so the node is walked in URL mode.
+    Url,
+    /// Nothing above the node changes how it is walked.
+    Plain,
+}
+
+fn judge_route(route: &[PathStep], context: &RedactionContext) -> Route {
+    let mut in_url = false;
+    for (depth, step) in route.iter().enumerate() {
+        // The step from a node at this depth to its child is taken while the
+        // walk is at that node, which it never reaches past the bound.
+        if depth >= MAX_DEPTH {
+            return Route::TooDeep;
+        }
+        let PathStep::Field(key) = step else {
+            continue;
+        };
+        // Same order as the walk: a masked key wins over a URL key, and a URL
+        // field's subtree stays in URL mode while still masking secret keys.
+        if context.is_masked_key(key) {
+            return Route::Masked {
+                at_node: depth + 1 == route.len(),
+            };
+        }
+        if context.is_url_key(key) {
+            in_url = true;
+        }
+    }
+    if in_url { Route::Url } else { Route::Plain }
 }
 
 fn key_has_secret_suffix(key: &str) -> bool {
@@ -377,7 +501,7 @@ fn redact_secrets_with_context_depth(value: &mut Value, context: &RedactionConte
         Value::Object(map) => {
             let keys: Vec<String> = map.keys().cloned().collect();
             for key in keys {
-                if context.is_secret_key(&key) && !context.reveal_names.contains(&key) {
+                if context.is_masked_key(&key) {
                     // A null secret is an *absent* secret. Masking it would
                     // manufacture the appearance of a configured credential:
                     // readers cannot tell `"***"`-because-set from
@@ -422,7 +546,7 @@ fn redact_url_value_depth(value: &mut Value, context: &RedactionContext, depth: 
         Value::Object(values) => {
             let keys = values.keys().cloned().collect::<Vec<_>>();
             for key in keys {
-                if context.is_secret_key(&key) && !context.reveal_names.contains(&key) {
+                if context.is_masked_key(&key) {
                     if !values.get(&key).is_some_and(Value::is_null) {
                         values.insert(key, Value::String(REDACTED_MARKER.into()));
                     }
@@ -460,6 +584,174 @@ fn apply_redaction_policy_with_context(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // ── A node out of its document keeps its route ──────────
+
+    fn routed_document() -> Value {
+        json!({
+            "name": "console",
+            "endpoint_url": "https://reviewer:pw@h/?token_secret=t&page=2",
+            "mirror_url": [
+                "https://u:pw@a/",
+                {"nested": "https://u:pw@b/", "key_secret": "k", "plain": "mailto:x@y.z"}
+            ],
+            "vault_secret": {"inner": {"leaf": "x"}, "list": [1, 2], "gone": null},
+            "absent_secret": null,
+            "api_token": "configured-name",
+            "servers": [
+                {"name": "api_secret", "port": 1, "password_secret": "p", "hook_url": "https://u:pw@d/"}
+            ],
+            "trace": {"session_secret": "s", "callback_url": "https://u:pw@c/", "step": 3},
+            "shown_secret": "visible"
+        })
+    }
+
+    fn compare_nodes(redactor: &Redactor, raw: &Value, shown: &Value, route: &mut Vec<PathStep>) {
+        assert_eq!(redactor.value_at(route, raw), *shown, "{route:?}");
+        match raw {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    route.push(PathStep::Field(key.clone()));
+                    compare_nodes(redactor, child, shown.get(key).unwrap_or(shown), route);
+                    route.pop();
+                }
+            }
+            Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    route.push(PathStep::Element);
+                    compare_nodes(redactor, child, shown.get(index).unwrap_or(shown), route);
+                    route.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn a_routed_node_equals_the_same_node_in_the_redacted_whole() {
+        let document = routed_document();
+        for policy in [
+            RedactionPolicy::All,
+            RedactionPolicy::TraceOnly,
+            RedactionPolicy::Off,
+        ] {
+            let redactor = Redactor::new()
+                .policy(policy)
+                .secret_names(["api_token"])
+                .reveal_names(["shown_secret"]);
+            let whole = redactor.value(&document);
+            compare_nodes(&redactor, &document, &whole, &mut Vec::new());
+        }
+    }
+
+    #[test]
+    fn a_route_carries_secret_ancestors_url_fields_and_absent_secrets() {
+        let document = routed_document();
+        let redactor = Redactor::new().secret_names(["api_token"]);
+        let at = |path: &str| {
+            let document = crate::document::Value::from(document.clone());
+            let node =
+                crate::document::locate(&document, path, crate::document::Addressing::INDEX_ONLY)
+                    .unwrap();
+            let value = Value::try_from(node.value).unwrap();
+            (
+                redactor.value_at(&node.steps, &value),
+                redactor.is_secret_path(&node.steps),
+            )
+        };
+        let key = |name: &str| PathStep::Field(name.to_string());
+
+        // A child beneath a secret ancestor is hidden, even a null one.
+        assert_eq!(at("vault_secret.inner.leaf"), (json!("***"), true));
+        assert_eq!(at("vault_secret.list.0"), (json!("***"), true));
+        assert_eq!(at("vault_secret.gone"), (json!("***"), true));
+        // The secret field itself stays null when it is null.
+        assert_eq!(at("absent_secret"), (Value::Null, true));
+        // A configured exact name counts like the suffix.
+        assert_eq!(at("api_token"), (json!("***"), true));
+        // A URL field scrubs the selected string, and each element of a
+        // URL collection, without hiding the readable parts.
+        assert_eq!(
+            at("endpoint_url"),
+            (
+                json!("https://reviewer:***@h/?token_secret=***&page=2"),
+                false
+            )
+        );
+        assert_eq!(at("mirror_url.0"), (json!("https://u:***@a/"), false));
+        assert_eq!(
+            at("mirror_url.1.nested"),
+            (json!("https://u:***@b/"), false)
+        );
+        // A plain field is itself.
+        assert_eq!(at("name"), (json!("console"), false));
+        // Revealing a name lifts exactly that name.
+        let revealing = Redactor::new().reveal_names(["shown_secret"]);
+        assert_eq!(
+            revealing.value_at(&[key("shown_secret")], &json!("visible")),
+            json!("visible")
+        );
+        assert!(!revealing.is_secret_path(&[key("shown_secret")]));
+    }
+
+    #[test]
+    fn an_identifier_that_selects_an_element_is_data_not_a_field_name() {
+        use crate::document::{self, Addressing, KeyedList};
+        let source = document::Value::from(routed_document());
+        let lists = [KeyedList {
+            prefix: "servers",
+            slug_field: "name",
+        }];
+        let located =
+            document::locate(&source, "servers.api_secret", Addressing::keyed(&lists)).unwrap();
+        assert_eq!(
+            located.steps,
+            vec![PathStep::Field("servers".to_string()), PathStep::Element]
+        );
+        let redactor = Redactor::new();
+        assert!(!redactor.is_secret_path(&located.steps));
+        let element = Value::try_from(located.value).unwrap();
+        // The element's own keys still count.
+        assert_eq!(
+            redactor.value_at(&located.steps, &element),
+            json!({"name": "api_secret", "port": 1, "password_secret": "***", "hook_url": "https://u:***@d/"})
+        );
+
+        let located = document::locate(
+            &source,
+            "servers.api_secret.password_secret",
+            Addressing::keyed(&lists),
+        )
+        .unwrap();
+        assert!(redactor.is_secret_path(&located.steps));
+    }
+
+    #[test]
+    fn trace_only_judges_a_route_from_inside_trace() {
+        let redactor = Redactor::new().policy(RedactionPolicy::TraceOnly);
+        let key = |name: &str| PathStep::Field(name.to_string());
+        assert!(redactor.is_secret_path(&[key("trace"), key("session_secret")]));
+        assert!(!redactor.is_secret_path(&[key("result"), key("session_secret")]));
+        assert_eq!(
+            redactor.value_at(&[key("trace")], &json!({"session_secret": "s"})),
+            json!({"session_secret": "***"})
+        );
+        assert_eq!(
+            redactor.value_at(&[key("result"), key("session_secret")], &json!("s")),
+            json!("s")
+        );
+    }
+
+    #[test]
+    fn a_route_past_the_depth_bound_is_cut_like_the_whole() {
+        let mut document = json!("leaf");
+        for _ in 0..(MAX_DEPTH + 4) {
+            document = json!({ "k": document });
+        }
+        let redactor = Redactor::new();
+        let whole = redactor.value(&document);
+        compare_nodes(&redactor, &document, &whole, &mut Vec::new());
+    }
 
     // ── URL fragments carry secrets too ──────────
 

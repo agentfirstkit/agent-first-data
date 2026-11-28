@@ -37,7 +37,7 @@ def test_no_ad_hoc_stderr_writes_in_runtime_sources() -> None:
 
 def test_policy_permits_emitter_sink_but_forbids_ad_hoc_writes() -> None:
     # Sanctioned: handing sys.stderr to the emitter as its diagnostic sink.
-    assert not DISALLOWED.search("return cls.finite_with(sys.stdout, sys.stderr, format)")
+    assert not DISALLOWED.search("return cls.finite(sys.stdout, sys.stderr, format)")
     assert not DISALLOWED.search("return cls.stream(sys.stderr, format, output_options, log_fields)")
     assert not DISALLOWED.search("CliEmitter.from_output_to(OutputTo.SPLIT, fmt)")
     # Forbidden: ad-hoc stderr writes that bypass the emitter.

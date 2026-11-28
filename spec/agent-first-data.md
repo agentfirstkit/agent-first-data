@@ -69,6 +69,27 @@ An object under a unit or format suffix is still a `suffix_type_mismatch`: its k
 
 **Schema input.** An object's `properties` map is read as a JSON Schema property map, not as data: each key is checked as a field name and its value as that field's *schema*, so `duration_ms: {"type": "integer"}` satisfies the `_ms` check instead of being read as an object-valued duration. What is checked there is the declared type — it must admit the suffix's type, through `type` arrays (`{"type": ["integer", "null"]}` passes), `anyOf`/`oneOf` (any branch), and `allOf` (every branch), while `{"type": "string"}` under `duration_ms` is a `suffix_type_mismatch`. A property declared `{"type": "array"}` is checked through its `items` by the same rule — `retry_delays_ms: {"type": "array", "items": {"type": "integer"}}` passes and `"items": {"type": "string"}` does not — and an array schema with no `items` constrains no element type and is left alone. A schema that constrains no primitive type at that location — a `$ref`, a bare `const`, a boolean schema — is left alone rather than guessed at, and the value-level checks below (RFC 3339 structure, BCP 47 well-formedness, URL shape, non-negativity) have no schema counterpart: a `_rfc3339` property is only required to declare a string. Because a JSON Schema is always an object or a boolean, a `properties` entry whose value is a scalar or an array is data rather than a schema and keeps the ordinary runtime check — `{"properties": {"timeout_ms": "5000"}}` is still a `suffix_type_mismatch`. A `_secret` property's `default`, `example`, and `examples` must each be absent (`null`) or already redacted (`***`); a literal there is a `secret_schema_value_exposed` error, since a schema is published far more widely than the value it describes.
 
+### Lint warning for formatted quantity strings
+
+`formatted_quantity_string` is a warning for typed data. It matches complete
+strings shaped like integers, grouped numbers (comma, period, space, nonbreaking
+space or narrow nonbreaking space), quantities with recognized display units,
+compact or clock-style durations, or absence placeholders (`—`, `-`, `n/a`
+and `none`, with case ignored for words). Prose such as `3 tables · 1 view`
+does not match. Send numbers or `null` and format them for display at the
+presentation boundary. For recognized units the finding suggests the applicable
+field suffix or unit convention.
+
+Fields ending in the word `version`, `id`, `code`, `zip`, `postcode`, `phone`,
+`sku`, `label`, `name`, `title` or `sqlstate` are exempt. This includes underscore,
+hyphen and camel-case word boundaries. Fields suffixed `_epoch_ns`, `_sats`,
+`_msats`, `_rfc3339`, `_rfc3339_date`, `_rfc3339_time`, `_bcp47`,
+`_utc_offset`, `_url` or `_secret` are also exempt from this warning because
+their conventions allow strings. Suffix errors still apply. The warning is
+included by default, excluded by `--min-severity error`, and treated as a
+finding by `assert_no_lint_findings`. Untyped dotenv and INI scalars keep their
+text-format rules.
+
 ### Duration
 
 | Suffix | Unit | Example |
@@ -843,11 +864,14 @@ A multiplex transport owns lifecycle state per request or logical stream.
 global keyed-emitter registry or treat the whole multiplex connection as one
 finite CLI invocation.
 
-Rust registry adapters own standard output completion: `CliEmitter::from_plan`
-uses a resolved plan; `BoundOutcome::into_run` emits lifecycle responses and
-returns domain invocations. Hosts install any file sinks before this call.
-`write_raw_exit` treats a closed reader as success and other write failures as
-exit **4**, with `output_write_failed` as the standard error code.
+The Rust registry entry `CliMain` owns the whole lifecycle: registry and
+binding failures, argv rejection, a pre-sink check, the handler's pure
+projection, file-sink installation, help/version/docs, and the command run with
+an emitter built from the resolved plan (`CliEmitter::from_plan`). Every write,
+raw bytes included, goes through that emitter, which records the first failed
+write; `CliEmitter::exit_code` then treats a closed reader as success and any
+other write failure as exit **4**, with `output_write_failed` as the standard
+error code. Every SDK's emitter applies the same rule.
 `cli_output_setup_failed_event` constructs an `output_setup_failed` diagnostic.
 Codes 0, 1, 2, and 4 are reserved and appear in generated CLI references.
 
@@ -929,7 +953,7 @@ Finite structured CLI event streams follow:
 (log | progress)* -> exactly one (result | error) -> end
 ```
 
-Log and progress payloads are tool-defined JSON values with no required or reserved payload fields. Traditional logging adapters commonly add `message` and `level`; progress producers may add a human-readable `message`. These are conventions, not protocol requirements. Projects that need timestamps add `timestamp_epoch_ms` explicitly.
+Log and progress payloads are tool-defined JSON values with no required or reserved payload fields. Traditional logging adapters commonly add `message` and `level`; progress producers may add a human-readable `message`. These are conventions, not protocol requirements. A log or progress payload that carries a timestamp uses the field `timestamp_epoch_ms` (integer milliseconds since the Unix epoch). The log and progress builders in every SDK write the current time into an object payload with one method (`timestamp_now` / `timestampNow` / `TimestampNow`), replacing any existing value; a non-object payload has nowhere to hold the field and is left unchanged.
 
 Log fields are redacted **by field name** at emit time — the same `_secret`/`_url` rule as all other output, applied by the formatter, not by scanning rendered values. Emit secrets as named fields (`api_key_secret`) so the rule can see them. Logging a whole object pre-rendered to a single string (e.g. a language's debug/inspect form) defeats redaction, because the inner field names are no longer visible: build a structured value and redact it before logging instead.
 

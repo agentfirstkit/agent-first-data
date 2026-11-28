@@ -83,7 +83,8 @@
       "rust": "ProgressBuilder",
       "python": "ProgressBuilder",
       "typescript": "JsonProgressBuilder",
-      "go": "JSONProgressBuilder"
+      "go": "JSONProgressBuilder",
+      "note": "Builders support explicit epoch-millisecond timestamps and current-time timestamps."
     },
     {
       "id": "log_builder",
@@ -91,7 +92,8 @@
       "rust": "LogBuilder",
       "python": "LogBuilder",
       "typescript": "JsonLogBuilder",
-      "go": "JSONLogBuilder"
+      "go": "JSONLogBuilder",
+      "note": "Builders support explicit epoch-millisecond timestamps and current-time timestamps."
     },
     {
       "id": "event",
@@ -227,6 +229,15 @@
       "note": "Rust-only in-process equivalent of `afdata lint` over a serialized JSON value."
     },
     {
+      "id": "lint_field_value",
+      "kind": "fn",
+      "rust": "lint_field_value",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust-only in-process lint for a value whose field name is supplied separately. Finding pointers are relative to the value."
+    },
+    {
       "id": "lint_finding",
       "kind": "type",
       "rust": "LintFinding",
@@ -242,7 +253,7 @@
       "python": null,
       "typescript": null,
       "go": null,
-      "note": "Rust-only lint severity filter."
+      "note": "Rust-only lint input and severity options."
     },
     {
       "id": "lint_severity",
@@ -305,6 +316,24 @@
       "python": "redacted_value",
       "typescript": "redactedValue",
       "go": "RedactedValue"
+    },
+    {
+      "id": "redacted_value_at",
+      "kind": "fn",
+      "rust": null,
+      "python": "redacted_value_at",
+      "typescript": "redactedValueAt",
+      "go": null,
+      "note": "Rust Redactor::value_at and Go Redactor.ValueAt implement the same structural route contract. An element step has no index or identifier."
+    },
+    {
+      "id": "is_secret_path",
+      "kind": "fn",
+      "rust": null,
+      "python": "is_secret_path",
+      "typescript": "isSecretPath",
+      "go": null,
+      "note": "Rust Redactor::is_secret_path and Go Redactor.IsSecretPath implement the same path judgment."
     },
     {
       "id": "redact_url_secrets",
@@ -446,24 +475,6 @@
       "go": "CliEmitter"
     },
     {
-      "id": "cli_emitter_new",
-      "kind": "fn",
-      "rust": null,
-      "python": null,
-      "typescript": null,
-      "go": "NewCliEmitter",
-      "note": "Rust/Python/TS construct via CliEmitter's own constructor (CliEmitter::new / CliEmitter(...) / new CliEmitter(...)), not a separate top-level export. Go has no constructor methods, so this is a free function."
-    },
-    {
-      "id": "cli_emitter_new_with_options",
-      "kind": "fn",
-      "rust": null,
-      "python": null,
-      "typescript": null,
-      "go": "NewCliEmitterWithOptions",
-      "note": "Go-only free constructor (Go has no constructor methods); Rust/Python/TS use CliEmitter::with_options / CliEmitter(..., options=...) / new CliEmitter(..., options) instead."
-    },
-    {
       "id": "output_to",
       "kind": "type",
       "rust": "OutputTo",
@@ -481,22 +492,22 @@
       "note": "Rust/Python expose this as the OutputTo::parse associated function / OutputTo.parse classmethod, not a separate top-level export; Go/TS provide it as a free function."
     },
     {
+      "id": "cli_emitter_stream",
+      "kind": "fn",
+      "rust": null,
+      "python": null,
+      "typescript": null,
+      "go": "NewCliEmitterStream",
+      "note": "Go-only free constructor for the event-stream mode (every event, including error, to one writer); Rust/Python/TS construct via CliEmitter::stream / CliEmitter.stream, not separate top-level exports."
+    },
+    {
       "id": "cli_emitter_finite",
       "kind": "fn",
       "rust": null,
       "python": null,
       "typescript": null,
       "go": "NewCliEmitterFinite",
-      "note": "Go-only free constructor for a finite one-shot emitter (result to stdout, error/progress/log to stderr); Rust/Python/TS construct via CliEmitter methods (finite / finite_with / finiteWith), not separate top-level exports."
-    },
-    {
-      "id": "cli_emitter_finite_with_options",
-      "kind": "fn",
-      "rust": null,
-      "python": null,
-      "typescript": null,
-      "go": "NewCliEmitterFiniteWithOptions",
-      "note": "Go-only free constructor: finite one-shot emitter with explicit output options; Rust/Python/TS use CliEmitter's finite constructor with an options argument instead."
+      "note": "Go-only free constructor for the finite one-shot mode (result and raw bytes to the result writer, error/progress/log to the diagnostic writer); Rust/Python/TS construct via CliEmitter::finite / CliEmitter.finite / CliEmitter.finite, not separate top-level exports."
     },
     {
       "id": "cli_emitter_from_output_to",
@@ -505,16 +516,7 @@
       "python": null,
       "typescript": null,
       "go": "NewCliEmitterFromOutputTo",
-      "note": "Go-only free constructor that builds a finite (split) or unified emitter from a parsed OutputTo selector, wired to the process streams; Rust/Python/TS use CliEmitter::from_output_to / from_output_to / fromOutputTo methods."
-    },
-    {
-      "id": "cli_emitter_from_output_to_with_options",
-      "kind": "fn",
-      "rust": null,
-      "python": null,
-      "typescript": null,
-      "go": "NewCliEmitterFromOutputToWithOptions",
-      "note": "Go-only free constructor: from-OutputTo with explicit output options; Rust/Python/TS use the from_output_to method with an options argument instead."
+      "note": "Go-only free constructor that picks finite (split) or stream mode from a parsed OutputTo selector, wired to the process streams; Rust/Python/TS use the from_output_to / fromOutputTo method."
     },
     {
       "id": "output_options_for_policy",
@@ -567,15 +569,6 @@
       "python": "cli_render_version",
       "typescript": "cliRenderVersion",
       "go": "CliRenderVersion"
-    },
-    {
-      "id": "write_raw",
-      "kind": "fn",
-      "rust": "write_raw",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only writer for the raw documents the CliSpec compiler injects into every registry (--docs Markdown, --output plain help, shell scripts): it owns stream routing and the rule that a closed reader is success. The other SDKs have no CliSpec compiler yet (see cli_spec), so they produce none of those outcomes and need no writer for them; add it there alongside the deferred compilers."
     },
     {
       "id": "cli_spec",
@@ -920,15 +913,6 @@
       "note": "Rust-only compiler-generated type-correct registry fixture."
     },
     {
-      "id": "write_raw_exit",
-      "kind": "fn",
-      "rust": "write_raw_exit",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only registry raw-output exit policy: closed readers succeed, other write failures exit 4."
-    },
-    {
       "id": "cli_output_setup_failed_event",
       "kind": "fn",
       "rust": "cli_output_setup_failed_event",
@@ -945,6 +929,87 @@
       "typescript": null,
       "go": null,
       "note": "Rust-only standard terminal error for output write failure."
+    },
+    {
+      "id": "atomic_write",
+      "kind": "type",
+      "rust": "AtomicWrite",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust-only options of the one durable atomic file write: explicit unix mode bits and new-only."
+    },
+    {
+      "id": "cli_main",
+      "kind": "type",
+      "rust": "CliMain",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust-only registry CLI lifecycle entry: binds actions, resolves argv, runs a pre-sink check and the pure handler projection, installs file sinks, answers help/version/docs, runs the command with a plan-built emitter, and settles write failures. Rust-only, like the compiler it drives."
+    },
+    {
+      "id": "prepared_cli",
+      "kind": "type",
+      "rust": "PreparedCli",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust-only resolved command and process output sinks, with a separate emitter for each logical request."
+    },
+    {
+      "id": "run_with_plan",
+      "kind": "fn",
+      "rust": "run_with_plan",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust-only output half of CliMain for a plan resolved outside the registry."
+    },
+    {
+      "id": "cli_stop",
+      "kind": "type",
+      "rust": "CliStop",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust-only event and exit code that ends a registry CLI run before or instead of its own outcome."
+    },
+    {
+      "id": "cli_handler",
+      "kind": "type",
+      "rust": "CliHandler",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust-only type of a bound action handler: the pure projection from a resolved invocation to the program's command."
+    },
+    {
+      "id": "process_emitter",
+      "kind": "type",
+      "rust": "ProcessEmitter",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust-only alias for the process-wired CliEmitter CliMain hands to a command."
+    },
+    {
+      "id": "invocation_read_error",
+      "kind": "type",
+      "rust": "InvocationReadError",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust-only typed-read refusal on a resolved invocation: a program defect, reported as cli_invocation_invalid."
+    },
+    {
+      "id": "invocation_read_problem",
+      "kind": "type",
+      "rust": "InvocationReadProblem",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust-only classification of an InvocationReadError."
     }
   ]
 }

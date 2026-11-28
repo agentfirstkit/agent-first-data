@@ -41,7 +41,13 @@ pub(super) fn open_read_handle(path: &Path, symlink_policy: SymlinkPolicy) -> Do
             });
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if symlink_policy == SymlinkPolicy::NoFollow {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(any(unix, windows)))]
     if symlink_policy == SymlinkPolicy::NoFollow {
         return Err(DocumentError::UnsupportedOperation {
             format: "filesystem".to_string(),
@@ -49,9 +55,23 @@ pub(super) fn open_read_handle(path: &Path, symlink_policy: SymlinkPolicy) -> Do
             detail: "atomic no-follow reads are unavailable on this platform".to_string(),
         });
     }
-    options.open(path).map_err(|error| DocumentError::IoError {
+    let file = options.open(path).map_err(|error| DocumentError::IoError {
         detail: format!("read `{}`: {error}", path.display()),
-    })
+    })?;
+    #[cfg(windows)]
+    if symlink_policy == SymlinkPolicy::NoFollow {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let metadata = file.metadata().map_err(|error| DocumentError::IoError {
+            detail: format!("inspect `{}`: {error}", path.display()),
+        })?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(DocumentError::IoError {
+                detail: format!("`{}` is a reparse point", path.display()),
+            });
+        }
+    }
+    Ok(file)
 }
 
 #[cfg(any(feature = "cli", all(test, unix)))]

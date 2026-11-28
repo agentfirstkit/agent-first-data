@@ -23,23 +23,17 @@ set -euo pipefail
 
 ROOTPATH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Prefer the binary this tree builds over whatever is installed: a validator for
-# this spore must judge it with its own code, not with a release that may
-# predate the change under test.
-AFDATA="${AFDATA_BIN:-}"
-if [ -z "$AFDATA" ]; then
-  if [ -x "$ROOTPATH/target/debug/afdata" ]; then
-    AFDATA="$ROOTPATH/target/debug/afdata"
-  else
-    AFDATA="afdata"
-  fi
-fi
+# shellcheck source-path=SCRIPTDIR source=in_tree_afdata.sh
+. "$ROOTPATH/scripts/in_tree_afdata.sh"
+
+afdata_args_begin "validate_versions.sh [OPTIONS]"
+afdata_args_parse "$@"
 
 read_doc() {
   # FILE KEY [--input-format FORMAT ...]
   local file="$1" key="$2"
   shift 2
-  "$AFDATA" value "$ROOTPATH/$file" "$key" "$@" </dev/null
+  afdata_cli value "$ROOTPATH/$file" "$key" "$@" </dev/null
 }
 
 # The lockfile's own entry, whose index moves as dependencies come and go:
@@ -47,12 +41,15 @@ read_doc() {
 cargo_lock_self_version() {
   local name segment
   name="$(read_doc Cargo.toml package.name --input-format toml)"
-  segment="$("$AFDATA" path -- "$name")"
+  segment="$(afdata_cli path -- "$name")"
   read_doc Cargo.lock "package.$segment.version" --input-format toml --slug-field name ||
     { echo "Cargo.lock: no self entry for $name" >&2; return 1; }
 }
 
 CANONICAL="$(read_doc Cargo.toml package.version --input-format toml)"
+lock_versions=()
+afdata_into lock_versions values "$ROOTPATH/typescript/package-lock.json" version packages..version \
+  </dev/null || lock_versions=("" "")
 
 # where<TAB>found, one per line.
 FOUND="$(
@@ -62,11 +59,9 @@ FOUND="$(
     "$(read_doc python/pyproject.toml project.version --input-format toml)"
   printf 'typescript/package.json\t%s\n' \
     "$(read_doc typescript/package.json version)"
-  printf 'typescript/package-lock.json\t%s\n' \
-    "$(read_doc typescript/package-lock.json version)"
   # npm keys the root package by the empty string: `packages..version`.
-  printf 'typescript/package-lock.json (packages)\t%s\n' \
-    "$(read_doc typescript/package-lock.json packages..version)"
+  printf 'typescript/package-lock.json\t%s\n' "${lock_versions[0]}"
+  printf 'typescript/package-lock.json (packages)\t%s\n' "${lock_versions[1]}"
   printf 'spore.core.json\t%s\n' "$(read_doc spore.core.json version)"
   printf 'go/version.go\t%s\n' \
     "$(sed -n 's/^const Version = "\(.*\)"$/\1/p' "$ROOTPATH/go/version.go")"
@@ -83,10 +78,9 @@ while IFS=$'\t' read -r where found; do
 done <<< "$FOUND"
 
 if [ -n "$DISAGREE" ]; then
-  echo "version disagreement (Cargo.toml says $CANONICAL):" >&2
-  echo "" >&2
-  printf '%s' "$DISAGREE" >&2
+  afdata_error version_disagreement \
+    "version disagreement (Cargo.toml says $CANONICAL):"$'\n'"${DISAGREE%$'\n'}" || :
   exit 1
 fi
 
-echo "versions ok: $CANONICAL in $COUNT places"
+afdata_result "versions ok: $CANONICAL in $COUNT places"

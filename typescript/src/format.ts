@@ -211,11 +211,30 @@ export class JsonErrorBuilder {
 export class JsonProgressBuilder {
   private traceValue: Record<string, JsonValue> = {};
 
-  constructor(private readonly payload: JsonValue) {}
+  constructor(private payload: JsonValue) {}
 
   trace(value: Record<string, JsonValue> | undefined): this {
     if (value !== undefined) {
       this.traceValue = value;
+    }
+    return this;
+  }
+
+  /**
+   * Write the current time into the payload as `timestamp_epoch_ms`
+   * (milliseconds since the Unix epoch), replacing any existing value. Only an
+   * object payload has a place for the field; any other payload is left
+   * unchanged. The caller's object is not modified.
+   */
+  timestampNow(): this {
+    return this.timestampEpochMs(Date.now());
+  }
+
+  /** Set the timestamp on an object payload, replacing any existing value. */
+  timestampEpochMs(timestampEpochMs: number): this {
+    const payload = this.payload;
+    if (typeof payload === "object" && payload !== null && !Array.isArray(payload)) {
+      this.payload = { ...payload, timestamp_epoch_ms: timestampEpochMs };
     }
     return this;
   }
@@ -230,11 +249,30 @@ export class JsonProgressBuilder {
 export class JsonLogBuilder {
   private traceValue: Record<string, JsonValue> = {};
 
-  constructor(private readonly payload: JsonValue) {}
+  constructor(private payload: JsonValue) {}
 
   trace(value: Record<string, JsonValue> | undefined): this {
     if (value !== undefined) {
       this.traceValue = value;
+    }
+    return this;
+  }
+
+  /**
+   * Write the current time into the payload as `timestamp_epoch_ms`
+   * (milliseconds since the Unix epoch), replacing any existing value. Only an
+   * object payload has a place for the field; any other payload is left
+   * unchanged. The caller's object is not modified.
+   */
+  timestampNow(): this {
+    return this.timestampEpochMs(Date.now());
+  }
+
+  /** Set the timestamp on an object payload, replacing any existing value. */
+  timestampEpochMs(timestampEpochMs: number): this {
+    const payload = this.payload;
+    if (typeof payload === "object" && payload !== null && !Array.isArray(payload)) {
+      this.payload = { ...payload, timestamp_epoch_ms: timestampEpochMs };
     }
     return this;
   }
@@ -662,6 +700,35 @@ export function redactedValue(
   return v;
 }
 
+/** Redact a selected value in context. Strings are fields and null is an array level. */
+export function redactedValueAt(
+  path: readonly (string | null)[],
+  value: unknown,
+  options?: RedactionOpts,
+): JsonValue {
+  const prefix = path.slice(0, MAX_DEPTH);
+  let root = value;
+  for (const step of [...prefix].reverse()) root = step === null ? [root] : { [step]: root };
+  let shown = redactedValue(root, options);
+  for (const step of prefix) {
+    if (step === null && Array.isArray(shown)) shown = shown[0];
+    else if (step !== null && shown !== null && typeof shown === "object" && !Array.isArray(shown)) shown = shown[step];
+    else return shown;
+  }
+  return shown;
+}
+
+/** Whether the structural path has a concealed field within the policy's scope. */
+export function isSecretPath(path: readonly (string | null)[], options: RedactionOpts = {}): boolean {
+  if (options.policy === RedactionPolicy.Off) return false;
+  if (options.policy === RedactionPolicy.TraceOnly) {
+    if (path[0] !== "trace") return false;
+    path = path.slice(1);
+  }
+  const context = contextFromOptions(options);
+  return path.some((step) => step !== null && isSecretKey(step, context.secretNames) && !context.revealNames.has(step));
+}
+
 /**
  * Redact secret components of a single URL string.
  *
@@ -736,7 +803,7 @@ export function redactArgv(
   for (const arg of args) {
     if (redactNext) {
       redactNext = false;
-      if (!arg.startsWith("-")) {
+      if (!arg.startsWith("--")) {
         out.push(REDACTED_MARKER);
         continue;
       }

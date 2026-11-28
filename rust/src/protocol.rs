@@ -327,6 +327,27 @@ pub struct ProgressBuilder {
 }
 
 impl ProgressBuilder {
+    /// Write the current time into the payload as `timestamp_epoch_ms`
+    /// (milliseconds since the Unix epoch), replacing any existing value.
+    ///
+    /// Only a JSON object payload has a place for the field; any other payload
+    /// is left unchanged rather than wrapped, which would change the shape the
+    /// caller chose.
+    pub fn timestamp_now(self) -> Self {
+        self.timestamp_epoch_ms(jiff::Timestamp::now().as_millisecond())
+    }
+
+    /// Set the timestamp on an object payload, replacing any existing value.
+    pub fn timestamp_epoch_ms(mut self, timestamp_epoch_ms: i64) -> Self {
+        if let Value::Object(map) = &mut self.payload {
+            map.insert(
+                "timestamp_epoch_ms".to_string(),
+                Value::Number(timestamp_epoch_ms.into()),
+            );
+        }
+        self
+    }
+
     /// Set the trace object.
     pub fn trace(mut self, trace: Value) -> Self {
         self.trace = Some(trace);
@@ -367,6 +388,27 @@ pub struct LogBuilder {
 }
 
 impl LogBuilder {
+    /// Write the current time into the payload as `timestamp_epoch_ms`
+    /// (milliseconds since the Unix epoch), replacing any existing value.
+    ///
+    /// Only a JSON object payload has a place for the field; any other payload
+    /// is left unchanged rather than wrapped, which would change the shape the
+    /// caller chose.
+    pub fn timestamp_now(self) -> Self {
+        self.timestamp_epoch_ms(jiff::Timestamp::now().as_millisecond())
+    }
+
+    /// Set the timestamp on an object payload, replacing any existing value.
+    pub fn timestamp_epoch_ms(mut self, timestamp_epoch_ms: i64) -> Self {
+        if let Value::Object(map) = &mut self.payload {
+            map.insert(
+                "timestamp_epoch_ms".to_string(),
+                Value::Number(timestamp_epoch_ms.into()),
+            );
+        }
+        self
+    }
+
     /// Set the trace object.
     pub fn trace(mut self, trace: Value) -> Self {
         self.trace = Some(trace);

@@ -297,7 +297,9 @@ impl StructuredLogHandle {
     /// `io::stderr.with_max_level(..)`) cannot route these events: they have no
     /// tracing metadata to route on, so they always take the default writer.
     pub fn emit(&self, payload: serde_json::Value) -> io::Result<()> {
-        let event = crate::json_log(stamp_log_metadata(payload)).build();
+        let event = crate::json_log(default_log_level(payload))
+            .timestamp_now()
+            .build();
         let options = crate::OutputOptions {
             redaction: self.redactor.clone(),
             style: crate::PlainStyle::Readable,
@@ -387,15 +389,11 @@ where
 
         // Adapter metadata wins over same-named span/event fields.
         map.insert(
-            "timestamp_epoch_ms".into(),
-            serde_json::Value::Number(jiff::Timestamp::now().as_millisecond().into()),
-        );
-        map.insert(
             "level".to_string(),
             serde_json::Value::String(level.as_str().to_string()),
         );
         map.insert("message".to_string(), serde_json::Value::String(message));
-        let builder = crate::json_log(serde_json::Value::Object(map));
+        let builder = crate::json_log(serde_json::Value::Object(map)).timestamp_now();
         let value = builder.build();
 
         // Format using the library's own output functions.
@@ -409,21 +407,18 @@ fn is_reserved_log_field(field: &str) -> bool {
     matches!(field, "level" | "message" | "timestamp_epoch_ms")
 }
 
-/// Give a directly-emitted payload the same envelope fields the layer stamps on
-/// every tracing event, so both kinds of record are readable the same way.
+/// Give a directly-emitted payload the `level` default the layer stamps on
+/// every tracing event. The timestamp comes from the builder's
+/// `timestamp_now`, so both kinds of record are readable the same way.
 ///
-/// A non-object payload is left alone: it has nowhere to put the fields, and
+/// A non-object payload is left alone: it has nowhere to put the field, and
 /// wrapping it would change the shape the caller asked for.
-fn stamp_log_metadata(payload: serde_json::Value) -> serde_json::Value {
+fn default_log_level(payload: serde_json::Value) -> serde_json::Value {
     let serde_json::Value::Object(mut map) = payload else {
         return payload;
     };
     map.entry("level".to_string())
         .or_insert_with(|| serde_json::Value::String("info".to_string()));
-    map.insert(
-        "timestamp_epoch_ms".to_string(),
-        serde_json::Value::Number(jiff::Timestamp::now().as_millisecond().into()),
-    );
     serde_json::Value::Object(map)
 }
 

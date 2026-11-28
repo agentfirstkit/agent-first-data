@@ -10,16 +10,20 @@
 //! - Redaction: [`redacted_value`] / [`Redactor::value`] (JSON values), [`redact_url_secrets`] /
 //!   [`Redactor::url`] (URL strings), [`redact_urls_in_text`] / [`Redactor::urls_in_text`]
 //!   (explicit prose URL spans), [`redact_argv`] / [`Redactor::argv`] (command lines) —
-//!   `Redactor` carries custom `secret_names`/`url_names`/`reveal_names`/`policy`
+//!   `Redactor` carries custom `secret_names`/`url_names`/`reveal_names`/`policy`;
+//!   [`Redactor::value_at`] / [`Redactor::is_secret_path`] judge one selected value by
+//!   its original route ([`document::PathStep`], from [`document::locate`]), so it reads
+//!   exactly as it does inside the whole redacted document
 //! - Output rendering: [`render`] — the single `value × format × options → String` entry point
 //!   for JSON, YAML, and plain (logfmt) output
 //! - Parse utilities: [`normalize_utc_offset`], [`is_valid_rfc3339_date`],
 //!   [`is_valid_rfc3339_time`], [`is_valid_rfc3339`], [`is_valid_bcp47`]
 //! - Closed-world CLI compiler: [`CliSpec`], [`CommandSpec`], [`ArgSpec`],
 //!   [`Combination`], and [`OutputSpec`] generate parsing, typed
-//!   [`ResolvedInvocation`] values, output plans, and help-v2 from one registry.
+//!   [`ResolvedInvocation`] values, output plans, and help-v2 from one registry;
+//!   [`CliMain`] runs a registry CLI's whole lifecycle from `main`.
 //! - Established CLI utilities: [`cli_parse_output`], [`cli_parse_log_filters`]
-//!   (returns [`LogFilters`]), [`CliEmitter`], and [`write_raw`].
+//!   (returns [`LogFilters`]) and [`CliEmitter`] (events, raw bytes, exit code).
 //! - Domain errors and validation: [`ErrorSpec`] / [`ErrorCatalog`] declare
 //!   stable public errors; [`lint_value`] and the `assert_*` helpers validate
 //!   real serialized values in tests.
@@ -31,7 +35,8 @@
 //!   Agent Skills `SKILL.md` front-matter validation
 //! - (feature `skill-admin`): [`skill::run_skill_admin`] — install/uninstall/status a spore's
 //!   embedded Agent Skill across Codex, Claude Code, opencode, and Hermes; returns a typed
-//!   [`skill::SkillReport`]
+//!   [`skill::SkillReport`]. With `cli`, [`skill::skill_cli_commands`] and [`skill::SkillCliRequest`] mount the
+//!   standard `skill status` / `install` / `uninstall` verbs on a program's own CLI
 //! - (feature `tracing`): [`afdata_tracing::AfdataLayer`] is a composable AFDATA
 //!   logging layer with injectable writers and a nested-value
 //!   [`afdata_tracing::StructuredLogHandle`]; [`afdata_tracing::try_init`] is
@@ -50,6 +55,11 @@ pub mod stream_redirect;
 #[cfg(feature = "skill-admin")]
 #[path = "skill.rs"]
 mod skill_admin;
+
+// The standard `skill` verbs for a program built on the closed-world CLI.
+#[cfg(all(feature = "cli", feature = "skill-admin"))]
+#[path = "skill_cli.rs"]
+mod skill_cli;
 
 #[cfg(feature = "skill")]
 #[path = "skill_validation.rs"]
@@ -87,6 +97,7 @@ mod cli_afdata;
 
 // The one atomic file installation every writer in this crate goes through.
 mod atomic_file;
+pub use atomic_file::AtomicWrite;
 mod formatting;
 mod lint;
 mod output;
@@ -97,28 +108,29 @@ mod validation;
 #[cfg(feature = "cli")]
 pub use cli::{
     CliEmitter, CliEmitterError, LogFilters, build_cli_version, cli_parse_log_filters,
-    cli_parse_output, cli_render_version, write_raw, write_raw_exit,
+    cli_parse_output, cli_render_version,
 };
 #[cfg(feature = "cli")]
 pub use cli_afdata::{
-    build_afdata_cli, cli_error_event, cli_help_event, cli_invocation_invalid_event,
-    cli_output_setup_failed_event, cli_output_write_failed_event, cli_version_event,
-    render_cli_reference,
+    CliHandler, CliMain, CliStop, PreparedCli, ProcessEmitter, build_afdata_cli, cli_error_event,
+    cli_help_event, cli_invocation_invalid_event, cli_output_setup_failed_event,
+    cli_output_write_failed_event, cli_version_event, render_cli_reference, run_with_plan,
 };
 #[cfg(feature = "cli")]
 pub use cli_spec::{
     ArgSpec, ArgSyntax, ArgValueType, BoundCliSpec, BoundInvocation, BoundOutcome, BuiltCliSpec,
     CliError, CliErrorRule, CliHelpV2, CliOutcome, CliShape, CliSpec, CliSpecError, CliValue,
-    Combination, CommandSpec, ExitCodeSpec, FixedValue, HostScheme, OutputLifecycle, OutputPlan,
-    OutputSpec, ResolvedDocs, ResolvedHelp, ResolvedInvocation, ResolvedVersion, SourceError,
-    SourceScheme, SourceSet, SyntheticInvocation, ValueSource,
+    Combination, CommandSpec, ExitCodeSpec, FixedValue, HostScheme, InvocationReadError,
+    InvocationReadProblem, OutputLifecycle, OutputPlan, OutputSpec, ResolvedDocs, ResolvedHelp,
+    ResolvedInvocation, ResolvedVersion, SourceError, SourceScheme, SourceSet, SyntheticInvocation,
+    ValueSource,
 };
 pub use error_catalog::{ErrorCatalog, ErrorCatalogError, ErrorSpec};
 pub use formatting::render;
 pub use lint::{
     LintFinding, LintOptions, LintSeverity, RedactionCanaryError, assert_no_lint_findings,
     assert_no_lint_findings_with_options, assert_redaction_canary_absent, assert_strict_event,
-    lint_value,
+    lint_field_value, lint_value,
 };
 pub use output::OutputFormat;
 #[cfg(feature = "cli")]

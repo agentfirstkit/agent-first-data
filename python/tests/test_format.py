@@ -852,3 +852,31 @@ def test_output_options_preserve_existing_positional_arguments():
     options = OutputOptions((), ("legacy",), None, PlainStyle.Raw)
     rendered = json.loads(render({"legacy": "https://example.test/?token_secret=hidden"}, OutputFormat.JSON, options=options))
     assert rendered == {"legacy": "https://example.test/?token_secret=***"}
+
+
+def test_timestamp_now_stamps_log_and_progress_payloads():
+    import time
+
+    before = time.time_ns() // 1_000_000
+    source = {"message": "m", "timestamp_epoch_ms": 1}
+    log = json_log(source).timestamp_now().build().to_dict()["log"]
+    progress = json_progress({"message": "m"}).timestamp_now().build().to_dict()["progress"]
+    after = time.time_ns() // 1_000_000
+    for payload in (log, progress):
+        assert isinstance(payload["timestamp_epoch_ms"], int)
+        assert before <= payload["timestamp_epoch_ms"] <= after
+        assert payload["message"] == "m"
+    assert source["timestamp_epoch_ms"] == 1
+
+
+def test_timestamp_now_leaves_non_object_payload_unchanged():
+    assert json_log(["custom", 1]).timestamp_now().build().to_dict()["log"] == ["custom", 1]
+
+
+def test_structural_route_redaction():
+    from agent_first_data import RedactionPolicy, is_secret_path, redacted_value_at
+
+    for case in _load("redacted_value_at.json"):
+        path = case["path"]
+        assert redacted_value_at(path, case["input"], policy=RedactionPolicy.TraceOnly) == case["expected"]
+        assert is_secret_path(path, policy=RedactionPolicy.TraceOnly) is case["secret"]

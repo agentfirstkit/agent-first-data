@@ -19,7 +19,7 @@ afdata_args_positional project PROJECT "Project to deploy"
 afdata_args_rest WRANGLER_ARG "Arguments forwarded to wrangler"
 afdata_args_parse "$@"
 
-account_id="$(afdata_config_get "$config_path" cloudflare.account_id)"
+account_id="$(afdata_cli value "$config_path" cloudflare.account_id)"
 afdata_log info "Preparing ${project} for account ${account_id}"
 
 if [ "$dry_run" = false ]; then
@@ -78,7 +78,7 @@ use `AFDATA_OUTPUT` (`json` by default) and `AFDATA_OUTPUT_TO` (`split` by
 default).
 
 After loading, `AFDATA_BASH_API_VERSION` contains the integer API version of
-the helper surface (currently `2`). A script that depends on a pinned helper
+the helper surface (currently `3`). A script that depends on a pinned helper
 contract can check this value immediately after sourcing; incompatible helper
 changes increment it. `afdata_cli` is the public escape hatch for invoking the
 selected `AFDATA_BIN` without duplicating its path lookup.
@@ -157,12 +157,13 @@ that reports a result belongs on `afdata_result`.
 
 ## Config and events
 
-`afdata_config_get FILE KEY [DEFAULT]` delegates to `afdata value`, so the same
-format detection, dot-path grammar, empty-stdout-on-failure behavior, and
-secret gate apply:
+Read a config value with `afdata_cli value FILE KEY [--default VALUE]`, so
+format detection, the dot-path grammar, empty-stdout-on-failure behavior, and
+the secret gate apply, along with `--input-format`, `--slug-field` and
+`--reveal-secret`. There is no shorter wrapper to learn:
 
 ```bash
-host="$(afdata_config_get config.toml server.host localhost)"
+host="$(afdata_cli value config.toml server.host --default localhost)"
 token_secret="$(afdata_cli value config.toml service.token_secret --reveal-secret)"
 ```
 
@@ -269,13 +270,16 @@ not call `exit` (the cleanup would be skipped); a trap set afterwards
 replaces it, and the next `afdata_mktemp` call re-attaches it. Call it in the
 main shell, not inside `$(...)`, where neither `VAR` nor the trap would survive.
 
-`afdata_try OUT_VAR STATUS_VAR COMMAND [ARG ...]` captures stdout and stderr
-merged into `OUT_VAR` and the exit status into `STATUS_VAR`, and always returns
-0, so `set -e` never fires on the captured failure:
+`afdata_try OUT_VAR ERR_VAR STATUS_VAR COMMAND [ARG ...]` captures stdout into
+`OUT_VAR`, stderr into `ERR_VAR` and the exit status into `STATUS_VAR`, and
+always returns 0, so `set -e` never fires on the captured failure. The literal
+`&1` as `ERR_VAR` merges stderr into `OUT_VAR`, the same convention as
+`afdata_spawn`:
 
 ```bash
-afdata_try out status some-command --flag
-[ "$status" -eq 3 ] || fail "unexpected status $status"
+afdata_try out err status some-command --flag
+[ "$status" -eq 3 ] || fail "unexpected status $status: $err"
+afdata_try out '&1' status some-command --flag
 ```
 
 The command runs in a subshell, so a function's variable assignments do not

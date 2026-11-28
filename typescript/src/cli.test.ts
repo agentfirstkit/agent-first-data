@@ -214,7 +214,7 @@ describe("render", () => {
 describe("CliEmitter", () => {
   it("writes events and tracks terminal state", () => {
     const lines: string[] = [];
-    const emitter = new CliEmitter((line) => lines.push(line), "json");
+    const emitter = CliEmitter.stream((line) => lines.push(String(line)), "json");
     emitter.emit(jsonLog({ level: "info", message: "startup", event: "startup" }).build());
     emitter.emit(jsonResult({ rows: 2 }).build());
     assert.equal(lines.length, 2);
@@ -229,7 +229,7 @@ describe("CliEmitter", () => {
     ];
     for (const format of ["json", "plain", "yaml"] as const) {
       const lines: string[] = [];
-      const emitter = new CliEmitter((line) => lines.push(line), format);
+      const emitter = CliEmitter.stream((line) => lines.push(String(line)), format);
       for (const event of events) emitter.emit(event);
       assert.equal(lines.length, 2);
       if (format === "json") {
@@ -244,7 +244,7 @@ describe("CliEmitter", () => {
   });
 
   it("rejects duplicate terminal events", () => {
-    const emitter = new CliEmitter(() => undefined, "json");
+    const emitter = CliEmitter.stream(() => undefined, "json");
     emitter.emit(jsonResult({ rows: 2 }).build());
     assert.throws(
       () => emitter.emit(jsonError("late_error", "too late").build()),
@@ -253,7 +253,7 @@ describe("CliEmitter", () => {
   });
 
   it("rejects non-terminal events after terminal", () => {
-    const emitter = new CliEmitter(() => undefined, "json");
+    const emitter = CliEmitter.stream(() => undefined, "json");
     emitter.emit(jsonResult({ rows: 2 }).build());
     assert.throws(
       () => emitter.emit(jsonProgress({ message: "working", percent: 100 }).build()),
@@ -262,34 +262,27 @@ describe("CliEmitter", () => {
   });
 
   it("returns writer errors", () => {
-    const emitter = new CliEmitter(() => {
+    const emitter = CliEmitter.stream(() => {
       throw new Error("closed");
     }, "json");
     assert.throws(() => emitter.emit(jsonResult({ rows: 2 }).build()), /closed/);
   });
 
-  it("does not commit terminal state when the writer fails", () => {
-    const lines: string[] = [];
-    let failed = false;
-    const emitter = new CliEmitter((line) => {
-      if (!failed) {
-        failed = true;
-        throw new Error("retry");
-      }
-      lines.push(line);
+  it("a terminal event that failed to write still ends the command", () => {
+    const emitter = CliEmitter.stream(() => {
+      throw new Error("retry");
     }, "json");
     const event = jsonResult({ rows: 2 }).build();
     assert.throws(() => emitter.emit(event), /retry/);
-    emitter.emit(event);
-    assert.equal(lines.length, 1);
+    assert.throws(() => emitter.emit(event), /duplicate terminal/);
   });
 
   it("finite mode splits result to the primary sink and diagnostics to the diagnostic sink", () => {
     const out: string[] = [];
     const err: string[] = [];
-    const emitter = CliEmitter.finiteWith(
-      (line) => out.push(line),
-      (line) => err.push(line),
+    const emitter = CliEmitter.finite(
+      (line) => out.push(String(line)),
+      (line) => err.push(String(line)),
       "json",
     );
     emitter.emit(jsonProgress({ message: "working", percent: 50 }).build());
@@ -306,9 +299,9 @@ describe("CliEmitter", () => {
   it("finite mode routes error (not result) to the diagnostic sink", () => {
     const out: string[] = [];
     const err: string[] = [];
-    const emitter = CliEmitter.finiteWith(
-      (line) => out.push(line),
-      (line) => err.push(line),
+    const emitter = CliEmitter.finite(
+      (line) => out.push(String(line)),
+      (line) => err.push(String(line)),
       "json",
     );
     emitter.emit(jsonError("boom", "it broke").build());
@@ -319,7 +312,7 @@ describe("CliEmitter", () => {
 
   it("stream mode collapses every event onto the single writer", () => {
     const lines: string[] = [];
-    const emitter = CliEmitter.stream((line) => lines.push(line), "json");
+    const emitter = CliEmitter.stream((line) => lines.push(String(line)), "json");
     emitter.emit(jsonProgress({ message: "working", percent: 50 }).build());
     emitter.emit(jsonLog({ level: "info", message: "startup", event: "startup" }).build());
     emitter.emit(jsonError("boom", "it broke").build());
@@ -327,22 +320,9 @@ describe("CliEmitter", () => {
     assert.deepEqual(lines.map((line) => JSON.parse(line).kind), ["progress", "log", "error"]);
   });
 
-  it("the unified constructor is stream mode (no split)", () => {
-    const lines: string[] = [];
-    const emitter = new CliEmitter((line) => lines.push(line), "json");
-    emitter.emit(jsonError("boom", "it broke").build());
-    // error stays on the single writer — no diagnostic sink to divert it.
-    assert.equal(lines.length, 1);
-    assert.ok(lines[0]!.includes('"kind":"error"'));
-  });
-});
-
-// ── CliEmitter finish helpers ─────────────────────────────────────────────────
-
-describe("CliEmitter finish helpers", () => {
   it("finish returns the success code on a successful write", () => {
     const lines: string[] = [];
-    const emitter = new CliEmitter((line) => lines.push(line), "json");
+    const emitter = CliEmitter.stream((line) => lines.push(String(line)), "json");
     assert.equal(emitter.finish(jsonResult({ ok: true }).build(), 0), 0);
     assert.equal(lines.length, 1);
     assert.ok(lines[0]!.includes('"kind":"result"'));
@@ -350,7 +330,7 @@ describe("CliEmitter finish helpers", () => {
 
   it("finish returns the caller's success code even for an error event (exit code is the caller's)", () => {
     const lines: string[] = [];
-    const emitter = new CliEmitter((line) => lines.push(line), "json");
+    const emitter = CliEmitter.stream((line) => lines.push(String(line)), "json");
     assert.equal(emitter.finish(jsonError("boom", "it broke").build(), 1), 1);
     assert.ok(lines[0]!.includes('"kind":"error"'));
   });
@@ -358,7 +338,7 @@ describe("CliEmitter finish helpers", () => {
   it("finishResult writes a result to the primary sink and returns 0", () => {
     const out: string[] = [];
     const err: string[] = [];
-    const emitter = CliEmitter.finiteWith((l) => out.push(l), (l) => err.push(l), "json");
+    const emitter = CliEmitter.finite((l) => out.push(String(l)), (l) => err.push(String(l)), "json");
     assert.equal(emitter.finishResult({ rows: 3 }), 0);
     assert.equal(out.length, 1);
     assert.equal(err.length, 0);
@@ -370,7 +350,7 @@ describe("CliEmitter finish helpers", () => {
     // finish(event, exitCode). No finishError shortcut.
     const out: string[] = [];
     const err: string[] = [];
-    const emitter = CliEmitter.finiteWith((l) => out.push(l), (l) => err.push(l), "json");
+    const emitter = CliEmitter.finite((l) => out.push(String(l)), (l) => err.push(String(l)), "json");
     const event = jsonError("ping_failed", "no route").hint("check --host").build();
     assert.equal(emitter.finish(event, 1), 1);
     assert.equal(out.length, 0);
@@ -383,7 +363,7 @@ describe("CliEmitter finish helpers", () => {
   });
 
   it("finish maps a broken pipe (EPIPE) to exit code 0", () => {
-    const emitter = new CliEmitter(() => {
+    const emitter = CliEmitter.stream(() => {
       const e = new Error("write EPIPE") as NodeJS.ErrnoException;
       e.code = "EPIPE";
       throw e;
@@ -400,43 +380,69 @@ describe("CliEmitter finish helpers", () => {
 
   it("finish maps any other write failure to exit code 4 and reports it on stderr in stream mode", () => {
     const stderr: string[] = [];
-    const emitter = new CliEmitter(() => {
+    const emitter = CliEmitter.stream(() => {
       throw new Error("disk full");
     }, "json");
-    (emitter as unknown as { processStderr: (line: string) => void }).processStderr = (line) => stderr.push(line);
+    (emitter as unknown as { processStderr: (line: string) => void }).processStderr = (line) => stderr.push(String(line));
     assert.equal(emitter.finish(jsonResult({ ok: true }).build(), 0), 4);
     assertOutputWriteFailed(stderr);
   });
 
   it("finish reports an unwritable result on the diagnostic sink, and a closed reader stays silent", () => {
     let diagnostic: string[] = [];
-    const failing = CliEmitter.finiteWith(
+    const failing = CliEmitter.finite(
       () => {
         throw new Error("disk full");
       },
-      (line) => diagnostic.push(line),
+      (line) => diagnostic.push(String(line)),
       "json",
     );
     assert.equal(failing.finishResult({ rows: 2 }), 4);
     assertOutputWriteFailed(diagnostic);
 
     diagnostic = [];
-    const closed = CliEmitter.finiteWith(
+    const closed = CliEmitter.finite(
       () => {
         const e = new Error("write EPIPE") as NodeJS.ErrnoException;
         e.code = "EPIPE";
         throw e;
       },
-      (line) => diagnostic.push(line),
+      (line) => diagnostic.push(String(line)),
       "json",
     );
     assert.equal(closed.finishResult({}), 0);
     assert.deepEqual(diagnostic, []);
   });
 
+  it("writeRaw is unchanged and records failure for exitCode", () => {
+    const out: string[] = [];
+    const diagnostic: string[] = [];
+    const ok = CliEmitter.finite((t) => out.push(String(t)), (t) => diagnostic.push(String(t)), "json");
+    ok.writeRaw("# docs\n");
+    assert.deepEqual(out, ["# docs\n"]);
+    assert.equal(ok.exitCode(0), 0);
+
+    const closed = CliEmitter.finite(() => {
+      const e = new Error("write EPIPE") as NodeJS.ErrnoException;
+      e.code = "EPIPE";
+      throw e;
+    }, (t) => diagnostic.push(String(t)), "json");
+    assert.throws(() => closed.writeRaw("x"), /EPIPE/);
+    assert.equal(closed.exitCode(3), 0);
+    assert.deepEqual(diagnostic, []);
+
+    const failed = CliEmitter.finite(() => {
+      throw new Error("disk full");
+    }, (t) => diagnostic.push(String(t)), "json");
+    assert.throws(() => failed.writeRaw("x"), /disk full/);
+    assert.equal(failed.exitCode(0), 4);
+    assert.equal(failed.exitCode(0), 4);
+    assertOutputWriteFailed(diagnostic);
+  });
+
   it("finish returns 1 for an event the emitter refuses", () => {
     const out: string[] = [];
-    const emitter = new CliEmitter((line) => out.push(line), "json");
+    const emitter = CliEmitter.stream((line) => out.push(String(line)), "json");
     assert.equal(emitter.finishResult({}), 0);
     assert.equal(emitter.finishResult({}), 1);
     assert.equal(out.length, 1);
@@ -492,7 +498,7 @@ it("real process stdout tolerates an asynchronously closed pipe", { skip: closed
   const script = `import { CliEmitter } from ${JSON.stringify(moduleUrl)};
     process.stdin.resume();
     process.stdin.on("end", () => {
-      process.exitCode = CliEmitter.finite("json").finishResult({ ok: true });
+      process.exitCode = CliEmitter.fromOutputTo("split", "json").finishResult({ ok: true });
     });`;
   const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
     stdio: ["pipe", "pipe", "pipe"],

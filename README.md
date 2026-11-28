@@ -243,7 +243,7 @@ combination resolution, version, and help-v2; the whole CLI surface sits behind
 the default-on `cli` feature. Argv is only ever parsed through a registry —
 there is no raw pre-parser. A resolved `OutputPlan` carries typed
 `OutputFormat` / `OutputTo` values; applications retain control of command
-lifetime and output policy while using `CliEmitter`, `write_raw`, and the
+lifetime and output policy while using `CliEmitter` (events, raw documents, exit code) and the
 optional stream-redirection module.
 
 Rust arguments may also declare `SourceSet::config()` or

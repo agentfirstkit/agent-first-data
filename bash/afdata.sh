@@ -11,7 +11,7 @@ fi
 _AFDATA_SH_LOADED=1
 # Public API marker read by callers that pin a supported helper surface.
 # shellcheck disable=SC2034
-AFDATA_BASH_API_VERSION=2
+AFDATA_BASH_API_VERSION=3
 
 _AFDATA_ARGS_OPTION_VARS=()
 _AFDATA_ARGS_OPTION_FLAGS=()
@@ -137,20 +137,6 @@ _afdata_function_error() {
     :
   fi
   return 2
-}
-
-afdata_config_get() {
-  if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
-    _afdata_function_error \
-      "afdata_config_get requires FILE, KEY, and an optional DEFAULT" \
-      "usage: afdata_config_get <FILE> <KEY> [DEFAULT]"
-    return 2
-  fi
-  if [ "$#" -eq 3 ]; then
-    afdata_cli value "$1" "$2" --default "$3"
-  else
-    afdata_cli value "$1" "$2"
-  fi
 }
 
 # Read an enumeration into a Bash array: afdata_into ARRAY_NAME VERB ARGS...
@@ -350,32 +336,64 @@ _afdata_attach_tmp_trap() {
 _afdata_cleanup_tmp' EXIT
 }
 
-# Run COMMAND with stdout and stderr merged into the variable named OUT_VAR and
-# its exit status in STATUS_VAR, and return 0 whatever the command did, so
+# Run COMMAND with stdout in the variable named OUT_VAR, stderr in ERR_VAR (the
+# literal &1 merges it into OUT_VAR, the convention afdata_spawn uses) and its
+# exit status in STATUS_VAR, and return 0 whatever the command did, so
 # `set -e` never fires on the captured failure and the caller asserts on the
 # values instead:
 #
-#     afdata_try out status some-command --flag
+#     afdata_try out err status some-command --flag
 #     [ "$status" -eq 3 ] || fail "..."
+#     afdata_try out '&1' status some-command --flag
 #
-# COMMAND runs in a subshell (command substitution), so a shell function's
-# variable assignments do not reach the caller. Returns 2 on a usage error.
+# The three names must differ. COMMAND runs in a subshell (command
+# substitution), so a shell function's variable assignments do not reach the
+# caller. Returns 2 on a usage error.
 afdata_try() {
-  if [ "$#" -lt 3 ]; then
+  if [ "$#" -lt 4 ]; then
     _afdata_function_error \
-      "afdata_try requires OUT_VAR, STATUS_VAR and a command" \
-      "usage: afdata_try <OUT_VAR> <STATUS_VAR> COMMAND [ARG ...]"
+      "afdata_try requires OUT_VAR, ERR_VAR, STATUS_VAR and a command" \
+      "usage: afdata_try <OUT_VAR> <ERR_VAR|&1> <STATUS_VAR> COMMAND [ARG ...]"
     return 2
   fi
-  local _afdata_internal_out_var="$1" _afdata_internal_status_var="$2"
-  local _afdata_internal_out _afdata_internal_status
-  shift 2
-  if _afdata_internal_out="$("$@" 2>&1)"; then
-    _afdata_internal_status=0
+  if ! _afdata_args_valid_var "$1" || ! _afdata_args_valid_var "$3" \
+    || { [ "$2" != "&1" ] && ! _afdata_args_valid_var "$2"; } \
+    || [ "$1" = "$3" ] || [ "$1" = "$2" ] || [ "$2" = "$3" ]; then
+    _afdata_function_error \
+      "afdata_try requires distinct, valid output variable names" \
+      "usage: afdata_try <OUT_VAR> <ERR_VAR|&1> <STATUS_VAR> COMMAND [ARG ...]"
+    return 2
+  fi
+  local _afdata_internal_out_var="$1" _afdata_internal_err_var="$2"
+  local _afdata_internal_status_var="$3"
+  local _afdata_internal_out _afdata_internal_err="" _afdata_internal_status
+  local _afdata_internal_errfile=""
+  shift 3
+  if [ "$_afdata_internal_err_var" = "&1" ]; then
+    if _afdata_internal_out="$("$@" 2>&1)"; then
+      _afdata_internal_status=0
+    else
+      _afdata_internal_status=$?
+    fi
   else
-    _afdata_internal_status=$?
+    # Stderr goes through a file so stdout and stderr are two captures.
+    _afdata_internal_errfile="$(mktemp "${TMPDIR:-/tmp}/afdata-try.XXXXXX")" || return $?
+    if _afdata_internal_out="$("$@" 2>"$_afdata_internal_errfile")"; then
+      _afdata_internal_status=0
+    else
+      _afdata_internal_status=$?
+    fi
+    _afdata_internal_err="$(cat "$_afdata_internal_errfile")" || {
+      _afdata_internal_status=$?
+      rm -f "$_afdata_internal_errfile"
+      return "$_afdata_internal_status"
+    }
+    rm -f "$_afdata_internal_errfile" || return $?
   fi
   printf -v "$_afdata_internal_out_var" '%s' "$_afdata_internal_out"
+  if [ "$_afdata_internal_err_var" != "&1" ]; then
+    printf -v "$_afdata_internal_err_var" '%s' "$_afdata_internal_err"
+  fi
   printf -v "$_afdata_internal_status_var" '%s' "$_afdata_internal_status"
   return 0
 }

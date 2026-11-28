@@ -50,6 +50,19 @@ pub enum DocumentError {
         path: String,
         got: String,
     },
+    /// An operation over a container's children — a `*` in a path pattern —
+    /// found `null` at `path`. Distinct from [`Self::NotContainer`] because a
+    /// `null` is commonly an unset collection, which a caller may well want to
+    /// read as empty, while a scalar there is a real shape mismatch.
+    NullContainer {
+        path: String,
+    },
+    /// An operation over a container's children found a scalar at `path`.
+    /// `got` is a [`Value::kind_name`](crate::document::Value::kind_name).
+    NotContainer {
+        path: String,
+        got: String,
+    },
     TypeMismatch {
         path: String,
         expected: String,
@@ -134,6 +147,10 @@ pub enum DocumentError {
     EmptyInput {
         source: String,
     },
+    /// The file was installed, but its crash durability could not be confirmed.
+    CommitUncertain {
+        detail: String,
+    },
     IoError {
         detail: String,
     },
@@ -203,6 +220,21 @@ impl fmt::Display for DocumentError {
             DocumentError::NotTraversable { path, got } => {
                 write!(f, "path `{path}` is {got}, cannot traverse further")
             }
+            DocumentError::NullContainer { path } if path.is_empty() => {
+                write!(
+                    f,
+                    "the document is empty (its root is null); there are no children"
+                )
+            }
+            DocumentError::NullContainer { path } => {
+                write!(f, "path `{path}` is null, so it has no children")
+            }
+            DocumentError::NotContainer { path, got } if path.is_empty() => {
+                write!(f, "the document root is {got}, which has no children")
+            }
+            DocumentError::NotContainer { path, got } => {
+                write!(f, "path `{path}` is {got}, which has no children")
+            }
             DocumentError::TypeMismatch {
                 path,
                 expected,
@@ -257,7 +289,7 @@ impl fmt::Display for DocumentError {
                     "{source} is empty (zero bytes); there is no document to read"
                 )
             }
-            DocumentError::IoError { detail } => {
+            DocumentError::IoError { detail } | DocumentError::CommitUncertain { detail } => {
                 write!(f, "io error: {detail}")
             }
             DocumentError::UnsupportedOperation {
@@ -272,6 +304,11 @@ impl fmt::Display for DocumentError {
 impl std::error::Error for DocumentError {}
 
 impl DocumentError {
+    /// Whether a complete new file may already have been installed.
+    pub const fn commit_uncertain(&self) -> bool {
+        matches!(self, Self::CommitUncertain { .. })
+    }
+
     /// Stable, program-decidable error code for this failure category.
     ///
     /// Multiple variants share a code only when callers should handle them in
@@ -292,16 +329,41 @@ impl DocumentError {
             | Self::IndexOutOfBounds { .. }
             | Self::UnregisteredArray { .. } => "document_path_not_found",
             Self::NotTraversable { .. } | Self::TypeMismatch { .. } => "document_type_mismatch",
+            Self::NullContainer { .. } => "document_null_value",
+            Self::NotContainer { .. } => "document_not_container",
             Self::SlugNotFound { .. } => "document_slug_not_found",
             Self::AmbiguousMatch { .. } => "document_ambiguous_match",
             Self::SlugAlreadyExists { .. } => "document_slug_exists",
             Self::EmptyInput { .. } => "document_empty",
-            Self::IoError { .. } => "document_io_failed",
+            Self::IoError { .. } | Self::CommitUncertain { .. } => "document_io_failed",
             Self::UnsupportedOperation { .. } => "document_unsupported_operation",
             Self::EmptyPath | Self::EmptyValues | Self::InvalidArgument { .. } => {
                 "document_invalid_argument"
             }
         }
+    }
+
+    /// Whether this error means "nothing is at that address": the family a
+    /// caller with a fallback for an absent value is entitled to swallow.
+    ///
+    /// A structural miss (no such key, an index past the end, an array nothing
+    /// names elements of) and a named miss (no element matched) qualify, and so
+    /// does a path that runs *through* a scalar ([`Self::NotTraversable`]):
+    /// nothing is at `b.version` when `b` is a string either.
+    /// [`Self::AmbiguousMatch`] deliberately does not — several elements
+    /// answered, so there is something there, just not one thing — and neither
+    /// does a [`Self::TypeMismatch`], which is a real fault.
+    #[must_use]
+    pub fn is_address_miss(&self) -> bool {
+        matches!(
+            self,
+            Self::PathNotFound { .. }
+                | Self::UnknownSegment { .. }
+                | Self::IndexOutOfBounds { .. }
+                | Self::UnregisteredArray { .. }
+                | Self::SlugNotFound { .. }
+                | Self::NotTraversable { .. }
+        )
     }
 
     /// Best-effort, content-free source location for a parse failure.

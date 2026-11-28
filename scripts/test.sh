@@ -105,6 +105,8 @@ build_afdata() {
     echo "afdata shell bash emitted a kit that does not parse" >&2
     return 1
   fi
+  # shellcheck source=/dev/stdin
+  source /dev/stdin <<<"$kit"
 }
 
 # Markdown teaches the assign-then-test form: a command substitution that is
@@ -256,6 +258,8 @@ run_unit() {
 }
 
 run_package() {
+  # The package step's scratch space comes from the kit, which build_afdata loads.
+  declare -F afdata_mktemp >/dev/null || build_afdata
   echo ""
   echo "[package] Rust"
   rust_package_list="$(cd "$ROOTPATH" && cargo package --allow-dirty --no-verify --list)"
@@ -280,47 +284,14 @@ run_package() {
       exit 1
     fi
   done
-  rust_smoke="$(mktemp -d)"
+  rust_smoke=""
+  afdata_mktemp -d rust_smoke
   (cd "$ROOTPATH" && cargo install --path . --root "$rust_smoke/cargo-root" --locked --features skill-admin >/dev/null)
   if [ -x "$rust_smoke/cargo-root/bin/afdata.exe" ]; then
     afdata_bin="$rust_smoke/cargo-root/bin/afdata.exe"
   else
     afdata_bin="$rust_smoke/cargo-root/bin/afdata"
   fi
-  # Preflight the guard dogfood below, once, here — where the failure can name
-  # its own cause. `mktemp -d` follows $TMPDIR; `guard tmp_path` deliberately
-  # refuses to read it and accepts only the platform's own temp area. On a
-  # machine where those two disagree, every guarded cleanup below fails, and
-  # the first one to do so is several steps away from the reason.
-  if ! "$afdata_bin" guard tmp_path "$rust_smoke" >/dev/null 2>&1; then
-    echo "afdata guard tmp_path rejected this step's own mktemp -d directory:" >&2
-    echo "  $rust_smoke" >&2
-    echo "TMPDIR=${TMPDIR:-<unset>} resolves outside the platform temp area that" >&2
-    echo "guard tmp_path recognizes, so the guard dogfood cannot run here." >&2
-    echo "Unset TMPDIR (or point it back inside the system temp area) and rerun." >&2
-    exit 1
-  fi
-  # Dogfood the guard this package step's own `mktemp -d` scratch directories
-  # through: every one of them is created bare above and removed unguarded
-  # below otherwise, which is exactly the destructive-operand-guard's target
-  # shape. `$afdata_bin` (installed just above) stays alive for this whole
-  # function, so every later cleanup site can reuse it too.
-  guarded_rm_rf_tmp() {
-    local target
-    target="$("$afdata_bin" guard tmp_path "$1")"
-    rm -rf -- "$target"
-  }
-  # The checkout-relative counterpart, for build artifacts under $ROOTPATH: no
-  # TYPE in the vocabulary names that root on its own — `cwd_path` would only
-  # match if this script were always invoked from the repo root, and it is not
-  # (`bash /path/to/scripts/test.sh` from anywhere is supported). $ROOTPATH is
-  # resolved from BASH_SOURCE, so the anchor exists; `--under` is how it gets
-  # handed to the guard.
-  guarded_rm_rf_in_checkout() {
-    local target
-    target="$("$afdata_bin" guard path "$1" --under "$ROOTPATH")"
-    rm -rf -- "$target"
-  }
   "$afdata_bin" --version >/dev/null
   "$afdata_bin" shell bash > "$rust_smoke/afdata.sh"
   cmp "$ROOTPATH/bash/afdata.sh" "$rust_smoke/afdata.sh"
@@ -371,7 +342,8 @@ RS
 
   echo ""
   echo "[package] Python"
-  py_out="$(mktemp -d)"
+  py_out=""
+  afdata_mktemp -d py_out
   had_py_build=0
   had_py_egg=0
   [ -d "$ROOTPATH/python/build" ] && had_py_build=1
@@ -415,9 +387,8 @@ assert (assets / "protocol-v1.schema.json").is_file()
 assert (assets / "cli-help-v2.schema.json").is_file()
 assert (assets / "cli-spec-v1.schema.json").is_file()
 PY
-  guarded_rm_rf_tmp "$py_out"
   if [ "$had_py_build" -eq 0 ]; then
-    guarded_rm_rf_in_checkout "$ROOTPATH/python/build"
+    afdata_remove path "$ROOTPATH/python/build" --under "$ROOTPATH"
   fi
   if [ "$had_py_egg" -eq 0 ]; then
     # One guarded call per match: the guard takes exactly one VALUE, which is
@@ -425,7 +396,7 @@ PY
     # partially-read one.
     for egg_info in "$ROOTPATH/python"/*.egg-info; do
       [ -e "$egg_info" ] || continue
-      guarded_rm_rf_in_checkout "$egg_info"
+      afdata_remove path "$egg_info" --under "$ROOTPATH"
     done
   fi
 
@@ -452,7 +423,8 @@ if (missing.length) {
   process.exit(1);
 }
 ' "$ts_pack_json"
-  ts_smoke="$(mktemp -d)"
+  ts_smoke=""
+  afdata_mktemp -d ts_smoke
   ts_tarball="$(cd "$ROOTPATH/typescript" && npm pack --json --pack-destination "$ts_smoke" | node -e 'const fs = require("fs"); const pack = JSON.parse(fs.readFileSync(0, "utf8"))[0]; console.log(pack.filename);')"
   (cd "$ts_smoke" && npm init -y >/dev/null && npm install --ignore-scripts "./$ts_tarball" >/dev/null)
   (
@@ -477,14 +449,14 @@ for (const file of [
 }
 JS
   )
-  guarded_rm_rf_tmp "$ts_smoke"
   if [ "$had_ts_dist" -eq 0 ]; then
-    guarded_rm_rf_in_checkout "$ROOTPATH/typescript/dist"
+    afdata_remove path "$ROOTPATH/typescript/dist" --under "$ROOTPATH"
   fi
 
   echo ""
   echo "[package] Go"
-  go_smoke="$(mktemp -d)"
+  go_smoke=""
+  afdata_mktemp -d go_smoke
   mkdir -p "$go_smoke"
   (cd "$go_smoke" && go mod init afdata-go-smoke >/dev/null)
   (cd "$go_smoke" && go mod edit -replace github.com/agentfirstkit/agent-first-data/go="$ROOTPATH/go")
@@ -510,8 +482,6 @@ GO
   test -f "$ROOTPATH/go/assets/protocol-v1.schema.json"
   test -f "$ROOTPATH/go/assets/cli-help-v2.schema.json"
   test -f "$ROOTPATH/go/assets/cli-spec-v1.schema.json"
-  guarded_rm_rf_tmp "$go_smoke"
-  guarded_rm_rf_tmp "$rust_smoke"
   return 0
 }
 

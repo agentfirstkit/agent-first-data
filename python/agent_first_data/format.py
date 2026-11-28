@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -201,6 +202,21 @@ class ProgressBuilder:
         self._payload = payload
         self._trace: dict = {}
 
+    def timestamp_now(self) -> ProgressBuilder:
+        """Write the current time into the payload as ``timestamp_epoch_ms``.
+
+        Milliseconds since the Unix epoch, replacing any existing value. Only a
+        dict payload has a place for the field; any other payload is left
+        unchanged. The caller's dict is not modified.
+        """
+        return self.timestamp_epoch_ms(time.time_ns() // 1_000_000)
+
+    def timestamp_epoch_ms(self, timestamp_epoch_ms: int) -> ProgressBuilder:
+        """Set the timestamp on an object payload, replacing any existing value."""
+        if isinstance(self._payload, dict):
+            self._payload = {**self._payload, "timestamp_epoch_ms": timestamp_epoch_ms}
+        return self
+
     def trace(self, obj: Any) -> ProgressBuilder:
         """Set trace context."""
         self._trace = dict(obj) if isinstance(obj, dict) else obj
@@ -222,6 +238,21 @@ class LogBuilder:
     def __init__(self, payload: Any) -> None:
         self._payload = payload
         self._trace: dict = {}
+
+    def timestamp_now(self) -> LogBuilder:
+        """Write the current time into the payload as ``timestamp_epoch_ms``.
+
+        Milliseconds since the Unix epoch, replacing any existing value. Only a
+        dict payload has a place for the field; any other payload is left
+        unchanged. The caller's dict is not modified.
+        """
+        return self.timestamp_epoch_ms(time.time_ns() // 1_000_000)
+
+    def timestamp_epoch_ms(self, timestamp_epoch_ms: int) -> LogBuilder:
+        """Set the timestamp on an object payload, replacing any existing value."""
+        if isinstance(self._payload, dict):
+            self._payload = {**self._payload, "timestamp_epoch_ms": timestamp_epoch_ms}
+        return self
 
     def trace(self, obj: Any) -> LogBuilder:
         """Set trace context."""
@@ -718,6 +749,51 @@ def redacted_value(
     return v
 
 
+def redacted_value_at(
+    path: Sequence[str | None],
+    value: Any,
+    *,
+    secret_names: Sequence[str] = (),
+    url_names: Sequence[str] = (),
+    reveal_names: Sequence[str] = (),
+    policy: RedactionPolicy | None = None,
+) -> Any:
+    """Redact a selected value in context. Strings are fields and None is an array level."""
+    prefix = path[:MAX_DEPTH]
+    root = value
+    for step in reversed(prefix):
+        root = [root] if step is None else {step: root}
+    shown = redacted_value(root, secret_names=secret_names, url_names=url_names,
+                           reveal_names=reveal_names, policy=policy)
+    for step in prefix:
+        if step is None and isinstance(shown, list):
+            shown = shown[0]
+        elif step is not None and isinstance(shown, dict):
+            shown = shown[step]
+        else:
+            return shown
+    return shown
+
+
+def is_secret_path(
+    path: Sequence[str | None],
+    *,
+    secret_names: Sequence[str] = (),
+    reveal_names: Sequence[str] = (),
+    policy: RedactionPolicy | None = None,
+) -> bool:
+    """Whether the structural path has a concealed field within the policy's scope."""
+    if policy == RedactionPolicy.Off:
+        return False
+    if policy == RedactionPolicy.TraceOnly:
+        if not path or path[0] != "trace":
+            return False
+        path = path[1:]
+    context = _RedactionContext.from_names(secret_names, (), reveal_names)
+    return any(step is not None and context.is_secret_key(step) and step not in context.reveal_names
+               for step in path)
+
+
 def redact_url_secrets(
     url: str,
     *,
@@ -803,7 +879,7 @@ def redact_argv(
     for arg in args:
         if redact_next:
             redact_next = False
-            if not arg.startswith("-"):
+            if not arg.startswith("--"):
                 out.append(REDACTED_MARKER)
                 continue
         if arg.startswith("--"):

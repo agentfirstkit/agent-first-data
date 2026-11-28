@@ -30,7 +30,7 @@ Useful names use Rust casing: `render` (the single
 `redact_urls_in_text`, `redact_argv`, `normalize_utc_offset`, `is_valid_rfc3339_date`,
 `is_valid_rfc3339_time`, `is_valid_rfc3339`, `is_valid_bcp47`, `CliSpec`,
 `CommandSpec`, `ArgSpec`, `Combination`, `OutputSpec`, `SourceSet`,
-`SourceScheme`, `ValueSource`, `ErrorSpec`, `lint_value`,
+`SourceScheme`, `ValueSource`, `ErrorSpec`, `lint_value`, `lint_field_value`,
 `build_afdata_cli`, and `decode_protocol_event`.
 
 The general-purpose features below are on by default; `--no-default-features`
@@ -57,23 +57,35 @@ fn init_logging() -> Result<(), tracing_subscriber::util::TryInitError> {
 }
 ```
 
-For a closed-world CLI, bind exact action handlers and resolve argv to
-`BoundOutcome<R>`. Execute its `BoundOutcome::Run(invocation)` branch with
-`invocation.run()`; the handler is already attached to that invocation. An
-unbound `BuiltCliSpec::resolve_from` still returns `CliOutcome`. The application
-owns the process lifecycle because a finite command, a long-running event
-stream, and raw-byte output need different
-execution and output policies. Use the resolved `OutputPlan` with
-`CliEmitter::finish`, `write_raw`, and, when enabled, `stream_redirect`.
+For a closed-world CLI, `CliMain` is the whole lifecycle from `main`: it binds
+one handler per action, resolves argv, runs an optional `check`, installs
+`--stdout-file`/`--stderr-file`, answers help, version and docs, and settles
+write failures (a closed reader is exit 0, any other failed write exit 4 with
+`output_write_failed`). A handler is the pure step from a `ResolvedInvocation`
+to the program's own command value, `fn(&ResolvedInvocation) -> Result<C,
+CliStop>`; it runs before any sink opens, so a refusal never leaves a redirect
+file behind. The command then runs with an emitter built from the resolved
+`OutputPlan`, which is the only route to stdout and stderr, raw bytes
+included. `run_with_plan` is the output half alone, for a plan that came from
+somewhere other than the registry.
 [`rust/examples/agent_cli.rs`](examples/agent_cli.rs) shows the finite-command
 case.
+
+Read a resolved invocation only through its typed accessors: `text`, `flag`,
+`integer::<T>`, `json_text`, `key_value`, `source` and their optional and
+repeated forms. Asking for an id the matched combination does not declare, as
+the wrong type, or as an integer type the declared `range` does not fit is an
+`InvocationReadError` — a defect in the program, reported as
+`cli_invocation_invalid` at exit 1. Put every fixed bound in `ArgSpec::range`,
+so the caller gets a usage error at exit 2 instead.
 
 An `ArgSpec` can declare indirect values with
 `sources(SourceSet::config())` (`env:NAME`, `file:PATH[#DOT_PATH]`, or
 `file+FORMAT:PATH#DOT_PATH`) or `SourceSet::stream()` (also `stdin`, `fd:N`,
-and `prompt`). Parse the resolved string with that same set, then call
-`ValueSource::read()` for an ordinary value or `read_secret()` for a
-credential. The latter returns
+and `prompt`). The parser classifies the value and the invocation hands over
+that `ValueSource` (`invocation.source(id)`); classification is syntax only,
+so nothing has been read. Call `ValueSource::read()` for an ordinary value or
+`read_secret()` for a credential when the value is actually needed. The latter returns
 `agent_first_data::value_source::SecretString`; its `Debug` and `Display`
 render `***`, and only `expose_secret()` reveals it at the boundary that needs
 the credential. Host-only schemes are declared with `host_scheme` and read by
@@ -90,8 +102,10 @@ Canonical flags are `--stdout-file` and `--stderr-file`. They redirect the corre
   and recurses through collections. `redact_urls_in_text` is the explicit
   scheme-URL-only prose helper; ordinary structured redaction never scans prose.
 - `Redactor::reveal_names` reveals exact structured field names at the selected output boundary. Children still pass through redaction; URL parameters and argv receive no exemption.
+- A value taken out of its document keeps the names above it through its route: `document::locate` (or `Document::locate`) returns the node with its `PathStep`s — object keys and index-free array element steps — and `Redactor::value_at(&steps, &value)` renders it exactly as the whole redacted document shows it. `Redactor::is_secret_path(&steps)` gates printing it raw. Never judge a path by its last segment with `is_secret_name`.
 - YAML/plain quote and escape keys as well as values, sort by UTF-16 code unit order, and render nested objects in arrays as canonical JSON.
 - Logging records use `kind:"log"` with a nested `log` payload and a separate `level` field, so error-level logs are not terminal protocol errors.
+- `json_log(..).timestamp_now()` and `json_progress(..).timestamp_now()` write the current `timestamp_epoch_ms` into an object payload; `AtomicWrite::new(bytes).mode(0o600).new_only().write(path)` is `write_atomic` with explicit permission bits (Unix) and a refuse-existing option.
 - Use `AfdataLayer::new(...).with_writer(...)` when composing tracing or
   retaining a `StructuredLogHandle`; use `try_init` when a global subscriber is
   the desired convenience. Tracing `TRACE` maps to AFDATA `debug`; adapter-owned

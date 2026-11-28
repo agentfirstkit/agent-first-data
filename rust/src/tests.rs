@@ -2022,7 +2022,7 @@ mod cli_emitter_tests {
 
     #[test]
     fn cli_emitter_writes_events_and_tracks_terminal() {
-        let mut emitter = CliEmitter::new(Vec::new(), OutputFormat::Json);
+        let mut emitter = CliEmitter::stream(Vec::new(), OutputFormat::Json);
         emitter
             .emit_log(LogLevel::Info, "startup")
             .expect("log emit");
@@ -2047,7 +2047,7 @@ mod cli_emitter_tests {
         let formats = [OutputFormat::Json, OutputFormat::Plain, OutputFormat::Yaml];
 
         for format in formats {
-            let mut emitter = CliEmitter::new(Vec::new(), format);
+            let mut emitter = CliEmitter::stream(Vec::new(), format);
             emitter
                 .emit_log(LogLevel::Info, "startup")
                 .expect("log emit");
@@ -2082,7 +2082,7 @@ mod cli_emitter_tests {
 
     #[test]
     fn cli_emitter_rejects_duplicate_terminal() {
-        let mut emitter = CliEmitter::new(Vec::new(), OutputFormat::Json);
+        let mut emitter = CliEmitter::stream(Vec::new(), OutputFormat::Json);
         emitter
             .emit_result(json!({"rows": 2}))
             .expect("result emit");
@@ -2094,7 +2094,7 @@ mod cli_emitter_tests {
 
     #[test]
     fn cli_emitter_rejects_non_terminal_after_terminal() {
-        let mut emitter = CliEmitter::new(Vec::new(), OutputFormat::Json);
+        let mut emitter = CliEmitter::stream(Vec::new(), OutputFormat::Json);
         emitter
             .emit_result(json!({"rows": 2}))
             .expect("result emit");
@@ -2121,7 +2121,7 @@ mod cli_emitter_tests {
 
     #[test]
     fn cli_emitter_returns_writer_errors() {
-        let mut emitter = CliEmitter::new(FailingWriter, OutputFormat::Json);
+        let mut emitter = CliEmitter::stream(FailingWriter, OutputFormat::Json);
         let err = emitter
             .emit_result(json!({"rows": 2}))
             .expect_err("writer failure must be returned");
@@ -2144,7 +2144,7 @@ mod cli_emitter_tests {
     #[test]
     fn cli_emitter_finish_maps_outcomes_to_exit_codes() {
         // Success writes the terminal event and returns the caller's code.
-        let mut ok = CliEmitter::new(Vec::new(), OutputFormat::Json);
+        let mut ok = CliEmitter::stream(Vec::new(), OutputFormat::Json);
         assert_eq!(ok.finish_result(json!({"ok": true})), 0);
         assert!(
             String::from_utf8(ok.into_inner())
@@ -2154,7 +2154,7 @@ mod cli_emitter_tests {
 
         // A rich error is built with the json_error builder (the error "type") and
         // handed to finish — no separate error-emitting convenience method.
-        let mut err = CliEmitter::new(Vec::new(), OutputFormat::Json);
+        let mut err = CliEmitter::stream(Vec::new(), OutputFormat::Json);
         let event = crate::protocol::json_error("bad_thing", "nope")
             .hint("try again")
             .build()
@@ -2165,18 +2165,18 @@ mod cli_emitter_tests {
         assert!(out.contains("\"hint\":\"try again\""), "{out}");
 
         // A broken pipe (reader hung up) maps to 0, not a failure code.
-        let mut broken = CliEmitter::new(FailingWriter, OutputFormat::Json);
+        let mut broken = CliEmitter::stream(FailingWriter, OutputFormat::Json);
         let event = crate::protocol::json_error("x", "y")
             .build()
             .expect("valid error");
         assert_eq!(broken.finish(event, 2), 0);
 
         // Any other write failure maps to 4.
-        let mut other = CliEmitter::new(OtherFailWriter, OutputFormat::Json);
+        let mut other = CliEmitter::stream(OtherFailWriter, OutputFormat::Json);
         assert_eq!(other.finish_result(json!({})), 4);
 
         // An event the emitter refuses is the command's failure, not output's.
-        let mut twice = CliEmitter::new(Vec::new(), OutputFormat::Json);
+        let mut twice = CliEmitter::stream(Vec::new(), OutputFormat::Json);
         assert_eq!(twice.finish_result(json!({})), 0);
         assert_eq!(twice.finish_result(json!({})), 1);
     }
@@ -2198,7 +2198,7 @@ mod cli_emitter_tests {
     fn cli_emitter_finish_reports_an_unwritable_result_on_the_diagnostic_sink() {
         let diagnostic = SharedSink::default();
         let mut emitter =
-            CliEmitter::finite_with(OtherFailWriter, diagnostic.clone(), OutputFormat::Json);
+            CliEmitter::finite(OtherFailWriter, diagnostic.clone(), OutputFormat::Json);
         assert_eq!(emitter.finish_result(json!({"rows": 2})), 4);
         let reported: Value =
             serde_json::from_slice(&diagnostic.0.borrow()).expect("diagnostic is one JSON event");
@@ -2207,8 +2207,7 @@ mod cli_emitter_tests {
 
         // A closed reader stays silent success.
         let diagnostic = SharedSink::default();
-        let mut emitter =
-            CliEmitter::finite_with(FailingWriter, diagnostic.clone(), OutputFormat::Json);
+        let mut emitter = CliEmitter::finite(FailingWriter, diagnostic.clone(), OutputFormat::Json);
         assert_eq!(emitter.finish_result(json!({})), 0);
         assert!(diagnostic.0.borrow().is_empty());
     }
@@ -2233,21 +2232,195 @@ mod cli_emitter_tests {
         }
     }
 
+    /// A writer that fails every write with one chosen kind.
+    struct KindWriter(std::io::ErrorKind);
+
+    impl std::io::Write for KindWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(self.0, "failing"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn lines_of(sink: &SharedSink) -> Vec<Value> {
+        String::from_utf8(sink.0.borrow().clone())
+            .expect("utf8")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one JSON event per line"))
+            .collect()
+    }
+
     #[test]
-    fn cli_emitter_does_not_commit_terminal_state_when_write_fails() {
+    fn finite_mode_routes_result_and_diagnostics_to_separate_writers() {
+        let result = SharedSink::default();
+        let diagnostic = SharedSink::default();
+        let mut emitter =
+            CliEmitter::finite(result.clone(), diagnostic.clone(), OutputFormat::Json);
+        emitter.emit_progress("working").expect("progress");
+        emitter.emit_log(LogLevel::Info, "note").expect("log");
+        emitter.emit_result(json!({"rows": 2})).expect("result");
+        let on_result = lines_of(&result);
+        assert_eq!(on_result.len(), 1);
+        assert_eq!(on_result[0]["kind"], "result");
+        let kinds: Vec<_> = lines_of(&diagnostic)
+            .iter()
+            .map(|event| event["kind"].clone())
+            .collect();
+        assert_eq!(kinds, vec![json!("progress"), json!("log")]);
+
+        let result = SharedSink::default();
+        let diagnostic = SharedSink::default();
+        let mut emitter =
+            CliEmitter::finite(result.clone(), diagnostic.clone(), OutputFormat::Json);
+        emitter.emit_error("bad_thing", "nope").expect("error");
+        assert!(lines_of(&result).is_empty());
+        let on_diagnostic = lines_of(&diagnostic);
+        assert_eq!(on_diagnostic.len(), 1);
+        assert_eq!(on_diagnostic[0]["error"]["code"], "bad_thing");
+    }
+
+    #[test]
+    fn stream_mode_keeps_every_event_on_the_one_writer() {
+        let sink = SharedSink::default();
+        let mut emitter = CliEmitter::stream(sink.clone(), OutputFormat::Json);
+        emitter.emit_progress("working").expect("progress");
+        emitter.emit_error("bad_thing", "nope").expect("error");
+        let kinds: Vec<_> = lines_of(&sink)
+            .iter()
+            .map(|event| event["kind"].clone())
+            .collect();
+        assert_eq!(kinds, vec![json!("progress"), json!("error")]);
+    }
+
+    #[test]
+    fn a_closed_reader_is_success_with_nothing_on_the_diagnostic_sink() {
+        let diagnostic = SharedSink::default();
+        let mut emitter = CliEmitter::finite(
+            KindWriter(std::io::ErrorKind::BrokenPipe),
+            diagnostic.clone(),
+            OutputFormat::Json,
+        );
+        let err = emitter
+            .emit_result(json!({"rows": 2}))
+            .expect_err("the write fails");
+        assert_eq!(err.io_error_kind(), Some(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(
+            emitter.write_failure(),
+            Some(std::io::ErrorKind::BrokenPipe)
+        );
+        assert_eq!(emitter.exit_code(0), 0);
+        assert_eq!(emitter.exit_code(2), 0);
+        assert!(diagnostic.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn any_other_write_failure_is_exit_four_with_one_report_however_often_asked() {
+        let diagnostic = SharedSink::default();
+        let mut emitter = CliEmitter::finite(
+            KindWriter(std::io::ErrorKind::PermissionDenied),
+            diagnostic.clone(),
+            OutputFormat::Json,
+        );
+        emitter
+            .emit_result(json!({"rows": 2}))
+            .expect_err("the write fails");
+        assert_eq!(emitter.exit_code(0), 4);
+        assert_eq!(emitter.exit_code(0), 4);
+        let reported = lines_of(&diagnostic);
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert_eq!(reported[0]["kind"], "error");
+        assert_eq!(reported[0]["error"]["code"], "output_write_failed");
+    }
+
+    #[test]
+    fn exit_code_without_a_failed_write_is_the_intended_code() {
+        let mut emitter = CliEmitter::stream(Vec::new(), OutputFormat::Json);
+        emitter.emit_progress("fine").expect("progress");
+        assert_eq!(emitter.write_failure(), None);
+        assert_eq!(emitter.exit_code(3), 3);
+    }
+
+    #[test]
+    fn write_raw_writes_bytes_unchanged_to_the_result_writer() {
+        let result = SharedSink::default();
+        let diagnostic = SharedSink::default();
+        let mut emitter =
+            CliEmitter::finite(result.clone(), diagnostic.clone(), OutputFormat::Json);
+        let bytes: &[u8] = b"# docs\n\xff\x00 no newline added";
+        emitter.write_raw(bytes).expect("raw write");
+        assert_eq!(result.0.borrow().as_slice(), bytes);
+        assert!(diagnostic.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_failed_raw_write_is_settled_like_a_failed_event() {
+        let mut emitter = CliEmitter::finite(
+            KindWriter(std::io::ErrorKind::BrokenPipe),
+            SharedSink::default(),
+            OutputFormat::Json,
+        );
+        let err = emitter.write_raw(b"x").expect_err("raw write fails");
+        assert_eq!(err.io_error_kind(), Some(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(emitter.exit_code(0), 0);
+
+        let diagnostic = SharedSink::default();
+        let mut emitter = CliEmitter::finite(
+            KindWriter(std::io::ErrorKind::PermissionDenied),
+            diagnostic.clone(),
+            OutputFormat::Json,
+        );
+        emitter.write_raw(b"x").expect_err("raw write fails");
+        assert_eq!(emitter.exit_code(0), 4);
+        assert_eq!(lines_of(&diagnostic).len(), 1);
+    }
+
+    #[test]
+    fn finishing_with_a_protocol_invalid_event_is_exit_one() {
+        let sink = SharedSink::default();
+        let mut emitter =
+            CliEmitter::stream(sink.clone(), OutputFormat::Json).with_strict_protocol();
+        // A result event without the required trace member is not protocol-valid.
+        let invalid = crate::protocol::json_result(json!({"ok": true})).build();
+        let mut value = invalid.as_value().clone();
+        value.as_object_mut().expect("object").remove("kind");
+        let refused = emitter.emit_validated_value(value);
+        assert!(matches!(refused, Err(CliEmitterError::Validation(_))));
+        assert!(sink.0.borrow().is_empty());
+        // A second terminal event is the command's own failure as well.
+        assert_eq!(emitter.finish_result(json!({})), 0);
+        assert_eq!(emitter.finish_result(json!({})), 1);
+    }
+
+    #[test]
+    fn cli_emitter_finishes_raw_bytes_and_refuses_later_output() {
+        let mut emitter = CliEmitter::stream(Vec::new(), OutputFormat::Json);
+        assert_eq!(emitter.finish_raw(&[0xff, 0]), 0);
+        assert!(emitter.write_raw(b"extra").is_err());
+        assert!(emitter.emit_progress("extra").is_err());
+        assert_eq!(emitter.into_inner(), [0xff, 0]);
+    }
+
+    #[test]
+    fn cli_emitter_commits_terminal_state_even_when_write_fails() {
         let writer = FailOnceWriter {
             failed: false,
             bytes: Vec::new(),
         };
-        let mut emitter = CliEmitter::new(writer, OutputFormat::Json);
+        let mut emitter = CliEmitter::stream(writer, OutputFormat::Json);
         emitter
             .emit_result(json!({"rows": 2}))
             .expect_err("first write must fail");
-        emitter
+        // A terminal event that failed to write still ends the command: the
+        // outcome is now an output failure, not a second attempt.
+        let err = emitter
             .emit_result(json!({"rows": 2}))
-            .expect("terminal event should remain retryable");
+            .expect_err("the terminal state is committed even when the write fails");
+        assert!(err.to_string().contains("duplicate terminal"), "{err}");
+        assert_eq!(emitter.write_failure(), Some(std::io::ErrorKind::Other));
         let output = String::from_utf8(emitter.into_inner().bytes).expect("utf8");
-        assert_eq!(output.lines().count(), 1);
+        assert!(output.is_empty());
     }
 
     #[test]
@@ -2645,4 +2818,54 @@ fn signless_exponent_is_a_known_serde_json_limitation() {
          documented above -- promote \"6.022e23\" (sign-less exponent) back \
          into number_fidelity.json's exponent_notation case"
     );
+}
+
+#[test]
+fn timestamp_now_stamps_log_and_progress_payloads() {
+    let before = jiff::Timestamp::now().as_millisecond();
+    let log = crate::protocol::json_log(json!({"message": "m", "timestamp_epoch_ms": 1}))
+        .timestamp_now()
+        .build();
+    let progress = crate::protocol::json_progress(json!({"message": "m"}))
+        .timestamp_now()
+        .build();
+    let after = jiff::Timestamp::now().as_millisecond();
+    for (event, key) in [(log, "log"), (progress, "progress")] {
+        let stamped = event.as_value()[key]["timestamp_epoch_ms"]
+            .as_i64()
+            .expect("integer timestamp");
+        assert!((before..=after).contains(&stamped), "{key}: {stamped}");
+        assert_eq!(event.as_value()[key]["message"], "m");
+    }
+}
+
+#[test]
+fn timestamp_now_leaves_a_non_object_payload_unchanged() {
+    let event = crate::protocol::json_log(json!(["custom", 1]))
+        .timestamp_now()
+        .build();
+    assert_eq!(event.as_value()["log"], json!(["custom", 1]));
+}
+
+#[test]
+fn structural_route_redaction_matches_shared_fixtures() {
+    use crate::document::PathStep;
+    let redactor = crate::Redactor::new().policy(crate::RedactionPolicy::TraceOnly);
+    let cases = load_fixture("redacted_value_at.json");
+    for case in cases.as_array().unwrap() {
+        let path = case["path"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| match step.as_str() {
+                Some(field) => PathStep::Field(field.to_string()),
+                None => PathStep::Element,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(redactor.value_at(&path, &case["input"]), case["expected"]);
+        assert_eq!(
+            redactor.is_secret_path(&path),
+            case["secret"].as_bool().unwrap()
+        );
+    }
 }

@@ -1,0 +1,7 @@
+[
+  {"path":["trace","token_secret"],"input":"canary","expected":"***","secret":true},
+  {"path":[null,"trace","token_secret"],"input":"canary","expected":"canary","secret":false},
+  {"path":["trace","vault_secret","item"],"input":null,"expected":"***","secret":true},
+  {"path":["trace","token_secret"],"input":null,"expected":null,"secret":true},
+  {"path":["trace","mirror_url",null],"input":"https://user:pass@host.test/","expected":"https://user:***@host.test/","secret":false}
+]

@@ -19,25 +19,33 @@ fn capped_read_without_libc_keeps_follow_and_refuses_no_follow() {
     assert!(error.to_string().contains("Cargo feature `libc`"));
 }
 
-/// Without this, every test in the file is `cfg(unix)` and the Windows CI leg
-/// compiles a target with zero tests that passes while proving nothing. The
-/// non-unix `NoFollow` arm is only reachable here, so it is only ever executed
-/// here.
-#[cfg(not(unix))]
+/// Windows needs no Cargo feature: `NoFollow` opens the final component itself
+/// and refuses the handle when it is a reparse point, so a regular file still
+/// opens and a symlink does not.
+#[cfg(windows)]
 #[test]
-fn capped_read_on_non_unix_refuses_no_follow_and_allows_follow() {
+fn capped_read_on_windows_refuses_a_symlink_and_keeps_regular_files() {
     use agent_first_data::document::{DocumentFile, SymlinkPolicy};
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.json");
-    std::fs::write(&path, r#"{"k": "v"}"#).unwrap();
+    let target = dir.path().join("target.json");
+    let link = dir.path().join("link.json");
+    std::fs::write(&target, r#"{"k": "v"}"#).unwrap();
+    std::os::windows::fs::symlink_file(&target, &link).unwrap();
 
+    for policy in [SymlinkPolicy::Follow, SymlinkPolicy::NoFollow] {
+        assert!(
+            DocumentFile::open_capped_with_policy(&target, None, 1024, policy).is_ok(),
+            "{policy:?}"
+        );
+    }
     assert!(
-        DocumentFile::open_capped_with_policy(&path, None, 1024, SymlinkPolicy::Follow).is_ok()
+        DocumentFile::open_capped_with_policy(&link, None, 1024, SymlinkPolicy::Follow).is_ok()
     );
-    let error = DocumentFile::open_capped_with_policy(&path, None, 1024, SymlinkPolicy::NoFollow)
+    let error = DocumentFile::open_capped_with_policy(&link, None, 1024, SymlinkPolicy::NoFollow)
         .unwrap_err();
-    assert_eq!(error.code(), "document_unsupported_operation");
+    assert_eq!(error.code(), "document_io_failed");
+    assert!(error.to_string().contains("reparse point"), "{error}");
 }
 
 #[cfg(all(unix, feature = "libc"))]

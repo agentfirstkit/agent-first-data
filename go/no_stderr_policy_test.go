@@ -24,7 +24,7 @@ var adHocStderrWrite = regexp.MustCompile(
 // the one blessed route to stderr; any other reference could stash the stream
 // and write around the emitter, so it stays forbidden.
 var bareStderrRef = regexp.MustCompile(`\bos\.Stderr\b`)
-var sanctionedEmitterSink = regexp.MustCompile(`\bNewCliEmitter\w*\s*\(`)
+var sanctionedEmitterSink = regexp.MustCompile(`\bNewCliEmitter\w*\s*\(|^\s*emitter\.processStderr = os\.Stderr\s*$`)
 
 // stderrPolicyViolation reports whether a source line violates the stderr
 // policy. Ad-hoc writes always fail; a bare os.Stderr reference fails unless it
@@ -68,8 +68,8 @@ func TestNoStderrUsageInRuntimeSources(t *testing.T) {
 // the emitter's diagnostic sink passes while stray stderr still fails.
 func TestStderrPolicyDistinguishesSanctionedFromAdHoc(t *testing.T) {
 	sanctioned := []string{
-		`return NewCliEmitterFiniteWithOptions(os.Stdout, os.Stderr, format, outputOptions)`,
-		`return NewCliEmitterWithOptions(os.Stderr, format, outputOptions)`,
+		`return NewCliEmitterFinite(os.Stdout, os.Stderr, format)`,
+		`return NewCliEmitterStream(os.Stderr, format)`,
 		`emitter := NewCliEmitterFinite(resultBuf, os.Stderr, OutputFormatJson)`,
 	}
 	for _, line := range sanctioned {

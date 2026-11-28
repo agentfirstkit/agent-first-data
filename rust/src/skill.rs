@@ -54,7 +54,8 @@ pub struct SkillSpec<'a> {
 }
 
 /// Which agent target(s) to manage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum SkillAgentSelection {
     /// Every agent that supports the requested scope.
     All,
@@ -93,7 +94,7 @@ pub enum SkillScope {
 }
 
 /// Options shared by every skill action.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SkillOptions {
     /// Agent target selection.
     pub agent: SkillAgentSelection,
@@ -106,7 +107,8 @@ pub struct SkillOptions {
 }
 
 /// The skill action to perform.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SkillAction {
     /// Report whether the skill is installed, valid, managed, and current.
     Status,
@@ -1204,13 +1206,11 @@ fn write_file_atomic(path: &Path, content: &str, action: &str) -> Result<(), Ski
     } else {
         Some(0o644)
     };
-    crate::atomic_file::install(
-        path,
-        crate::atomic_file::AtomicInstall::replacing(content.as_bytes())
-            .with_permissions(preserved)
-            .with_unix_mode(unix_mode),
-    )
-    .map_err(|err| SkillError::write_failed(action, err))
+    crate::AtomicWrite::new(content.as_bytes())
+        .with_permissions(preserved)
+        .with_unix_mode(unix_mode)
+        .write(path)
+        .map_err(|err| SkillError::write_failed(action, err))
 }
 
 /// Reject an asset path that is absolute or carries a `.`/`..`/empty segment, so

@@ -39,7 +39,7 @@ mod tests;
 
 use super::output::{OutputFormat, OutputTo};
 
-pub use error::{CliError, CliErrorRule};
+pub use error::{CliError, CliErrorRule, InvocationReadError, InvocationReadProblem};
 pub(crate) use help::argument_key;
 pub use help::{CliHelpV2, CliShape, ResolvedDocs, ResolvedHelp, ResolvedVersion};
 pub use resolve::{

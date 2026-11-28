@@ -112,7 +112,7 @@ export function render(value: JsonValue | Event, format: OutputFormat, options: 
   return formatJsonValue(jsonValue, options);
 }
 
-export type CliEventWriter = (line: string) => void;
+export type CliEventWriter = (line: string | Uint8Array) => void;
 
 /**
  * Where a CliEmitter sends its events, selected by `--output-to`.
@@ -175,78 +175,72 @@ const processStderrWriter: CliEventWriter = (line) => {
 /**
  * Stateful emitter for structured CLI executions.
  *
- * Routing follows the consumption mode (OutputTo):
+ * Build one with `CliEmitter.stream`, `CliEmitter.finite` or
+ * `CliEmitter.fromOutputTo`; the constructor is private. Routing follows the
+ * consumption mode (OutputTo):
  *
- * - Finite one-shot (`CliEmitter.finite` / `finiteWith` /
- *   `fromOutputTo("split")`): `result` → the primary writer (stdout);
- *   `error`/`progress`/`log` → the diagnostic writer (stderr). The recommended
- *   default for a one-shot CLI, so shell capture and pipelines never treat a
- *   failure as data.
- * - Event stream (`new CliEmitter(...)` / `CliEmitter.stream` /
- *   `fromOutputTo("stdout"|"stderr")`): every event, including `error`, goes to
- *   the single writer, preserving interleaved ordering.
+ * - Finite one-shot (`finite`, `fromOutputTo("split")`): `result` and raw text
+ *   → the result writer (stdout); `error`/`progress`/`log` → the diagnostic
+ *   writer (stderr). Shell capture and pipelines never treat a failure as data.
+ * - Event stream (`stream`, `fromOutputTo("stdout"|"stderr")`): every event,
+ *   including `error`, goes to the single writer, preserving interleaved
+ *   ordering.
+ *
+ * Options are chained: `withOptions`, `withStrictProtocol`. A failed
+ * write is thrown and remembered (the first one only), so whoever owns the
+ * process exit settles it once with `exitCode`.
  */
 export class CliEmitter {
   private terminalEmitted = false;
-  private diagnostic?: CliEventWriter;
+  private outputOptions: OutputOptions = {};
   private strictProtocol = false;
-  private writeFailed = false;
+  private writeFailure: unknown = undefined;
+  private hasWriteFailure = false;
+  private failedSink?: CliEventWriter;
+  private failureReported = false;
+  private writeThrew = false;
   /** Where an event-stream emitter reports a failed write; tests replace it. */
   private processStderr: CliEventWriter = processStderrWriter;
 
-  /**
-   * Create an event-stream emitter: every event, including `error`, goes to the
-   * single `writer`. Use CliEmitter.finite for a one-shot command that should
-   * split `result`/`error` across stdout/stderr.
-   */
-  constructor(
+  private constructor(
     private readonly writer: CliEventWriter,
+    private readonly diagnostic: CliEventWriter | undefined,
     private readonly format: OutputFormat,
-    private readonly outputOptions: OutputOptions = {},
   ) {}
 
-  /**
-   * Create an event-stream emitter: every event goes to `writer`, preserving
-   * interleaved ordering. Pick this when the consumer reads one ordered stream
-   * and branches on `kind`. Alias for the constructor's unified form.
-   */
-  static stream(writer: CliEventWriter, format: OutputFormat, outputOptions: OutputOptions = {}): CliEmitter {
-    return new CliEmitter(writer, format, outputOptions);
+  /** Event-stream mode: every event, including `error`, goes to `writer`. */
+  static stream(writer: CliEventWriter, format: OutputFormat, options: OutputOptions = {}): CliEmitter {
+    return new CliEmitter(writer, undefined, format).withOptions(options);
   }
 
   /**
-   * Create a finite one-shot emitter with explicit sinks: `result` goes to
-   * `resultWriter`, while `error`/`progress`/`log` go to `diagnostic`.
+   * Finite one-shot mode: `result` and raw text go to `resultWriter`, while
+   * `error`/`progress`/`log` go to `diagnosticWriter`.
    */
-  static finiteWith(
-    resultWriter: CliEventWriter,
-    diagnostic: CliEventWriter,
-    format: OutputFormat,
-    outputOptions: OutputOptions = {},
-  ): CliEmitter {
-    const emitter = new CliEmitter(resultWriter, format, outputOptions);
-    emitter.diagnostic = diagnostic;
-    return emitter;
+  static finite(resultWriter: CliEventWriter, diagnosticWriter: CliEventWriter, format: OutputFormat, options: OutputOptions = {}): CliEmitter {
+    return new CliEmitter(resultWriter, diagnosticWriter, format).withOptions(options);
   }
 
   /**
-   * Create a finite one-shot emitter wired to the process streams: `result` →
-   * stdout, `error`/`progress`/`log` → stderr. The recommended default for a
-   * one-shot CLI.
-   */
-  static finite(format: OutputFormat, outputOptions: OutputOptions = {}): CliEmitter {
-    return CliEmitter.finiteWith(processStdoutWriter, processStderrWriter, format, outputOptions);
-  }
-
-  /**
-   * Build an emitter from a parsed OutputTo selector, wired to the process
+   * Build either mode from a parsed OutputTo selector, wired to the process
    * streams: "split" is finite mode (`result` → stdout, everything else →
    * stderr); "stdout"/"stderr" are event-stream mode onto that one stream.
    */
-  static fromOutputTo(selector: OutputTo, format: OutputFormat, outputOptions: OutputOptions = {}): CliEmitter {
-    if (selector === "split") return CliEmitter.finite(format, outputOptions);
-    const writer = selector === "stdout" ? processStdoutWriter : processStderrWriter;
-    return CliEmitter.stream(writer, format, outputOptions);
+  static fromOutputTo(selector: OutputTo, format: OutputFormat, options: OutputOptions = {}): CliEmitter {
+    if (selector === "split") return CliEmitter.finite(processStdoutWriter, processStderrWriter, format, options);
+    return CliEmitter.stream(selector === "stdout" ? processStdoutWriter : processStderrWriter, format, options);
+  }
+
+  /** Render with these redaction and formatting options. */
+  withOptions(outputOptions: OutputOptions): this {
+    this.outputOptions = outputOptions;
+    return this;
+  }
+
+  /** Opt this emitter into the AFDATA recommended strict profile. */
+  withStrictProtocol(): this {
+    this.strictProtocol = true;
+    return this;
   }
 
   /**
@@ -259,15 +253,62 @@ export class CliEmitter {
     return kind !== "result" && this.diagnostic ? this.diagnostic : this.writer;
   }
 
-  /** Opt this emitter into the AFDATA recommended strict profile. */
-  withStrictProtocol(): this {
-    this.strictProtocol = true;
-    return this;
+  private write(sink: CliEventWriter, text: string | Uint8Array): void {
+    this.writeThrew = false;
+    if (this.hasWriteFailure) {
+      this.writeThrew = true;
+      throw this.writeFailure;
+    }
+    try {
+      sink(text);
+    } catch (err) {
+      this.writeThrew = true;
+      if (!this.hasWriteFailure) {
+        this.hasWriteFailure = true;
+        this.writeFailure = err;
+        this.failedSink = sink;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Write text that is not an event to the result writer, unchanged.
+   *
+   * A Markdown reference, a sourceable script or a raw-output command's own
+   * text is consumed by `>` or `source`, so a protocol envelope would be wrong.
+   * It still goes through the emitter, so routing and the exit policy for a
+   * failed write are the ones every event gets.
+   */
+  writeRaw(text: string | Uint8Array): void {
+    if (this.terminalEmitted) throw new Error("cannot write raw output after terminal output");
+    this.write(this.writer, text);
+  }
+
+  /** Write final raw output and settle its exit code. */
+  finishRaw(data: string | Uint8Array): number {
+    if (this.terminalEmitted) return this.exitCode(1);
+    try {
+      this.writeRaw(data);
+    } catch {
+      return this.exitCode(1);
+    } finally {
+      this.terminalEmitted = true;
+    }
+    return this.exitCode(0);
   }
 
   emit(event: Event): void {
-    this.writeFailed = false;
-    const jsonValue = event.toJSON() as Record<string, JsonValue>;
+    this.writeEvent(event.toJSON() as Record<string, JsonValue>);
+  }
+
+  emitValidatedValue(value: JsonValue): void {
+    validateProtocolEvent(value, true);
+    this.writeEvent(value as Record<string, JsonValue>);
+  }
+
+  private writeEvent(jsonValue: Record<string, JsonValue>): void {
+    this.writeThrew = false;
     validateProtocolEvent(jsonValue, this.strictProtocol);
     const kind = jsonValue.kind as string;
     if (kind === "log" || kind === "progress") {
@@ -281,77 +322,58 @@ export class CliEmitter {
     } else {
       throw new Error(`unsupported event kind ${JSON.stringify(kind)}`);
     }
-    const line = `${render(jsonValue, this.format, this.outputOptions)}\n`;
-    try {
-      this.sinkFor(kind)(line);
-    } catch (err) {
-      // Marks the failure as output's, not the event's, for finish().
-      this.writeFailed = true;
-      throw err;
-    }
+    // A terminal event that failed to write still ends the command: the
+    // caller's outcome is now an output failure, not a second attempt.
     if (kind === "result" || kind === "error") this.terminalEmitted = true;
-  }
-
-  emitValidatedValue(value: JsonValue): void {
-    validateProtocolEvent(value);
-    const kind = (value as Record<string, JsonValue>).kind;
-    if (kind === "log" || kind === "progress") {
-      if (this.terminalEmitted) {
-        throw new Error("cannot emit non-terminal event after terminal event");
-      }
-    } else if (kind === "result" || kind === "error") {
-      if (this.terminalEmitted) {
-        throw new Error("cannot emit duplicate terminal event");
-      }
-    } else {
-      throw new Error(`unsupported event kind ${JSON.stringify(kind)}`);
-    }
-    this.sinkFor(kind as string)(`${render(value, this.format, this.outputOptions)}\n`);
-    if (kind === "result" || kind === "error") this.terminalEmitted = true;
-  }
-
-  private static isBrokenPipe(err: unknown): boolean {
-    return (
-      typeof err === "object" && err !== null && (err as NodeJS.ErrnoException).code === "EPIPE"
-    );
+    this.write(this.sinkFor(kind), `${render(jsonValue, this.format, this.outputOptions)}\n`);
   }
 
   /**
-   * Emit `event` as the terminal event and resolve the outcome to a process
-   * exit code, so a one-shot CLI need not hand-roll the emit-then-exit dance.
-   *
-   * A successful write returns `successCode`; a broken pipe (the reader hung up)
-   * returns `0` and says nothing. Any other write failure returns `4` after
-   * reporting `output_write_failed` as an `error` event: on the diagnostic
-   * writer in finite mode, on the process's stderr in event-stream mode, whose
-   * only writer is the one that just failed. That report is best effort. An
-   * event the emitter refuses (a protocol violation or a second terminal
-   * event) is the command's own failure, not an output one, and returns `1`.
-   * A library never calls process.exit itself — return this code and let the
-   * caller exit.
+   * Emit `event` as the terminal event and resolve the process exit code:
+   * `exitCode(successCode)` when the event was written or only its write
+   * failed, `exitCode(1)` when the emitter refused the event (a protocol
+   * violation or a second terminal event).
    */
   finish(event: Event, successCode: number): number {
     try {
       this.emit(event);
-      return successCode;
-    } catch (err) {
-      if (CliEmitter.isBrokenPipe(err)) return 0;
-      if (!this.writeFailed) return 1;
-      this.reportOutputWriteFailed();
-      return 4;
+    } catch {
+      return this.exitCode(this.writeThrew ? successCode : 1);
     }
+    return this.exitCode(successCode);
+  }
+
+  /**
+   * The exit code a command that meant to exit `intended` must use, given
+   * everything this emitter has written.
+   *
+   * No failed write: `intended`. A closed reader (`EPIPE`, `tool | head`): `0`,
+   * silently. Any other failed write: `4`, after reporting `output_write_failed`
+   * once as an `error` event, on the diagnostic writer in finite mode and on the
+   * process's stderr in event-stream mode, whose only writer may be the one
+   * that failed. That report is best effort. A library never calls
+   * process.exit itself — return this code and let the caller exit.
+   */
+  exitCode(intended: number): number {
+    if (!this.hasWriteFailure) return intended;
+    if (CliEmitter.isBrokenPipe(this.writeFailure)) return 0;
+    if (!this.failureReported) {
+      this.failureReported = true;
+      this.reportOutputWriteFailed();
+    }
+    return 4;
+  }
+
+  private static isBrokenPipe(err: unknown): boolean {
+    return typeof err === "object" && err !== null && (err as NodeJS.ErrnoException).code === "EPIPE";
   }
 
   private reportOutputWriteFailed(): void {
     try {
       const event = jsonError("output_write_failed", "could not write command output").build();
-      if (this.diagnostic) {
-        this.emit(event);
-      } else {
-        // Event-stream mode has no diagnostic writer, so the report goes to
-        // the process's stderr through an emitter of its own.
-        CliEmitter.stream(this.processStderr, this.format).withStrictProtocol().emit(event);
-      }
+      const sink = this.diagnostic ?? this.processStderr;
+      if (sink === this.failedSink) return;
+      sink(`${render(event.toJSON() as JsonValue, this.format)}\n`);
     } catch {
       // Best effort: an unwritable stderr leaves only the exit code.
     }

@@ -10,23 +10,8 @@ set -euo pipefail
 
 ROOTPATH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Prefer the binary this tree builds over whatever is installed.
-if [ -z "${AFDATA_BIN:-}" ]; then
-  if [ -x "$ROOTPATH/target/debug/afdata" ]; then
-    AFDATA_BIN="$ROOTPATH/target/debug/afdata"
-  else
-    # Falling back to an installed afdata would check an older tree than the
-    # one being edited, and pass or fail for the wrong reason.
-    printf '%s\n' "$(basename "$0"): no AFDATA_BIN and no target/debug/afdata; run scripts/test.sh, or build with: cargo build --bin afdata" >&2
-    exit 1
-  fi
-fi
-export AFDATA_BIN
-
-_AFDATA_BASH_SOURCE="$("$AFDATA_BIN" shell bash)"
-# shellcheck source=/dev/stdin
-source /dev/stdin <<<"$_AFDATA_BASH_SOURCE"
-unset _AFDATA_BASH_SOURCE
+# shellcheck source-path=SCRIPTDIR source=in_tree_afdata.sh
+. "$ROOTPATH/scripts/in_tree_afdata.sh"
 
 # binary is assigned by afdata_args_parse, which this file gets from
 # `afdata shell bash` at runtime — not from a file a static checker can read.
@@ -57,7 +42,7 @@ disagree() {
 
 # Read one scalar of the saved JSON help, or the fallback when it is absent.
 help_value() {
-  "$AFDATA_BIN" value "$WORK/help.json" "$1" --default "${2-}" </dev/null
+  afdata_cli value "$WORK/help.json" "$1" --default "${2-}" </dev/null
 }
 
 # The JSON help of one command, saved to $WORK/help.json, and its plain help,
@@ -74,7 +59,7 @@ help_keys_into() {
 }
 
 PENDING=("")
-shape_indexes=() note_names=() default_names=() sub_indexes=()
+head_fields=() shape_indexes=() note_names=() default_names=() sub_indexes=()
 VISITED=" "
 SHAPES_COUNT=0
 VISITED_COUNT=0
@@ -91,10 +76,12 @@ while [ "${#PENDING[@]}" -gt 0 ]; do
   # shellcheck disable=SC2086
   load_help $command_path
 
-  kind="$(help_value kind)"
-  code="$(help_value result.code)"
-  schema="$(help_value result.help.schema)"
-  model_path="$(help_value result.help.command_path)"
+  afdata_into head_fields values "$WORK/help.json" kind result.code result.help.schema \
+    result.help.command_path --default '' </dev/null || disagree "help for [$command_path] is unreadable"
+  kind="${head_fields[0]}"
+  code="${head_fields[1]}"
+  schema="${head_fields[2]}"
+  model_path="${head_fields[3]}"
   [ "$kind" = result ] || disagree "help for [$command_path] is not a result event"
   [ "$code" = help ] || disagree "help for [$command_path] has code '$code'"
   [ "$schema" = cli-help-v2 ] || disagree "help for [$command_path] has schema '$schema'"

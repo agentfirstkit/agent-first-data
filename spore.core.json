@@ -2,7 +2,7 @@
   "$schema": "https://cmn.dev/schemas/v1/spore-core.json",
   "id": "agent-first-data",
   "name": "Agent-First Data",
-  "version": "0.38.1",
+  "version": "0.39.0",
   "domain": "agentfirstkit.com",
   "key": "ed25519.BwbSzqdDYyMN1pPW5snRk3afrJAovHn8aueMvDpfNKVw",
   "synopsis": "A naming convention that lets AI agents understand your data without being told what it means, plus the afdata CLI and a Rust library for reading Markdown structure and safely editing structured JSON, TOML, YAML, dotenv, and INI documents.",
@@ -13,7 +13,12 @@
   ],
   "license": "MIT",
   "mutations": [
-    "Upgrade dependencies, replace chrono with jiff, adopt Rust 1.100"
+    "Run a registry CLI from main with CliMain",
+    "Read invocations through typed accessors",
+    "Redact a located value by its route",
+    "Mount the standard skill verbs on any CliSpec program",
+    "Warn on formatted quantity strings in typed data",
+    "Move the Bash kit to API 3"
   ],
   "bonds": [],
   "tree": {

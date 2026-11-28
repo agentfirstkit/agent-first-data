@@ -16,6 +16,8 @@ import {
   validateProtocolEvent,
   validateProtocolStream,
   redactedValue,
+  redactedValueAt,
+  isSecretPath,
   RedactionPolicy,
   PlainStyle,
   type OutputOptions,
@@ -486,6 +488,21 @@ describe("decodeProtocolEvent", () => {
     assert.deepEqual((decoded as { log: unknown }).log, { level: "warn", message: "slow query" });
   });
 
+  it("timestampNow stamps log and progress payloads without touching the caller's object", () => {
+    const before = Date.now();
+    const source = { message: "m", timestamp_epoch_ms: 1 };
+    const log = jsonLog(source).timestampNow().build().valueOf();
+    const progress = jsonProgress({ message: "m" }).timestampNow().build().valueOf();
+    const after = Date.now();
+    for (const [event, key] of [[log, "log"], [progress, "progress"]] as const) {
+      const payload = event[key] as { message: string; timestamp_epoch_ms: number };
+      assert.ok(payload.timestamp_epoch_ms >= before && payload.timestamp_epoch_ms <= after);
+      assert.equal(payload.message, "m");
+    }
+    assert.equal(source.timestamp_epoch_ms, 1);
+    assert.deepEqual((jsonLog(["custom", 1]).timestampNow().build().valueOf() as { log: unknown }).log, ["custom", 1]);
+  });
+
   it("throws EventDecodeError on invalid JSON", () => {
     assert.throws(() => decodeProtocolEvent("not json"), EventDecodeError);
   });
@@ -844,4 +861,12 @@ describe("native number rendering", () => {
     assert.equal(render(value, "yaml"), "---\nneg_zero: -0\nwait_s: -0");
     assert.equal(render(value, "plain"), "neg_zero=-0 wait=-0s");
   });
+});
+
+it("redacts a selected node by structural route", () => {
+  const options = { policy: RedactionPolicy.TraceOnly };
+  for (const tc of load("redacted_value_at.json")) {
+    assert.deepEqual(redactedValueAt(tc.path, tc.input, options), tc.expected);
+    assert.equal(isSecretPath(tc.path, options), tc.secret);
+  }
 });

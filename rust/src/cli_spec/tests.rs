@@ -169,12 +169,15 @@ fn resolves_one_registered_combination() {
     };
     assert_eq!(invocation.combination_id(), "query");
     assert_eq!(invocation.action_id(), "query");
-    assert_eq!(invocation.required("dsn").as_str(), Some("secret"));
-    assert_eq!(invocation.required("mode").as_str(), Some("cli"));
-    // A misspelled id is a handler defect, not a runtime condition. It fails
-    // its type check instead of reading as a value, and `call_every_combination`
-    // is what names it.
-    assert!(invocation.required("misspelled").as_str().is_none());
+    assert_eq!(invocation.text("dsn").unwrap(), "secret");
+    assert_eq!(invocation.text("mode").unwrap(), "cli");
+    // A misspelled id is a handler defect, not a runtime condition. It is a
+    // read error instead of a value, and `call_every_combination` is what
+    // names it.
+    assert_eq!(
+        invocation.text("misspelled").unwrap_err().problem,
+        InvocationReadProblem::Undeclared
+    );
     assert_eq!(
         invocation.output_plan().output_format(),
         Some(OutputFormat::Json)
@@ -425,7 +428,12 @@ fn projected_defaults_are_local_to_selected_combination() {
     else {
         panic!("expected run");
     };
-    assert!(invocation.optional("only_one").is_none());
+    // The default belongs to the other shape: here the id is not declared at
+    // all, which a read says as an error rather than as "absent".
+    assert_eq!(
+        invocation.optional_text("only_one").unwrap_err().problem,
+        InvocationReadProblem::Undeclared
+    );
 }
 
 #[test]
@@ -540,10 +548,10 @@ fn resolution_binds_the_handler_so_running_cannot_miss() {
 /// its combination does not declare is caught here, from a test, rather than
 /// silently receiving a failed read in production.
 #[test]
-#[should_panic(expected = "does not declare argument id `nonexistent`")]
+#[should_panic(expected = "reads argument `nonexistent` as text")]
 fn call_every_combination_names_a_handler_reading_an_undeclared_id() {
     fn reads_a_bad_id(invocation: &ResolvedInvocation) -> &'static str {
-        let _ = invocation.required("nonexistent");
+        let _ = invocation.text("nonexistent");
         "ok"
     }
     fn fine(_: &ResolvedInvocation) -> &'static str {
@@ -569,11 +577,11 @@ fn call_every_combination_names_a_handler_reading_an_undeclared_id() {
 #[test]
 fn call_every_combination_passes_and_returns_each_handler_result() {
     fn query(invocation: &ResolvedInvocation) -> &'static str {
-        let _ = invocation.required("dsn");
+        let _ = invocation.text("dsn").unwrap();
         "query"
     }
     fn pipe(invocation: &ResolvedInvocation) -> &'static str {
-        let _ = invocation.required("dsn");
+        let _ = invocation.text("dsn").unwrap();
         "pipe"
     }
     let app = sample_spec()
@@ -644,8 +652,8 @@ fn separated_and_positional_negative_numbers_are_values() {
     else {
         panic!("expected run");
     };
-    assert_eq!(invocation.required("offset").as_i64(), Some(-2));
-    assert_eq!(invocation.required("limit").as_i64(), Some(-3));
+    assert_eq!(invocation.integer::<i64>("offset").unwrap(), -2);
+    assert_eq!(invocation.integer::<i64>("limit").unwrap(), -3);
 }
 
 #[test]
@@ -662,7 +670,7 @@ fn inline_empty_string_is_a_value_just_like_a_separate_empty_argument() {
         let CliOutcome::Run(invocation) = spec.resolve_from(argv.clone()).unwrap() else {
             panic!("expected run for {argv:?}");
         };
-        assert_eq!(invocation.required("text").as_str(), Some(""));
+        assert_eq!(invocation.text("text").unwrap(), "");
     }
 }
 
@@ -689,18 +697,17 @@ fn repeatable_defaults_have_the_same_shape_as_explicit_values() {
         )
         .build()
         .unwrap();
-    for argv in [
-        vec!["demo"],
-        vec!["demo", "--tag", "fallback", "--count", "3"],
+    for (argv, explicit) in [
+        (vec!["demo"], false),
+        (vec!["demo", "--tag", "fallback", "--count", "3"], true),
     ] {
         let CliOutcome::Run(invocation) = spec.resolve_from(argv).unwrap() else {
             panic!("run");
         };
-        assert_eq!(
-            invocation.repeated("tag"),
-            &[CliValue::String("fallback".into())]
-        );
-        assert_eq!(invocation.repeated("count"), &[CliValue::I64(3)]);
+        assert_eq!(invocation.texts("tag").unwrap(), ["fallback"]);
+        assert_eq!(invocation.integers::<u16>("count").unwrap(), [3]);
+        assert_eq!(invocation.was_explicit("tag").unwrap(), explicit);
+        assert!(invocation.was_explicit("typo").is_err());
     }
 }
 
@@ -727,7 +734,7 @@ fn inline_and_separated_empty_values_share_type_validation() {
                     let CliOutcome::Run(invocation) = outcome else {
                         panic!("run");
                     };
-                    invocation.required("value").clone()
+                    invocation.values["value"].clone()
                 })
                 .map_err(|error| error.rule)
         };
@@ -780,15 +787,8 @@ fn string_arguments_take_negative_numbers_and_say_how_to_pass_other_dash_values(
         let CliOutcome::Run(invocation) = spec.resolve_from(argv.clone()).unwrap() else {
             panic!("expected run for {argv:?}");
         };
-        assert_eq!(
-            invocation.required("value").as_str(),
-            Some(value),
-            "{argv:?}"
-        );
-        assert_eq!(
-            invocation.optional("default").and_then(|v| v.as_str()),
-            Some(default)
-        );
+        assert_eq!(invocation.text("value").unwrap(), value, "{argv:?}");
+        assert_eq!(invocation.optional_text("default").unwrap(), Some(default));
     }
 
     let positional = spec.resolve_from(["demo", "-y"]).unwrap_err();
@@ -893,8 +893,8 @@ fn json_arguments_keep_their_source_text() {
         panic!("expected a run outcome");
     };
     assert_eq!(
-        invocation.required("param").as_json_str(),
-        Some(r#"{"n":10000000000000000000000.5}"#)
+        invocation.json_text("param").unwrap(),
+        r#"{"n":10000000000000000000000.5}"#
     );
 
     for raw in ["[1,2]", "\"hi\"", "3", "null"] {
@@ -1023,7 +1023,7 @@ fn a_subcommand_may_declare_a_name_the_root_reserves() {
     else {
         panic!("expected a run outcome");
     };
-    assert_eq!(invocation.required("version").as_str(), Some("1.2.0"));
+    assert_eq!(invocation.text("version").unwrap(), "1.2.0");
 
     // And the lifecycle answer is untouched where AFDATA does inject it.
     let CliOutcome::Version(version) = spec.resolve_from(["demo", "--version"]).unwrap() else {
@@ -1126,8 +1126,8 @@ fn a_cli_cannot_redeclare_or_repeat_an_exit_code() {
 fn a_shared_argument_is_accepted_at_every_command() {
     fn handler(invocation: &ResolvedInvocation) -> String {
         invocation
-            .optional("config")
-            .and_then(CliValue::as_str)
+            .optional_text("config")
+            .unwrap()
             .unwrap_or("default")
             .to_string()
     }
@@ -1247,8 +1247,8 @@ fn a_uuid_argument_is_validated_at_parse_time() {
         panic!("expected a run");
     };
     assert_eq!(
-        invocation.required("analysis_id").as_str(),
-        Some("e8414c67-dc1c-4da3-a6f7-69541b0841c7")
+        invocation.text("analysis_id").unwrap(),
+        "e8414c67-dc1c-4da3-a6f7-69541b0841c7"
     );
 
     for bad in ["not-a-uuid", "e8414c67dc1c4da3a6f769541b0841c7", ""] {
@@ -1289,8 +1289,8 @@ fn an_integer_range_is_enforced_at_parse_time() {
             panic!("expected a run for {good}");
         };
         assert_eq!(
-            invocation.required("limit").as_i64(),
-            Some(good.parse().unwrap())
+            invocation.integer::<i64>("limit").unwrap(),
+            good.parse::<i64>().unwrap()
         );
     }
 
@@ -1444,4 +1444,335 @@ fn a_misordered_command_name_says_what_is_wrong() {
         .resolve_from(["tool", "--config", "x", "nonsense"])
         .unwrap_err();
     assert_eq!(error.message, "unexpected positional argument");
+}
+
+// ── typed reads ─────────────────────────────────────────────────────────────
+
+/// A registry with one root combination over `arguments`, each `required`
+/// (declared required) or optional.
+fn reading_spec(arguments: Vec<(ArgSpec, bool)>) -> BuiltCliSpec {
+    let required: Vec<String> = arguments
+        .iter()
+        .filter(|(_, required)| *required)
+        .map(|(argument, _)| argument.argument_id.clone())
+        .collect();
+    let optional: Vec<String> = arguments
+        .iter()
+        .filter(|(_, required)| !*required)
+        .map(|(argument, _)| argument.argument_id.clone())
+        .collect();
+    let mut command = CommandSpec::root();
+    for (argument, _) in arguments {
+        command = command.arg(argument);
+    }
+    CliSpec::new("demo", "1")
+        .command(
+            command.combination(
+                Combination::new("inspect")
+                    .action("inspect")
+                    .required(required)
+                    .optional(optional)
+                    .output(protocol()),
+            ),
+        )
+        .build()
+        .unwrap()
+}
+
+fn invocation_of(spec: &BuiltCliSpec, argv: &[&str]) -> ResolvedInvocation {
+    let outcome = spec
+        .resolve_from(argv.iter().copied())
+        .unwrap_or_else(|error| panic!("{argv:?}: {}", error.message));
+    let CliOutcome::Run(invocation) = outcome else {
+        panic!("{argv:?} must resolve to a run");
+    };
+    invocation
+}
+
+fn reading_fixture() -> BuiltCliSpec {
+    reading_spec(vec![
+        (ArgSpec::option("--label", "LABEL"), true),
+        (ArgSpec::option("--note", "NOTE"), false),
+        (ArgSpec::flag("--verbose"), false),
+        (ArgSpec::option("--count", "N").range(0, 1000), true),
+        (
+            ArgSpec::option("--token", "SOURCE").sources(SourceSet::config()),
+            true,
+        ),
+    ])
+}
+
+#[test]
+fn a_misspelled_id_is_an_undeclared_read() {
+    let spec = reading_fixture();
+    let invocation = invocation_of(
+        &spec,
+        &["demo", "--label", "a", "--count", "1", "--token", "x"],
+    );
+    let error = invocation.text("lable").unwrap_err();
+    assert_eq!(error.problem, InvocationReadProblem::Undeclared);
+    assert_eq!(error.argument_id, "lable");
+    assert_eq!(error.combination_id, "inspect");
+    assert_eq!(
+        invocation.flag("verbos").unwrap_err().problem,
+        InvocationReadProblem::Undeclared
+    );
+    assert_eq!(
+        invocation.optional_text("nope").unwrap_err().problem,
+        InvocationReadProblem::Undeclared
+    );
+}
+
+#[test]
+fn reading_the_wrong_type_is_refused() {
+    let spec = reading_fixture();
+    let invocation = invocation_of(
+        &spec,
+        &["demo", "--label", "a", "--count", "1", "--token", "x"],
+    );
+    for error in [
+        invocation.text("verbose").unwrap_err(),
+        invocation.integer::<i64>("label").unwrap_err(),
+        invocation.text("token").unwrap_err(),
+        invocation.flag("label").unwrap_err(),
+        invocation.texts("label").unwrap_err(),
+    ] {
+        assert_eq!(error.problem, InvocationReadProblem::WrongType, "{error}");
+    }
+    assert_eq!(
+        invocation.source("label").unwrap_err().problem,
+        InvocationReadProblem::WrongType
+    );
+}
+
+#[test]
+fn text_on_an_absent_optional_with_no_default_is_absent_not_empty() {
+    let spec = reading_fixture();
+    let invocation = invocation_of(
+        &spec,
+        &["demo", "--label", "a", "--count", "1", "--token", "x"],
+    );
+    assert_eq!(
+        invocation.text("note").unwrap_err().problem,
+        InvocationReadProblem::Absent
+    );
+    assert_eq!(invocation.optional_text("note").unwrap(), None);
+}
+
+#[test]
+fn a_declared_absent_flag_is_false_and_an_empty_string_is_a_value() {
+    let spec = reading_fixture();
+    let invocation = invocation_of(
+        &spec,
+        &[
+            "demo", "--label", "", "--note=", "--count", "1", "--token", "x",
+        ],
+    );
+    assert!(!invocation.flag("verbose").unwrap());
+    assert_eq!(invocation.text("label").unwrap(), "");
+    assert_eq!(invocation.optional_text("note").unwrap(), Some(""));
+    let invocation = invocation_of(
+        &spec,
+        &[
+            "demo",
+            "--label",
+            "a",
+            "--verbose",
+            "--count",
+            "1",
+            "--token",
+            "x",
+        ],
+    );
+    assert!(invocation.flag("verbose").unwrap());
+}
+
+#[test]
+fn an_integer_that_does_not_fit_is_out_of_range_and_never_echoed() {
+    let spec = reading_fixture();
+    let invocation = invocation_of(
+        &spec,
+        &["demo", "--label", "a", "--count", "300", "--token", "x"],
+    );
+    assert_eq!(invocation.integer::<u16>("count").unwrap(), 300);
+    assert_eq!(invocation.integer::<i64>("count").unwrap(), 300);
+    let error = invocation.integer::<u8>("count").unwrap_err();
+    assert_eq!(error.problem, InvocationReadProblem::OutOfRange);
+    let shown = error.to_string();
+    assert!(shown.contains("inspect"), "{shown}");
+    assert!(shown.contains("count"), "{shown}");
+    assert!(shown.contains("u8"), "{shown}");
+    assert!(!shown.contains("300"), "{shown}");
+    let error = invocation.optional_integer::<u8>("count").unwrap_err();
+    assert_eq!(error.problem, InvocationReadProblem::OutOfRange);
+}
+
+#[test]
+fn call_every_combination_panics_naming_combination_and_id() {
+    fn misspells(invocation: &ResolvedInvocation) -> bool {
+        invocation.flag("verbos").is_ok()
+    }
+    let app = reading_fixture()
+        .bind_actions([("inspect", misspells as fn(&ResolvedInvocation) -> bool)])
+        .unwrap();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        app.call_every_combination();
+    }))
+    .expect_err("a refused read must fail the strict walk");
+    let message = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_string()))
+        .unwrap_or_default();
+    assert!(message.contains("`inspect`"), "{message}");
+    assert!(message.contains("`verbos`"), "{message}");
+}
+
+#[test]
+fn call_every_combination_accepts_legal_false_and_absent_optional_reads() {
+    fn reads_declared(invocation: &ResolvedInvocation) -> bool {
+        let _ = invocation.text("label").unwrap();
+        let _ = invocation.optional_text("note").unwrap();
+        invocation.flag("verbose").unwrap()
+    }
+    let app = reading_fixture()
+        .bind_actions([("inspect", reads_declared as fn(&ResolvedInvocation) -> bool)])
+        .unwrap();
+    assert!(!app.call_every_combination().is_empty());
+}
+
+#[test]
+fn an_integer_range_accepts_both_bounds_and_rejects_either_side() {
+    let spec = reading_spec(vec![(ArgSpec::option("--limit", "N").range(1, 10), true)]);
+    for good in ["1", "10"] {
+        let invocation = invocation_of(&spec, &["demo", "--limit", good]);
+        assert_eq!(
+            invocation.integer::<u8>("limit").unwrap(),
+            good.parse::<u8>().unwrap()
+        );
+    }
+    for bad in ["0", "11"] {
+        let error = spec.resolve_from(["demo", "--limit", bad]).unwrap_err();
+        assert_eq!(error.rule, CliErrorRule::InvalidArgumentValue, "{bad}");
+        assert_eq!(error.rule.code(), "cli_invalid_argument_value");
+        assert_eq!(error.exit_code(), 2);
+    }
+}
+
+#[test]
+fn key_values_split_at_the_first_equals() {
+    let spec = reading_spec(vec![
+        (ArgSpec::option("--pair", "KEY=VALUE").key_value(), true),
+        (
+            ArgSpec::option("--extra", "KEY=VALUE")
+                .key_value()
+                .repeatable(),
+            false,
+        ),
+    ]);
+    for (raw, key, value) in [("a=b=c", "a", "b=c"), ("a=", "a", "")] {
+        let invocation = invocation_of(&spec, &["demo", "--pair", raw]);
+        assert_eq!(invocation.key_value("pair").unwrap(), (key, value));
+        assert_eq!(
+            invocation.optional_key_value("pair").unwrap(),
+            Some((key, value))
+        );
+    }
+    let invocation = invocation_of(
+        &spec,
+        &[
+            "demo", "--pair", "a=1", "--extra", "x=1", "--extra", "y=2=3",
+        ],
+    );
+    assert_eq!(
+        invocation.key_values("extra").unwrap(),
+        [("x", "1"), ("y", "2=3")]
+    );
+    for bad in ["=b", "ab", ""] {
+        let error = spec.resolve_from(["demo", "--pair", bad]).unwrap_err();
+        assert_eq!(error.rule, CliErrorRule::InvalidArgumentValue, "{bad:?}");
+        assert_eq!(error.exit_code(), 2);
+    }
+}
+
+#[test]
+fn sources_are_classified_without_being_read() {
+    let spec = reading_spec(vec![
+        (
+            ArgSpec::option("--token", "SOURCE").sources(SourceSet::config()),
+            true,
+        ),
+        (
+            ArgSpec::option("--extra", "SOURCE")
+                .sources(SourceSet::config())
+                .repeatable(),
+            false,
+        ),
+    ]);
+    let classify = |raw: &str| {
+        invocation_of(&spec, &["demo", "--token", raw])
+            .source("token")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        classify("literal:env:X"),
+        ValueSource::Literal("env:X".to_string())
+    );
+    assert_eq!(classify("env:NAME"), ValueSource::Env("NAME".to_string()));
+    let ValueSource::File {
+        path,
+        dot_path,
+        format,
+    } = classify("file:/p#k")
+    else {
+        panic!("file:/p#k must classify as a file");
+    };
+    assert_eq!(path, std::path::PathBuf::from("/p"));
+    assert_eq!(dot_path, "k");
+    assert_eq!(format, None);
+
+    // Classification is syntax only: what does not exist fails at the read.
+    let missing_env = classify("env:AFDATA_TEST_SURELY_UNSET_VARIABLE");
+    assert!(missing_env.read().is_err());
+    let missing_file = classify("file:/afdata-test-surely-missing/p#k");
+    assert!(missing_file.read().is_err());
+    assert!(missing_file.read().is_err());
+
+    let invocation = invocation_of(
+        &spec,
+        &[
+            "demo",
+            "--token",
+            "x",
+            "--extra",
+            "env:A",
+            "--extra",
+            "literal:b",
+        ],
+    );
+    assert_eq!(
+        invocation.sources("extra").unwrap(),
+        [
+            ValueSource::Env("A".to_string()),
+            ValueSource::Literal("b".to_string())
+        ]
+    );
+    assert_eq!(
+        invocation.optional_source("extra").unwrap_err().problem,
+        InvocationReadProblem::WrongType
+    );
+}
+
+#[test]
+fn a_literal_value_never_appears_in_a_read_error() {
+    let spec = reading_spec(vec![(
+        ArgSpec::option("--token", "SOURCE").sources(SourceSet::config()),
+        true,
+    )]);
+    let invocation = invocation_of(&spec, &["demo", "--token", "literal:hunter2-value"]);
+    let error = invocation.text("token").unwrap_err();
+    assert_eq!(error.problem, InvocationReadProblem::WrongType);
+    assert!(!error.to_string().contains("hunter2"), "{error}");
+    assert!(!format!("{error:?}").contains("hunter2"), "{error:?}");
 }

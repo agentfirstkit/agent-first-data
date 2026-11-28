@@ -12,6 +12,12 @@
     "expected": ["tool", "--api-key-secret", "***", "--domain", "example.com"]
   },
   {
+    "name": "single dash prefix is a value",
+    "input": ["tool", "--api-key-secret", "-5", "--domain", "example.com"],
+    "options": {},
+    "expected": ["tool", "--api-key-secret", "***", "--domain", "example.com"]
+  },
+  {
     "name": "custom sensitive snake name maps to kebab flag",
     "input": ["tool", "--api-key", "sk-live", "--domain", "example.com"],
     "options": {"secret_names": ["api_key"]},

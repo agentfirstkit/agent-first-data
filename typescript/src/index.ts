@@ -29,6 +29,8 @@ export {
   type OutputOptions,
   outputOptionsForPolicy,
   redactedValue,
+  redactedValueAt,
+  isSecretPath,
   redactArgv,
   redactUrlSecrets,
   redactUrlsInText,

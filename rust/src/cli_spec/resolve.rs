@@ -1,4 +1,6 @@
-use super::error::{duplicate_error, invalid_value, missing_value};
+use super::error::{
+    InvocationReadError, InvocationReadProblem, duplicate_error, invalid_value, missing_value,
+};
 use super::help::combination_usage;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -208,12 +210,14 @@ impl BuiltCliSpec {
             ));
         }
         let output = resolve_output(&combination.output, &parsed.output, &command_path)?;
-        let values = project_values(command, combination, &parsed);
+        let projected = project_values(command, combination, &parsed);
         Ok(CliOutcome::Run(ResolvedInvocation {
             command_path: command.command_path.clone(),
             action_id: combination.action_id.clone(),
             combination_id: combination.combination_id.clone(),
-            values,
+            values: projected.values,
+            sources: projected.sources,
+            declared: projected.declared,
             explicit_argument_ids: parsed.explicit_application_ids,
             output,
             strict_reads: false,
@@ -375,11 +379,12 @@ impl<R> BoundCliSpec<R> {
     /// The name of this method is not a promise that it is safe to call; the
     /// shape of your handlers is.
     ///
-    /// Where it does fit, it is the other half of
-    /// [`ResolvedInvocation::required`] being infallible. A handler that reads
-    /// an argument id its combination does not declare gets a failed read in
-    /// production — silent, and exactly the class of typo no compiler catches.
-    /// Here it panics naming the combination and the id, driven by the same
+    /// Where it does fit, it is the other half of the typed reads on
+    /// [`ResolvedInvocation`]. A handler that reads an argument id its
+    /// combination does not declare, or reads one as the wrong type, gets an
+    /// [`InvocationReadError`] in production — reported as a program defect,
+    /// and exactly the class of typo no compiler catches. Here the read itself
+    /// panics naming the combination and the id, driven by the same
     /// synthetic invocations [`BuiltCliSpec::synthetic_invocations`] generates
     /// for help and docs. Production code carries no branch for a case it
     /// cannot reach, and the case is still caught before it ships.
@@ -530,25 +535,109 @@ pub enum CliOutcome {
 }
 
 /// One legal invocation, projected onto the shape that matched it.
+///
+/// Read it through the typed accessors — [`text`](Self::text),
+/// [`flag`](Self::flag), [`integer`](Self::integer), [`source`](Self::source)
+/// and their optional and repeated forms. Each one checks the read against
+/// what the matched combination declares, and a mismatch is an
+/// [`InvocationReadError`]: a defect in the program, reported as
+/// `cli_invocation_invalid` at exit 1. There is no untyped read, so no handler
+/// can mistake "not declared" for a legitimate `false` or an empty string.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedInvocation {
     pub(super) command_path: Vec<String>,
     pub(super) action_id: String,
     pub(super) combination_id: String,
-    pub(super) values: BTreeMap<String, CliValue>,
+    pub(super) values: BTreeMap<String, InvocationValue>,
+    pub(super) sources: BTreeMap<String, Vec<ValueSource>>,
+    pub(super) declared: BTreeMap<String, DeclaredArgument>,
     pub(super) explicit_argument_ids: BTreeSet<String>,
     pub(super) output: OutputPlan,
-    /// Set only by [`BoundCliSpec::call_every_combination`]. Reading an argument id
-    /// the combination does not declare is a defect in the handler, and this is
-    /// the mode that says so instead of handing back a default.
+    /// Set only by [`BoundCliSpec::call_every_combination`]. A read the
+    /// registry refuses is a defect in the handler, and this is the mode that
+    /// fails the test at the read that made it, naming combination and id.
     pub(super) strict_reads: bool,
 }
 
-/// Stands in for an argument the selected combination does not declare.
-///
-/// Reads of it simply fail their type check, so a handler bug degrades to a
-/// failed read rather than a plausible value.
-const MISSING: CliValue = CliValue::Bool(false);
+/// What the matched combination declares about one argument id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DeclaredArgument {
+    pub(super) value_type: ArgValueType,
+    pub(super) repeatable: bool,
+    pub(super) sourced: bool,
+}
+
+/// A parsed argument value, independent of registry default serialization.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum InvocationValue {
+    Bool(bool),
+    String(String),
+    I64(i64),
+    FiniteF64(f64),
+    Json(String),
+    List(Vec<InvocationValue>),
+}
+
+impl InvocationValue {
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::I64(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::FiniteF64(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// The raw, still-unparsed JSON source text of a `json` argument.
+    fn as_json_str(&self) -> Option<&str> {
+        match self {
+            Self::Json(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn as_list(&self) -> Option<&[InvocationValue]> {
+        match self {
+            Self::List(values) => Some(values),
+            _ => None,
+        }
+    }
+}
+
+impl From<CliValue> for InvocationValue {
+    fn from(value: CliValue) -> Self {
+        match value {
+            CliValue::Bool(value) => Self::Bool(value),
+            CliValue::String(value) => Self::String(value),
+            CliValue::I64(value) => Self::I64(value),
+            CliValue::FiniteF64(value) => Self::FiniteF64(value),
+            CliValue::Json(value) => Self::Json(value),
+            CliValue::List(items) => Self::List(items.into_iter().map(Self::from).collect()),
+        }
+    }
+}
+
+/// The value types a text read accepts: every type whose value is a string.
+const TEXT_TYPES: &[ArgValueType] = &[ArgValueType::String, ArgValueType::Enum, ArgValueType::Uuid];
 
 impl ResolvedInvocation {
     pub fn command_path(&self) -> &[String] {
@@ -569,45 +658,302 @@ impl ResolvedInvocation {
 
     /// Whether the caller wrote this argument, as opposed to inheriting it
     /// from the shape's fixed value or the argument's default.
-    pub fn was_explicit(&self, argument_id: &str) -> bool {
-        self.explicit_argument_ids.contains(argument_id)
+    pub fn was_explicit(&self, argument_id: &str) -> Result<bool, InvocationReadError> {
+        self.declaration(argument_id, "explicit argument")?;
+        Ok(self.explicit_argument_ids.contains(argument_id))
     }
 
-    pub fn optional(&self, argument_id: &str) -> Option<&CliValue> {
-        self.values.get(argument_id)
-    }
-
-    /// Read a value the selected combination declares as required or fixed.
+    /// Whether the matched combination declares `argument_id` at all.
     ///
-    /// Infallible by construction: resolution has already proved the selected
-    /// combination supplies every id it declares. Asking for an id it does not
-    /// declare is a defect in the handler, not a runtime condition, so this
-    /// does not make every caller branch on a case a correct program cannot
-    /// reach — [`BoundCliSpec::call_every_combination`] is where that defect
-    /// surfaces, from a test, naming the combination and the id.
-    pub fn required(&self, argument_id: &str) -> &CliValue {
-        match self.values.get(argument_id) {
-            Some(value) => value,
-            None => {
-                assert!(
-                    !self.strict_reads,
-                    "combination `{}` does not declare argument id `{argument_id}`",
-                    self.combination_id
-                );
-                // Fails every typed accessor rather than reading as a valid
-                // flag, so a miss that escapes verification still cannot be
-                // mistaken for a real value.
-                &MISSING
-            }
-        }
+    /// For a handler bound to an action several combinations share, where only
+    /// some of them accept an argument: ask, then read. Reading an undeclared id
+    /// is still an [`InvocationReadError`].
+    pub fn declares(&self, argument_id: &str) -> bool {
+        self.declared.contains_key(argument_id)
     }
 
-    pub fn repeated(&self, argument_id: &str) -> &[CliValue] {
-        self.values
-            .get(argument_id)
-            .and_then(CliValue::as_list)
-            .unwrap_or(&[])
+    /// A string, enum or UUID value the combination always supplies: required,
+    /// fixed, or defaulted.
+    pub fn text(&self, argument_id: &str) -> Result<&str, InvocationReadError> {
+        let value = self.single(argument_id, TEXT_TYPES, "text")?;
+        self.required_value(argument_id, value, "text")?
+            .as_str()
+            .ok_or_else(|| self.refuse(argument_id, "text", InvocationReadProblem::WrongType))
     }
+
+    /// A string, enum or UUID value the caller may omit.
+    pub fn optional_text(&self, argument_id: &str) -> Result<Option<&str>, InvocationReadError> {
+        Ok(self
+            .single(argument_id, TEXT_TYPES, "optional text")?
+            .and_then(InvocationValue::as_str))
+    }
+
+    /// Every value of a repeatable string, enum or UUID argument, in argv order.
+    pub fn texts(&self, argument_id: &str) -> Result<Vec<&str>, InvocationReadError> {
+        Ok(self
+            .list(argument_id, TEXT_TYPES, "repeated text")?
+            .iter()
+            .filter_map(InvocationValue::as_str)
+            .collect())
+    }
+
+    /// Whether a flag was given. An absent flag the combination declares is a
+    /// legitimate `false`; an undeclared one is a read error, never `false`.
+    pub fn flag(&self, argument_id: &str) -> Result<bool, InvocationReadError> {
+        let value = self.single(argument_id, &[ArgValueType::Flag], "flag")?;
+        Ok(value.and_then(InvocationValue::as_bool).unwrap_or(false))
+    }
+
+    /// The raw source text of a `json` argument the combination always supplies.
+    pub fn json_text(&self, argument_id: &str) -> Result<&str, InvocationReadError> {
+        let value = self.single(argument_id, &[ArgValueType::Json], "json text")?;
+        self.required_value(argument_id, value, "json text")?
+            .as_json_str()
+            .ok_or_else(|| self.refuse(argument_id, "json text", InvocationReadProblem::WrongType))
+    }
+
+    /// The raw source text of a `json` argument the caller may omit.
+    pub fn optional_json_text(
+        &self,
+        argument_id: &str,
+    ) -> Result<Option<&str>, InvocationReadError> {
+        Ok(self
+            .single(argument_id, &[ArgValueType::Json], "optional json text")?
+            .and_then(InvocationValue::as_json_str))
+    }
+
+    /// An `i64` argument converted to the integer type the handler works in.
+    ///
+    /// A value that does not fit `T` is a read error: the registry's
+    /// [`ArgSpec::range`] is where the bound belongs, so the caller gets a
+    /// usage error at exit 2 instead of a handler-side check.
+    pub fn integer<T: TryFrom<i64>>(&self, argument_id: &str) -> Result<T, InvocationReadError> {
+        let expected = integer_read("integer", std::any::type_name::<T>());
+        let value = self.single(argument_id, &[ArgValueType::I64], &expected)?;
+        let number = self
+            .required_value(argument_id, value, &expected)?
+            .as_i64()
+            .ok_or_else(|| self.refuse(argument_id, &expected, InvocationReadProblem::WrongType))?;
+        T::try_from(number)
+            .map_err(|_| self.refuse(argument_id, &expected, InvocationReadProblem::OutOfRange))
+    }
+
+    /// An `i64` argument the caller may omit, converted as [`integer`](Self::integer).
+    pub fn optional_integer<T: TryFrom<i64>>(
+        &self,
+        argument_id: &str,
+    ) -> Result<Option<T>, InvocationReadError> {
+        let expected = integer_read("optional integer", std::any::type_name::<T>());
+        let Some(number) = self
+            .single(argument_id, &[ArgValueType::I64], &expected)?
+            .and_then(InvocationValue::as_i64)
+        else {
+            return Ok(None);
+        };
+        T::try_from(number)
+            .map(Some)
+            .map_err(|_| self.refuse(argument_id, &expected, InvocationReadProblem::OutOfRange))
+    }
+
+    /// Every value of a repeatable `i64` argument, each converted as
+    /// [`integer`](Self::integer).
+    pub fn integers<T: TryFrom<i64>>(
+        &self,
+        argument_id: &str,
+    ) -> Result<Vec<T>, InvocationReadError> {
+        let expected = integer_read("repeated integers", std::any::type_name::<T>());
+        self.list(argument_id, &[ArgValueType::I64], &expected)?
+            .iter()
+            .filter_map(InvocationValue::as_i64)
+            .map(|number| {
+                T::try_from(number).map_err(|_| {
+                    self.refuse(argument_id, &expected, InvocationReadProblem::OutOfRange)
+                })
+            })
+            .collect()
+    }
+
+    /// A finite `f64` argument the combination always supplies.
+    pub fn number(&self, argument_id: &str) -> Result<f64, InvocationReadError> {
+        let value = self.single(argument_id, &[ArgValueType::FiniteF64], "number")?;
+        self.required_value(argument_id, value, "number")?
+            .as_f64()
+            .ok_or_else(|| self.refuse(argument_id, "number", InvocationReadProblem::WrongType))
+    }
+
+    /// A finite `f64` argument the caller may omit.
+    pub fn optional_number(&self, argument_id: &str) -> Result<Option<f64>, InvocationReadError> {
+        Ok(self
+            .single(argument_id, &[ArgValueType::FiniteF64], "optional number")?
+            .and_then(InvocationValue::as_f64))
+    }
+
+    /// A `KEY=VALUE` argument the combination always supplies, split at the
+    /// first `=`.
+    pub fn key_value(&self, argument_id: &str) -> Result<(&str, &str), InvocationReadError> {
+        let value = self.single(argument_id, &[ArgValueType::KeyValue], "key-value pair")?;
+        self.required_value(argument_id, value, "key-value pair")?
+            .as_str()
+            .and_then(split_pair)
+            .ok_or_else(|| {
+                self.refuse(
+                    argument_id,
+                    "key-value pair",
+                    InvocationReadProblem::WrongType,
+                )
+            })
+    }
+
+    /// A `KEY=VALUE` argument the caller may omit.
+    pub fn optional_key_value(
+        &self,
+        argument_id: &str,
+    ) -> Result<Option<(&str, &str)>, InvocationReadError> {
+        Ok(self
+            .single(
+                argument_id,
+                &[ArgValueType::KeyValue],
+                "optional key-value pair",
+            )?
+            .and_then(InvocationValue::as_str)
+            .and_then(split_pair))
+    }
+
+    /// Every pair of a repeatable `KEY=VALUE` argument, in argv order.
+    pub fn key_values(&self, argument_id: &str) -> Result<Vec<(&str, &str)>, InvocationReadError> {
+        Ok(self
+            .list(
+                argument_id,
+                &[ArgValueType::KeyValue],
+                "repeated key-value pairs",
+            )?
+            .iter()
+            .filter_map(InvocationValue::as_str)
+            .filter_map(split_pair)
+            .collect())
+    }
+
+    /// Where a sourced argument's value is, as the parser classified it.
+    ///
+    /// Classification is syntax only: nothing has been read. Call
+    /// [`ValueSource::read`](crate::value_source) or `read_secret` when the
+    /// value is actually needed, so a variable or file that does not exist is
+    /// a failure of the command that needed it, not of argv.
+    pub fn source(&self, argument_id: &str) -> Result<&ValueSource, InvocationReadError> {
+        let sources = self.sourced(argument_id, false, "source")?;
+        sources
+            .first()
+            .ok_or_else(|| self.refuse(argument_id, "source", InvocationReadProblem::Absent))
+    }
+
+    /// A sourced argument the caller may omit.
+    pub fn optional_source(
+        &self,
+        argument_id: &str,
+    ) -> Result<Option<&ValueSource>, InvocationReadError> {
+        Ok(self.sourced(argument_id, false, "optional source")?.first())
+    }
+
+    /// Every source of a repeatable sourced argument, in argv order.
+    pub fn sources(&self, argument_id: &str) -> Result<&[ValueSource], InvocationReadError> {
+        self.sourced(argument_id, true, "repeated sources")
+    }
+
+    fn declaration(
+        &self,
+        argument_id: &str,
+        expected: &str,
+    ) -> Result<&DeclaredArgument, InvocationReadError> {
+        self.declared
+            .get(argument_id)
+            .ok_or_else(|| self.refuse(argument_id, expected, InvocationReadProblem::Undeclared))
+    }
+
+    /// The value of a non-repeatable, non-sourced argument of one of `types`.
+    fn single(
+        &self,
+        argument_id: &str,
+        types: &[ArgValueType],
+        expected: &str,
+    ) -> Result<Option<&InvocationValue>, InvocationReadError> {
+        let declared = self.declaration(argument_id, expected)?;
+        if declared.repeatable || declared.sourced || !types.contains(&declared.value_type) {
+            return Err(self.refuse(argument_id, expected, InvocationReadProblem::WrongType));
+        }
+        Ok(self.values.get(argument_id))
+    }
+
+    /// The values of a repeatable, non-sourced argument of one of `types`.
+    fn list(
+        &self,
+        argument_id: &str,
+        types: &[ArgValueType],
+        expected: &str,
+    ) -> Result<&[InvocationValue], InvocationReadError> {
+        let declared = self.declaration(argument_id, expected)?;
+        if !declared.repeatable || declared.sourced || !types.contains(&declared.value_type) {
+            return Err(self.refuse(argument_id, expected, InvocationReadProblem::WrongType));
+        }
+        Ok(self
+            .values
+            .get(argument_id)
+            .and_then(InvocationValue::as_list)
+            .unwrap_or(&[]))
+    }
+
+    fn sourced(
+        &self,
+        argument_id: &str,
+        repeatable: bool,
+        expected: &str,
+    ) -> Result<&[ValueSource], InvocationReadError> {
+        let declared = self.declaration(argument_id, expected)?;
+        if !declared.sourced || declared.repeatable != repeatable {
+            return Err(self.refuse(argument_id, expected, InvocationReadProblem::WrongType));
+        }
+        Ok(self.sources.get(argument_id).map_or(&[][..], Vec::as_slice))
+    }
+
+    fn required_value<'a>(
+        &self,
+        argument_id: &str,
+        value: Option<&'a InvocationValue>,
+        expected: &str,
+    ) -> Result<&'a InvocationValue, InvocationReadError> {
+        value.ok_or_else(|| self.refuse(argument_id, expected, InvocationReadProblem::Absent))
+    }
+
+    // Diverging here is the point of strict mode: the test fails at the read
+    // that is wrong, naming the combination and the id.
+    #[allow(clippy::panic)]
+    fn refuse(
+        &self,
+        argument_id: &str,
+        expected: &str,
+        problem: InvocationReadProblem,
+    ) -> InvocationReadError {
+        let error = InvocationReadError {
+            combination_id: self.combination_id.clone(),
+            argument_id: argument_id.to_string(),
+            expected: expected.to_string(),
+            problem,
+        };
+        if self.strict_reads {
+            panic!("{error}");
+        }
+        error
+    }
+}
+
+fn integer_read(read: &str, type_name: &str) -> String {
+    format!(
+        "{read} as {}",
+        type_name.rsplit("::").next().unwrap_or(type_name)
+    )
+}
+
+fn split_pair(text: &str) -> Option<(&str, &str)> {
+    text.split_once('=').filter(|(key, _)| !key.is_empty())
 }
 
 /// Where a resolved call's output goes, and in what form.
@@ -662,7 +1008,10 @@ impl OutputPlan {
 
 #[derive(Default)]
 struct ParsedArgs {
-    application_values: BTreeMap<String, Vec<CliValue>>,
+    application_values: BTreeMap<String, Vec<InvocationValue>>,
+    /// The classified source of every value of a sourced argument, in argv
+    /// order, beside its raw text in `application_values`.
+    application_sources: BTreeMap<String, Vec<ValueSource>>,
     explicit_application_ids: BTreeSet<String>,
     output: ParsedOutput,
     help: bool,
@@ -749,7 +1098,7 @@ fn tokenize(
                     Some(value) => parse_value(argument, value).map_err(|message| {
                         invalid_value(command_path, display.clone(), &message)
                     })?,
-                    None => CliValue::Bool(true),
+                    None => InvocationValue::Bool(true),
                 };
                 insert_application(&mut parsed, argument, value, display, command_path)?;
                 index += 1;
@@ -1006,7 +1355,7 @@ fn set_output_value<T>(
 fn insert_application(
     parsed: &mut ParsedArgs,
     argument: &ArgSpec,
-    value: CliValue,
+    value: InvocationValue,
     display: String,
     command_path: &str,
 ) -> Result<(), CliError> {
@@ -1017,6 +1366,17 @@ fn insert_application(
     if !argument.repeatable && !values.is_empty() {
         return Err(duplicate_error(command_path, &display));
     }
+    if let (Some(sources), InvocationValue::String(raw)) = (&argument.sources, &value) {
+        // Classify the source once without reading it.
+        let source = sources
+            .parse(raw)
+            .map_err(|error| invalid_value(command_path, display.clone(), error.message()))?;
+        parsed
+            .application_sources
+            .entry(argument.argument_id.clone())
+            .or_default()
+            .push(source);
+    }
     values.push(value);
     parsed
         .explicit_application_ids
@@ -1024,9 +1384,9 @@ fn insert_application(
     Ok(())
 }
 
-fn parse_value(argument: &ArgSpec, raw: &str) -> Result<CliValue, String> {
+fn parse_value(argument: &ArgSpec, raw: &str) -> Result<InvocationValue, String> {
     match argument.value_type {
-        ArgValueType::Flag => Ok(CliValue::Bool(true)),
+        ArgValueType::Flag => Ok(InvocationValue::Bool(true)),
         ArgValueType::String | ArgValueType::Enum => {
             if argument.value_type == ArgValueType::Enum
                 && !argument.enum_values.iter().any(|value| value == raw)
@@ -1036,17 +1396,13 @@ fn parse_value(argument: &ArgSpec, raw: &str) -> Result<CliValue, String> {
                     argument.enum_values.join(", ")
                 ));
             }
-            // An argument that accepts sources is checked for a *legal source*,
-            // never read: a misspelled scheme joins the other usage errors at
-            // exit 2, before the command runs, and nothing is opened to find
-            // out. The message quotes the accepted syntax, not the value.
-            if let Some(sources) = &argument.sources {
-                sources
-                    .parse(raw)
-                    .map_err(|error| error.message().to_string())?;
-            }
-            Ok(CliValue::String(raw.to_string()))
+            Ok(InvocationValue::String(raw.to_string()))
         }
+        ArgValueType::KeyValue => match raw.split_once('=') {
+            Some((key, _)) if !key.is_empty() => Ok(InvocationValue::String(raw.to_string())),
+            Some(_) => Err("expected KEY=VALUE with a non-empty KEY".to_string()),
+            None => Err("expected KEY=VALUE".to_string()),
+        },
         ArgValueType::I64 => {
             let value = raw
                 .parse::<i64>()
@@ -1056,11 +1412,11 @@ fn parse_value(argument: &ArgSpec, raw: &str) -> Result<CliValue, String> {
             {
                 return Err(format!("expected an integer in {minimum}..={maximum}"));
             }
-            Ok(CliValue::I64(value))
+            Ok(InvocationValue::I64(value))
         }
         ArgValueType::Uuid => {
             if is_canonical_uuid(raw) {
-                Ok(CliValue::String(raw.to_string()))
+                Ok(InvocationValue::String(raw.to_string()))
             } else {
                 Err("expected a UUID (8-4-4-4-12 hexadecimal digits)".to_string())
             }
@@ -1069,14 +1425,14 @@ fn parse_value(argument: &ArgSpec, raw: &str) -> Result<CliValue, String> {
             .parse::<f64>()
             .ok()
             .filter(|value| value.is_finite())
-            .map(CliValue::FiniteF64)
+            .map(InvocationValue::FiniteF64)
             .ok_or_else(|| "expected a finite f64 number".to_string()),
         // Validate that `raw` is exactly one JSON value, then keep the source
         // text. `IgnoredAny` checks the grammar without building a
         // `serde_json::Value`, so the core never commits to a number
         // representation on the caller's behalf.
         ArgValueType::Json => serde_json::from_str::<serde::de::IgnoredAny>(raw)
-            .map(|_| CliValue::Json(raw.to_string()))
+            .map(|_| InvocationValue::Json(raw.to_string()))
             .map_err(|_| "expected one valid JSON value".to_string()),
     }
 }
@@ -1101,6 +1457,14 @@ pub(super) fn validate_value_type(argument: &ArgSpec, value: &CliValue) -> Resul
             Err("value is not a UUID (8-4-4-4-12 hexadecimal digits)".to_string())
         }
         (ArgValueType::FiniteF64, CliValue::FiniteF64(value)) if value.is_finite() => Ok(()),
+        (ArgValueType::KeyValue, CliValue::String(text))
+            if text.split_once('=').is_some_and(|(key, _)| !key.is_empty()) =>
+        {
+            Ok(())
+        }
+        (ArgValueType::KeyValue, CliValue::String(_)) => {
+            Err("value is not KEY=VALUE with a non-empty KEY".to_string())
+        }
         (ArgValueType::Enum, CliValue::String(value)) if argument.enum_values.contains(value) => {
             Ok(())
         }
@@ -1140,18 +1504,28 @@ fn combination_matches(
             .application_values
             .get(id)
             .and_then(|values| values.first())
-            .or_else(|| argument.and_then(|argument| argument.default.as_ref()));
-        effective
-            .and_then(CliValue::as_str)
-            .is_some_and(|value| fixed.values().iter().any(|fixed| fixed == value))
+            .and_then(InvocationValue::as_str)
+            .or_else(|| {
+                argument
+                    .and_then(|arg| arg.default.as_ref())
+                    .and_then(CliValue::as_str)
+            });
+        effective.is_some_and(|value| fixed.values().iter().any(|fixed| fixed == value))
     })
+}
+
+/// What the matched combination supplies, split by how a handler reads it.
+struct Projected {
+    values: BTreeMap<String, InvocationValue>,
+    sources: BTreeMap<String, Vec<ValueSource>>,
+    declared: BTreeMap<String, DeclaredArgument>,
 }
 
 fn project_values(
     command: &CommandSpec,
     combination: &Combination,
     parsed: &ParsedArgs,
-) -> BTreeMap<String, CliValue> {
+) -> Projected {
     let allowed: BTreeSet<&str> = combination
         .fixed
         .keys()
@@ -1159,36 +1533,65 @@ fn project_values(
         .chain(combination.required.iter().map(String::as_str))
         .chain(combination.optional.iter().map(String::as_str))
         .collect();
-    command
+    let mut projected = Projected {
+        values: BTreeMap::new(),
+        sources: BTreeMap::new(),
+        declared: BTreeMap::new(),
+    };
+    for argument in command
         .arguments
         .iter()
         .filter(|argument| allowed.contains(argument.argument_id.as_str()))
-        .filter_map(|argument| {
-            let value = parsed
-                .application_values
-                .get(&argument.argument_id)
-                .map(|values| {
-                    if argument.repeatable {
-                        CliValue::List(values.clone())
-                    } else {
-                        values[0].clone()
-                    }
-                })
-                .or_else(|| {
-                    argument.default.clone().map(|default| {
+    {
+        let id = argument.argument_id.clone();
+        projected.declared.insert(
+            id.clone(),
+            DeclaredArgument {
+                value_type: argument.value_type.clone(),
+                repeatable: argument.repeatable,
+                sourced: argument.sources.is_some(),
+            },
+        );
+        // The parser has already classified a sourced argument; hand that
+        // classification over instead of the raw text it came from, so no
+        // handler parses the same grammar a second time.
+        if argument.sources.is_some() {
+            if let Some(sources) = parsed.application_sources.get(&id) {
+                projected.sources.insert(id, sources.clone());
+            }
+            continue;
+        }
+        let value = parsed
+            .application_values
+            .get(&id)
+            .map(|values| {
+                if argument.repeatable {
+                    InvocationValue::List(values.clone())
+                } else {
+                    values[0].clone()
+                }
+            })
+            .or_else(|| {
+                argument
+                    .default
+                    .clone()
+                    .map(InvocationValue::from)
+                    .map(|default| {
                         if argument.repeatable {
-                            CliValue::List(vec![default])
+                            InvocationValue::List(vec![default])
                         } else {
                             default
                         }
                     })
-                })
-                .or_else(|| {
-                    (argument.value_type == ArgValueType::Flag).then_some(CliValue::Bool(false))
-                });
-            value.map(|value| (argument.argument_id.clone(), value))
-        })
-        .collect()
+            })
+            .or_else(|| {
+                (argument.value_type == ArgValueType::Flag).then_some(InvocationValue::Bool(false))
+            });
+        if let Some(value) = value {
+            projected.values.insert(id, value);
+        }
+    }
+    projected
 }
 
 fn resolve_output(
@@ -1317,6 +1720,7 @@ fn synthetic_value(argument: &ArgSpec) -> String {
         ArgValueType::FiniteF64 => "1.5".to_string(),
         ArgValueType::Enum => argument.enum_values.first().cloned().unwrap_or_default(),
         ArgValueType::Json => "{}".to_string(),
+        ArgValueType::KeyValue => "key=value".to_string(),
     }
 }
 

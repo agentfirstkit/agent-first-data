@@ -30,23 +30,8 @@ set -euo pipefail
 
 ROOTPATH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Prefer the binary this tree builds over whatever is installed.
-if [ -z "${AFDATA_BIN:-}" ]; then
-  if [ -x "$ROOTPATH/target/debug/afdata" ]; then
-    AFDATA_BIN="$ROOTPATH/target/debug/afdata"
-  else
-    # Falling back to an installed afdata would check an older tree than the
-    # one being edited, and pass or fail for the wrong reason.
-    printf '%s\n' "$(basename "$0"): no AFDATA_BIN and no target/debug/afdata; run scripts/test.sh, or build with: cargo build --bin afdata" >&2
-    exit 1
-  fi
-fi
-export AFDATA_BIN
-
-_AFDATA_BASH_SOURCE="$("$AFDATA_BIN" shell bash)"
-# shellcheck source=/dev/stdin
-source /dev/stdin <<<"$_AFDATA_BASH_SOURCE"
-unset _AFDATA_BASH_SOURCE
+# shellcheck source-path=SCRIPTDIR source=in_tree_afdata.sh
+. "$ROOTPATH/scripts/in_tree_afdata.sh"
 
 afdata_args_begin "validate_cli_core_boundary.sh [OPTIONS]"
 afdata_args_parse "$@"

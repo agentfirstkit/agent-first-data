@@ -3,7 +3,7 @@
 use crate::document::{
     DocumentError, DocumentResult, Value,
     keyed::{Addressing, KeyedList},
-    path::{join_path, parse_path},
+    path::{PathStep, PatternSegment, join_path, parse_path, parse_path_pattern},
 };
 
 /// Resolve one non-numeric segment against `array`, returning the index of the
@@ -114,68 +114,92 @@ fn array_index(segment: &str) -> DocumentResult<Option<usize>> {
         })
 }
 
-/// Get a value at the given dot-path.
-///
-/// Handles:
-/// - Object field access (any level of nesting)
-/// - Named array access (keyed-list slug, or a format's own array rule)
-/// - Greedy key matching for keys containing '.'
-pub fn get_path_ref<'a>(
+/// A node a path resolved to, with the structural route that reached it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Located<'a> {
+    /// Object keys and array levels from the root to `value`.
+    pub steps: Vec<PathStep>,
+    /// The node itself.
+    pub value: &'a Value,
+}
+
+/// Resolve a document path and return its node and structural route.
+pub fn locate<'a>(
     root: &'a Value,
     path: &str,
     addressing: Addressing<'_>,
-) -> DocumentResult<&'a Value> {
-    if path.is_empty() {
-        return Err(DocumentError::EmptyPath);
-    }
+) -> DocumentResult<Located<'a>> {
+    let (steps, value) = locate_with_route(root, path, addressing)?;
+    Ok(Located {
+        steps,
+        value: value?,
+    })
+}
 
+/// Resolve a path, retaining structural steps even when the target is absent.
+///
+/// After a missing field or an unexpected scalar, the unresolved suffix is
+/// judged conservatively as field names. A segment addressing a known array
+/// is always an element, even when no matching element exists.
+pub fn locate_with_route<'a>(
+    root: &'a Value,
+    path: &str,
+    addressing: Addressing<'_>,
+) -> DocumentResult<(Vec<PathStep>, DocumentResult<&'a Value>)> {
     let segments = parse_path(path)?;
+    let mut steps = Vec::with_capacity(segments.len());
+    let target = traverse_route(root, path, &segments, addressing, &mut steps);
+    steps.extend(segments[steps.len()..].iter().cloned().map(PathStep::Field));
+    Ok((steps, target))
+}
+
+fn traverse_route<'a>(
+    root: &'a Value,
+    path: &str,
+    segments: &[String],
+    addressing: Addressing<'_>,
+    steps: &mut Vec<PathStep>,
+) -> DocumentResult<&'a Value> {
     let mut current = root;
+    // The caller's own segments so far: what a keyed-list registration and
+    // every error message are written against.
     let mut accumulated_prefix: Vec<String> = Vec::new();
-    let mut seg_idx = 0;
 
-    while seg_idx < segments.len() {
-        let current_seg = segments[seg_idx].as_str();
-
+    for (seg_idx, current_seg) in segments.iter().enumerate() {
         match current {
             Value::Object(obj) => {
-                // Try exact match first
-                if let Some(next) = obj.get(current_seg) {
-                    accumulated_prefix.push(current_seg.to_string());
-                    current = next;
-                    seg_idx += 1;
-                } else {
+                steps.push(PathStep::Field(current_seg.clone()));
+                let Some(next) = obj.get(current_seg.as_str()) else {
                     return Err(DocumentError::UnknownSegment {
                         path: path.to_string(),
-                        segment: current_seg.to_string(),
+                        segment: current_seg.clone(),
                     });
-                }
+                };
+                current = next;
             }
             Value::Array(arr) => {
+                steps.push(PathStep::Element);
                 // Numeric index takes priority over keyed-list slug.
-                if let Some(arr_idx) = array_index(current_seg)? {
-                    let elem = arr
-                        .get(arr_idx)
-                        .ok_or_else(|| DocumentError::IndexOutOfBounds {
-                            path: join_path(&accumulated_prefix),
-                            index: arr_idx,
-                            len: arr.len(),
-                        })?;
-                    accumulated_prefix.push(current_seg.to_string());
-                    current = elem;
-                    seg_idx += 1;
-                } else {
-                    let index = resolve_named_element(
+                let index = match array_index(current_seg)? {
+                    Some(index) => {
+                        if index >= arr.len() {
+                            return Err(DocumentError::IndexOutOfBounds {
+                                path: join_path(&accumulated_prefix),
+                                index,
+                                len: arr.len(),
+                            });
+                        }
+                        index
+                    }
+                    None => resolve_named_element(
                         arr,
                         current_seg,
                         &accumulated_prefix,
                         seg_idx + 1 == segments.len(),
                         addressing,
-                    )?;
-                    current = &arr[index];
-                    accumulated_prefix.push(current_seg.to_string());
-                    seg_idx += 1;
-                }
+                    )?,
+                };
+                current = &arr[index];
             }
             _ => {
                 return Err(DocumentError::NotTraversable {
@@ -184,9 +208,19 @@ pub fn get_path_ref<'a>(
                 });
             }
         }
+        accumulated_prefix.push(current_seg.clone());
     }
 
     Ok(current)
+}
+
+/// Get a value at the given dot-path: [`locate`] without the route.
+pub fn get_path_ref<'a>(
+    root: &'a Value,
+    path: &str,
+    addressing: Addressing<'_>,
+) -> DocumentResult<&'a Value> {
+    Ok(locate(root, path, addressing)?.value)
 }
 
 /// Get a cloned value at the given dot-path.
@@ -276,6 +310,92 @@ pub fn resolve_path(
     }
 
     Ok(join_path(&canonical))
+}
+
+/// What [`expand_path_pattern`] does when the container a wildcard stands in
+/// is not there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MissingContainer {
+    /// Fail: an absent container (or any segment before it) is the lookup's
+    /// own miss, and a `null` one is [`DocumentError::NullContainer`].
+    #[default]
+    Error,
+    /// Expand to nothing. Covers exactly what [`DocumentError::is_address_miss`]
+    /// covers, plus a `null` container; a scalar where a container is needed is
+    /// still [`DocumentError::NotContainer`].
+    Empty,
+}
+
+/// Resolve a path pattern against `root` into the concrete paths it names.
+///
+/// A bare `*` segment (see [`parse_path_pattern`]) stands for every child of
+/// the container at that point: an object's keys in document order, or an
+/// array's indices. The results are ordinary paths in the one grammar — a star
+/// key in one comes back escaped as `\*` — so each reads back through
+/// [`locate`] or [`get_path`]. A pattern without a wildcard is returned exactly
+/// as written, one path.
+///
+/// Only the containers a wildcard expands are resolved here. Segments after
+/// the last wildcard are copied, not checked, so a child that lacks the field
+/// the pattern goes on to name still yields its path, and reading that path is
+/// where the miss is reported — with any fallback the caller has for it.
+pub fn expand_path_pattern(
+    root: &Value,
+    pattern: &str,
+    addressing: Addressing<'_>,
+    missing: MissingContainer,
+) -> DocumentResult<Vec<String>> {
+    let segments = parse_path_pattern(pattern)?;
+    if !segments
+        .iter()
+        .any(|segment| matches!(segment, PatternSegment::Wildcard))
+    {
+        return Ok(vec![pattern.to_string()]);
+    }
+    let skip_missing = missing == MissingContainer::Empty;
+    let mut frontier = vec![Vec::<String>::new()];
+    for segment in &segments {
+        let mut next = Vec::new();
+        for mut prefix in frontier {
+            if let PatternSegment::Key(key) = segment {
+                prefix.push(key.clone());
+                next.push(prefix);
+                continue;
+            }
+            let here = join_path(&prefix);
+            let target = if prefix.is_empty() {
+                root
+            } else {
+                match get_path_ref(root, &here, addressing) {
+                    Ok(target) => target,
+                    Err(err) if skip_missing && err.is_address_miss() => continue,
+                    Err(err) => return Err(err),
+                }
+            };
+            let children: Vec<String> = match target {
+                Value::Null if skip_missing => continue,
+                Value::Null => return Err(DocumentError::NullContainer { path: here }),
+                Value::Object(map) => map.keys().cloned().collect(),
+                Value::Array(items) => (0..items.len()).map(|index| index.to_string()).collect(),
+                scalar => {
+                    return Err(DocumentError::NotContainer {
+                        path: here,
+                        got: scalar.kind_name().to_string(),
+                    });
+                }
+            };
+            for child in children {
+                let mut extended = prefix.clone();
+                extended.push(child);
+                next.push(extended);
+            }
+        }
+        frontier = next;
+    }
+    Ok(frontier
+        .iter()
+        .map(|segments| join_path(segments))
+        .collect())
 }
 
 /// Set a value at the given dot-path. `value` is inserted as-is at the leaf —
@@ -722,6 +842,120 @@ mod tests {
         assert_eq!(
             get_path(&root, "alpha.children.beta.value", addressing).unwrap(),
             Value::Integer(2)
+        );
+    }
+
+    #[test]
+    fn locate_reports_the_route_with_elements_as_positions() {
+        let root = make_steps_object();
+        let keyed = [KeyedList {
+            prefix: "steps",
+            slug_field: "name",
+        }];
+        let by_name = locate(&root, "steps.b.port", Addressing::keyed(&keyed)).unwrap();
+        let by_index = locate(&root, "steps.1.port", Addressing::INDEX_ONLY).unwrap();
+        assert_eq!(by_name, by_index);
+        assert_eq!(
+            by_name.steps,
+            vec![
+                PathStep::Field("steps".to_string()),
+                PathStep::Element,
+                PathStep::Field("port".to_string()),
+            ]
+        );
+        assert_eq!(by_name.value, &Value::Integer(2));
+    }
+
+    #[test]
+    fn expand_path_pattern_names_each_child_and_leaves_the_tail_to_the_read() {
+        let root = make_steps_object();
+        assert_eq!(
+            expand_path_pattern(
+                &root,
+                "steps.*.name",
+                Addressing::INDEX_ONLY,
+                MissingContainer::Error
+            )
+            .unwrap(),
+            vec!["steps.0.name".to_string(), "steps.1.name".to_string()]
+        );
+        // The tail after the last wildcard is copied, not checked.
+        assert_eq!(
+            expand_path_pattern(
+                &root,
+                "steps.*.absent",
+                Addressing::INDEX_ONLY,
+                MissingContainer::Error
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+        // No wildcard: the pattern itself, as written.
+        assert_eq!(
+            expand_path_pattern(
+                &root,
+                "nope.x",
+                Addressing::INDEX_ONLY,
+                MissingContainer::Error
+            )
+            .unwrap(),
+            vec!["nope.x".to_string()]
+        );
+        // An absent container is the lookup's miss, or nothing when allowed.
+        let miss = expand_path_pattern(
+            &root,
+            "nope.*",
+            Addressing::INDEX_ONLY,
+            MissingContainer::Error,
+        )
+        .unwrap_err();
+        assert!(miss.is_address_miss());
+        assert!(
+            expand_path_pattern(
+                &root,
+                "nope.*",
+                Addressing::INDEX_ONLY,
+                MissingContainer::Empty
+            )
+            .unwrap()
+            .is_empty()
+        );
+        // A scalar is never a container, whatever the policy.
+        let scalar = expand_path_pattern(
+            &root,
+            "steps.0.port.*",
+            Addressing::INDEX_ONLY,
+            MissingContainer::Empty,
+        )
+        .unwrap_err();
+        assert_eq!(scalar.code(), "document_not_container");
+        // A null one is empty only when allowed.
+        let mut with_null = root.clone();
+        with_null
+            .as_object_mut()
+            .unwrap()
+            .insert("unset".to_string(), Value::Null);
+        assert_eq!(
+            expand_path_pattern(
+                &with_null,
+                "unset.*",
+                Addressing::INDEX_ONLY,
+                MissingContainer::Error
+            )
+            .unwrap_err()
+            .code(),
+            "document_null_value"
+        );
+        assert!(
+            expand_path_pattern(
+                &with_null,
+                "unset.*",
+                Addressing::INDEX_ONLY,
+                MissingContainer::Empty
+            )
+            .unwrap()
+            .is_empty()
         );
     }
 

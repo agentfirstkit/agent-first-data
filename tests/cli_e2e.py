@@ -417,7 +417,7 @@ def assert_afdata_lint_suffix_arrays() -> None:
         ('{"latency_ms":{"p50":1}}\n', "/latency_ms"),
     ]
     for payload, expected_pointer in bad_cases:
-        proc = run_afdata(("lint", "-"), payload)
+        proc = run_afdata(("lint", "--min-severity", "error", "-"), payload)
         assert proc.returncode != 0, f"expected lint failure for {payload!r}: {proc.stdout!r}"
         findings = terminal_events(proc)[0]["error"]["findings"]
         assert len(findings) == 1, findings
@@ -552,6 +552,45 @@ def assert_afdata_lint_plural_missing_suffix() -> None:
         assert terminal_events(proc)[0]["result"]["findings"] == [], (
             f"unexpected findings for {payload!r}: {proc.stdout!r}"
         )
+
+
+def assert_afdata_lint_formatted_quantities() -> None:
+    samples = [
+        "1,200", "1.200", "1 200", "1\u00a0200", "1\u202f200",
+        "8 MB", "3.8 kB", "512 bytes", "23 °C", "38%", "12 ms", "1.5 s", "12 EUR",
+        "3m", "1h 2m", "2d 4h", "00:03:12", "—", "-", "n/a", "N/A", "none", "7", "-3",
+    ]
+    payload = json.dumps({
+        "tables": [{"rows": sample} for sample in samples],
+        "total_size": "8 MB", "age": "3m", "live_rows": "1,200", "row_count": "1,200",
+        "summary": "3 tables · 1 view",
+        **{f"item_{key}": "7" for key in
+           ("version", "id", "code", "zip", "postcode", "phone", "sku", "label", "name", "title", "sqlstate")},
+        "itemId": "7", "elapsed_clock_rfc3339_time": "00:03:12",
+        "seen_epoch_ns": "7", "amount_sats": "7", "price_msats": "7",
+    })
+    proc = run_afdata(("lint", "-"), payload)
+    assert proc.returncode == 0, proc.stdout
+    findings = terminal_events(proc)[0]["result"]["findings"]
+    assert {f["pointer"] for f in findings} == {
+        *(f"/tables/{index}/rows" for index in range(len(samples))),
+        "/total_size", "/age", "/live_rows", "/row_count",
+    }, findings
+    assert all(f["rule_id"] == "formatted_quantity_string" and f["severity"] == "warning"
+               for f in findings), findings
+    errors_only = run_afdata(("lint", "--min-severity", "error", "-"), payload)
+    assert errors_only.returncode == 0, errors_only.stdout
+    assert terminal_events(errors_only)[0]["result"]["findings"] == [], errors_only.stdout
+
+    invalid = run_afdata(("lint", "-"), json.dumps({
+        "total_bytes": "8 MB", "age_s": "3m",
+        "last_vacuum_epoch_ms": "2026-11-01", "ratio_percent": "38%",
+    }))
+    assert invalid.returncode != 0, invalid.stdout
+    findings = terminal_events(invalid)[0]["error"]["findings"]
+    assert {f["pointer"] for f in findings if f["rule_id"] == "suffix_type_mismatch"} == {
+        "/total_bytes", "/age_s", "/last_vacuum_epoch_ms", "/ratio_percent",
+    }, findings
 
 
 def assert_afdata_cli_capabilities() -> None:
@@ -784,6 +823,7 @@ def main() -> None:
         assert_afdata_lint_suffix_arrays,
         assert_afdata_lint_text_formats,
         assert_afdata_lint_plural_missing_suffix,
+        assert_afdata_lint_formatted_quantities,
         assert_afdata_cli_capabilities,
         assert_afdata_render_redacts,
         assert_afdata_render_routes_values_to_stderr,

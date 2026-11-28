@@ -10,6 +10,11 @@
 set -euo pipefail
 
 ROOTPATH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source-path=SCRIPTDIR source=in_tree_afdata.sh
+. "$ROOTPATH/scripts/in_tree_afdata.sh"
+
+afdata_args_begin "validate_no_binaries.sh [OPTIONS]"
+afdata_args_parse "$@"
 
 PROBE_BYTES=8000
 
@@ -48,10 +53,10 @@ while IFS= read -r -d '' tracked; do
 done < <(git ls-files -z)
 
 if [ -n "$offenders" ]; then
-  echo "Binary files are tracked and would be published:" >&2
-  printf '%s' "$offenders" | sort -rn >&2
-  echo "Remove them and add an ignore rule before releasing." >&2
+  afdata_error tracked_binaries \
+    "Binary files are tracked and would be published:"$'\n'"$(printf '%s' "$offenders" | sort -rn)" \
+    "Remove them and add an ignore rule before releasing." || :
   exit 1
 fi
 
-echo "no tracked binaries: $scanned files checked"
+afdata_result "no tracked binaries: $scanned files checked"

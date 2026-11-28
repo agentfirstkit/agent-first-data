@@ -52,7 +52,7 @@ usage error. Preserve both properties in wrapper diagnostics.
 
 ## Config and events
 
-- `afdata_config_get` reads a raw scalar config value.
+- Read a raw scalar config value with `afdata_cli value FILE KEY [--default VALUE]`; there is no wrapper.
 - `afdata_into ARRAY VERB ARGS...` reads `values`, `keys` or `paths` into a Bash array, NUL-framed; call it as a plain command, not in `$(...)`.
 - `afdata_log LEVEL MESSAGE` emits a structured log.
 - `afdata_result MESSAGE` emits terminal success.
@@ -173,7 +173,7 @@ runs in a subshell, so a function's assignments do not reach the caller. For
 scratch space use `afdata_mktemp [-d] VAR` (guarded, removed at exit, chained onto
 your EXIT trap) instead of hand-written `mktemp` plus a trap. To capture a
 command's output and status without tripping `set -e`, use
-`afdata_try OUT_VAR STATUS_VAR COMMAND ...`. `afdata_remove --quiet` removes
+`afdata_try OUT_VAR ERR_VAR STATUS_VAR COMMAND ...` (`&1` as `ERR_VAR` merges stderr into `OUT_VAR`). `afdata_remove --quiet` removes
 without emitting the guard's rejection event.
 
 ## Scripts that print a bare value

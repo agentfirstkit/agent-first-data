@@ -26,14 +26,14 @@ def code_blocks(path: Path) -> list[dict]:
     `source_start_line` / `source_end_line`.
     """
     run = subprocess.run(
-        [str(AFDATA), "get", str(path), "--input-format", "markdown", "--output", "json"],
+        [str(AFDATA), "json", str(path), "--input-format", "markdown"],
         capture_output=True,
         encoding="utf-8",
         check=False,
     )
     if run.returncode != 0:
         raise RuntimeError(f"afdata could not read {path}: {run.stderr.strip()[:300]}")
-    tree = json.loads(run.stdout)["result"]["value"]
+    tree = json.loads(run.stdout)
     found: list[dict] = []
     _collect(tree["preamble"], found)
     _collect(tree, found)

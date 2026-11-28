@@ -282,6 +282,12 @@ pub enum ArgValueType {
     /// what it buys is that a malformed one is a *usage* error, rejected before
     /// the command runs, instead of a domain failure the handler has to invent.
     Uuid,
+    /// A `KEY=VALUE` pair, split at the first `=`; the key must not be empty.
+    ///
+    /// The value may itself contain `=` and may be empty. Kept as its source
+    /// text and split when read, so the pair has one spelling everywhere a
+    /// value is serialized.
+    KeyValue,
 }
 
 /// A typed value produced by a built CLI registry.
@@ -430,6 +436,17 @@ impl ArgSpec {
     #[must_use]
     pub fn uuid(mut self) -> Self {
         self.value_type = ArgValueType::Uuid;
+        self
+    }
+
+    /// Read this argument as a `KEY=VALUE` pair, split at the first `=`.
+    ///
+    /// An empty key or a missing `=` is a usage error, rejected before the
+    /// command runs. Read it with
+    /// [`ResolvedInvocation::key_value`](crate::cli_spec::ResolvedInvocation::key_value).
+    #[must_use]
+    pub fn key_value(mut self) -> Self {
+        self.value_type = ArgValueType::KeyValue;
         self
     }
 

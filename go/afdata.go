@@ -353,6 +353,21 @@ func isReservedErrorField(name string) bool {
 	return name == "code" || name == "message" || name == "hint" || name == "retryable"
 }
 
+// stampTimestamp copies a map payload with timestamp_epoch_ms set, so the caller's value is
+// untouched; any other payload is returned as is.
+func stampTimestamp(payload any, epochMs int64) any {
+	object, ok := payload.(map[string]any)
+	if !ok {
+		return payload
+	}
+	stamped := make(map[string]any, len(object)+1)
+	for key, value := range object {
+		stamped[key] = value
+	}
+	stamped["timestamp_epoch_ms"] = epochMs
+	return stamped
+}
+
 // ═════════════════════════════════════════════
 // JSON Progress Builder
 // ═════════════════════════════════════════════
@@ -371,6 +386,20 @@ func NewJSONProgress(payload any) *JSONProgressBuilder {
 // Trace sets the trace object.
 func (b *JSONProgressBuilder) Trace(trace any) *JSONProgressBuilder {
 	b.trace = trace
+	return b
+}
+
+// TimestampNow writes the current time into the payload as
+// timestamp_epoch_ms (milliseconds since the Unix epoch), replacing any
+// existing value. Only a map[string]any payload has a place for the field; any
+// other payload is left unchanged. The caller's map is not modified.
+func (b *JSONProgressBuilder) TimestampNow() *JSONProgressBuilder {
+	return b.TimestampEpochMs(time.Now().UnixMilli())
+}
+
+// TimestampEpochMs sets the timestamp on a map payload, replacing any existing value.
+func (b *JSONProgressBuilder) TimestampEpochMs(epochMs int64) *JSONProgressBuilder {
+	b.payload = stampTimestamp(b.payload, epochMs)
 	return b
 }
 
@@ -402,6 +431,20 @@ func NewJSONLog(payload any) *JSONLogBuilder {
 // Trace sets the trace object.
 func (b *JSONLogBuilder) Trace(trace any) *JSONLogBuilder {
 	b.trace = trace
+	return b
+}
+
+// TimestampNow writes the current time into the payload as
+// timestamp_epoch_ms (milliseconds since the Unix epoch), replacing any
+// existing value. Only a map[string]any payload has a place for the field; any
+// other payload is left unchanged. The caller's map is not modified.
+func (b *JSONLogBuilder) TimestampNow() *JSONLogBuilder {
+	return b.TimestampEpochMs(time.Now().UnixMilli())
+}
+
+// TimestampEpochMs sets the timestamp on a map payload, replacing any existing value.
+func (b *JSONLogBuilder) TimestampEpochMs(epochMs int64) *JSONLogBuilder {
+	b.payload = stampTimestamp(b.payload, epochMs)
 	return b
 }
 
@@ -615,6 +658,58 @@ func (r Redactor) Value(v any) any {
 	return applyRedactionPolicyWithContext(sanitized, r.Policy, context)
 }
 
+// ValueAt redacts a selected value in context. Non-nil path entries are
+// fields, and nil enters an array element.
+func (r Redactor) ValueAt(path []*string, value any) any {
+	if len(path) > maxDepth {
+		path = path[:maxDepth]
+	}
+	root := value
+	for i := len(path) - 1; i >= 0; i-- {
+		if field := path[i]; field != nil {
+			root = map[string]any{*field: root}
+		} else {
+			root = []any{root}
+		}
+	}
+	shown := r.Value(root)
+	for _, field := range path {
+		switch node := shown.(type) {
+		case map[string]any:
+			if field == nil {
+				return shown
+			}
+			shown = node[*field]
+		case []any:
+			shown = node[0]
+		default:
+			return shown
+		}
+	}
+	return shown
+}
+
+// IsSecretPath reports whether the structural path has a concealed field
+// within the policy's scope.
+func (r Redactor) IsSecretPath(path []*string) bool {
+	switch r.Policy {
+	case RedactionOff:
+		return false
+	case RedactionTraceOnly:
+		if len(path) == 0 || path[0] == nil || *path[0] != "trace" {
+			return false
+		}
+		path = path[1:]
+	}
+	context := newRedactionContext(r)
+	for _, field := range path {
+		if field != nil && context.isSecretKey(*field) && !context.reveals(*field) {
+			return true
+		}
+	}
+	return false
+}
+
 // URL redacts secret components of a single URL string.
 //
 // A query parameter is redacted iff its (form-decoded) name ends in
@@ -678,7 +773,7 @@ func (r Redactor) Argv(args []string) []string {
 	for _, arg := range args {
 		if redactNext {
 			redactNext = false
-			if !strings.HasPrefix(arg, "-") {
+			if !strings.HasPrefix(arg, "--") {
 				out = append(out, redactedMarker)
 				continue
 			}

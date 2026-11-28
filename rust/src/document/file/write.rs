@@ -43,8 +43,11 @@ pub(super) fn guard_mutation(path: &Path, operation: &str) -> DocumentResult<fs:
 /// names the failure; `operation` names what the caller was doing when it
 /// happened, so a `save` and a `create` read differently for the same fault.
 fn document_io_error(operation: &str, error: crate::atomic_file::AtomicError) -> DocumentError {
-    DocumentError::IoError {
-        detail: format!("{operation}: {error}"),
+    let detail = format!("{operation}: {error}");
+    if error.commit_uncertain() {
+        DocumentError::CommitUncertain { detail }
+    } else {
+        DocumentError::IoError { detail }
     }
 }
 
@@ -52,12 +55,10 @@ fn document_io_error(operation: &str, error: crate::atomic_file::AtomicError) ->
 /// fsync, permission preservation, then rename over the target.
 pub(super) fn write_atomic(path: &Path, bytes: &[u8], operation: &str) -> DocumentResult<()> {
     let metadata = guard_mutation(path, operation)?;
-    crate::atomic_file::install(
-        path,
-        crate::atomic_file::AtomicInstall::replacing(bytes)
-            .with_permissions(Some(metadata.permissions())),
-    )
-    .map_err(|error| document_io_error(operation, error))
+    crate::AtomicWrite::new(bytes)
+        .with_permissions(Some(metadata.permissions()))
+        .write(path)
+        .map_err(|error| document_io_error(operation, error))
 }
 
 pub(super) fn write_atomic_create(
@@ -94,13 +95,13 @@ pub(super) fn write_atomic_create(
         .is_none()
         .then(|| existing_permissions.clone())
         .flatten();
-    let mut request = crate::atomic_file::AtomicInstall::replacing(bytes)
+    let mut request = crate::AtomicWrite::new(bytes)
         .with_permissions(preserved)
         .with_unix_mode(unix_mode);
     if options.mode == CreateMode::NewOnly {
         request = request.new_only();
     }
-    crate::atomic_file::install(path, request).map_err(|error| {
+    request.write(path).map_err(|error| {
         // `NewOnly` installs with a link, so losing the race for a name that
         // was absent at preflight is the same answer as finding it there.
         if error.target_exists() {

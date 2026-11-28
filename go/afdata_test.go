@@ -1411,3 +1411,24 @@ func TestJSONOutputDoesNotHTMLEscape(t *testing.T) {
 		t.Errorf("event JSON escaped HTML characters: %s", line)
 	}
 }
+
+func TestStructuralRouteRedaction(t *testing.T) {
+	redactor := Redactor{Policy: RedactionTraceOnly}
+	for _, tc := range loadFixture("redacted_value_at.json") {
+		var path []*string
+		for _, step := range tc["path"].([]any) {
+			if step == nil {
+				path = append(path, nil)
+			} else {
+				field := step.(string)
+				path = append(path, &field)
+			}
+		}
+		if got := redactor.ValueAt(path, tc["input"]); got != tc["expected"] {
+			t.Errorf("%v: got %v, want %v", tc["path"], got, tc["expected"])
+		}
+		if got := redactor.IsSecretPath(path); got != tc["secret"].(bool) {
+			t.Errorf("%v: got secret = %v, want %v", tc["path"], got, tc["secret"])
+		}
+	}
+}

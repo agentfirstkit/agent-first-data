@@ -97,6 +97,26 @@ pub fn join_path(segments: &[String]) -> String {
         .join(".")
 }
 
+/// One structural step from a value's root to a node inside it: an object key,
+/// or the position of an array element.
+///
+/// A written path and the route it resolves to are different things. The
+/// grammar above spells an array element by index or by an identifier its
+/// [`Addressing`](crate::document::Addressing) matches against the element's
+/// content (`servers.reviewer.port`); either way the route records
+/// [`PathStep::Element`]. An identifier is data
+/// inside the element, not a field name on the route, so nothing that judges a
+/// route by its keys — [`Redactor::value_at`](crate::Redactor::value_at)
+/// above all — ever sees it. Produced by
+/// [`locate`](crate::document::locate).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PathStep {
+    /// The member of an object with this exact (unescaped) key.
+    Field(String),
+    /// An array element, independent of how it was addressed.
+    Element,
+}
+
 /// One segment of a path that may address many nodes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatternSegment {
@@ -115,6 +135,9 @@ pub enum PatternSegment {
 ///
 /// A literal star is still addressable as `\*`, so no document becomes
 /// unreachable by reserving the bare form.
+///
+/// This only parses; [`expand_path_pattern`](crate::document::expand_path_pattern)
+/// resolves a pattern against a document into the concrete paths it names.
 pub fn parse_path_pattern(path: &str) -> DocumentResult<Vec<PatternSegment>> {
     if path.is_empty() {
         return Err(DocumentError::EmptyPath);
