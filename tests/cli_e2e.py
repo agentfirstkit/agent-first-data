@@ -409,6 +409,16 @@ def assert_afdata_lint_suffix_arrays() -> None:
         f"afdata lint rejected valid suffix arrays: {ok_proc.stdout!r}"
     )
 
+    # A plain collection name carries no element contract, so nested arrays
+    # under it are data, not a suffix violation.
+    unsuffixed_proc = run_afdata(
+        ("lint", "--min-severity", "error", "-"),
+        '{"rows":[["a","b"]],"edits":[["first","/form/name","submitted"]]}\n',
+    )
+    assert unsuffixed_proc.returncode == 0, (
+        f"afdata lint rejected nested arrays under unsuffixed keys: {unsuffixed_proc.stdout!r}"
+    )
+
     bad_cases = [
         ('{"retry_delays_ms":[100,"2500"]}\n', "/retry_delays_ms/1"),
         ('{"seen_epoch_ms":[1.5]}\n', "/seen_epoch_ms/0"),

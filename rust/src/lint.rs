@@ -998,8 +998,11 @@ fn lint_suffix_type(
                 continue;
             }
             let item_pointer = format!("{pointer}/{idx}");
+            // Only a suffix makes an element's type part of the contract: a
+            // plain collection name (`rows`, `edits`) may hold any shape.
             let message = if item.is_array() {
-                Some(format!("{key:?} array elements must be scalar values"))
+                has_registered_suffix(key)
+                    .then(|| format!("{key:?} array elements must be scalar values"))
             } else {
                 lint_suffix_scalar_message(key, item)
             };
