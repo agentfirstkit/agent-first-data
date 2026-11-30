@@ -519,11 +519,13 @@ it("real process stdout tolerates an asynchronously closed pipe", { skip: closed
 
 
 it("imports and writes to process stdout without SharedArrayBuffer", () => {
-  const moduleUrl = new URL("./index.ts", import.meta.url).href;
+  // The published build, not the source: compiling TypeScript on the fly
+  // needs SharedArrayBuffer itself, which is what this test takes away.
+  const moduleUrl = new URL("../dist/index.js", import.meta.url).href;
   const script = `delete globalThis.SharedArrayBuffer;
     const { CliEmitter } = await import(${JSON.stringify(moduleUrl)});
     process.exitCode = CliEmitter.fromOutputTo("split", "json").finishResult({ ok: true });`;
-  const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
     encoding: "utf8",
   });
   assert.equal(child.status, 0, child.stderr);
