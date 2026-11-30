@@ -7,6 +7,9 @@
 # and the spec says that is not a failure: every SDK must exit 0. Where
 # /dev/full exists, the same probes also prove the other half of the rule: a
 # write that fails for any other reason exits 4 with `output_write_failed`.
+# On Windows, /dev/full belongs to the MSYS layer only: a native probe
+# redirected there writes successfully, as to NUL, so that half needs a host
+# whose /dev/full is the operating system's own device.
 
 set -euo pipefail
 
@@ -29,6 +32,13 @@ probe_typescript() {
   (cd "$ROOTPATH/typescript" && npm run build --silent && node --import tsx "$ROOTPATH/tests/closed_reader/closed_reader.ts")
 }
 
+full_device=false
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*)
+    printf 'closed-reader: the failed-write half needs a native /dev/full, which Windows does not have\n' ;;
+  *) [ -w /dev/full ] && full_device=true ;;
+esac
+
 (cd "$ROOTPATH" && cargo build --quiet --example closed_reader)
 RUST_PROBE="${CARGO_TARGET_DIR:-$ROOTPATH/target}/debug/examples/closed_reader"
 [ -x "$RUST_PROBE" ] || RUST_PROBE="$RUST_PROBE.exe"
@@ -47,7 +57,7 @@ for sdk in rust go python typescript; do
   [ "$(wc -c <"$head_file" | tr -d ' ')" = "10" ] || fail "$sdk: reader did not receive its 10 bytes"
   [ "$status" = "0" ] || fail "$sdk: closed reader must exit 0, got $status"
 
-  if [ -w /dev/full ]; then
+  if [ "$full_device" = true ]; then
     set +e
     "probe_$sdk" 2>"$stderr_file" >/dev/full
     status="$?"
