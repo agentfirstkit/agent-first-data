@@ -327,6 +327,16 @@ func parseJSONTag(tag string) (string, string) {
 	return name, opts
 }
 
+// jsonHonorsOmitZero reports whether this toolchain's encoding/json applies
+// the `omitzero` option (Go 1.24 and later). Struct fields follow
+// encoding/json, so the option means here exactly what it means there.
+var jsonHonorsOmitZero = func() bool {
+	encoded, err := json.Marshal(struct {
+		A int `json:",omitzero"`
+	}{})
+	return err == nil && string(encoded) == "{}"
+}()
+
 func tagHasOption(opts, option string) bool {
 	for opts != "" {
 		var cur string
@@ -422,7 +432,7 @@ func computeNativeFields(t reflect.Type) []nativeField {
 						typ:       ft,
 						tagged:    tagged,
 						omitEmpty: tagHasOption(opts, "omitempty"),
-						omitZero:  tagHasOption(opts, "omitzero"),
+						omitZero:  jsonHonorsOmitZero && tagHasOption(opts, "omitzero"),
 						quoted:    quoted,
 					}
 					fields = append(fields, field)
