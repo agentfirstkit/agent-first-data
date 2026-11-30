@@ -37,6 +37,19 @@ pub(crate) fn append_position_refused(prefix: &[String], last: bool) -> Document
     DocumentError::PathSyntax { detail }
 }
 
+/// `-` was written under a path that does not exist yet. Appending needs an
+/// array to append to, and inventing one would mean guessing the container
+/// type, so the caller creates it first.
+fn append_target_missing(prefix: &[String]) -> DocumentError {
+    let path = join_path(prefix);
+    DocumentError::PathSyntax {
+        detail: format!(
+            "`-` appends to an existing array and `{path}` does not exist; create it first \
+             (set `{path}` to `[]` with `--value-type json`), then append"
+        ),
+    }
+}
+
 fn resolve_named_element(
     array: &[Value],
     segment: &str,
@@ -95,6 +108,48 @@ fn resolve_unique_hit(hits: Vec<usize>, segment: &str, prefix: &str) -> Document
     }
 }
 
+fn index_with_slug_check(
+    array: &[Value],
+    segment: &str,
+    prefix: &[String],
+    addressing: Addressing<'_>,
+) -> DocumentResult<Option<usize>> {
+    let Some(index) = array_index(segment)? else {
+        return Ok(None);
+    };
+    let field = addressing
+        .keyed_lists
+        .iter()
+        .find(|list| keyed_prefix_matches(list, prefix))
+        .map(|list| list.slug_field)
+        .or_else(|| {
+            addressing
+                .array_rule
+                .filter(|rule| rule.match_kind == super::MatchKind::Exact)
+                .map(|rule| rule.field)
+        });
+    if let Some(field) = field {
+        let mut indices: Vec<_> = array
+            .iter()
+            .enumerate()
+            .filter(|(_, element)| element.get(field).and_then(Value::as_str) == Some(segment))
+            .map(|(index, _)| index)
+            .collect();
+        if indices.iter().any(|hit| *hit != index) {
+            if index < array.len() && !indices.contains(&index) {
+                indices.push(index);
+                indices.sort_unstable();
+            }
+            return Err(DocumentError::AmbiguousMatch {
+                prefix: join_path(prefix),
+                segment: segment.to_string(),
+                indices,
+            });
+        }
+    }
+    Ok(Some(index))
+}
+
 /// Parse an array index without letting decimal overflow fall through to named
 /// lookup.
 ///
@@ -102,7 +157,7 @@ fn resolve_unique_hit(hits: Vec<usize>, segment: &str, prefix: &str) -> Document
 /// number too large for this platform". The former may be a slug; the latter
 /// is still lexically an index and must fail as one rather than unexpectedly
 /// matching document content.
-fn array_index(segment: &str) -> DocumentResult<Option<usize>> {
+pub(super) fn array_index(segment: &str) -> DocumentResult<Option<usize>> {
     if segment.is_empty() || !segment.bytes().all(|byte| byte.is_ascii_digit()) {
         return Ok(None);
     }
@@ -179,26 +234,27 @@ fn traverse_route<'a>(
             }
             Value::Array(arr) => {
                 steps.push(PathStep::Element);
-                // Numeric index takes priority over keyed-list slug.
-                let index = match array_index(current_seg)? {
-                    Some(index) => {
-                        if index >= arr.len() {
-                            return Err(DocumentError::IndexOutOfBounds {
-                                path: join_path(&accumulated_prefix),
-                                index,
-                                len: arr.len(),
-                            });
+                let index =
+                    match index_with_slug_check(arr, current_seg, &accumulated_prefix, addressing)?
+                    {
+                        Some(index) => {
+                            if index >= arr.len() {
+                                return Err(DocumentError::IndexOutOfBounds {
+                                    path: join_path(&accumulated_prefix),
+                                    index,
+                                    len: arr.len(),
+                                });
+                            }
+                            index
                         }
-                        index
-                    }
-                    None => resolve_named_element(
-                        arr,
-                        current_seg,
-                        &accumulated_prefix,
-                        seg_idx + 1 == segments.len(),
-                        addressing,
-                    )?,
-                };
+                        None => resolve_named_element(
+                            arr,
+                            current_seg,
+                            &accumulated_prefix,
+                            seg_idx + 1 == segments.len(),
+                            addressing,
+                        )?,
+                    };
                 current = &arr[index];
             }
             _ => {
@@ -284,7 +340,7 @@ pub fn resolve_path(
                     canonical.push(segment.clone());
                     break;
                 }
-                let index = match array_index(segment)? {
+                let index = match index_with_slug_check(array, segment, &semantic, addressing)? {
                     Some(index) => index,
                     None => resolve_named_element(
                         array,
@@ -464,6 +520,12 @@ fn set_path_recursive(
                         value,
                     ),
                     Entry::Vacant(ent) => {
+                        // `-` appends to an array that exists. A container this call
+                        // would invent is an object, and an object holding a literal
+                        // `-` key is not what the caller asked for.
+                        if segments[next_idx] == "-" {
+                            return Err(append_target_missing(accumulated_prefix));
+                        }
                         let mut new_obj = Value::Object(Default::default());
                         let result = set_path_recursive(
                             &mut new_obj,
@@ -486,8 +548,9 @@ fn set_path_recursive(
                 arr.push(value.clone());
                 return Ok(());
             }
-            // Numeric index takes priority over keyed-list slug.
-            if let Some(arr_idx) = array_index(current_seg)? {
+            if let Some(arr_idx) =
+                index_with_slug_check(arr, current_seg, accumulated_prefix, addressing)?
+            {
                 if arr_idx >= arr.len() {
                     return Err(DocumentError::IndexOutOfBounds {
                         path: join_path(accumulated_prefix),

@@ -90,6 +90,17 @@
     "valid": false
   },
   {
+    "name": "lone_surrogate_escape_in_a_discarded_value_is_invalid",
+    "input_line": "{\"kind\":\"result\",\"result\":[{\"key\":\"\\ud800\"}],\"result\":null}",
+    "valid": false
+  },
+  {
+    "name": "replacement_character_is_valid_unicode",
+    "input_line": "{\"kind\":\"result\",\"result\":\"�\"}",
+    "valid": true,
+    "expected_result_json": "\"�\""
+  },
+  {
     "name": "escaped_backslash_before_u_is_not_an_escape",
     "input_line": "{\"kind\":\"result\",\"result\":\"\\\\ud800\",\"trace\":{}}",
     "valid": true,

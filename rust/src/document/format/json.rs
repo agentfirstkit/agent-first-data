@@ -13,6 +13,12 @@ pub struct JsonDocument<'a> {
 
 impl<'a> JsonDocument<'a> {
     pub fn parse(source: &'a str) -> DocumentResult<Self> {
+        if source.starts_with('\u{feff}') {
+            return Err(DocumentError::SourceRefused {
+                format: "JSON".to_string(),
+                detail: "line 1, column 1: unexpected UTF-8 byte-order mark (BOM)".to_string(),
+            });
+        }
         let mut parser = Parser::new(source)?;
         let root = parser.parse_value(0)?;
         if parser.skip_ws(root.end) != source.len() {
@@ -43,7 +49,7 @@ impl<'a> JsonDocument<'a> {
 /// - an existing value (scalar *or* collection) is replaced in place;
 /// - a missing leaf, and any missing intermediate parent objects, are created
 ///   under the deepest existing ancestor object.
-pub fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResult<String> {
+pub(crate) fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResult<String> {
     let segments = crate::document::parse_path(path)?;
     let document = JsonDocument::parse(content)?;
     let root = document.root();
@@ -83,26 +89,42 @@ pub fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResul
             };
             let (member_key, rest) = tail.split_first().ok_or(DocumentError::EmptyPath)?;
             let new_key =
-                serde_json::to_string(member_key).map_err(|error| DocumentError::ParseError {
-                    format: "JSON".to_string(),
-                    detail: error.to_string(),
-                })?;
+                serde_json::to_string(member_key).map_err(|error| serialization_failed(&error))?;
+            let layout = Layout::of(content);
             let (position, fragment) = match entries.last() {
                 Some((_, last_node)) => {
                     let anchor = last_node.member_start.unwrap_or(last_node.start);
                     let (indent, multiline) = member_indent(content.as_bytes(), anchor);
-                    let member_value = nested_member_value(rest, value, multiline, &indent)?;
+                    let member_value =
+                        nested_member_value(rest, value, multiline, &indent, &layout)?;
                     let fragment = if multiline {
-                        format!(",\n{indent}{new_key}: {member_value}")
+                        format!(",{}{indent}{new_key}: {member_value}", layout.newline)
                     } else {
-                        format!(", {new_key}: {member_value}")
+                        let colon_layout = &content[anchor..last_node.start];
+                        let after_key = colon_layout.rfind(':').map_or(":", |colon| {
+                            let before = colon_layout[..colon].trim_end().len();
+                            &colon_layout[before..]
+                        });
+                        let separator = if let Some((_, previous)) = entries.iter().rev().nth(1) {
+                            &content[previous.end..anchor]
+                        } else if after_key.len() > 1 || anchor > insert_at.start + 1 {
+                            ", "
+                        } else {
+                            ","
+                        };
+                        format!("{separator}{new_key}{after_key}{member_value}")
                     };
                     (last_node.end, fragment)
                 }
                 None => {
-                    // Empty object: no sibling to mirror, so stay inline compact.
-                    let member_value = nested_member_value(rest, value, false, "")?;
-                    (insert_at.start + 1, format!("{new_key}: {member_value}"))
+                    let (indent, multiline) = layout.first_member(content, insert_at);
+                    let member_value =
+                        nested_member_value(rest, value, multiline, &indent, &layout)?;
+                    let prefix = if multiline { layout.newline } else { "" };
+                    (
+                        insert_at.start + 1,
+                        format!("{prefix}{indent}{new_key}: {member_value}"),
+                    )
                 }
             };
             output.insert_str(position, &fragment);
@@ -155,7 +177,9 @@ fn nested_member_value(
     value: &Value,
     multiline: bool,
     base_indent: &str,
+    layout: &Layout,
 ) -> DocumentResult<String> {
+    use serde::Serialize as _;
     let mut nested = serde_json::Value::try_from(value)?;
     for segment in tail.iter().rev() {
         let mut object = serde_json::Map::new();
@@ -163,17 +187,66 @@ fn nested_member_value(
         nested = serde_json::Value::Object(object);
     }
     if multiline {
-        let pretty =
-            serde_json::to_string_pretty(&nested).map_err(|error| DocumentError::ParseError {
-                format: "JSON".to_string(),
-                detail: error.to_string(),
-            })?;
-        Ok(pretty.replace('\n', &format!("\n{base_indent}")))
+        let mut buffer = Vec::new();
+        let formatter = serde_json::ser::PrettyFormatter::with_indent(layout.unit.as_bytes());
+        let mut serializer = serde_json::Serializer::with_formatter(&mut buffer, formatter);
+        nested
+            .serialize(&mut serializer)
+            .map_err(|error| serialization_failed(&error))?;
+        let pretty = String::from_utf8(buffer).map_err(|error| serialization_failed(&error))?;
+        Ok(pretty.replace('\n', &format!("{}{base_indent}", layout.newline)))
     } else {
-        serde_json::to_string(&nested).map_err(|error| DocumentError::ParseError {
-            format: "JSON".to_string(),
-            detail: error.to_string(),
-        })
+        serde_json::to_string(&nested).map_err(|error| serialization_failed(&error))
+    }
+}
+
+/// How a JSON source lays itself out, so spliced text matches it: its line
+/// ending and the indentation of one nesting level.
+struct Layout {
+    newline: &'static str,
+    unit: String,
+}
+
+impl Layout {
+    fn of(content: &str) -> Self {
+        let newline = if content.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        // The first indented line is a child of the root container, so its
+        // indentation is one level, in whatever characters the file uses.
+        let unit = content
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
+                (!indent.is_empty() && !line.trim().is_empty()).then(|| indent.to_string())
+            })
+            .unwrap_or_else(|| "  ".to_string());
+        Self { newline, unit }
+    }
+
+    /// Use the closing delimiter's indent when the empty container spans lines.
+    fn first_member(&self, content: &str, container: &Node) -> (String, bool) {
+        let close = container.end - 1;
+        let (mut indent, multiline) = member_indent(content.as_bytes(), close);
+        if multiline && content[container.start..close].contains('\n') {
+            indent.push_str(&self.unit);
+            (indent, true)
+        } else {
+            (String::new(), false)
+        }
+    }
+}
+
+/// serde_json could not render a value that is already in hand. Nothing was
+/// parsed, so this is not a parse failure.
+fn serialization_failed(error: &dyn std::fmt::Display) -> DocumentError {
+    DocumentError::UnsupportedOperation {
+        format: "JSON".to_string(),
+        operation: "set".to_string(),
+        detail: format!("value is not representable as JSON: {error}"),
     }
 }
 
@@ -181,7 +254,11 @@ fn nested_member_value(
 /// member sits on its own line (so a spliced sibling should too).
 fn member_indent(bytes: &[u8], anchor: usize) -> (String, bool) {
     match bytes[..anchor].iter().rposition(|byte| *byte == b'\n') {
-        Some(newline) => {
+        Some(newline)
+            if bytes[newline + 1..anchor]
+                .iter()
+                .all(|byte| matches!(byte, b' ' | b'\t')) =>
+        {
             let indent = bytes[newline + 1..anchor]
                 .iter()
                 .take_while(|byte| matches!(byte, b' ' | b'\t'))
@@ -189,84 +266,48 @@ fn member_indent(bytes: &[u8], anchor: usize) -> (String, bool) {
                 .collect();
             (indent, true)
         }
-        None => (String::new(), false),
+        _ => (String::new(), false),
     }
 }
 
 /// Remove one existing JSON member or array item while preserving the rest of
 /// the source layout. Removing the root value is intentionally unsupported.
-pub fn unset_preserving(content: &str, path: &str) -> DocumentResult<String> {
+pub(crate) fn unset_preserving(content: &str, path: &str) -> DocumentResult<String> {
     let segments = crate::document::parse_path(path)?;
     let document = JsonDocument::parse(content)?;
-    let root = document.root();
-    let target = resolve(root, &segments, 0).ok_or_else(|| DocumentError::PathNotFound {
+    let (last, parents) = segments.split_last().ok_or(DocumentError::EmptyPath)?;
+    let missing = || DocumentError::PathNotFound {
         path: path.to_string(),
-    })?;
-    if target.member_start.is_none()
-        && matches!(target.kind, NodeKind::Scalar)
-        && segments.is_empty()
-    {
-        return Err(DocumentError::UnsupportedOperation {
-            format: "JSON".to_string(),
-            operation: "unset".to_string(),
-            detail: "cannot remove the JSON root value".to_string(),
-        });
+    };
+    let parent = resolve(document.root(), parents, 0).ok_or_else(missing)?;
+    match &parent.kind {
+        NodeKind::Object(entries) => {
+            let index = entries
+                .iter()
+                .rposition(|(key, _)| key == last)
+                .ok_or_else(missing)?;
+            remove_child(
+                content,
+                parent,
+                index,
+                entries.iter().map(|(_, child)| child),
+            )
+        }
+        NodeKind::Array(items) => {
+            let index = last
+                .parse::<usize>()
+                .ok()
+                .filter(|&index| index < items.len())
+                .ok_or_else(missing)?;
+            remove_child(content, parent, index, items.iter())
+        }
+        NodeKind::Scalar => Err(missing()),
     }
-    let mut start = target.member_start.unwrap_or(target.start);
-    if target.member_start.is_some()
-        && let Some(newline) = content.as_bytes()[..start]
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-    {
-        let candidate = newline + 1;
-        if content.as_bytes()[candidate..start]
-            .iter()
-            .all(|byte| byte.is_ascii_whitespace())
-        {
-            start = candidate;
-        }
-    }
-    let end = target.end;
-    let after = skip_ws_bytes(content.as_bytes(), end);
-    // Removing a last/only member also removes the comma *before* it — but that
-    // search must stay inside the target's own parent container. A comma
-    // belonging to an enclosing object/array (e.g. a sibling earlier in the
-    // document) is not ours to take, or we splice across a container boundary.
-    let parent_body_start =
-        resolve(root, &segments[..segments.len() - 1], 0).map_or(0, |parent| parent.start + 1);
-    let (remove_start, mut remove_end, remove_following_line) =
-        if content.as_bytes().get(after) == Some(&b',') {
-            (start, after + 1, true)
-        } else if let Some(offset) = content.as_bytes()[parent_body_start..start]
-            .iter()
-            .rposition(|byte| *byte == b',')
-        {
-            (parent_body_start + offset, end, false)
-        } else {
-            (start, end, false)
-        };
-    if remove_following_line {
-        if content.as_bytes().get(remove_end) == Some(&b'\r') {
-            remove_end += 1;
-        }
-        if content.as_bytes().get(remove_end) == Some(&b'\n') {
-            remove_end += 1;
-        }
-    }
-    let mut output = content.to_string();
-    output.replace_range(remove_start..remove_end, "");
-    serde_json::from_str::<serde_json::Value>(&output).map_err(|error| {
-        DocumentError::ParseError {
-            format: "JSON".to_string(),
-            detail: error.to_string(),
-        }
-    })?;
-    Ok(output)
 }
 
 /// Append one JSON array item while retaining the existing array's trailing
 /// whitespace and all bytes outside the insertion point.
-pub fn append_array_item_preserving(
+pub(crate) fn append_array_item_preserving(
     content: &str,
     path: &str,
     item: &Value,
@@ -284,44 +325,49 @@ pub fn append_array_item_preserving(
             detail: "target is not an array".to_string(),
         });
     };
-    let json_item = serde_json::Value::try_from(item)?;
-    let fragment =
-        serde_json::to_string(&json_item).map_err(|error| DocumentError::UnsupportedOperation {
-            format: "JSON".to_string(),
-            operation: "add".to_string(),
-            detail: error.to_string(),
-        })?;
-    let close = target
-        .end
-        .checked_sub(1)
-        .ok_or_else(|| DocumentError::ParseError {
-            format: "JSON".to_string(),
-            detail: "invalid array span".to_string(),
-        })?;
-    let whitespace_start = content.as_bytes()[target.start + 1..close]
-        .iter()
-        .rposition(|byte| !byte.is_ascii_whitespace())
-        .map(|index| target.start + 2 + index)
-        .unwrap_or(target.start + 1);
-    let insertion = if items.is_empty() {
-        fragment
+    let layout = Layout::of(content);
+    let (position, indent, multiline) = if let Some(last) = items.last() {
+        let (indent, multiline) = member_indent(content.as_bytes(), last.start);
+        (last.end, indent, multiline)
     } else {
-        format!(", {fragment}")
+        let (indent, multiline) = layout.first_member(content, target);
+        (target.start + 1, indent, multiline)
+    };
+    let fragment = nested_member_value(&[], item, multiline, &indent, &layout).map_err(
+        |error| match error {
+            DocumentError::UnsupportedOperation { format, detail, .. } => {
+                DocumentError::UnsupportedOperation {
+                    format,
+                    detail,
+                    operation: "add".into(),
+                }
+            }
+            other => other,
+        },
+    )?;
+    let insertion = if items.is_empty() {
+        let prefix = if multiline { layout.newline } else { "" };
+        format!("{prefix}{indent}{fragment}")
+    } else if multiline {
+        format!(",{}{indent}{fragment}", layout.newline)
+    } else {
+        let last = &items[items.len() - 1];
+        let gap = if let Some(previous) = items.iter().rev().nth(1) {
+            let after_comma = skip_ws_bytes(content.as_bytes(), previous.end) + 1;
+            &content[after_comma..last.start]
+        } else {
+            &content[target.start + 1..last.start]
+        };
+        format!(",{gap}{fragment}")
     };
     let mut output = content.to_string();
-    output.insert_str(whitespace_start, &insertion);
-    serde_json::from_str::<serde_json::Value>(&output).map_err(|error| {
-        DocumentError::ParseError {
-            format: "JSON".to_string(),
-            detail: error.to_string(),
-        }
-    })?;
+    output.insert_str(position, &insertion);
     Ok(output)
 }
 
 /// Remove one item from a JSON array by numeric index without rebuilding the
 /// document.
-pub fn remove_array_item_preserving(
+pub(crate) fn remove_array_item_preserving(
     content: &str,
     path: &str,
     index: usize,
@@ -339,64 +385,41 @@ pub fn remove_array_item_preserving(
             detail: "target is not an array".to_string(),
         });
     };
-    let item = items
-        .get(index)
-        .ok_or_else(|| DocumentError::IndexOutOfBounds {
+    if index >= items.len() {
+        return Err(DocumentError::IndexOutOfBounds {
             path: path.to_string(),
             index,
             len: items.len(),
-        })?;
-    let mut start = item.start;
-    if let Some(newline) = content.as_bytes()[..start]
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-    {
-        let candidate = newline + 1;
-        if content.as_bytes()[candidate..start]
-            .iter()
-            .all(|byte| byte.is_ascii_whitespace())
-        {
-            start = candidate;
-        }
+        });
     }
-    let after = skip_ws_bytes(content.as_bytes(), item.end);
-    let (mut remove_start, mut remove_end, remove_following_line) =
-        if content.as_bytes().get(after) == Some(&b',') {
-            (start, after + 1, true)
-        } else if let Some(comma) = content.as_bytes()[target.start..start]
-            .iter()
-            .rposition(|byte| *byte == b',')
-            .map(|offset| target.start + offset)
-        {
-            // Scoped to the array's own span (`target.start..start`), not
-            // the whole document: an unscoped backward search can walk past
-            // the array's opening `[` and land on an unrelated preceding
-            // sibling's comma (e.g. `{"a":1,"items":[{"id":"x"}]}` removing
-            // the sole item), corrupting the document instead of just
-            // collapsing the array to `[]`.
-            (comma, item.end, false)
+    remove_child(content, target, index, items.iter())
+}
+
+fn remove_child<'a>(
+    content: &str,
+    parent: &Node,
+    index: usize,
+    mut children: impl ExactSizeIterator<Item = &'a Node>,
+) -> DocumentResult<String> {
+    let count = children.len();
+    let start_of = |node: &Node| node.member_start.unwrap_or(node.start);
+    let range = if count == 1 {
+        parent.start + 1..parent.end - 1
+    } else if index == 0 {
+        let first = children.next().ok_or(DocumentError::EmptyPath)?;
+        let next = children.next().ok_or(DocumentError::EmptyPath)?;
+        start_of(first)..start_of(next)
+    } else {
+        let previous = children.nth(index - 1).ok_or(DocumentError::EmptyPath)?;
+        let node = children.next().ok_or(DocumentError::EmptyPath)?;
+        if let Some(next) = children.next() {
+            start_of(node)..start_of(next)
         } else {
-            (start, item.end, false)
-        };
-    if remove_following_line {
-        if content.as_bytes().get(remove_end) == Some(&b'\r') {
-            remove_end += 1;
+            previous.end..node.end
         }
-        if content.as_bytes().get(remove_end) == Some(&b'\n') {
-            remove_end += 1;
-        }
-    }
-    if remove_start > remove_end {
-        std::mem::swap(&mut remove_start, &mut remove_end);
-    }
+    };
     let mut output = content.to_string();
-    output.replace_range(remove_start..remove_end, "");
-    serde_json::from_str::<serde_json::Value>(&output).map_err(|error| {
-        DocumentError::ParseError {
-            format: "JSON".to_string(),
-            detail: error.to_string(),
-        }
-    })?;
+    output.replace_range(range, "");
     Ok(output)
 }
 

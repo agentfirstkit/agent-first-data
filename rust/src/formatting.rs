@@ -1,3 +1,4 @@
+use crate::document::{Value as DocumentValue, non_finite_spelling};
 use crate::output::OutputFormat;
 use crate::redaction::{OutputOptions, PlainStyle, REDACTED_MARKER};
 use serde_json::Value;
@@ -31,9 +32,12 @@ pub(crate) fn serialize_json_output(value: &Value) -> String {
 /// YAML output ignores [`PlainStyle`] and always preserves original keys and values after
 /// redaction, the same structure-preserving semantics as JSON.
 pub(crate) fn render_yaml(value: &Value, output_options: &OutputOptions) -> String {
+    render_yaml_value(&output_options.redaction.value(value), None)
+}
+
+pub(crate) fn render_yaml_value(value: &Value, original: Option<&DocumentValue>) -> String {
     let mut lines = vec!["---".to_string()];
-    let v = output_options.redaction.value(value);
-    render_yaml_raw(&v, 0, &mut lines);
+    render_yaml_raw(value, original, 0, &mut lines);
     lines.join("\n")
 }
 
@@ -42,7 +46,7 @@ pub(crate) fn render_plain(value: &Value, output_options: &OutputOptions) -> Str
     let mut pairs: Vec<(String, String)> = Vec::new();
     let v = output_options.redaction.value(value);
     if !v.is_object() {
-        return plain_scalar(&v);
+        return escape_plain_text(&plain_scalar(&v), false);
     }
     match output_options.style {
         PlainStyle::Readable => collect_plain_pairs(&v, "", &mut pairs),
@@ -63,27 +67,8 @@ pub(crate) fn render_plain(value: &Value, output_options: &OutputOptions) -> Str
 // Suffix Processing
 // ═══════════════════════════════════════════
 
-/// Whether a key carries `suffix_lower` under the AFDATA matching rule.
-///
-/// Shared with the linter on purpose: a linter that recognizes a suffix the
-/// renderer does not will certify a field as handled that nothing handles.
-pub(crate) fn has_suffix_ci(key: &str, suffix_lower: &str) -> bool {
-    strip_suffix_ci(key, suffix_lower).is_some()
-}
-
-/// Strip a suffix matching exact lowercase or exact uppercase only.
-pub(crate) fn strip_suffix_ci(key: &str, suffix_lower: &str) -> Option<String> {
-    if let Some(s) = key.strip_suffix(suffix_lower) {
-        return Some(s.to_string());
-    }
-    let suffix_upper: String = suffix_lower
-        .chars()
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    if let Some(s) = key.strip_suffix(&suffix_upper) {
-        return Some(s.to_string());
-    }
-    None
+fn strip_suffix_ci(key: &str, suffix_lower: &str) -> Option<String> {
+    crate::suffix::strip_suffix(key, suffix_lower).map(str::to_owned)
 }
 
 /// Extract currency code from `_{code}_cents` / `_{CODE}_CENTS` pattern.
@@ -99,7 +84,7 @@ fn try_strip_generic_cents(key: &str) -> Option<(String, String)> {
 
 /// Extract currency code from `_{code}_micro` / `_{CODE}_MICRO` pattern.
 fn try_strip_generic_micro(key: &str) -> Option<(String, String)> {
-    let code = extract_currency_code_micro(key)?;
+    let code = crate::suffix::currency_code(key, "_micro")?;
     let suffix_len = code.len() + "_micro".len() + 1; // _{code}_micro
     let stripped = &key[..key.len() - suffix_len];
     if stripped.is_empty() {
@@ -629,49 +614,38 @@ pub(crate) fn format_with_commas(n: u64) -> String {
 
 /// Extract currency code from a `_{code}_cents` / `_{CODE}_CENTS` suffix.
 pub(crate) fn extract_currency_code(key: &str) -> Option<&str> {
-    let without_cents = key
-        .strip_suffix("_cents")
-        .or_else(|| key.strip_suffix("_CENTS"))?;
-    extract_currency_code_from_stem(without_cents)
-}
-
-/// Extract currency code from a `_{code}_micro` / `_{CODE}_MICRO` suffix.
-pub(crate) fn extract_currency_code_micro(key: &str) -> Option<&str> {
-    let without_micro = key
-        .strip_suffix("_micro")
-        .or_else(|| key.strip_suffix("_MICRO"))?;
-    extract_currency_code_from_stem(without_micro)
-}
-
-fn extract_currency_code_from_stem(stem: &str) -> Option<&str> {
-    let last_underscore = stem.rfind('_')?;
-    let code = &stem[last_underscore + 1..];
-    if code.is_empty()
-        || !(3..=4).contains(&code.len())
-        || !code.bytes().all(|b| b.is_ascii_alphabetic())
-    {
-        return None;
-    }
-    Some(code)
+    crate::suffix::currency_code(key, "_cents")
 }
 
 // ═══════════════════════════════════════════
 // YAML Rendering (structure-preserving)
 // ═══════════════════════════════════════════
 
-fn render_yaml_raw(value: &Value, indent: usize, lines: &mut Vec<String>) {
+fn render_yaml_raw(
+    value: &Value,
+    original: Option<&DocumentValue>,
+    indent: usize,
+    lines: &mut Vec<String>,
+) {
     let prefix = "  ".repeat(indent);
     match value {
         Value::Object(map) => {
             for key in sorted_value_keys(map) {
-                render_yaml_field_raw(&prefix, &key, &map[&key], indent, lines);
+                render_yaml_field_raw(
+                    &prefix,
+                    &key,
+                    &map[&key],
+                    original.and_then(|value| value.get(&key)),
+                    indent,
+                    lines,
+                );
             }
         }
         Value::Array(arr) => {
-            render_yaml_array_raw(arr, indent, lines);
+            render_yaml_array_raw(arr, original, indent, lines);
         }
         _ => {
-            lines.push(format!("{}{}", prefix, yaml_scalar(value)));
+            lines.push(format!("{}{}", prefix, yaml_scalar(value, original)));
         }
     }
 }
@@ -680,13 +654,14 @@ fn render_yaml_field_raw(
     prefix: &str,
     key: &str,
     value: &Value,
+    original: Option<&DocumentValue>,
     indent: usize,
     lines: &mut Vec<String>,
 ) {
     match value {
         Value::Object(inner) if !inner.is_empty() => {
             lines.push(format!("{}{}:", prefix, yaml_key(key)));
-            render_yaml_raw(value, indent + 1, lines);
+            render_yaml_raw(value, original, indent + 1, lines);
         }
         Value::Object(_) => {
             lines.push(format!("{}{}: {{}}", prefix, yaml_key(key)));
@@ -696,7 +671,7 @@ fn render_yaml_field_raw(
                 lines.push(format!("{}{}: []", prefix, yaml_key(key)));
             } else {
                 lines.push(format!("{}{}:", prefix, yaml_key(key)));
-                render_yaml_array_raw(arr, indent + 1, lines);
+                render_yaml_array_raw(arr, original, indent + 1, lines);
             }
         }
         _ => {
@@ -704,23 +679,31 @@ fn render_yaml_field_raw(
                 "{}{}: {}",
                 prefix,
                 yaml_key(key),
-                yaml_scalar(value)
+                yaml_scalar(value, original)
             ));
         }
     }
 }
 
-fn render_yaml_array_raw(arr: &[Value], indent: usize, lines: &mut Vec<String>) {
+fn render_yaml_array_raw(
+    arr: &[Value],
+    original: Option<&DocumentValue>,
+    indent: usize,
+    lines: &mut Vec<String>,
+) {
     let prefix = "  ".repeat(indent);
-    for item in arr {
+    for (index, item) in arr.iter().enumerate() {
+        let original = original
+            .and_then(DocumentValue::as_array)
+            .and_then(|array| array.get(index));
         match item {
             Value::Object(inner) if !inner.is_empty() => {
                 lines.push(format!("{prefix}-"));
-                render_yaml_raw(item, indent + 1, lines);
+                render_yaml_raw(item, original, indent + 1, lines);
             }
             Value::Array(nested) if !nested.is_empty() => {
                 lines.push(format!("{prefix}-"));
-                render_yaml_array_raw(nested, indent + 1, lines);
+                render_yaml_array_raw(nested, original, indent + 1, lines);
             }
             Value::Object(_) => {
                 lines.push(format!("{prefix}- {{}}"));
@@ -729,13 +712,13 @@ fn render_yaml_array_raw(arr: &[Value], indent: usize, lines: &mut Vec<String>) 
                 lines.push(format!("{prefix}- []"));
             }
             _ => {
-                lines.push(format!("{}- {}", prefix, yaml_scalar(item)));
+                lines.push(format!("{}- {}", prefix, yaml_scalar(item, original)));
             }
         }
     }
 }
 
-fn escape_yaml_str(s: &str) -> String {
+pub(crate) fn escape_yaml_str(s: &str) -> String {
     let mut escaped = String::with_capacity(s.len());
     for character in s.chars() {
         match character {
@@ -748,7 +731,10 @@ fn escape_yaml_str(s: &str) -> String {
             '\x0c' => escaped.push_str("\\f"),
             '\x0b' => escaped.push_str("\\v"),
             '\0' => escaped.push_str("\\0"),
-            control if control <= '\u{001f}' => {
+            control
+                if control.is_control()
+                    || matches!(control, '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}') =>
+            {
                 use std::fmt::Write as _;
                 let _ = write!(escaped, "\\u{:04x}", control as u32);
             }
@@ -823,7 +809,13 @@ fn is_safe_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-fn yaml_scalar(value: &Value) -> String {
+fn yaml_scalar(value: &Value, original: Option<&DocumentValue>) -> String {
+    if let (Value::String(text), Some(DocumentValue::Float(number))) = (value, original)
+        && !number.is_finite()
+        && text == non_finite_spelling(*number)
+    {
+        return text.clone();
+    }
     match value {
         Value::String(s) => format!("\"{}\"", escape_yaml_str(s)),
         Value::Null => "null".to_string(),
@@ -910,26 +902,36 @@ fn plain_scalar(value: &Value) -> String {
 }
 
 fn quote_logfmt_value(value: &str) -> String {
-    if value.is_empty() {
-        return String::new();
-    }
-    if !value.chars().any(|c| {
-        matches!(
-            c,
-            ' ' | '\t' | '\n' | '\r' | '\x0c' | '\x0b' | '\u{a0}' | '=' | '"' | '\\'
-        )
-    }) {
+    if !value
+        .chars()
+        .any(|c| is_plain_control(c) || matches!(c, ' ' | '\u{a0}' | '=' | '"' | '\\'))
+    {
         return value.to_string();
     }
-    let escaped = value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
-        .replace('\x0c', "\\f")
-        .replace('\x0b', "\\v");
-    format!("\"{escaped}\"")
+    format!("\"{}\"", escape_plain_text(value, true))
+}
+
+fn is_plain_control(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+fn escape_plain_text(value: &str, escape_quotes: bool) -> String {
+    use std::fmt::Write as _;
+
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' | '"' if escape_quotes => {
+                escaped.push('\\');
+                escaped.push(c);
+            }
+            c if is_plain_control(c) => {
+                let _ = write!(escaped, "\\u{{{:04x}}}", u32::from(c));
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 /// A container inside a Plain array (or a YAML scalar position) is written as

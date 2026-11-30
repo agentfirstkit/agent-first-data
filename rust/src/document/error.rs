@@ -42,6 +42,12 @@ pub enum DocumentError {
         segment: String,
         indices: Vec<usize>,
     },
+    NonFiniteNumber {
+        path: String,
+    },
+    UnaddressableSlug {
+        prefix: String,
+    },
     SlugAlreadyExists {
         prefix: String,
         slug: String,
@@ -105,13 +111,24 @@ pub enum DocumentError {
         format: String,
         detail: String,
     },
+    /// A YAML edit targets a node whose bytes are shared: reached through an
+    /// alias, inside a value other sites alias, or inherited through a `<<`
+    /// merge key. Writing it would change a different set of keys than the one
+    /// named, so afdata declines. `detail` is afdata's own words and names the
+    /// way out; it holds no document text.
+    SharedNode {
+        operation: String,
+        path: String,
+        detail: String,
+    },
     /// A caller argument contradicts itself or the document. `detail` is
     /// afdata's own words about the argument, never document content.
     InvalidArgument {
         detail: String,
     },
-    /// A staged edit rendered source this format's own parser rejects, caught
-    /// by the read-back in `save_atomic` before any bytes reached disk.
+    /// A staged edit rendered source that this format's own parser rejects or
+    /// that does not read back as the requested value, caught by the read-back
+    /// in `save_atomic` before any bytes reached disk.
     ///
     /// `detail` is already redacted: it comes from
     /// [`Self::redacted_message`] of the rejection, not from its `Display`.
@@ -182,6 +199,19 @@ impl fmt::Display for DocumentError {
             }
             DocumentError::SlugNotFound { prefix, slug } => {
                 write!(f, "no element with slug `{slug}` found in `{prefix}`")
+            }
+            DocumentError::NonFiniteNumber { path } => {
+                write!(
+                    f,
+                    "non-finite number at document path `{}`",
+                    if path.is_empty() { "<root>" } else { path }
+                )
+            }
+            DocumentError::UnaddressableSlug { prefix } => {
+                write!(
+                    f,
+                    "an element slug under `{prefix}` has no array path spelling: empty, numeric, and append-marker segments are reserved"
+                )
             }
             DocumentError::SlugAlreadyExists { prefix, slug } => {
                 write!(f, "slug `{slug}` already exists in `{prefix}`")
@@ -265,10 +295,15 @@ impl fmt::Display for DocumentError {
             DocumentError::InvalidArgument { detail } => {
                 write!(f, "invalid argument: {detail}")
             }
+            DocumentError::SharedNode {
+                operation,
+                path,
+                detail,
+            } => write!(f, "cannot {operation} `{path}`: {detail}"),
             DocumentError::WriteWouldCorrupt { format, detail } => {
                 write!(
                     f,
-                    "refusing to write: the edit produced {format} this parser rejects ({detail}); the file is unchanged"
+                    "refusing to write: the edited {format} did not read back as the requested document ({detail}); the file is unchanged"
                 )
             }
             DocumentError::FormatUnknown { path } => {
@@ -320,6 +355,7 @@ impl DocumentError {
             Self::ParseError { .. } => "document_parse_failed",
             Self::PathSyntax { .. } => "document_invalid_path",
             Self::SourceRefused { .. } => "document_source_refused",
+            Self::SharedNode { .. } => "document_shared_node",
             Self::FormatUnknown { .. } => "document_format_unknown",
             Self::AlreadyExists { .. } => "document_target_exists",
             Self::TooLarge { .. } => "document_too_large",
@@ -333,6 +369,8 @@ impl DocumentError {
             Self::NotContainer { .. } => "document_not_container",
             Self::SlugNotFound { .. } => "document_slug_not_found",
             Self::AmbiguousMatch { .. } => "document_ambiguous_match",
+            Self::NonFiniteNumber { .. } => "document_non_finite_number",
+            Self::UnaddressableSlug { .. } => "document_unaddressable_key",
             Self::SlugAlreadyExists { .. } => "document_slug_exists",
             Self::EmptyInput { .. } => "document_empty",
             Self::IoError { .. } | Self::CommitUncertain { .. } => "document_io_failed",

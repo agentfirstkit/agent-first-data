@@ -6,6 +6,8 @@ cargo add agent-first-data
 cargo add agent-first-data --no-default-features
 ```
 
+Add `serde_json` to run the examples below (`cargo add serde_json`).
+
 ```rust
 use agent_first_data::{OutputFormat, OutputOptions, json_result, render};
 use serde_json::json;
@@ -32,6 +34,23 @@ Useful names use Rust casing: `render` (the single
 `CommandSpec`, `ArgSpec`, `Combination`, `OutputSpec`, `SourceSet`,
 `SourceScheme`, `ValueSource`, `ErrorSpec`, `lint_value`, `lint_field_value`,
 `build_afdata_cli`, and `decode_protocol_event`.
+
+Check contracts on the actual serialized data. The default input is typed runtime data.
+
+```rust
+use agent_first_data::{assert_no_lint_findings, lint_field_value, LintOptions};
+use serde_json::json;
+
+assert_no_lint_findings(&json!({"build": "8165", "rows": "1,200"})).unwrap();
+let violations = lint_field_value("total_bytes", &json!([12, "8 MB"]), LintOptions::new());
+assert_eq!(violations[0].rule_id, "suffix_type_mismatch");
+assert_eq!(violations[0].pointer, "/1");
+```
+
+A separately supplied field has the root pointer `""`. Use `lint_value` with
+`LintOptions::new().schema_properties()` for schema declarations and
+`untyped_text_scalars(true)` for sources such as INI. `afdata lint` adds
+optional naming and representation suggestions.
 
 The general-purpose features below are on by default; `--no-default-features`
 opts out. Tracing integration is behind `tracing`:
@@ -116,13 +135,9 @@ Canonical flags are `--stdout-file` and `--stderr-file`. They redirect the corre
   and resolve to `BoundOutcome<R>`. Parsing, typed values, output planning, and
   help-v2 come from the registry; the application retains its command lifetime,
   redaction options, emission strategy, and exit policy.
-- `ResolvedInvocation::required` returns `&CliValue` for a required or fixed
-  argument; its typed accessors return `Option`. The bound run branch owns its
-  handler, so there is no separate dispatch step that can accept an invocation
-  from another registry. `BoundCliSpec::call_every_combination()` checks handler
-  argument ids with synthetic invocations, but actually runs every handler:
-  use it only for pure projections from argv to command values, before carrying
-  out those commands.
+- The bound run branch owns its handler. `BoundCliSpec::call_every_combination()`
+  checks handler argument ids with synthetic invocations and runs every handler.
+  Use it only for pure projections from argv to command values.
 - `CliError` carries a closed rule plus caller-safe `message` and `hint` —
   never raw argument values. `cli_error_event` renders it as a strict protocol
   event; `exit_code()` is the process status.
@@ -131,8 +146,8 @@ Canonical flags are `--stdout-file` and `--stderr-file`. They redirect the corre
   round-trip tested independently of help placeholders.
 - Use `document::DocumentFile::open_capped` for bounded untrusted reads,
   `create_atomic` for a parsed first commit, `decode` for a typed read, and
-  `edit_and_validate` for a typed transactional edit. TOML collections are source-preserving except
-  arrays of tables, which require an explicit identity and are refused.
+  `edit_and_validate` for a typed transactional edit. TOML arrays of tables support source-preserving element edits,
+  additions, and removals. Whole-array replacement is refused.
 - Feature `libc` gives `open_capped` nonblocking special-file rejection and
   atomic `SymlinkPolicy::NoFollow` on unix. Without it, `NoFollow` is
   unsupported and opening a special file may block before its type is checked.
@@ -155,6 +170,63 @@ read through `read()` are capped at 16 MiB and preserve trailing whitespace;
 credential streams through `read_secret()` and terminal prompts retain their
 1 MiB bound. File sources require regular files. Addressed file sources retain
 their typed scalar semantics.
+
+## Document API
+
+Document reads and edits for Rust callers. The CLI behaviour they mirror is described in the document workflow reference of the bundled skill.
+
+In Rust, echo one value the same way: `Document::locate(path)` (or
+`document::locate` with keyed lists) returns the value with its structural
+route, `Redactor::value_at(&located.steps, &value)` renders it as the whole
+redacted document shows it, and `Redactor::is_secret_path(&located.steps)`
+gates a raw read. `document::expand_path_pattern` turns a `*` pattern into the
+concrete paths it names.
+
+For untrusted or secret-bearing paths in Rust, prefer
+`DocumentFile::open_capped`. It opens once, checks regular-file metadata on
+that handle, and limits the actual read to one byte beyond the cap so a path
+replacement or later growth cannot bypass the limit. Choose
+`SymlinkPolicy::NoFollow` when the final path component must not be a symlink;
+on Unix this requires the default-on Cargo feature `libc`, and
+`stream-redirect` enables that feature automatically. Builds without `libc`
+and platforms without an atomic no-follow open refuse that policy instead of
+simulating it with a racy precheck. Without `libc`, a normal `Follow` read
+retains the single-handle and byte-cap guarantees, but opening a special file
+can block before its type is rejected.
+
+In Rust, `Document::decode<T>()` deserializes the complete document, and
+`DocumentFile::edit_and_validate<T>(...)` stages edits on a clone, decodes the
+typed model, then commits once. An edit or type failure rolls back both the
+in-memory handle and disk state.
+
+Rust `write_atomic(path, bytes)`, exported at the crate root with
+`AtomicWrite`, `AtomicError`, and `AtomicStep`, exposes the same durable atomic file
+replacement primitive. Existing regular-file permissions survive, along with
+the owner and group on Unix where the process may apply them. A writer that
+cannot restore the owner becomes it, as with `sed -i`; a group that cannot be
+restored aborts before installation when the mode grants that group access.
+Extended attributes and ACLs are not copied. New files
+start owner-only on Unix (Windows inherits the directory ACL), and
+symlinks/special files are refused. Unlike the document mutations it does not
+check hard links, so a hard-linked target is split from its other links; write
+through `DocumentFile` when that must be refused. Parent directories
+must exist; inspect `AtomicError::commit_uncertain()` after a directory-sync
+failure because installation has already happened.
+
+`AtomicWrite::new(bytes)` is the same write with options: `.mode(0o600)` sets explicit permission bits on the new file (Unix
+only; the method does not exist on Windows, where a new file takes the
+directory's inherited ACL, so a caller writes the `cfg(unix)` itself), and
+`.new_only()` refuses an existing target of any kind without touching it —
+`AtomicError::target_exists()` is the distinguishable refusal. `.write(path)`
+runs the same sequence, including the directory fsync.
+
+For a Rust library caller's first write, use
+`DocumentFile::create_atomic(path, document, CreateOptions::new())`. It accepts
+only an already-parsed `Document`, creates a private same-directory temporary
+file, fsyncs it, and defaults to no-clobber mode with Unix permissions `0o600`.
+Choose `.unix_mode(...)` deliberately when different permissions are required,
+and `.replace()` only when replacing an existing target is intended. The raw
+atomic text writer is not public.
 
 ## Reference
 

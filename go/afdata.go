@@ -115,10 +115,10 @@ func (e Event) Value() map[string]any {
 	return e.envelope
 }
 
-// BuildCLIError builds a standard CLI error with code "cli_error".
+// BuildCliError builds a standard CLI error with code "cli_error".
 // Pass empty string for hint to omit it. This helper is infallible: an empty
 // message is replaced with a stable placeholder.
-func BuildCLIError(message string, hint string) Event {
+func BuildCliError(message string, hint string) Event {
 	if message == "" {
 		message = "unspecified error"
 	}
@@ -189,23 +189,19 @@ func normalizeTrace(trace any) any {
 	return trace
 }
 
-// marshalToObject serializes value via json.Marshal and decodes the result
-// back into a map[string]any using UseNumber, so large integers (>2^53)
-// inside a caller-supplied struct's numeric fields survive as json.Number
-// instead of collapsing to a lossy float64 the way plain json.Unmarshal into
-// map[string]any would.
+// marshalToObject converts value through the native-values walk and returns
+// the resulting object. A nil value (JSON null) yields (nil, nil); any other
+// non-object shape is an error. Integers keep their exact decimal text as
+// json.Number, so values beyond 2^53 and uint64 survive.
 func marshalToObject(value any) (map[string]any, error) {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return nil, err
+	switch converted := sanitizeForJSON(value).(type) {
+	case nil:
+		return nil, nil
+	case map[string]any:
+		return converted, nil
+	default:
+		return nil, fmt.Errorf("value is not an object: %T", value)
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	var obj map[string]any
-	if err := dec.Decode(&obj); err != nil {
-		return nil, err
-	}
-	return obj, nil
 }
 
 // ═════════════════════════════════════════════
@@ -256,7 +252,17 @@ func (b *JSONErrorBuilder) RetryableIf(flag bool) *JSONErrorBuilder {
 
 // Hint sets the optional hint string.
 func (b *JSONErrorBuilder) Hint(text string) *JSONErrorBuilder {
-	b.hint = text
+	if text != "" {
+		b.hint = text
+	}
+	return b
+}
+
+// HintIfSome sets a nonempty hint when one was supplied.
+func (b *JSONErrorBuilder) HintIfSome(text *string) *JSONErrorBuilder {
+	if text != nil {
+		return b.Hint(*text)
+	}
 	return b
 }
 
@@ -353,12 +359,16 @@ func isReservedErrorField(name string) bool {
 	return name == "code" || name == "message" || name == "hint" || name == "retryable"
 }
 
-// stampTimestamp copies a map payload with timestamp_epoch_ms set, so the caller's value is
-// untouched; any other payload is returned as is.
+// stampTimestamp copies an object payload and sets timestamp_epoch_ms.
+// Non-object payloads are returned as supplied.
 func stampTimestamp(payload any, epochMs int64) any {
 	object, ok := payload.(map[string]any)
 	if !ok {
-		return payload
+		var err error
+		object, err = marshalToObject(payload)
+		if err != nil || object == nil {
+			return payload
+		}
 	}
 	stamped := make(map[string]any, len(object)+1)
 	for key, value := range object {
@@ -391,13 +401,14 @@ func (b *JSONProgressBuilder) Trace(trace any) *JSONProgressBuilder {
 
 // TimestampNow writes the current time into the payload as
 // timestamp_epoch_ms (milliseconds since the Unix epoch), replacing any
-// existing value. Only a map[string]any payload has a place for the field; any
-// other payload is left unchanged. The caller's map is not modified.
+// existing value. Only an object-shaped payload (a map or struct) has a place for the
+// field; any other payload is left unchanged. The caller's map is not modified.
 func (b *JSONProgressBuilder) TimestampNow() *JSONProgressBuilder {
 	return b.TimestampEpochMs(time.Now().UnixMilli())
 }
 
-// TimestampEpochMs sets the timestamp on a map payload, replacing any existing value.
+// TimestampEpochMs sets the timestamp on an object-shaped payload (a map or
+// struct), replacing any existing value.
 func (b *JSONProgressBuilder) TimestampEpochMs(epochMs int64) *JSONProgressBuilder {
 	b.payload = stampTimestamp(b.payload, epochMs)
 	return b
@@ -436,13 +447,14 @@ func (b *JSONLogBuilder) Trace(trace any) *JSONLogBuilder {
 
 // TimestampNow writes the current time into the payload as
 // timestamp_epoch_ms (milliseconds since the Unix epoch), replacing any
-// existing value. Only a map[string]any payload has a place for the field; any
-// other payload is left unchanged. The caller's map is not modified.
+// existing value. Only an object-shaped payload (a map or struct) has a place for the
+// field; any other payload is left unchanged. The caller's map is not modified.
 func (b *JSONLogBuilder) TimestampNow() *JSONLogBuilder {
 	return b.TimestampEpochMs(time.Now().UnixMilli())
 }
 
-// TimestampEpochMs sets the timestamp on a map payload, replacing any existing value.
+// TimestampEpochMs sets the timestamp on an object-shaped payload (a map or
+// struct), replacing any existing value.
 func (b *JSONLogBuilder) TimestampEpochMs(epochMs int64) *JSONLogBuilder {
 	b.payload = stampTimestamp(b.payload, epochMs)
 	return b
@@ -699,7 +711,6 @@ func (r Redactor) IsSecretPath(path []*string) bool {
 		if len(path) == 0 || path[0] == nil || *path[0] != "trace" {
 			return false
 		}
-		path = path[1:]
 	}
 	context := newRedactionContext(r)
 	for _, field := range path {
@@ -861,7 +872,7 @@ func renderPlain(value any, options OutputOptions) string {
 	var pairs [][2]string
 	v := options.Redaction.Value(value)
 	if _, ok := v.(map[string]any); !ok {
-		return plainScalar(v)
+		return escapePlainText(plainScalar(v), false)
 	}
 	if options.Style == PlainStyleRaw {
 		collectPlainPairsRaw(v, "", &pairs)
@@ -1052,16 +1063,24 @@ func isASCIIString(s string) bool {
 // and out-of-range primaries such as chinese. It does not verify that subtags are
 // registered with IANA.
 func IsValidBCP47(s string) bool {
-	if s == "" {
+	subtags := strings.Split(s, "-")
+	if strings.EqualFold(s, "i") {
 		return false
 	}
-	for index, subtag := range strings.Split(s, "-") {
+	privateUse := false
+	for index, subtag := range subtags {
+		if !privateUse && strings.EqualFold(subtag, "x") {
+			if index == len(subtags)-1 {
+				return false
+			}
+			privateUse = true
+		}
 		if len(subtag) < 1 || len(subtag) > 8 || !isASCIIAlnumString(subtag) {
 			return false
 		}
 		if index == 0 {
 			isLanguage := len(subtag) >= 2 && len(subtag) <= 3 && isASCIIAlphaString(subtag)
-			isSpecial := subtag == "x" || subtag == "i"
+			isSpecial := strings.EqualFold(subtag, "x") || strings.EqualFold(subtag, "i")
 			if !isLanguage && !isSpecial {
 				return false
 			}
@@ -1310,7 +1329,13 @@ func applyRedactionPolicyWithContext(value any, redactionPolicy RedactionPolicy,
 	case RedactionTraceOnly:
 		if obj, ok := value.(map[string]any); ok {
 			if trace, exists := obj["trace"]; exists {
-				obj["trace"] = redactSecretsWithContext(trace, context)
+				if context.isSecretKey("trace") && !context.reveals("trace") {
+					if trace != nil {
+						obj["trace"] = redactedMarker
+					}
+				} else {
+					obj["trace"] = redactSecretsWithContext(trace, context)
+				}
 			}
 		}
 		return value
@@ -1328,27 +1353,17 @@ func applyRedactionPolicyWithContext(value any, redactionPolicy RedactionPolicy,
 // ═══════════════════════════════════════════
 
 func redactURLFieldValue(s string, context redactionContext) string {
+	s = strings.TrimFunc(s, isSpanTerminatorWhitespace)
+	if strings.IndexFunc(s, isSpanTerminatorWhitespace) >= 0 {
+		return redactedMarker
+	}
 	if redacted, ok := redactURLInStr(s, context); ok {
 		return redacted
 	}
-	trimmed := strings.TrimFunc(s, isSpanTerminatorWhitespace)
-	if trimmed != s {
-		if redacted, ok := redactURLInStr(trimmed, context); ok {
-			return redacted
-		}
-	}
-	// Fail closed: a _url value we could not parse as a clean scheme-prefixed
-	// URL, yet which carries a credential sigil ('@' userinfo), internal
-	// whitespace, or a '://' scheme separator, is redacted wholesale rather than
-	// passed through. A schemeless connection string like user:pass@host/db
-	// has no scheme anchor for the surgical span logic above, and a URL behind
-	// a non-whitespace prefix (a BOM, a zero-width space, a label) has one the
-	// span logic cannot reach, so blanket redaction is the safe default.
-	hasWhitespace := strings.IndexFunc(s, isSpanTerminatorWhitespace) >= 0
-	if hasWhitespace || strings.Contains(s, "@") || strings.Contains(s, "://") {
+	if strings.Contains(s, "@") || strings.Contains(s, "://") {
 		return redactedMarker
 	}
-	return s
+	return redactReferenceTail(s, context, 0)
 }
 
 // redactURLInStr redacts secret components of a single URL string, returning
@@ -1414,6 +1429,15 @@ func redactURLInStrDepth(s string, context redactionContext, depth int) (string,
 
 	newAuthority := redactUserinfoPassword(authority)
 
+	return scheme + "://" + newAuthority + redactReferenceTail(remainder, context, depth), true
+}
+
+// redactReferenceTail redacts secret-named parameters of a
+// path[?query][#fragment] tail. The tail of an absolute URL and a whole
+// relative reference (/cb?code_secret=x, ?code_secret=x) share this one rule: a
+// relative _url value must not carry a secret that the same value spelled with
+// a scheme and host would have lost.
+func redactReferenceTail(remainder string, context redactionContext, depth int) string {
 	// remainder is path[?query][#fragment]; '#' ends the query, so split the
 	// fragment off first and the query out of what is left.
 	beforeFragment, fragment, hasFragment := strings.Cut(remainder, "#")
@@ -1440,7 +1464,7 @@ func redactURLInStrDepth(s string, context redactionContext, depth int) (string,
 		}
 	}
 
-	return scheme + "://" + newAuthority + newBeforeFragment + newFragment, true
+	return newBeforeFragment + newFragment
 }
 
 func redactURLsInTextWithContext(text string, context redactionContext) string {
@@ -1623,7 +1647,16 @@ func redactQuery(query string, context redactionContext, depth int) string {
 		// in place, or the whole value when it arrived encoded.
 		rawValue := segment[eq+1:]
 		value := formDecodeValue(rawValue)
-		if redacted, ok := redactURLInStrDepth(value, context, depth+1); ok && redacted != value {
+		redacted, ok := redactURLInStrDepth(value, context, depth+1)
+		if !ok && strings.ContainsAny(value, "?#") && !strings.Contains(value, "@") &&
+			!strings.Contains(value, "://") && strings.IndexFunc(value, isSpanTerminatorWhitespace) < 0 {
+			ok = true
+			redacted = redactedMarker
+			if depth+1 < 16 {
+				redacted = redactReferenceTail(value, context, depth+1)
+			}
+		}
+		if ok && redacted != value {
 			if value == rawValue {
 				segments[i] = rawKey + "=" + redacted
 			} else {
@@ -2206,7 +2239,8 @@ func escapeYamlStr(s string) string {
 		case '\x00':
 			escaped.WriteString(`\0`)
 		default:
-			if character <= '\x1f' {
+			if character <= '\x1f' || character >= '\x7f' && character <= '\x9f' ||
+				character == '\u2028' || character == '\u2029' || character == '\ufffe' || character == '\uffff' {
 				fmt.Fprintf(&escaped, `\u%04x`, character)
 			} else {
 				escaped.WriteRune(character)
@@ -2547,28 +2581,34 @@ func normalizeExponent(s string) string {
 	return mantissa + "e" + sign + exp
 }
 
+func isPlainControl(r rune) bool {
+	return r < 0x20 || r >= 0x7f && r <= 0x9f || r == '\u2028' || r == '\u2029'
+}
+
 func quoteLogfmtValue(value string) string {
-	if value == "" {
-		return ""
-	}
-	needsQuote := false
-	for _, r := range value {
-		if r == '=' || r == '"' || r == '\\' || r == '\u00a0' || r == '\v' || r == '\f' || r == '\n' || r == '\r' || r == '\t' || r == ' ' {
-			needsQuote = true
-			break
-		}
-	}
-	if !needsQuote {
+	if strings.IndexFunc(value, func(r rune) bool {
+		return isPlainControl(r) || strings.ContainsRune(" \u00a0=\"\\", r)
+	}) < 0 {
 		return value
 	}
-	escaped := strings.ReplaceAll(value, `\`, `\\`)
-	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
-	escaped = strings.ReplaceAll(escaped, "\n", `\n`)
-	escaped = strings.ReplaceAll(escaped, "\r", `\r`)
-	escaped = strings.ReplaceAll(escaped, "\t", `\t`)
-	escaped = strings.ReplaceAll(escaped, "\f", `\f`)
-	escaped = strings.ReplaceAll(escaped, "\v", `\v`)
-	return `"` + escaped + `"`
+	return "\"" + escapePlainText(value, true) + "\""
+}
+
+func escapePlainText(value string, escapeQuotes bool) string {
+	var escaped strings.Builder
+	escaped.Grow(len(value))
+	for _, r := range value {
+		switch {
+		case escapeQuotes && (r == '"' || r == '\\'):
+			escaped.WriteByte('\\')
+			escaped.WriteRune(r)
+		case isPlainControl(r):
+			fmt.Fprintf(&escaped, "\\u{%04x}", r)
+		default:
+			escaped.WriteRune(r)
+		}
+	}
+	return escaped.String()
 }
 
 // embeddedJSON writes a container nested inside a Plain array (or in a YAML
@@ -2838,6 +2878,26 @@ func sanitizeForJSONWithVisited(value any, visited map[visitKey]struct{}, depth 
 		return maxDepthMarker
 	}
 	switch v := value.(type) {
+	case string:
+		return strings.ToValidUTF8(v, "\ufffd")
+	case error:
+		return strings.ToValidUTF8(v.Error(), "\ufffd")
+	case float32:
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return "<unsupported:number>"
+		}
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return "<unsupported:number>"
+		}
+	case json.Number:
+		return v
+	case time.Time:
+		utc := v.UTC()
+		if utc.Year() < 1 || utc.Year() > 9999 {
+			return "<unsupported:time.Time>"
+		}
+		return utc.Format(time.RFC3339Nano)
 	case map[string]any:
 		rv := reflect.ValueOf(v)
 		key := visitKey{kind: rv.Kind(), ptr: rv.Pointer()}
@@ -2850,8 +2910,8 @@ func sanitizeForJSONWithVisited(value any, visited map[visitKey]struct{}, depth 
 		}
 
 		out := make(map[string]any, len(v))
-		for k, item := range v {
-			out[k] = sanitizeForJSONWithVisited(item, visited, depth+1)
+		for _, k := range sortedObjectKeys(v) {
+			out[strings.ToValidUTF8(k, "\ufffd")] = sanitizeForJSONWithVisited(v[k], visited, depth+1)
 		}
 		return out
 	case []any:
@@ -2872,12 +2932,10 @@ func sanitizeForJSONWithVisited(value any, visited map[visitKey]struct{}, depth 
 		return out
 	}
 
-	normalized := normalize(value)
-	if _, err := json.Marshal(normalized); err == nil {
-		return normalized
+	if value == nil {
+		return nil
 	}
-	// Never stringify raw value content here; it may contain secrets.
-	return fmt.Sprintf("<unsupported:%T>", value)
+	return sanitizeReflect(reflect.ValueOf(value), visited, depth)
 }
 
 // jcsLess compares two strings by UTF-16 code unit order per RFC 8785.

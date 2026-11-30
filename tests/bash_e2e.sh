@@ -124,7 +124,7 @@ for child_mode in 0 1; do
   [ ! -s "$TEST_TMP/missing-json.stdout" ] || fail "afdata_result --json (child=$child_mode) wrote to stdout"
   actual="$(afdata_cli value --input-format json "$TEST_TMP/missing-json.stderr" error.message)"
   [ "$actual" \
-    = "afdata_result requires MESSAGE or --json JSON" ] \
+    = "afdata_result requires a nonempty MESSAGE or --json JSON" ] \
     || fail "afdata_result --json (child=$child_mode) failed with someone else's error"
 done
 
@@ -268,6 +268,90 @@ afdata_args_parse --index chosen --arg
 [ -z "$mode" ] \
   || fail "optional positional variable collided with declaration internals"
 
+
+# A declared option, flag, or output selector may be supplied once; the CLI
+# refuses repeats with cli_duplicate_argument and the kit does the same.
+for dup_case in "--tag a --tag b" "--tag=a --tag b" "--dry-run --dry-run" "--output json --output plain" "--output-to=stdout --output-to stderr"; do
+  # shellcheck disable=SC2086
+  if AFDATA_BIN="$AFDATA_BIN" AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split bash -c '
+    set -euo pipefail
+    source "$1"
+    shift
+    afdata_args_begin "dup.sh [OPTIONS]"
+    afdata_args_option tag --tag VALUE "Tag"
+    afdata_args_flag dry_run --dry-run "Dry run"
+    afdata_args_parse "$@"
+  ' bash "$ROOTPATH/bash/afdata.sh" $dup_case > "$TEST_TMP/dup.stdout" 2> "$TEST_TMP/dup.stderr"; then
+    fail "repeated argument '$dup_case' returned success"
+  else
+    dup_status=$?
+  fi
+  [ "$dup_status" -eq 2 ] || fail "repeated argument '$dup_case' did not return status 2"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/dup.stderr" error.code)"
+  [ "$actual" = cli_duplicate_argument ] \
+    || fail "repeated argument '$dup_case' gave error.code $actual"
+done
+
+# Optional positionals may be omitted; defaults appear in help; the rest list
+# collects extra positionals with or without a preceding `--`.
+# shellcheck disable=SC2016
+rest_script='
+  set -euo pipefail
+  source "$1"
+  shift
+  afdata_args_begin "rest.sh [OPTIONS] NAME [LABEL] [X ...]"
+  afdata_args_option config_path --config PATH "Configuration file" config.toml
+  afdata_args_positional name NAME "Name"
+  afdata_args_positional label LABEL "Label" optional
+  afdata_args_rest X "Forwarded"
+  afdata_args_parse "$@"
+  printf "%s|%s|%s\n" "$name" "$label" "${#AFDATA_ARGS_REST[@]}"
+'
+actual="$(AFDATA_BIN="$AFDATA_BIN" bash -c "$rest_script" bash "$ROOTPATH/bash/afdata.sh" n)"
+[ "$actual" = "n||0" ] || fail "omitted optional positional gave '$actual'"
+actual="$(AFDATA_BIN="$AFDATA_BIN" bash -c "$rest_script" bash "$ROOTPATH/bash/afdata.sh" n l -- a b)"
+[ "$actual" = "n|l|2" ] || fail "rest after -- gave '$actual'"
+actual="$(AFDATA_BIN="$AFDATA_BIN" bash -c "$rest_script" bash "$ROOTPATH/bash/afdata.sh" n l a b)"
+[ "$actual" = "n|l|2" ] || fail "rest without -- gave '$actual'"
+actual="$(AFDATA_BIN="$AFDATA_BIN" bash -c "$rest_script" bash "$ROOTPATH/bash/afdata.sh" n l -- --flag-like)"
+[ "$actual" = "n|l|1" ] || fail "flag-shaped rest after -- gave '$actual'"
+help_text="$(AFDATA_BIN="$AFDATA_BIN" bash -c "$rest_script" bash "$ROOTPATH/bash/afdata.sh" --help)"
+case "$help_text" in
+  *"[X ...]"*"defaults: --config=config.toml --output=json --output-to=split"*) ;;
+  *) fail "help did not show the rest argument and defaults: $help_text" ;;
+esac
+# shellcheck disable=SC2016
+help_script='
+  set -euo pipefail
+  source "$1"
+  shift
+  afdata_args_begin "help.sh [OPTIONS]"
+  if [ "${TEST_RAW_HELP:-0}" = 1 ]; then afdata_args_raw_output; fi
+  afdata_args_option title --title TEXT "Title" "hello world"
+  afdata_args_option api_key --api-key-secret TEXT "API key" "secret-canary"
+  afdata_args_option service --service-url URL "Service URL" "https://user:url-canary@example.test/"
+  afdata_args_flag verbose --verbose "Verbose mode"
+  afdata_args_parse "$@"
+  printf "%s\n" "$title"
+'
+for option in --unknown --verbose; do
+  status=0
+  AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split AFDATA_BIN="$AFDATA_BIN" bash -c "$help_script" bash "$ROOTPATH/bash/afdata.sh" \
+    --help "$option" > "$TEST_TMP/help.stdout" 2> "$TEST_TMP/help.stderr" || status=$?
+  [ "$status" -eq 2 ] && [ ! -s "$TEST_TMP/help.stdout" ] || fail "mixed help accepted $option"
+  "$AFDATA_BIN" validate "$TEST_TMP/help.stderr" --strict >/dev/null
+  [[ "$(cat "$TEST_TMP/help.stderr")" == *"--help cannot be combined with other arguments"* ]] \
+    || fail "wrong mixed help diagnostic"
+done
+for value in --help --output; do
+  actual="$(AFDATA_BIN="$AFDATA_BIN" bash -c "$help_script" bash "$ROOTPATH/bash/afdata.sh" --title "$value")"
+  [ "$actual" = "$value" ] || fail "option value '$value' was interpreted as an option"
+done
+for raw_help_mode in 0 1; do
+  help_text="$(TEST_RAW_HELP="$raw_help_mode" AFDATA_BIN="$AFDATA_BIN" bash -c "$help_script" bash "$ROOTPATH/bash/afdata.sh" --help)"
+  [[ "$help_text" == *'defaults: --title="hello world"'* ]] || fail "help did not quote a default containing whitespace"
+  [[ "$help_text" != *canary* ]] || fail "help exposed a sensitive default"
+done
 if AFDATA_BIN="$AFDATA_BIN" AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split bash -c '
   set -euo pipefail
   source "$1"
@@ -285,10 +369,12 @@ actual="$(afdata_cli value --input-format json "$TEST_TMP/args.stderr" error.cod
 
 # Parser failures identify argument names and categories without copying raw
 # values into the structured error message.
-for leak_case in output short positional; do
+for leak_case in output short long long_inline positional; do
   case "$leak_case" in
     output) leak_value="output-canary-secret" ;;
     short) leak_value="-short-canary-secret" ;;
+    long) leak_value="--long-canary-secret" ;;
+    long_inline) leak_value="--long-canary-secret=value" ;;
     positional) leak_value="positional-canary-secret" ;;
   esac
   if AFDATA_BIN="$AFDATA_BIN" AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split bash -c '
@@ -297,7 +383,7 @@ for leak_case in output short positional; do
     afdata_args_begin "demo.sh [OPTIONS]"
     case "$2" in
       output) afdata_args_parse --output "$3" ;;
-      short|positional) afdata_args_parse "$3" ;;
+      short|long|long_inline|positional) afdata_args_parse "$3" ;;
     esac
   ' bash "$ROOTPATH/bash/afdata.sh" "$leak_case" "$leak_value" \
     > "$TEST_TMP/leak-$leak_case.stdout" 2> "$TEST_TMP/leak-$leak_case.stderr"; then
@@ -1044,6 +1130,41 @@ kill -0 "$stubborn_pid" 2>/dev/null && fail "TERM-ignoring child survived afdata
 grep -q 'sent KILL' "$TEST_TMP/stubborn.err" || fail "afdata_stop escalation was not logged"
 wait "$stubborn_pid" 2>/dev/null && fail "afdata_stop left a child to reap" || :
 
+unlimited="$(afdata_timeout 0 bash -c 'sleep 0.1; printf finished')" \
+  || fail "afdata_timeout 0 failed"
+[ "$unlimited" = finished ] || fail "afdata_timeout 0 did not wait for the command"
+timeout_status=0
+afdata_timeout 00 bash -c 'exit 7' || timeout_status=$?
+[ "$timeout_status" -eq 7 ] || fail "afdata_timeout 00 did not preserve exit status"
+
+for bad_env in AFDATA_OUTPUT AFDATA_OUTPUT_TO; do
+  invalid_status=0
+  # shellcheck disable=SC2016
+  env "$bad_env=xml" bash -c 'source "$1"; afdata_args_begin "sample.sh [OPTIONS]"' bash "$ROOTPATH/bash/afdata.sh" \
+    >"$TEST_TMP/bad-env.out" 2>"$TEST_TMP/bad-env.err" || invalid_status=$?
+  [ "$invalid_status" -eq 2 ] || fail "afdata_args_begin accepted invalid $bad_env"
+  [ ! -s "$TEST_TMP/bad-env.out" ] || fail "invalid $bad_env wrote to stdout"
+  grep -q '"code":"cli_error"' "$TEST_TMP/bad-env.err" || fail "missing Bash diagnostic"
+  grep -q "$bad_env" "$TEST_TMP/bad-env.err" || fail "diagnostic omitted $bad_env"
+  grep -q 'sample.sh' "$TEST_TMP/bad-env.err" || fail "diagnostic omitted the script usage"
+done
+for invocation in log-level log-message result-message error-code error-message error-hint; do
+  invalid_status=0
+  (
+    case "$invocation" in
+      log-level) afdata_log notice "hello" ;;
+      log-message) afdata_log info "" ;;
+      result-message) afdata_result "" ;;
+      error-code) afdata_error "" "hello" ;;
+      error-message) afdata_error failed "" ;;
+      error-hint) afdata_error failed "hello" "" ;;
+    esac
+  ) 2>"$TEST_TMP/kit-event.err" || invalid_status=$?
+  [ "$invalid_status" -eq 2 ] || fail "kit accepted invalid $invocation"
+  grep -q '"code":"cli_error"' "$TEST_TMP/kit-event.err" || fail "expected a kit error for $invocation"
+  grep -q 'usage: afdata_' "$TEST_TMP/kit-event.err" || fail "missing kit usage for $invocation"
+done
+
 timeout_status=0
 afdata_timeout 1 sleep 5 || timeout_status=$?
 [ "$timeout_status" -eq 124 ] || fail "afdata_timeout returned $timeout_status, not 124"
@@ -1200,7 +1321,7 @@ trap 'printf "x\n" >> "$2"' EXIT
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   afdata_spawn "$3" "&1" sleep 30
   afdata_stop TERM "-$AFDATA_SPAWN_PID" 5
-  afdata_timeout 0 sleep 30 || :
+  afdata_timeout 0 sleep 0.01
 done
 CASE
 : > "$TEST_TMP/spawn-trap.marks"
@@ -1253,13 +1374,18 @@ mkdir "$into_tmp"
 
 # Bad calls are function errors (status 2) that never run the verb.
 into_marker="$TEST_TMP/into-ran"
-for bad_name in "a b" 1a a-b "a;touch $into_marker" "" _afdata_internal_item; do
+for bad_name in "a b" 1a a-b "a;touch $into_marker" "" _afdata_internal_item AFDATA_OUTPUT; do
   into_status=0
   afdata_into "$bad_name" values "$into_doc" 'names.*' \
     2>"$TEST_TMP/into.err" || into_status=$?
   [ "$into_status" -eq 2 ] || fail "afdata_into accepted array name '$bad_name' (status $into_status)"
   grep -q '"code":"cli_error"' "$TEST_TMP/into.err" \
     || fail "afdata_into array name '$bad_name' gave no cli_error"
+done
+for bad_name in _afdata_internal_path AFDATA_OUTPUT; do
+  mktemp_status=0
+  afdata_mktemp "$bad_name" 2>"$TEST_TMP/mktemp.err" || mktemp_status=$?
+  [ "$mktemp_status" -eq 2 ] || fail "afdata_mktemp accepted reserved variable $bad_name"
 done
 [ ! -e "$into_marker" ] || fail "afdata_into evaluated a bad array name"
 into_status=0

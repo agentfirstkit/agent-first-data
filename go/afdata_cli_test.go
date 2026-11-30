@@ -101,11 +101,11 @@ func TestCliParseLogFilters_PreservesOrder(t *testing.T) {
 }
 
 // ═══════════════════════════════════════════
-// BuildCLIError
+// BuildCliError
 // ═══════════════════════════════════════════
 
-func TestBuildCLIError_RequiredFields(t *testing.T) {
-	event := BuildCLIError("missing --sql", "")
+func TestBuildCliError_RequiredFields(t *testing.T) {
+	event := BuildCliError("missing --sql", "")
 	v := event.Value()
 	if v["kind"] != "error" {
 		t.Errorf("kind = %v", v["kind"])
@@ -131,8 +131,8 @@ func TestBuildCLIError_RequiredFields(t *testing.T) {
 	}
 }
 
-func TestBuildCLIError_WithHint(t *testing.T) {
-	event := BuildCLIError("bad flag", "try --help")
+func TestBuildCliError_WithHint(t *testing.T) {
+	event := BuildCliError("bad flag", "try --help")
 	v := event.Value()
 	errPayload := v["error"].(map[string]any)
 	if errPayload["hint"] != "try --help" {
@@ -140,8 +140,8 @@ func TestBuildCLIError_WithHint(t *testing.T) {
 	}
 }
 
-func TestBuildCLIError_WithoutHintHasNoHintKey(t *testing.T) {
-	event := BuildCLIError("oops", "")
+func TestBuildCliError_WithoutHintHasNoHintKey(t *testing.T) {
+	event := BuildCliError("oops", "")
 	v := event.Value()
 	errPayload := v["error"].(map[string]any)
 	if _, ok := errPayload["hint"]; ok {
@@ -149,8 +149,8 @@ func TestBuildCLIError_WithoutHintHasNoHintKey(t *testing.T) {
 	}
 }
 
-func TestBuildCLIError_IsValidJson(t *testing.T) {
-	event := BuildCLIError("oops", "")
+func TestBuildCliError_IsValidJson(t *testing.T) {
+	event := BuildCliError("oops", "")
 	v := event.Value()
 	s := Render(v, OutputFormatJson, OutputOptions{})
 	if s == "" {
@@ -161,8 +161,8 @@ func TestBuildCLIError_IsValidJson(t *testing.T) {
 	}
 }
 
-func TestBuildCLIError_EmptyMessageUsesPlaceholder(t *testing.T) {
-	event := BuildCLIError("", "")
+func TestBuildCliError_EmptyMessageUsesPlaceholder(t *testing.T) {
+	event := BuildCliError("", "")
 	errPayload := event.Value()["error"].(map[string]any)
 	if errPayload["message"] != "unspecified error" {
 		t.Errorf("message = %v", errPayload["message"])
@@ -619,7 +619,7 @@ func TestCliEmitterFinishRefusedEventReturnsOne(t *testing.T) {
 // ═══════════════════════════════════════════
 
 func TestBuildCliVersion_StandardShape(t *testing.T) {
-	v := BuildCliVersion("agent-cli", "Agent CLI Example", "1.2.3", "abc1234")
+	v := BuildCliVersion("agent-cli", "Agent CLI Example", "1.2.3", "abc1234").Value()
 	if v["kind"] != "result" {
 		t.Errorf("kind = %v", v["kind"])
 	}
@@ -645,7 +645,7 @@ func TestBuildCliVersion_StandardShape(t *testing.T) {
 }
 
 func TestBuildCliVersion_OmitsAbsentDisplayNameAndBuild(t *testing.T) {
-	v := BuildCliVersion("agent-cli", "", "1.2.3", "")
+	v := BuildCliVersion("agent-cli", "", "1.2.3", "").Value()
 	result := v["result"].(map[string]any)
 	if result["name"] != "agent-cli" {
 		t.Errorf("name = %v", result["name"])

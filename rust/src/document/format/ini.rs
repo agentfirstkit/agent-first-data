@@ -11,6 +11,7 @@
 //! and a section of the same name would both address the same top-level name, so
 //! a document containing both is a parse error.
 
+use super::keep_bom;
 use crate::document::{DocumentError, DocumentResult, Value};
 use std::collections::BTreeMap;
 
@@ -38,6 +39,7 @@ pub struct IniDocument<'a> {
 
 impl<'a> IniDocument<'a> {
     pub fn parse(source: &'a str) -> DocumentResult<Self> {
+        let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         let mut entries = Vec::new();
         let mut current: Option<&str> = None;
         let mut sections = BTreeMap::<&str, usize>::new();
@@ -214,8 +216,10 @@ pub fn save(value: &Value) -> DocumentResult<String> {
     Ok(output)
 }
 
-/// Replace an existing INI scalar without reordering sections or entries.
-pub fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResult<String> {
+/// Set an INI scalar without reordering sections or entries: an existing entry is
+/// rewritten in place, and a missing one is added to its section (created when
+/// absent).
+pub(crate) fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResult<String> {
     let Value::String(text) = value else {
         return Err(unsupported("set", "INI values are strings"));
     };
@@ -226,7 +230,7 @@ pub fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResul
         value,
         crate::document::Addressing::INDEX_ONLY,
     )?;
-    let output = edit_entry(content, path, Some(text))?;
+    let output = keep_bom(content, |body| edit_entry(body, path, Some(text)))?;
     validate_round_trip(&output, &expected, "set")?;
     Ok(output)
 }
@@ -246,7 +250,11 @@ fn validate_round_trip(output: &str, expected: &Value, operation: &str) -> Docum
 
 /// Remove an existing INI entry, or a whole section named by one segment,
 /// without rewriting the rest of the document.
-pub fn unset_preserving(content: &str, path: &str) -> DocumentResult<String> {
+pub(crate) fn unset_preserving(content: &str, path: &str) -> DocumentResult<String> {
+    keep_bom(content, |body| unset_body(body, path))
+}
+
+fn unset_body(content: &str, path: &str) -> DocumentResult<String> {
     if let [name] = crate::document::parse_path(path)?.as_slice() {
         let document = IniDocument::parse(content).map_err(|error| with_path(error, path))?;
         // A read of `name` returns the section, so unset must remove it
@@ -258,19 +266,42 @@ pub fn unset_preserving(content: &str, path: &str) -> DocumentResult<String> {
     edit_entry(content, path, None)
 }
 
-/// Drop `name`'s header line and every line up to the next header.
+/// Delete the section and its leading comments, preserving the file header.
 fn remove_section(content: &str, name: &str) -> String {
-    let mut output = String::with_capacity(content.len());
-    let mut inside = false;
-    for line in content.split_inclusive('\n') {
+    let lines: Vec<_> = content.split_inclusive('\n').collect();
+    let mut start = None;
+    for (index, line) in lines.iter().enumerate() {
         if let Some(header) = section_header(line) {
-            inside = header == name;
-        }
-        if !inside {
-            output.push_str(line);
+            if let Some(start) = start {
+                return lines[..start]
+                    .iter()
+                    .chain(&lines[section_lead(&lines, index)..])
+                    .copied()
+                    .collect();
+            }
+            if header == name {
+                start = Some(section_lead(&lines, index));
+            }
         }
     }
-    output
+    lines[..start.unwrap_or(lines.len())].concat()
+}
+
+fn section_lead(lines: &[&str], header: usize) -> usize {
+    let after_content = lines[..header].iter().rposition(|line| {
+        let text = line.trim();
+        !text.is_empty() && !text.starts_with([';', '#'])
+    });
+    match after_content {
+        Some(index) => index + 1,
+        // Only comments and blank lines precede the section, so the first of
+        // them opens the file. Those after the last blank line are about this
+        // section; those before it are the file's own header.
+        None => lines[..header]
+            .iter()
+            .rposition(|line| line.trim().is_empty())
+            .map_or(0, |index| index + 1),
+    }
 }
 
 /// The section name a line declares, or `None` when it is not a header.
@@ -320,6 +351,7 @@ fn edit_entry(content: &str, path: &str, replacement: Option<&str>) -> DocumentR
                 && bare
                     .trim()
                     .split_once('=')
+                    .filter(|(name, _)| !name.starts_with(['#', ';']))
                     .is_some_and(|(name, _)| name.trim() == key);
             if !matches {
                 output.push_str(line);
@@ -395,6 +427,7 @@ fn edit_entry(content: &str, path: &str, replacement: Option<&str>) -> DocumentR
             .iter()
             .position(|line| section_header(line).is_some())
             .unwrap_or(lines.len());
+        let first_header = section_lead(&lines, first_header);
         for line in &lines[..first_header] {
             output.push_str(line);
         }
@@ -407,12 +440,8 @@ fn edit_entry(content: &str, path: &str, replacement: Option<&str>) -> DocumentR
     }
 
     match (section_seen, next_header) {
-        (true, Some(mut at)) => {
-            // Step back over the blank lines separating the two sections, so
-            // the entry lands inside its own block rather than after the gap.
-            while at > 0 && lines[at - 1].trim().is_empty() {
-                at -= 1;
-            }
+        (true, Some(header)) => {
+            let at = section_lead(&lines, header);
             for line in &lines[..at] {
                 output.push_str(line);
             }
@@ -497,7 +526,7 @@ mod tests {
         let source = "top = 1\n[a]\nk = 1\n\n[b]\nk = 2\n";
         let mut document = Document::parse(source, Format::Ini).unwrap();
         assert!(document.unset("a").unwrap());
-        assert_eq!(document.source(), "top = 1\n[b]\nk = 2\n");
+        assert_eq!(document.source(), "top = 1\n\n[b]\nk = 2\n");
         assert!(document.value().as_object().unwrap().get("a").is_none());
     }
 

@@ -1,7 +1,7 @@
 use super::error::{
     InvocationReadError, InvocationReadProblem, duplicate_error, invalid_value, missing_value,
 };
-use super::help::combination_usage;
+use super::help::{HelpCatalog, combination_usage};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -11,9 +11,27 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq)]
 pub struct BuiltCliSpec {
     pub(super) spec: CliSpec,
+    pub(super) hidden_help_defaults: BTreeMap<Vec<String>, BTreeSet<String>>,
 }
 
 impl BuiltCliSpec {
+    pub(crate) fn hide_help_defaults(&mut self, hide: impl Fn(&ArgSpec) -> bool) {
+        self.hidden_help_defaults = self
+            .spec
+            .commands
+            .iter()
+            .filter_map(|command| {
+                let hidden: BTreeSet<_> = command
+                    .arguments
+                    .iter()
+                    .filter(|argument| argument.default.is_some() && hide(argument))
+                    .map(|argument| argument.argument_id.clone())
+                    .collect();
+                (!hidden.is_empty()).then(|| (command.command_path.clone(), hidden))
+            })
+            .collect();
+    }
+
     pub fn spec(&self) -> &CliSpec {
         &self.spec
     }
@@ -85,7 +103,7 @@ impl BuiltCliSpec {
             .commands
             .iter()
             .find(|candidate| candidate.command_path == command_path)?;
-        Some(self.help_model(command))
+        Some(self.help_catalog(command, true).into_help_model())
     }
 
     /// Check exact action coverage and return an executable binding.
@@ -176,7 +194,7 @@ impl BuiltCliSpec {
                 resolve_output(&self.spec.lifecycle_output, &parsed.output, &command_path)?;
             if parsed.help {
                 return Ok(CliOutcome::Help(ResolvedHelp {
-                    model: self.help_model(command),
+                    model: self.help_catalog(command, true).into_help_model(),
                     output,
                 }));
             }
@@ -285,14 +303,24 @@ impl BuiltCliSpec {
             .collect()
     }
 
-    fn help_model(&self, command: &CommandSpec) -> CliHelpV2 {
+    pub(crate) fn help_catalog(
+        &self,
+        command: &CommandSpec,
+        include_output_usage: bool,
+    ) -> HelpCatalog {
         let command_path = self.display_command_path(command);
         let mut shapes = Vec::new();
         let mut notes = BTreeMap::new();
-        let mut defaults = BTreeMap::new();
+        let mut shape_defaults = Vec::new();
+        let hidden_defaults = self.hidden_help_defaults.get(&command.command_path);
         for combination in &command.combinations {
-            let (usage, shape_notes, shape_defaults) =
-                combination_usage(command, combination, &command_path, true);
+            let (usage, shape_notes, defaults) = combination_usage(
+                command,
+                combination,
+                &command_path,
+                hidden_defaults,
+                include_output_usage,
+            );
             shapes.push(CliShape {
                 id: combination.combination_id.clone(),
                 // With one shape there is nothing to tell apart, so the
@@ -304,13 +332,24 @@ impl BuiltCliSpec {
                 },
                 usage,
             });
-            // Arguments belong to the command, so a note or default reached
-            // through any shape is the same fact; collecting them once keeps
-            // the response from repeating itself per shape.
             notes.extend(shape_notes);
-            defaults.extend(shape_defaults);
+            shape_defaults.push(defaults);
         }
-        CliHelpV2 {
+        let defaults: BTreeMap<_, _> = shape_defaults
+            .first()
+            .into_iter()
+            .flatten()
+            .filter(|(name, value)| {
+                shape_defaults
+                    .iter()
+                    .all(|defaults| defaults.get(*name) == Some(*value))
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        for specific in &mut shape_defaults {
+            specific.retain(|name, _| !defaults.contains_key(name));
+        }
+        let model = CliHelpV2 {
             schema: "cli-help-v2".to_string(),
             command_path,
             // The root command has no description of its own — the registry's
@@ -327,6 +366,10 @@ impl BuiltCliSpec {
             subcommands: self.child_help_commands(command),
             notes,
             defaults,
+        };
+        HelpCatalog {
+            model,
+            shape_defaults,
         }
     }
 }
@@ -1182,11 +1225,15 @@ fn tokenize(
                     )?));
                 }
                 _ => {
-                    return Err(CliError::new(
+                    let mut error = CliError::new(
                         CliErrorRule::UnknownArgument,
                         command_path.to_string(),
-                        format!("unknown argument `{name}`"),
-                    ));
+                        "unknown long argument",
+                    );
+                    error.hint = format!(
+                        "run `{command_path} --help` for supported options, or pass `--` before a positional value that starts with `-`"
+                    );
+                    return Err(error);
                 }
             }
             index += 1;
@@ -1348,6 +1395,13 @@ fn set_output_value<T>(
 ) -> Result<String, CliError> {
     if existing.is_some() {
         return Err(duplicate_error(command_path, name));
+    }
+    if value.is_empty() && matches!(name, "--stdout-file" | "--stderr-file") {
+        return Err(invalid_value(
+            command_path,
+            name.to_string(),
+            "expected a nonempty file path",
+        ));
     }
     Ok(value.to_string())
 }
@@ -1649,6 +1703,32 @@ fn resolve_output(
                     "expected one of split, stdout, stderr",
                 )
             })?;
+            // Every protocol event is routed to stderr, so nothing is ever
+            // written to stdout: a file sink for it would be created and stay
+            // empty. Refuse the contradiction instead of leaving the file behind.
+            // (The reverse is not one: stderr also carries what the emitter does
+            // not, such as a panic, so a stderr file has a use under stdout.)
+            if !stdout_file_allowed(destination) && parsed.stdout_file.is_some() {
+                let mut error = CliError::new(
+                    CliErrorRule::UnregisteredCombination,
+                    command_path.to_string(),
+                    "--stdout-file cannot be combined with --output-to stderr",
+                );
+                let alternatives: Vec<_> = destinations
+                    .iter()
+                    .filter(|destination| stdout_file_allowed(destination))
+                    .map(String::as_str)
+                    .collect();
+                error.hint = if alternatives.is_empty() {
+                    "drop --stdout-file".into()
+                } else {
+                    format!(
+                        "drop --stdout-file or choose --output-to {}",
+                        alternatives.join(" or ")
+                    )
+                };
+                return Err(error);
+            }
             Ok(OutputPlan::Protocol {
                 lifecycle: *lifecycle,
                 format: output_format,

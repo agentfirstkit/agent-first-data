@@ -40,7 +40,23 @@
       "rust": "ResultBuilder",
       "python": "ResultBuilder",
       "typescript": "JsonResultBuilder",
-      "go": "JSONResultBuilder"
+      "go": "JSONResultBuilder",
+      "members": [
+        {
+          "id": "trace",
+          "rust": "trace",
+          "python": "trace",
+          "typescript": "trace",
+          "go": "Trace"
+        },
+        {
+          "id": "build",
+          "rust": "build",
+          "python": "build",
+          "typescript": "build",
+          "go": "Build"
+        }
+      ]
     },
     {
       "id": "error_builder",
@@ -48,7 +64,72 @@
       "rust": "ErrorBuilder",
       "python": "ErrorBuilder",
       "typescript": "JsonErrorBuilder",
-      "go": "JSONErrorBuilder"
+      "go": "JSONErrorBuilder",
+      "members": [
+        {
+          "id": "retryable",
+          "rust": "retryable",
+          "python": "retryable",
+          "typescript": "retryable",
+          "go": "Retryable"
+        },
+        {
+          "id": "retryable_if",
+          "rust": "retryable_if",
+          "python": "retryable_if",
+          "typescript": "retryableIf",
+          "go": "RetryableIf"
+        },
+        {
+          "id": "hint",
+          "rust": "hint",
+          "python": "hint",
+          "typescript": "hint",
+          "go": "Hint"
+        },
+        {
+          "id": "hint_if_some",
+          "rust": "hint_if_some",
+          "python": "hint_if_some",
+          "typescript": "hintIfSome",
+          "go": "HintIfSome"
+        },
+        {
+          "id": "field",
+          "rust": "field",
+          "python": "field",
+          "typescript": "field",
+          "go": "Field"
+        },
+        {
+          "id": "fields",
+          "rust": "fields",
+          "python": "fields",
+          "typescript": "fields",
+          "go": "Fields"
+        },
+        {
+          "id": "extend",
+          "rust": "extend",
+          "python": "extend",
+          "typescript": "extend",
+          "go": "Extend"
+        },
+        {
+          "id": "trace",
+          "rust": "trace",
+          "python": "trace",
+          "typescript": "trace",
+          "go": "Trace"
+        },
+        {
+          "id": "build",
+          "rust": "build",
+          "python": "build",
+          "typescript": "build",
+          "go": "Build"
+        }
+      ]
     },
     {
       "id": "error_spec",
@@ -84,7 +165,37 @@
       "python": "ProgressBuilder",
       "typescript": "JsonProgressBuilder",
       "go": "JSONProgressBuilder",
-      "note": "Builders support explicit epoch-millisecond timestamps and current-time timestamps."
+      "note": "Builders support explicit epoch-millisecond timestamps and current-time timestamps.",
+      "members": [
+        {
+          "id": "timestamp_now",
+          "rust": "timestamp_now",
+          "python": "timestamp_now",
+          "typescript": "timestampNow",
+          "go": "TimestampNow"
+        },
+        {
+          "id": "timestamp_epoch_ms",
+          "rust": "timestamp_epoch_ms",
+          "python": "timestamp_epoch_ms",
+          "typescript": "timestampEpochMs",
+          "go": "TimestampEpochMs"
+        },
+        {
+          "id": "trace",
+          "rust": "trace",
+          "python": "trace",
+          "typescript": "trace",
+          "go": "Trace"
+        },
+        {
+          "id": "build",
+          "rust": "build",
+          "python": "build",
+          "typescript": "build",
+          "go": "Build"
+        }
+      ]
     },
     {
       "id": "log_builder",
@@ -93,7 +204,37 @@
       "python": "LogBuilder",
       "typescript": "JsonLogBuilder",
       "go": "JSONLogBuilder",
-      "note": "Builders support explicit epoch-millisecond timestamps and current-time timestamps."
+      "note": "Builders support explicit epoch-millisecond timestamps and current-time timestamps.",
+      "members": [
+        {
+          "id": "timestamp_now",
+          "rust": "timestamp_now",
+          "python": "timestamp_now",
+          "typescript": "timestampNow",
+          "go": "TimestampNow"
+        },
+        {
+          "id": "timestamp_epoch_ms",
+          "rust": "timestamp_epoch_ms",
+          "python": "timestamp_epoch_ms",
+          "typescript": "timestampEpochMs",
+          "go": "TimestampEpochMs"
+        },
+        {
+          "id": "trace",
+          "rust": "trace",
+          "python": "trace",
+          "typescript": "trace",
+          "go": "Trace"
+        },
+        {
+          "id": "build",
+          "rust": "build",
+          "python": "build",
+          "typescript": "build",
+          "go": "Build"
+        }
+      ]
     },
     {
       "id": "event",
@@ -150,7 +291,7 @@
       "rust": "build_cli_error",
       "python": "build_cli_error",
       "typescript": "buildCliError",
-      "go": "BuildCLIError"
+      "go": "BuildCliError"
     },
     {
       "id": "decode_protocol_event",
@@ -226,7 +367,7 @@
       "python": null,
       "typescript": null,
       "go": null,
-      "note": "Rust-only in-process equivalent of `afdata lint` over a serialized JSON value."
+      "note": "Return deterministic contract violations for a serialized value in the specified input mode."
     },
     {
       "id": "lint_field_value",
@@ -235,7 +376,7 @@
       "python": null,
       "typescript": null,
       "go": null,
-      "note": "Rust-only in-process lint for a value whose field name is supplied separately. Finding pointers are relative to the value."
+      "note": "Check a separately supplied field name and value. JSON Pointers are relative to that value, with an empty root pointer."
     },
     {
       "id": "lint_finding",
@@ -244,7 +385,7 @@
       "python": null,
       "typescript": null,
       "go": null,
-      "note": "Rust-only typed lint finding."
+      "note": "A contract violation with its rule_id, JSON Pointer and message."
     },
     {
       "id": "lint_options",
@@ -253,16 +394,7 @@
       "python": null,
       "typescript": null,
       "go": null,
-      "note": "Rust-only lint input and severity options."
-    },
-    {
-      "id": "lint_severity",
-      "kind": "type",
-      "rust": "LintSeverity",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only warning/error lint severity enum."
+      "note": "Typed runtime data by default. schema_properties() selects schema declarations and untyped_text_scalars(bool) selects text scalar semantics."
     },
     {
       "id": "assert_strict_event",
@@ -280,16 +412,7 @@
       "python": null,
       "typescript": null,
       "go": null,
-      "note": "Rust-only test helper returning all default lint findings as Err."
-    },
-    {
-      "id": "assert_no_lint_findings_with_options",
-      "kind": "fn",
-      "rust": "assert_no_lint_findings_with_options",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only configurable lint assertion helper."
+      "note": "Return Ok for contract-compliant typed data, or Err with all violations."
     },
     {
       "id": "assert_redaction_canary_absent",
@@ -448,7 +571,38 @@
       "rust": "LogFilters",
       "python": "LogFilters",
       "typescript": "LogFilters",
-      "go": "LogFilters"
+      "go": "LogFilters",
+      "members": [
+        {
+          "id": "construct",
+          "rust": "new",
+          "python": null,
+          "typescript": null,
+          "go": "NewLogFilters",
+          "note": "Python and TypeScript construct through the class constructor itself. Every constructor applies the one normalization in the spec (ASCII trim, ASCII lowercase, de-duplicate, drop empty); there is no mutating append."
+        },
+        {
+          "id": "enabled",
+          "rust": "enabled",
+          "python": "enabled",
+          "typescript": "enabled",
+          "go": "Enabled"
+        },
+        {
+          "id": "is_empty",
+          "rust": "is_empty",
+          "python": "is_empty",
+          "typescript": "isEmpty",
+          "go": "IsEmpty"
+        },
+        {
+          "id": "values",
+          "rust": "as_slice",
+          "python": "values",
+          "typescript": "values",
+          "go": "Values"
+        }
+      ]
     },
     {
       "id": "cli_parse_output",
@@ -472,7 +626,169 @@
       "rust": "CliEmitter",
       "python": "CliEmitter",
       "typescript": "CliEmitter",
-      "go": "CliEmitter"
+      "go": "CliEmitter",
+      "members": [
+        {
+          "id": "stream",
+          "rust": "stream",
+          "python": "stream",
+          "typescript": "stream",
+          "go": "NewCliEmitterStream"
+        },
+        {
+          "id": "finite",
+          "rust": "finite",
+          "python": "finite",
+          "typescript": "finite",
+          "go": "NewCliEmitterFinite"
+        },
+        {
+          "id": "from_output_to",
+          "rust": "from_output_to",
+          "python": "from_output_to",
+          "typescript": "fromOutputTo",
+          "go": "NewCliEmitterFromOutputTo"
+        },
+        {
+          "id": "with_options",
+          "rust": "with_options",
+          "python": "with_options",
+          "typescript": "withOptions",
+          "go": "WithOptions"
+        },
+        {
+          "id": "with_strict_protocol",
+          "rust": "with_strict_protocol",
+          "python": "with_strict_protocol",
+          "typescript": "withStrictProtocol",
+          "go": "WithStrictProtocol"
+        },
+        {
+          "id": "emit",
+          "rust": "emit",
+          "python": "emit",
+          "typescript": "emit",
+          "go": "Emit"
+        },
+        {
+          "id": "emit_validated_value",
+          "rust": "emit_validated_value",
+          "python": "emit_validated_value",
+          "typescript": "emitValidatedValue",
+          "go": "EmitValidatedValue"
+        },
+        {
+          "id": "emit_result",
+          "rust": "emit_result",
+          "python": "emit_result",
+          "typescript": "emitResult",
+          "go": "EmitResult"
+        },
+        {
+          "id": "emit_error",
+          "rust": "emit_error",
+          "python": "emit_error",
+          "typescript": "emitError",
+          "go": "EmitError"
+        },
+        {
+          "id": "emit_progress",
+          "rust": "emit_progress",
+          "python": "emit_progress",
+          "typescript": "emitProgress",
+          "go": "EmitProgress"
+        },
+        {
+          "id": "emit_log",
+          "rust": "emit_log",
+          "python": "emit_log",
+          "typescript": "emitLog",
+          "go": "EmitLog"
+        },
+        {
+          "id": "write_raw",
+          "rust": "write_raw",
+          "python": "write_raw",
+          "typescript": "writeRaw",
+          "go": "WriteRaw"
+        },
+        {
+          "id": "finish_raw",
+          "rust": "finish_raw",
+          "python": "finish_raw",
+          "typescript": "finishRaw",
+          "go": "FinishRaw"
+        },
+        {
+          "id": "finish",
+          "rust": "finish",
+          "python": "finish",
+          "typescript": "finish",
+          "go": "Finish"
+        },
+        {
+          "id": "finish_result",
+          "rust": "finish_result",
+          "python": "finish_result",
+          "typescript": "finishResult",
+          "go": "FinishResult"
+        },
+        {
+          "id": "finish_document_result",
+          "rust": "finish_document_result",
+          "python": null,
+          "typescript": null,
+          "go": null,
+          "note": "Rust alone exposes the editable document value model and its native YAML numbers."
+        },
+        {
+          "id": "exit_code",
+          "rust": "exit_code",
+          "python": "exit_code",
+          "typescript": "exitCode",
+          "go": "ExitCode"
+        },
+        {
+          "id": "from_plan",
+          "rust": "from_plan",
+          "python": null,
+          "typescript": null,
+          "go": null,
+          "note": "Rust-only: builds an emitter from a compiled cli-spec-v1 output plan; the other SDKs have no CliSpec compiler yet."
+        },
+        {
+          "id": "set_options",
+          "rust": "set_options",
+          "python": null,
+          "typescript": null,
+          "go": null,
+          "note": "Rust-only: in-place variant of with_options for an emitter held by mutable reference."
+        },
+        {
+          "id": "format",
+          "rust": "format",
+          "python": null,
+          "typescript": null,
+          "go": null,
+          "note": "Rust-only accessor; the other SDKs keep the format private."
+        },
+        {
+          "id": "write_failure",
+          "rust": "write_failure",
+          "python": null,
+          "typescript": null,
+          "go": null,
+          "note": "Rust-only inspection of the remembered failure; every SDK settles it through exit_code."
+        },
+        {
+          "id": "into_inner",
+          "rust": "into_inner",
+          "python": null,
+          "typescript": null,
+          "go": null,
+          "note": "Rust-only: the generic writer is recoverable; the other SDKs hold a writer callback or file-like object the caller already owns."
+        }
+      ]
     },
     {
       "id": "output_to",
@@ -938,6 +1254,33 @@
       "typescript": null,
       "go": null,
       "note": "Rust-only options of the one durable atomic file write: explicit unix mode bits and new-only."
+    },
+    {
+      "id": "atomic_error",
+      "kind": "type",
+      "rust": "AtomicError",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust-only failure of the atomic file write: the step that failed, plus commit_uncertain and target_exists."
+    },
+    {
+      "id": "atomic_step",
+      "kind": "type",
+      "rust": "AtomicStep",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust-only name of the atomic-write step an AtomicError reports."
+    },
+    {
+      "id": "write_atomic",
+      "kind": "fn",
+      "rust": "write_atomic",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust-only default atomic file write: AtomicWrite with no options."
     },
     {
       "id": "cli_main",

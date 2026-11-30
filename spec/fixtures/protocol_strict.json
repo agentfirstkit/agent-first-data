@@ -156,6 +156,36 @@
     ]
   },
   {
+    "name": "error_with_string_retryable",
+    "valid": false,
+    "events": [
+      {
+        "kind": "error",
+        "error": {
+          "code": "failed",
+          "message": "failed",
+          "retryable": "false"
+        },
+        "trace": {}
+      }
+    ]
+  },
+  {
+    "name": "error_with_null_retryable",
+    "valid": false,
+    "events": [
+      {
+        "kind": "error",
+        "error": {
+          "code": "failed",
+          "message": "failed",
+          "retryable": null
+        },
+        "trace": {}
+      }
+    ]
+  },
+  {
     "name": "hand_written_cli_error_stays_generic",
     "valid": true,
     "events": [

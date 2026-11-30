@@ -380,7 +380,7 @@ from importlib.resources import files
 from agent_first_data import build_cli_error
 
 event = build_cli_error("smoke")
-assert event["kind"] == "error"
+assert event.to_dict()["kind"] == "error"
 assets = files("agent_first_data") / "assets"
 assert (assets / "registry.json").is_file()
 assert (assets / "protocol-v1.schema.json").is_file()
@@ -403,8 +403,6 @@ PY
   echo ""
   echo "[package] TypeScript"
   ensure_typescript_deps
-  had_ts_dist=0
-  [ -d "$ROOTPATH/typescript/dist" ] && had_ts_dist=1
   ts_pack_json="$(cd "$ROOTPATH/typescript" && npm run build >/dev/null && npm pack --dry-run --json)"
   # JavaScript source is intentionally single-quoted shell text.
   # shellcheck disable=SC2016
@@ -449,10 +447,6 @@ for (const file of [
 }
 JS
   )
-  if [ "$had_ts_dist" -eq 0 ]; then
-    afdata_remove path "$ROOTPATH/typescript/dist" --under "$ROOTPATH"
-  fi
-
   echo ""
   echo "[package] Go"
   go_smoke=""
@@ -471,7 +465,7 @@ import (
 )
 
 func TestSmoke(t *testing.T) {
-	event := afdata.BuildCLIError("smoke", "")
+	event := afdata.BuildCliError("smoke", "")
 	if event.Value()["kind"] != "error" {
 		t.Fatalf("unexpected event: %#v", event.Value())
 	}
@@ -491,6 +485,10 @@ run_e2e() {
   (cd "$ROOTPATH" && AFDATA_PYTOOL="$PYTOOL" "$PYTOOL" tests/cli_e2e.py)
 
   echo ""
+  echo "[e2e] Closed reader is success in every SDK"
+  AFDATA_PYTOOL="$PYTOOL" bash "$ROOTPATH/tests/closed_reader_e2e.sh"
+
+  echo ""
   echo "[e2e] Bash authoring kit"
   build_afdata
   bash "$ROOTPATH/tests/bash_e2e.sh"
@@ -505,7 +503,10 @@ run_bench() {
   (cd "$ROOTPATH" && cargo run --release --example afdata_bench --quiet)
 }
 
+remove_ts_dist=false
 if [ "$MODE" = "unit" ] || [ "$MODE" = "e2e" ] || [ "$MODE" = "all" ]; then
+  # Tests and packaging both build dist. Clean up only a directory this run creates.
+  [ -d "$ROOTPATH/typescript/dist" ] || remove_ts_dist=true
   ensure_python_test_deps
 fi
 
@@ -540,6 +541,10 @@ case "$MODE" in
     exit 2
     ;;
 esac
+
+if [ "$remove_ts_dist" = true ] && [ -d "$ROOTPATH/typescript/dist" ]; then
+  afdata_remove path "$ROOTPATH/typescript/dist" --under "$ROOTPATH"
+fi
 
 echo ""
 echo "All checks passed for agent-first-data [$MODE]!"

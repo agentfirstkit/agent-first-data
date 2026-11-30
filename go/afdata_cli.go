@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
 	"syscall"
 )
@@ -42,13 +43,16 @@ type LogFilters struct {
 	filters []string
 }
 
-// CliParseLogFilters normalizes --log flag entries: trim, lowercase, deduplicate, remove empty.
-// Accepts pre-split entries (e.g. after strings.Split(flag, ",")).
-// Returns a LogFilters type that supports Enabled() prefix matching.
-func CliParseLogFilters(entries []string) LogFilters {
+// NewLogFilters normalizes entries into a LogFilters: each is trimmed (ASCII
+// whitespace) and lowercased (ASCII letters), duplicates are dropped in
+// first-seen order, and empty entries are removed. Event names are identifiers,
+// so the rule is the ASCII one in every SDK: Unicode case mapping and
+// whitespace sets differ between runtimes, and a filter must select the same
+// events whichever SDK parsed it. The zero LogFilters is the empty set.
+func NewLogFilters(entries []string) LogFilters {
 	var out []string
 	for _, entry := range entries {
-		s := strings.ToLower(strings.TrimSpace(entry))
+		s := asciiLower(strings.Trim(entry, " \t\n\f\r"))
 		if s == "" {
 			continue
 		}
@@ -66,16 +70,34 @@ func CliParseLogFilters(entries []string) LogFilters {
 	return LogFilters{filters: out}
 }
 
+// asciiLower lowercases ASCII letters only, leaving every other byte intact.
+func asciiLower(text string) string {
+	out := []byte(text)
+	for i, c := range out {
+		if c >= 'A' && c <= 'Z' {
+			out[i] = c + ('a' - 'A')
+		}
+	}
+	return string(out)
+}
+
+// CliParseLogFilters normalizes --log flag entries; it is NewLogFilters under
+// the name of the flag it serves. Accepts pre-split entries (e.g. after
+// strings.Split(flag, ",")).
+func CliParseLogFilters(entries []string) LogFilters {
+	return NewLogFilters(entries)
+}
+
 // Enabled returns true if the event is enabled by the filters.
 // An empty filter list returns false (filtering is opt-in); the single wildcard
 // word "all" returns true ("*" is not special); otherwise the event is
-// prefix-matched (lowercased) against each filter, so a mistyped filter matches
+// prefix-matched (ASCII-lowercased) against each filter, so a mistyped filter matches
 // nothing and silently emits no output.
 func (lf LogFilters) Enabled(event string) bool {
 	if len(lf.filters) == 0 {
 		return false
 	}
-	lower := strings.ToLower(event)
+	lower := asciiLower(event)
 	for _, filter := range lf.filters {
 		if filter == "all" {
 			return true
@@ -106,6 +128,9 @@ func (lf LogFilters) Values() []string {
 // JSON and YAML are structure-preserving and ignore PlainStyle: they keep
 // original keys and values after redaction. Plain (logfmt) honors PlainStyle.
 func Render(value any, format OutputFormat, options OutputOptions) string {
+	if event, ok := value.(Event); ok {
+		value = event.Value()
+	}
 	switch format {
 	case OutputFormatYaml:
 		return renderYaml(value, options)
@@ -203,7 +228,14 @@ func NewCliEmitterFinite(resultWriter, diagnostic io.Writer, format OutputFormat
 // wired to the process streams: OutputToSplit is finite mode (result → stdout,
 // everything else → stderr); OutputToStdout/OutputToStderr are event-stream mode
 // onto that one stream.
+//
+// Because it owns the process streams it also makes a closed reader an
+// ordinary write error: by default the Go runtime kills a process that writes
+// to a closed stdout or stderr pipe with SIGPIPE, before any code can settle an
+// exit status, so this constructor ignores SIGPIPE for the process and the
+// write fails with EPIPE, which ExitCode treats as success.
 func NewCliEmitterFromOutputTo(selector OutputTo, format OutputFormat) *CliEmitter {
+	signal.Ignore(syscall.SIGPIPE)
 	switch selector {
 	case OutputToStdout:
 		emitter := NewCliEmitterStream(os.Stdout, format)
@@ -372,10 +404,6 @@ func (e *CliEmitter) EmitLog(level LogLevel, message string) error {
 // and resolves the process exit code: ExitCode(successCode) when the event was
 // written or only its write failed, 1 (through ExitCode) when the emitter
 // refused the event (a protocol violation or a second terminal event).
-//
-// For process standard output/error streams, the runtime can terminate with
-// SIGPIPE before the write returns an error; Finish does not override that
-// process signal policy.
 func (e *CliEmitter) Finish(event Event, successCode int) int {
 	err := e.Emit(event)
 	var writeErr *emitWriteError
@@ -388,8 +416,8 @@ func (e *CliEmitter) Finish(event Event, successCode int) int {
 // ExitCode is the exit code a command that meant to exit intended must use,
 // given everything this emitter has written.
 //
-// No failed write: intended. A closed reader (errors.Is(err, syscall.EPIPE),
-// `tool | head`): 0, silently — reading part of the output is not a failure.
+// No failed write: intended. A closed reader (EPIPE, or on Windows
+// ERROR_BROKEN_PIPE or ERROR_NO_DATA; `tool | head`): 0, silently — reading part of the output is not a failure.
 // Any other failed write: 4, after reporting output_write_failed once as an
 // error event, on the diagnostic writer in finite mode and on the process's
 // stderr in event-stream mode, whose only writer may be the one that failed.
@@ -399,7 +427,7 @@ func (e *CliEmitter) ExitCode(intended int) int {
 	switch {
 	case e.writeFailure == nil:
 		return intended
-	case errors.Is(e.writeFailure, syscall.EPIPE):
+	case isClosedReader(e.writeFailure):
 		return 0
 	}
 	if !e.failureReported {
@@ -438,16 +466,14 @@ func (e *CliEmitter) FinishResult(payload any) int {
 	return e.Finish(NewJSONResult(payload).Build(), 0)
 }
 
-// BuildCliVersion builds a standard CLI version value as a map: a protocol-v1
-// "version"-coded result plus an empty trace, following the shape shared by the
-// other SDKs. The result payload is {code:"version", name, version}, plus
-// display_name and build only when non-empty. name is the short/bin identity
-// (e.g. "afdata"); displayName is an optional human-facing product name (e.g.
-// "Agent-First Data"); build is an opaque caller-supplied identifier (a git
-// commit SHA, for example) whose meaning is entirely up to the caller. Passing
-// "" for displayName or build means absent — the field is omitted from the
-// payload.
-func BuildCliVersion(name, displayName, version, build string) map[string]any {
+// BuildCliVersion builds a standard CLI version event: a protocol-v1 result
+// whose payload is {code:"version", name, version}, plus display_name and build
+// only when non-empty. name is the short/bin identity (e.g. "afdata");
+// displayName is an optional human-facing product name (e.g. "Agent-First
+// Data"); build is an opaque caller-supplied identifier (a git commit SHA, for
+// example) whose meaning is entirely up to the caller. Passing "" for
+// displayName or build means absent: the field is omitted from the payload.
+func BuildCliVersion(name, displayName, version, build string) Event {
 	result := map[string]any{
 		"code":    "version",
 		"name":    name,
@@ -459,11 +485,7 @@ func BuildCliVersion(name, displayName, version, build string) map[string]any {
 	if build != "" {
 		result["build"] = build
 	}
-	return map[string]any{
-		"kind":   "result",
-		"result": result,
-		"trace":  map[string]any{},
-	}
+	return NewJSONResult(result).Build()
 }
 
 // CliRenderVersion renders a CLI version response as a protocol-v1 event in the

@@ -68,12 +68,21 @@ _afdata_emit() {
 }
 
 afdata_log() {
-  if [ "$#" -ne 2 ]; then
+  if [ "$#" -ne 2 ] || [ -z "$2" ]; then
     _afdata_function_error \
-      "afdata_log requires LEVEL and MESSAGE" \
+      "afdata_log requires LEVEL and a nonempty MESSAGE" \
       "usage: afdata_log <debug|info|warn|error> <MESSAGE>"
     return 2
   fi
+  case "$1" in
+    debug | info | warn | error) ;;
+    *)
+      _afdata_function_error \
+        "afdata_log LEVEL must be debug, info, warn, or error" \
+        "usage: afdata_log <debug|info|warn|error> <MESSAGE>"
+      return 2
+      ;;
+  esac
   _afdata_emit log -- "$1" "$2"
 }
 
@@ -85,10 +94,10 @@ afdata_result() {
     return 2
   fi
   # A lone `--json` is a payload left out, not a message spelled `--json`.
-  if ! { [ "$#" -eq 1 ] && [ "$1" != "--json" ]; } \
-    && ! { [ "$#" -eq 2 ] && [ "$1" = "--json" ]; }; then
+  if ! { [ "$#" -eq 1 ] && [ -n "$1" ] && [ "$1" != "--json" ]; } \
+    && ! { [ "$#" -eq 2 ] && [ "$1" = "--json" ] && [ -n "$2" ]; }; then
     _afdata_function_error \
-      "afdata_result requires MESSAGE or --json JSON" \
+      "afdata_result requires a nonempty MESSAGE or --json JSON" \
       "usage: afdata_result <MESSAGE> | --json <JSON>"
     return 2
   fi
@@ -117,9 +126,10 @@ afdata_result() {
 }
 
 afdata_error() {
-  if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+  if [ "$#" -lt 2 ] || [ "$#" -gt 3 ] || [ -z "$1" ] || [ -z "$2" ] \
+    || { [ "$#" -eq 3 ] && [ -z "$3" ]; }; then
     _afdata_function_error \
-      "afdata_error requires CODE, MESSAGE, and an optional HINT" \
+      "afdata_error requires nonempty CODE and MESSAGE and accepts a nonempty HINT" \
       "usage: afdata_error <CODE> <MESSAGE> [HINT]"
     return 2
   fi
@@ -164,14 +174,12 @@ afdata_into() {
       "usage: afdata_into <ARRAY_NAME> <values|keys|paths> <ARGS>..."
     return 2
   fi
-  case "$1" in
-    '' | [!A-Za-z_]* | *[!A-Za-z0-9_]* | _afdata_internal_*)
-      _afdata_function_error \
-        "afdata_into ARRAY_NAME must be a plain shell variable name" \
-        "usage: afdata_into <ARRAY_NAME> <values|keys|paths> <ARGS>..."
-      return 2
-      ;;
-  esac
+  if ! _afdata_args_valid_var "$1"; then
+    _afdata_function_error \
+      "afdata_into requires a non-reserved shell variable name" \
+      "usage: afdata_into <ARRAY_NAME> <values|keys|paths> <ARGS>..."
+    return 2
+  fi
   case "$2" in
     values | keys | paths) ;;
     *)
@@ -288,14 +296,12 @@ afdata_mktemp() {
       "usage: afdata_mktemp [-d] <VAR>"
     return 2
   fi
-  case "$1" in
-    '' | [0-9]* | *[!A-Za-z0-9_]*)
-      _afdata_function_error \
-        "afdata_mktemp VAR is not a variable name: $1" \
-        "usage: afdata_mktemp [-d] <VAR>"
-      return 2
-      ;;
-  esac
+  if ! _afdata_args_valid_var "$1"; then
+    _afdata_function_error \
+      "afdata_mktemp requires a non-reserved shell variable name" \
+      "usage: afdata_mktemp [-d] <VAR>"
+    return 2
+  fi
   local _afdata_internal_var="$1" _afdata_internal_path
   if [ "$_afdata_internal_dir" = true ]; then
     _afdata_internal_path="$(mktemp -d "${TMPDIR:-/tmp}/afdata.XXXXXX")" || return
@@ -1022,9 +1028,16 @@ afdata_timeout() {
     return 2
   fi
   local _afdata_internal_seconds="$1"
-  local _afdata_internal_ticks=$((10#$1 * 10)) _afdata_internal_pid
   local _afdata_internal_monitor=false
   shift
+  if [[ "$_afdata_internal_seconds" =~ ^0+$ ]]; then
+    (
+      trap - EXIT
+      "$@"
+    )
+    return $?
+  fi
+  local _afdata_internal_ticks=$((10#$_afdata_internal_seconds * 10)) _afdata_internal_pid
   case "$-" in *m*) _afdata_internal_monitor=true ;; esac
   # Job control gives the background command its own process group, whose id
   # is its pid; `setsid` is not available on macOS.
@@ -1060,6 +1073,24 @@ afdata_args_begin() {
   AFDATA_OUTPUT="${AFDATA_OUTPUT:-json}"
   AFDATA_OUTPUT_TO="${AFDATA_OUTPUT_TO:-split}"
   _AFDATA_RAW_OUTPUT=false
+  case "$AFDATA_OUTPUT" in
+    json | yaml | plain) ;;
+    *)
+      AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split _afdata_function_error \
+        "invalid AFDATA_OUTPUT environment variable: expected json, yaml, or plain" \
+        "$AFDATA_ARGS_USAGE"
+      return 2
+      ;;
+  esac
+  case "$AFDATA_OUTPUT_TO" in
+    split | stdout | stderr) ;;
+    *)
+      AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split _afdata_function_error \
+        "invalid AFDATA_OUTPUT_TO environment variable: expected split, stdout, or stderr" \
+        "$AFDATA_ARGS_USAGE"
+      return 2
+      ;;
+  esac
   _AFDATA_ARGS_PHASE=declaring
   _AFDATA_ARGS_OPTION_VARS=()
   _AFDATA_ARGS_OPTION_FLAGS=()
@@ -1288,28 +1319,68 @@ afdata_args_help() {
     printf '  %-24s %s\n' '--output-to DEST' 'Event destination: split, stdout, or stderr'
   fi
   printf '  %-24s %s\n' '--help' 'Print help'
+
+  local defaults=""
+  local default_value
+  for ((index = 0; index < ${#_AFDATA_ARGS_OPTION_VARS[@]}; index++)); do
+    case "${_AFDATA_ARGS_OPTION_FLAGS[index]}" in
+      *[-_][sS][eE][cC][rR][eE][tT]|*[-_][uU][rR][lL]) continue ;;
+    esac
+    if [ -n "${_AFDATA_ARGS_OPTION_DEFAULTS[index]}" ]; then
+      default_value="${_AFDATA_ARGS_OPTION_DEFAULTS[index]}"
+      if [[ "$default_value" == *[[:space:]\"\']* ]]; then
+        default_value="${default_value//\\/\\\\}"
+        default_value="${default_value//\"/\\\"}"
+        default_value="\"${default_value}\""
+      fi
+      defaults="${defaults} ${_AFDATA_ARGS_OPTION_FLAGS[index]}=$default_value"
+    fi
+  done
+  if ! _afdata_raw_output; then
+    defaults="${defaults} --output=${AFDATA_OUTPUT} --output-to=${AFDATA_OUTPUT_TO}"
+  fi
+  if [ -n "$defaults" ]; then
+    printf '\ndefaults:%s\n' "$defaults"
+  fi
 }
 
 _afdata_args_abort() {
   local message="$1"
+  local code="${2:-cli_error}"
   local hint="try: ${0##*/} --help"
-  if ! afdata_error cli_error "$message" "$hint"; then
+  if ! afdata_error "$code" "$message" "$hint"; then
     :
   fi
   exit 2
 }
 
+# Record that FLAG was supplied; a second occurrence is a usage error, matching
+# the CLI contract. Uses the caller's _afdata_internal_seen (dynamic scope).
+_afdata_args_record_error() {
+  if [ -z "$_afdata_internal_error" ]; then
+    _afdata_internal_error="$1"
+    _afdata_internal_error_code="${2:-cli_error}"
+  fi
+}
+
+_afdata_args_claim() {
+  case "$_afdata_internal_seen" in
+    *" $1 "*) _afdata_args_record_error "argument '$1' may not be repeated" cli_duplicate_argument ;;
+  esac
+  _afdata_internal_seen="$_afdata_internal_seen$1 "
+}
+
 _afdata_args_set_output() {
   case "$1" in
     json|yaml|plain) _afdata_internal_next_output="$1" ;;
-    *) _afdata_args_abort "invalid --output value; valid values: json, yaml, plain" ;;
+    *) _afdata_args_record_error "invalid --output value; valid values: json, yaml, plain" ;;
   esac
 }
 
 _afdata_args_set_output_to() {
   case "$1" in
     split|stdout|stderr) _afdata_internal_next_output_to="$1" ;;
-    *) _afdata_args_abort "invalid --output-to value; valid values: split, stdout, stderr" ;;
+    *) _afdata_args_record_error "invalid --output-to value; valid values: split, stdout, stderr" ;;
   esac
 }
 
@@ -1327,36 +1398,18 @@ afdata_args_parse() {
   local _afdata_internal_matched
   local _afdata_internal_index
   local _afdata_internal_variable
-  local _afdata_internal_scan
+  local _afdata_internal_error=""
+  local _afdata_internal_error_code=""
+  local _afdata_internal_argc="$#"
   local _afdata_internal_saw_help=false
   local _afdata_internal_saw_output=false
+  local _afdata_internal_seen=" "
   # Output selectors become trusted only after the entire argv is valid.
   # Until then usage errors keep the caller's pre-parse routing instead of
   # letting a later-invalid argv redirect or reformat its own diagnostic.
   local _afdata_internal_next_output="$AFDATA_OUTPUT"
   local _afdata_internal_next_output_to="$AFDATA_OUTPUT_TO"
   _AFDATA_ARGS_PHASE=parsed
-
-  # Help is raw human text, while output selection promises structured data.
-  # Reject the contradictory request before either branch can win by argv
-  # order. Tokens after `--` are application positionals and do not count.
-  for _afdata_internal_scan in "$@"; do
-    case "$_afdata_internal_scan" in
-      --) break ;;
-      --help) _afdata_internal_saw_help=true ;;
-      --output|--output=*|--output-to|--output-to=*)
-        if _afdata_raw_output; then
-          _afdata_args_abort \
-            "this script writes a raw value; --output and --output-to are not accepted"
-        fi
-        _afdata_internal_saw_output=true
-        ;;
-    esac
-  done
-  if [ "$_afdata_internal_saw_help" = true ] \
-    && [ "$_afdata_internal_saw_output" = true ]; then
-    _afdata_args_abort "help cannot be combined with --output or --output-to"
-  fi
 
   while [ "$#" -gt 0 ]; do
     _afdata_internal_arg="$1"
@@ -1365,31 +1418,36 @@ afdata_args_parse() {
     if [ "$_afdata_internal_positional_only" = false ]; then
       case "$_afdata_internal_arg" in
         --help)
-          afdata_args_help
-          exit 0
+          _afdata_internal_saw_help=true
+          continue
           ;;
         --)
           _afdata_internal_positional_only=true
           continue
           ;;
-        --output)
-          [ "$#" -gt 0 ] || _afdata_args_abort "--output requires FORMAT"
-          _afdata_args_set_output "$1"
-          shift
-          continue
-          ;;
-        --output=*)
-          _afdata_args_set_output "${_afdata_internal_arg#*=}"
-          continue
-          ;;
-        --output-to)
-          [ "$#" -gt 0 ] || _afdata_args_abort "--output-to requires DEST"
-          _afdata_args_set_output_to "$1"
-          shift
-          continue
-          ;;
-        --output-to=*)
-          _afdata_args_set_output_to "${_afdata_internal_arg#*=}"
+        --output|--output=*|--output-to|--output-to=*)
+          _afdata_internal_saw_output=true
+          if _afdata_raw_output; then
+            _afdata_args_record_error "this script writes a raw value; --output and --output-to are not accepted"
+          fi
+          _afdata_internal_flag="${_afdata_internal_arg%%=*}"
+          _afdata_args_claim "$_afdata_internal_flag"
+          if [[ "$_afdata_internal_arg" == *=* ]]; then
+            _afdata_internal_value="${_afdata_internal_arg#*=}"
+          elif [ "$#" -gt 0 ]; then
+            _afdata_internal_value="$1"
+            shift
+          else
+            case "$_afdata_internal_flag" in
+              --output) _afdata_args_record_error "--output requires FORMAT" ;;
+              --output-to) _afdata_args_record_error "--output-to requires DEST" ;;
+            esac
+            continue
+          fi
+          case "$_afdata_internal_flag" in
+            --output) _afdata_args_set_output "$_afdata_internal_value" ;;
+            --output-to) _afdata_args_set_output_to "$_afdata_internal_value" ;;
+          esac
           continue
           ;;
       esac
@@ -1400,6 +1458,7 @@ afdata_args_parse() {
         _afdata_internal_matched=false
         for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_OPTION_FLAGS[@]}; _afdata_internal_index++)); do
           if [ "${_AFDATA_ARGS_OPTION_FLAGS[_afdata_internal_index]}" = "$_afdata_internal_flag" ]; then
+            _afdata_args_claim "$_afdata_internal_flag"
             _afdata_internal_variable="${_AFDATA_ARGS_OPTION_VARS[_afdata_internal_index]}"
             printf -v "$_afdata_internal_variable" '%s' "$_afdata_internal_value"
             _afdata_internal_matched=true
@@ -1409,10 +1468,10 @@ afdata_args_parse() {
         if [ "$_afdata_internal_matched" = false ]; then
           for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_FLAG_FLAGS[@]}; _afdata_internal_index++)); do
             if [ "${_AFDATA_ARGS_FLAG_FLAGS[_afdata_internal_index]}" = "$_afdata_internal_flag" ]; then
-              _afdata_args_abort "$_afdata_internal_flag does not take a value"
+              _afdata_args_record_error "$_afdata_internal_flag does not take a value"
             fi
           done
-          _afdata_args_abort "unknown option '$_afdata_internal_flag'"
+          _afdata_args_record_error "unknown long option"
         fi
         continue
       fi
@@ -1421,6 +1480,7 @@ afdata_args_parse() {
         _afdata_internal_matched=false
         for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_FLAG_FLAGS[@]}; _afdata_internal_index++)); do
           if [ "${_AFDATA_ARGS_FLAG_FLAGS[_afdata_internal_index]}" = "$_afdata_internal_arg" ]; then
+            _afdata_args_claim "$_afdata_internal_arg"
             _afdata_internal_variable="${_AFDATA_ARGS_FLAG_VARS[_afdata_internal_index]}"
             printf -v "$_afdata_internal_variable" '%s' true
             _afdata_internal_matched=true
@@ -1432,8 +1492,12 @@ afdata_args_parse() {
         fi
         for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_OPTION_FLAGS[@]}; _afdata_internal_index++)); do
           if [ "${_AFDATA_ARGS_OPTION_FLAGS[_afdata_internal_index]}" = "$_afdata_internal_arg" ]; then
-            [ "$#" -gt 0 ] || _afdata_args_abort \
-              "$_afdata_internal_arg requires ${_AFDATA_ARGS_OPTION_VALUE_NAMES[_afdata_internal_index]}"
+            _afdata_args_claim "$_afdata_internal_arg"
+            if [ "$#" -eq 0 ]; then
+              _afdata_args_record_error "$_afdata_internal_arg requires ${_AFDATA_ARGS_OPTION_VALUE_NAMES[_afdata_internal_index]}"
+              _afdata_internal_matched=true
+              break
+            fi
             _afdata_internal_variable="${_AFDATA_ARGS_OPTION_VARS[_afdata_internal_index]}"
             printf -v "$_afdata_internal_variable" '%s' "$1"
             shift
@@ -1442,12 +1506,13 @@ afdata_args_parse() {
           fi
         done
         [ "$_afdata_internal_matched" = true ] \
-          || _afdata_args_abort "unknown option '$_afdata_internal_arg'"
+          || _afdata_args_record_error "unknown long option"
         continue
       fi
 
       if [[ "$_afdata_internal_arg" == -* ]]; then
-        _afdata_args_abort "unknown short option; use long kebab-case flags"
+        _afdata_args_record_error "unknown short option; use long kebab-case flags"
+        continue
       fi
     fi
 
@@ -1456,12 +1521,27 @@ afdata_args_parse() {
         AFDATA_ARGS_REST[${#AFDATA_ARGS_REST[@]}]="$_afdata_internal_arg"
         continue
       fi
-      _afdata_args_abort "unexpected positional argument"
+      _afdata_args_record_error "unexpected positional argument"
+      continue
     fi
     _afdata_internal_variable="${_AFDATA_ARGS_POSITIONAL_VARS[_afdata_internal_positional_index]}"
     printf -v "$_afdata_internal_variable" '%s' "$_afdata_internal_arg"
     _afdata_internal_positional_index=$((_afdata_internal_positional_index + 1))
   done
+
+  if [ "$_afdata_internal_saw_help" = true ]; then
+    if [ "$_afdata_internal_saw_output" = true ]; then
+      _afdata_args_abort "help cannot be combined with --output or --output-to"
+    fi
+    if [ "$_afdata_internal_argc" -ne 1 ]; then
+      _afdata_args_abort "--help cannot be combined with other arguments"
+    fi
+    afdata_args_help
+    exit 0
+  fi
+  if [ -n "$_afdata_internal_error" ]; then
+    _afdata_args_abort "$_afdata_internal_error" "$_afdata_internal_error_code"
+  fi
 
   for ((_afdata_internal_index = _afdata_internal_positional_index; _afdata_internal_index < ${#_AFDATA_ARGS_POSITIONAL_VARS[@]}; _afdata_internal_index++)); do
     if [ "${_AFDATA_ARGS_POSITIONAL_MODES[_afdata_internal_index]}" = required ]; then

@@ -46,10 +46,11 @@
 //!
 //! Deliberately out of scope, so that what this does return is exact:
 //!
-//! - **No dialects.** No GFM tables, footnotes, task lists, or strikethrough.
-//!   A table's rows parse as a paragraph, which is the specification's answer,
-//!   not a defect. (A leading `+++`/`---` metadata block *is* recognised, as
-//!   its own block kind — see `options` for why that is not a dialect.)
+//! - **CommonMark with metadata blocks.** GFM tables, footnotes, task lists,
+//!   and strikethrough are disabled. A leading pair of matching column-zero
+//!   `+++` or `---` fence lines brackets metadata even when its first content
+//!   line is blank. The Markdown parser can also recognize metadata blocks
+//!   later in the document.
 //! - **No parsing or copying of frontmatter fields.** It is reported as one
 //!   block with `format: "toml"|"yaml"` and empty `text`;
 //!   `--input-format toml-frontmatter` is the reading that turns it into
@@ -79,6 +80,8 @@ use pulldown_cmark::{CodeBlockKind, Event, MetadataBlockKind, Options, Parser, T
 
 use crate::document::{DocumentError, DocumentResult, Value};
 
+use super::frontmatter::{self, Delimiter};
+
 /// Parse `content` as CommonMark into the section tree described above.
 ///
 /// CommonMark has no invalid-input production — every UTF-8 string is some
@@ -87,13 +90,41 @@ use crate::document::{DocumentError, DocumentResult, Value};
 /// empty string yields an empty `preamble` and no sections.
 pub fn load(content: &str) -> DocumentResult<Value> {
     reject_lone_carriage_return(content)?;
-    let events: Vec<SpannedEvent<'_>> = Parser::new_ext(content, options())
+    let lines = LineIndex::new(content);
+    let mut blocks = Vec::new();
+    let mut markdown = Parser::new_ext(content, metadata_options())
         .into_offset_iter()
+        .peekable();
+    let mut offset = 0;
+    if let Some((delimiter, parts)) = frontmatter::leading(content) {
+        let closing_line = parts.post.split_inclusive('\n').next().unwrap_or("");
+        let metadata_end = parts.pre.len() + parts.frontmatter.len() + closing_line.len();
+        // The Markdown extension may close YAML earlier with `...`. Retain
+        // that reading to preserve the subsequent body. Reparse only when
+        // the extension missed the shared fence or read past it.
+        if !matches!(
+            markdown.peek(),
+            Some((Event::Start(Tag::MetadataBlock(_)), range))
+                if range.start == 0 && range.end <= metadata_end
+        ) {
+            offset = metadata_end;
+            let format = match delimiter {
+                Delimiter::Plus => "toml",
+                Delimiter::Dash => "yaml",
+            };
+            blocks.push(metadata_block(format, &(0..offset), &lines));
+            markdown = Parser::new_ext(&content[offset..], metadata_options())
+                .into_offset_iter()
+                .peekable();
+        }
+    }
+    let events: Vec<SpannedEvent<'_>> = markdown
+        .map(|(event, range)| (event, range.start + offset..range.end + offset))
         .collect();
     reject_deep_nesting(&events)?;
-    let lines = LineIndex::new(content);
     let mut cursor = 0;
-    Ok(fold_sections(read_blocks(&events, &lines, &mut cursor)))
+    blocks.extend(read_blocks(&events, &lines, &mut cursor));
+    Ok(fold_sections(blocks))
 }
 
 type SpannedEvent<'a> = (Event<'a>, Range<usize>);
@@ -227,22 +258,21 @@ fn reject_deep_nesting(events: &[SpannedEvent<'_>]) -> DocumentResult<()> {
     Ok(())
 }
 
-/// Pure CommonMark, plus the two metadata-block rules and nothing else.
-///
-/// The extensions that stay off are *dialects* — GFM tables, footnotes, task
-/// lists, strikethrough each re-read text CommonMark already assigns a meaning
-/// to, so enabling one is a guess about which flavour a file was written in.
-///
-/// A leading `+++`/`---` block is not that. afdata already treats frontmatter
-/// as a first-class thing to read — `Format::TomlFrontmatter` and
-/// `Format::YamlFrontmatter` exist — so a Markdown reader that took the same
-/// bytes for prose would contradict the crate's own model, and did: a Zola
-/// `_index.md` arrived with its `title = "…"` and `[extra]` lines flattened
-/// into two paragraphs of the body. The block is only recognised at the very
-/// start of the file, so it cannot reinterpret a `---` anywhere else (a setext
-/// underline or a thematic break stays what it is).
-fn options() -> Options {
+/// Keep suppressing metadata the Markdown parser recognizes, such as YAML
+/// metadata closed by `...`. Treating it as prose could expose fields that
+/// previous versions omitted.
+fn metadata_options() -> Options {
     Options::ENABLE_YAML_STYLE_METADATA_BLOCKS | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS
+}
+
+fn metadata_block(format: &str, source: &Range<usize>, lines: &LineIndex<'_>) -> Value {
+    block(
+        "frontmatter",
+        String::new(),
+        source,
+        lines,
+        vec![("format", Value::String(format.to_string()))],
+    )
 }
 
 /// One heading and everything it owns, while the tree is still being built.
@@ -530,7 +560,7 @@ fn read_block(
             lines,
             vec![],
         )),
-        // The leading `+++`/`---` block, reported as its own kind without
+        // A `+++`/`---` metadata block, reported as its own kind without
         // copying its potentially secret-bearing source into `text`: which
         // fields it holds is TOML's or YAML's answer, and
         // `--input-format toml-frontmatter` is the reading that gives it.
@@ -541,22 +571,11 @@ fn read_block(
             // The source parser already borrows it, and this view deliberately
             // exposes neither a copy nor a flattened form.
             skip_subtree(events, cursor);
-            Some(block(
-                "frontmatter",
-                String::new(),
-                source,
-                lines,
-                vec![(
-                    "format",
-                    Value::String(
-                        match kind {
-                            MetadataBlockKind::PlusesStyle => "toml",
-                            MetadataBlockKind::YamlStyle => "yaml",
-                        }
-                        .to_string(),
-                    ),
-                )],
-            ))
+            let format = match kind {
+                MetadataBlockKind::PlusesStyle => "toml",
+                MetadataBlockKind::YamlStyle => "yaml",
+            };
+            Some(metadata_block(format, source, lines))
         }
         Tag::BlockQuote(_) => {
             let (text, children) = read_container(events, lines, cursor);
@@ -593,10 +612,9 @@ fn read_block(
                 vec![("blocks", children)],
             ))
         }
-        // Tables, footnote definitions, definition lists, and metadata blocks
-        // require options this backend does not enable, so none of them can
-        // occur. Skipping the subtree keeps that a fact rather than a
-        // half-formed block if the option set ever widens.
+        // Tables, footnote definitions, and definition lists require options
+        // this backend does not enable. Skip unknown subtrees if the option
+        // set ever widens.
         _ => {
             skip_subtree(events, cursor);
             None
@@ -1308,9 +1326,8 @@ mod tests {
 
     #[test]
     fn dashes_away_from_the_start_keep_their_commonmark_meaning() {
-        // The metadata rule applies only at the very start of the file, so it
-        // cannot reinterpret a `---` elsewhere. Both of these would break if
-        // it did.
+        // A setext underline and an isolated thematic break keep their
+        // CommonMark meaning.
         assert_eq!(text("Setext\n---\n\nbody\n", "h2.0.text"), "Setext");
         assert_eq!(
             types("# T\n\na\n\n---\n\nb\n", "h1.0.blocks"),
@@ -1494,6 +1511,31 @@ mod tests {
         assert_eq!(integer(source, "preamble.blocks.0.source_start_line"), 1);
         assert_eq!(integer(source, "preamble.blocks.0.source_end_line"), 5);
         assert_eq!(text(source, "preamble.blocks.0.text"), "");
+
+        let source = "+++\r\n\r\ntoken_secret = \"canary\"\r\n+++\t\r\nTitle\r\n=====\r\n";
+        assert_eq!(integer(source, "preamble.blocks.0.source_start_line"), 1);
+        assert_eq!(integer(source, "preamble.blocks.0.source_end_line"), 4);
+        assert_eq!(text(source, "preamble.blocks.0.text"), "");
+        assert_eq!(integer(source, "h1.0.source_start_line"), 5);
+        assert_eq!(integer(source, "h1.0.heading_end_line"), 6);
+        assert_eq!(text(source, "h1.0.text"), "Title");
+
+        let source = "---\n---\n---\n\n# T";
+        assert_eq!(types(source, "preamble.blocks"), ["frontmatter", "rule"]);
+        assert_eq!(integer(source, "h1.0.source_start_line"), 5);
+
+        let source = "---\ntitle: T\n...\n\n# T\n\n---\n";
+        assert_eq!(integer(source, "preamble.blocks.0.source_end_line"), 3);
+        assert_eq!(integer(source, "h1.0.source_start_line"), 5);
+        assert_eq!(types(source, "h1.0.blocks"), ["rule"]);
+
+        let source = "---\n\n# Body\n";
+        assert_eq!(types(source, "preamble.blocks"), ["rule"]);
+        assert_eq!(text(source, "h1.0.text"), "Body");
+
+        let source = "---\n\n# Inside the fences\n\n---\n\n# Body\n";
+        assert_eq!(types(source, "preamble.blocks"), ["frontmatter"]);
+        assert_eq!(text(source, "h1.0.text"), "Body");
     }
 
     #[test]

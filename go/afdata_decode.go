@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 )
 
 // ═══════════════════════════════════════════
@@ -33,8 +34,8 @@ type DecodedError struct {
 	Message string
 	// Retryable is nil when the base-profile event omits it.
 	Retryable *bool
-	// Hint is the optional hint string, or "" when absent.
-	Hint string
+	// Hint is nil when the event omits it.
+	Hint *string
 	// Fields holds extension fields: error payload keys beyond code, message,
 	// retryable, and hint.
 	Fields map[string]any
@@ -105,7 +106,10 @@ func DecodeProtocolEvent(text string) (DecodedEvent, error) {
 		return &DecodedResult{Result: obj["result"], Trace: trace}, nil
 	case "error":
 		errorPayload := obj["error"].(map[string]any)
-		hint, _ := errorPayload["hint"].(string)
+		var hint *string
+		if value, ok := errorPayload["hint"].(string); ok {
+			hint = &value
+		}
 		fields := make(map[string]any, len(errorPayload))
 		for k, v := range errorPayload {
 			if k != "code" && k != "message" && k != "retryable" && k != "hint" {
@@ -144,11 +148,14 @@ func DecodeProtocolEvent(text string) (DecodedEvent, error) {
 // counting the envelope object. Every SDK enforces the same bound.
 const maxProtocolNesting = 127
 
-// checkProtocolLine enforces the two decode rules encoding/json does not: a
-// nesting bound, and no lone UTF-16 surrogate in a \u escape (which
-// encoding/json would silently turn into U+FFFD). It only tracks strings and
-// escapes; everything else about the grammar is left to the decoder.
+// checkProtocolLine enforces the nesting bound and rejects invalid UTF-8 and
+// lone UTF-16 surrogate escapes. encoding/json replaces invalid Unicode with
+// U+FFFD. The scan tracks only strings, escapes, and nesting; the decoder
+// checks the rest of the grammar.
 func checkProtocolLine(text string) error {
+	if !utf8.ValidString(text) {
+		return fmt.Errorf("invalid UTF-8")
+	}
 	depth := 0
 	inString := false
 	for i := 0; i < len(text); i++ {

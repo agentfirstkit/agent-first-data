@@ -37,8 +37,9 @@ use std::path::{Path, PathBuf};
 
 use crate::document::{Addressing, DocumentError, DocumentResult, Format, KeyedList, Value};
 
+/// Read UTF-8 from one regular-file handle under an explicit byte and symlink policy.
 #[cfg(feature = "cli")]
-pub(crate) fn read_capped_file(
+pub fn read_capped_file(
     path: &Path,
     max_bytes: u64,
     symlink_policy: SymlinkPolicy,
@@ -528,8 +529,8 @@ impl Document {
     /// (scalar or collection) and creates missing intermediate parent objects;
     /// YAML replaces collection blocks while preserving bytes outside the
     /// replaced block; TOML updates arrays, inline tables, and ordinary tables
-    /// in place. Arrays of tables are refused because this editor has no
-    /// explicit element-identity policy. Backends return
+    /// in place. Arrays of tables are edited by element; replacing one whole is
+    /// refused. Backends return
     /// [`DocumentError::UnsupportedOperation`] when an edit cannot be expressed
     /// source-preservingly.
     pub fn set(&mut self, key: &str, value: Value) -> DocumentResult<()> {
@@ -629,12 +630,26 @@ impl Document {
         }
     }
 
+    /// Canonicalize the address of a keyed list for `add`/`remove` through the
+    /// same walk `get` and `set` use ([`crate::document::resolve_path`]): an
+    /// array on the path is entered by index or by its `slug_field`, and an
+    /// index that names a different element's slug is ambiguous rather than
+    /// silently an index. Everything below sees only the index-only address.
+    fn resolve_keyed_parent(&self, key: &str, slug_field: &str) -> DocumentResult<String> {
+        let rule = crate::document::ArrayRule {
+            field: slug_field,
+            match_kind: crate::document::MatchKind::Exact,
+        };
+        let addressing = Addressing::INDEX_ONLY.with_array_rule(Some(rule));
+        crate::document::resolve_path(&self.value, key, addressing)
+    }
+
     /// Add a new element to the keyed list at `key`, identified by
     /// `slug`/`slug_field`, with the given `fields`. Preserves the rest of
     /// the source document. An empty `key` targets the document root when the
     /// root is itself the keyed array.
     ///
-    /// Only JSON and YAML backends implement a source-preserving
+    /// Only JSON, YAML, and TOML backends implement a source-preserving
     /// keyed-collection editor today; other formats return
     /// [`DocumentError::UnsupportedOperation`].
     pub fn add(
@@ -645,6 +660,7 @@ impl Document {
         fields: &[(String, Value)],
     ) -> DocumentResult<()> {
         self.ensure_writable("add")?;
+        let key = &self.resolve_keyed_parent(key, slug_field)?;
         let mut value = self.value.clone();
         let keyed_lists = [KeyedList {
             prefix: key,
@@ -674,6 +690,25 @@ impl Document {
                 key,
                 item,
             )?,
+            #[cfg(feature = "toml")]
+            Format::Toml => crate::document::format::toml::append_array_item_preserving(
+                &self.source,
+                key,
+                item,
+            )?,
+            #[cfg(feature = "toml")]
+            Format::TomlFrontmatter => {
+                let parts = crate::document::format::frontmatter::split(
+                    &self.source,
+                    crate::document::format::frontmatter::Delimiter::Plus,
+                )?;
+                let new_fm = crate::document::format::toml::append_array_item_preserving(
+                    parts.frontmatter,
+                    key,
+                    item,
+                )?;
+                format!("{}{}{}", parts.pre, new_fm, parts.post)
+            }
             #[cfg(feature = "yaml")]
             Format::Yaml => crate::document::format::yaml::append_array_item_preserving(
                 &self.source,
@@ -715,11 +750,12 @@ impl Document {
     /// list at `key`. Preserves the rest of the source document. An empty
     /// `key` targets the document root when the root is itself the keyed array.
     ///
-    /// Only JSON and YAML backends implement a source-preserving
+    /// Only JSON, YAML, and TOML backends implement a source-preserving
     /// keyed-collection editor today; other formats return
     /// [`DocumentError::UnsupportedOperation`].
     pub fn remove(&mut self, key: &str, slug: &str, slug_field: &str) -> DocumentResult<()> {
         self.ensure_writable("remove")?;
+        let key = &self.resolve_keyed_parent(key, slug_field)?;
         let mut value = self.value.clone();
         let keyed_lists = [KeyedList {
             prefix: key,
@@ -736,6 +772,25 @@ impl Document {
                 key,
                 removed_index,
             )?,
+            #[cfg(feature = "toml")]
+            Format::Toml => crate::document::format::toml::remove_array_item_preserving(
+                &self.source,
+                key,
+                removed_index,
+            )?,
+            #[cfg(feature = "toml")]
+            Format::TomlFrontmatter => {
+                let parts = crate::document::format::frontmatter::split(
+                    &self.source,
+                    crate::document::format::frontmatter::Delimiter::Plus,
+                )?;
+                let new_fm = crate::document::format::toml::remove_array_item_preserving(
+                    parts.frontmatter,
+                    key,
+                    removed_index,
+                )?;
+                format!("{}{}{}", parts.pre, new_fm, parts.post)
+            }
             #[cfg(feature = "yaml")]
             Format::Yaml => crate::document::format::yaml::remove_array_item_preserving(
                 &self.source,
@@ -967,34 +1022,7 @@ impl DocumentFile {
     /// themselves; saving does not compare the file to the handle's original
     /// snapshot.
     pub fn save(&self) -> DocumentResult<()> {
-        self.save_atomic(self.doc.source())
-    }
-
-    /// Atomically replace the file's contents with `new_source`: guard
-    /// against symlinks/hardlinked files, write to a same-directory temp
-    /// file, fsync it, re-apply the original file's permissions, then
-    /// `rename` it over the target. No partial write is ever observable.
-    /// Failures before the rename leave the original untouched. A failure
-    /// syncing the parent directory after the rename means the complete new
-    /// file may already be installed, but its crash durability could not be
-    /// confirmed.
-    ///
-    /// Crate-internal write seam behind the public [`save`](DocumentFile::save);
-    /// it is not exported, so callers cannot write arbitrary raw text that
-    /// bypasses the parse/edit path.
-    pub(crate) fn save_atomic(&self, new_source: &str) -> DocumentResult<()> {
-        // A read-only format never reaches disk, even when nothing was staged
-        // and the bytes would be identical: a `save` that succeeds is a claim
-        // this file is under afdata's control for writing, and it is not.
-        self.ensure_writable("save")?;
-        // Read back what is about to be written, before writing it. A
-        // source-preserving edit splices text, and a splice that lands in the
-        // wrong place can produce a file this very parser rejects — an INI key
-        // added to a section that had already closed, for one. Of the three
-        // possible outcomes, reporting success and leaving an unreadable file
-        // behind is the only unrecoverable one.
-        validate_source_text_for_write(new_source, self.format)?;
-        write_atomic(&self.path, new_source.as_bytes(), "write")
+        self.save_document(&self.doc)
     }
 
     fn save_document(&self, document: &Document) -> DocumentResult<()> {
@@ -1042,15 +1070,77 @@ fn resolve_format(path: &Path, format_override: Option<Format>) -> DocumentResul
 }
 
 fn validate_source_for_write(document: &Document) -> DocumentResult<()> {
-    validate_source_text_for_write(document.source(), document.format())
+    let format = document.format();
+    let reparsed = Document::parse(document.source(), format).map_err(|error| {
+        DocumentError::WriteWouldCorrupt {
+            format: format.name().into(),
+            detail: error.redacted_message(),
+        }
+    })?;
+    if !values_semantically_equal(reparsed.value(), document.value()) {
+        return Err(DocumentError::WriteWouldCorrupt {
+            format: format.name().into(),
+            detail: "a value in the edited source reads back differently, for example a number the format cannot hold exactly".into(),
+        });
+    }
+    Ok(())
 }
 
-fn validate_source_text_for_write(source: &str, format: Format) -> DocumentResult<()> {
-    Document::parse(source, format).map_err(|error| DocumentError::WriteWouldCorrupt {
-        format: format.name().to_string(),
-        detail: error.redacted_message(),
-    })?;
-    Ok(())
+fn values_semantically_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(a, b)| values_semantically_equal(a, b))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, a)| {
+                    right
+                        .get(key)
+                        .is_some_and(|b| values_semantically_equal(a, b))
+                })
+        }
+        (Value::Float(a), Value::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
+        (Value::Number(a), Value::Number(b)) if a == b => true,
+        // Compare round-trip decimal representations exactly, including exponents.
+        (a, b) if (a.is_integer() || a.is_float()) && (b.is_integer() || b.is_float()) => {
+            let decimal = |value: &Value| match value {
+                // Shortest round-trip form: the decimal a reader gets back for
+                // this f64, not its exact binary expansion.
+                Value::Float(n) => decimal_value(&format!("{n:e}")),
+                _ => decimal_value(&value.to_string()),
+            };
+            let left = decimal(a);
+            left.is_some() && left == decimal(b)
+        }
+        _ => left == right,
+    }
+}
+
+fn decimal_value(text: &str) -> Option<(bool, String, i128)> {
+    let negative = text.starts_with('-');
+    let text = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i128>().ok()?),
+        None => (text, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let significant = digits.trim_end_matches('0');
+    let scale = exponent
+        .checked_add((digits.len() - significant.len()) as i128)?
+        .checked_sub(fraction.len() as i128)?;
+    Some((negative, significant.into(), scale))
 }
 
 fn validate_create_options(options: CreateOptions) -> DocumentResult<()> {
@@ -1066,6 +1156,43 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn source_value_comparison_preserves_numeric_precision() {
+        let number = |text: &str| Value::Number(text.into());
+        assert!(values_semantically_equal(&number("1"), &Value::Integer(1)));
+        assert!(values_semantically_equal(
+            &number("1.00e2"),
+            &Value::Unsigned(100)
+        ));
+        assert!(values_semantically_equal(
+            &number("0.1"),
+            &Value::Float(0.1)
+        ));
+        assert!(values_semantically_equal(
+            &Value::Float(f64::NAN),
+            &Value::Float(f64::NAN)
+        ));
+        for text in ["1e23", "1e300", "1.7976931348623157e308"] {
+            let float = text.parse::<f64>().unwrap();
+            assert!(values_semantically_equal(
+                &number(text),
+                &Value::Float(float)
+            ));
+        }
+        assert!(!values_semantically_equal(
+            &Value::Float(9007199254740992.0),
+            &Value::Unsigned(9007199254740993)
+        ));
+        assert!(!values_semantically_equal(
+            &number("0.10000000000000000001"),
+            &Value::Float(0.1)
+        ));
+        assert!(!values_semantically_equal(
+            &number("1000000000000000000000000000000000000001"),
+            &number("1000000000000000000000000000000000000002")
+        ));
+    }
 
     fn write_temp(dir: &Path, name: &str, contents: &str) -> PathBuf {
         let path = dir.join(name);
@@ -1408,7 +1535,7 @@ mod tests {
             doc.set_typed("port", Some("not-a-number"), ValueType::Number)
                 .unwrap_err()
                 .code(),
-            "document_parse_failed"
+            "document_invalid_argument"
         );
     }
 
@@ -1688,11 +1815,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let original = "[db]\nhost=localhost\n";
         let path = write_temp(dir.path(), "config.ini", original);
-        let doc = DocumentFile::open(&path, None).unwrap();
+        let mut doc = DocumentFile::open(&path, None).unwrap();
+        doc.doc.source = "[db]\nhost=localhost\n\n[db]\nport=5432\n".into();
 
-        let error = doc
-            .save_atomic("[db]\nhost=localhost\n\n[db]\nport=5432\n")
-            .unwrap_err();
+        let error = doc.save().unwrap_err();
         assert_eq!(error.code(), "document_write_would_corrupt");
         // The whole point is that the guard runs before any bytes land.
         assert_eq!(fs::read_to_string(&path).unwrap(), original);

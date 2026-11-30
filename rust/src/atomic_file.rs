@@ -67,7 +67,7 @@ enum InstallMode {
 /// ```no_run
 /// # use agent_first_data::AtomicWrite;
 /// # use std::path::Path;
-/// # fn demo() -> Result<(), agent_first_data::document::AtomicError> {
+/// # fn demo() -> Result<(), agent_first_data::AtomicError> {
 /// let secret = AtomicWrite::new(b"token_secret = \"...\"\n");
 /// #[cfg(unix)]
 /// let secret = secret.mode(0o600);
@@ -98,9 +98,9 @@ pub struct AtomicWrite<'a> {
     install_mode: InstallMode,
     unix_mode: Option<u32>,
     /// `Some` when the caller has already inspected the target under its own
-    /// policy and hands over the permissions to keep; `None` lets
+    /// policy and hands over the metadata to keep; `None` lets
     /// [`write`](Self::write) inspect it.
-    caller_guarded: Option<Option<fs::Permissions>>,
+    caller_guarded: Option<Option<fs::Metadata>>,
 }
 
 impl<'a> AtomicWrite<'a> {
@@ -149,10 +149,10 @@ impl<'a> AtomicWrite<'a> {
     }
 
     /// Crate-internal: the caller already guarded the target under its own
-    /// policy (what may be overwritten differs between writers) and these are
-    /// the permissions to re-apply, normally the replaced file's own.
-    pub(crate) fn with_permissions(mut self, permissions: Option<fs::Permissions>) -> Self {
-        self.caller_guarded = Some(permissions);
+    /// policy (what may be overwritten differs between writers) and supplies
+    /// its metadata for ownership and permission preservation.
+    pub(crate) fn with_target_metadata(mut self, metadata: Option<fs::Metadata>) -> Self {
+        self.caller_guarded = Some(metadata);
         self
     }
 
@@ -163,16 +163,16 @@ impl<'a> AtomicWrite<'a> {
     ) -> Result<(), AtomicError> {
         validate_unix_mode(self.unix_mode)
             .map_err(|error| AtomicError::at(AtomicStep::Guard, path, error))?;
-        if let Some(permissions) = self.caller_guarded.take() {
-            return install_with_writer(path, &self, permissions, write);
+        if let Some(metadata) = self.caller_guarded.take() {
+            return install_with_writer(path, &self, metadata, write);
         }
         // A new-only write never looks at the target: whatever is there, even a
         // symlink or directory, is "exists" and is refused by the install.
-        let permissions = if self.install_mode == InstallMode::NewOnly {
+        let metadata = if self.install_mode == InstallMode::NewOnly {
             None
         } else {
             match fs::symlink_metadata(path) {
-                Ok(metadata) if metadata.file_type().is_file() => Some(metadata.permissions()),
+                Ok(metadata) if metadata.file_type().is_file() => Some(metadata),
                 Ok(_) => {
                     return Err(AtomicError::at(
                         AtomicStep::Guard,
@@ -187,7 +187,7 @@ impl<'a> AtomicWrite<'a> {
                 Err(error) => return Err(AtomicError::at(AtomicStep::Guard, path, error)),
             }
         };
-        install_with_writer(path, &self, permissions, write)
+        install_with_writer(path, &self, metadata, write)
     }
 }
 
@@ -208,6 +208,10 @@ pub enum AtomicStep {
     Write,
     /// Re-applying the replaced file's permissions.
     PreservePermissions,
+    /// Re-applying the replaced file's Unix owner and group: a group the mode
+    /// grants access to must be kept, an owner only where the process may.
+    #[cfg(unix)]
+    PreserveOwnership,
     /// Applying explicitly requested permission bits. Unix only, because the
     /// bits themselves are: the step does not exist on a platform that has no
     /// mode to set, and a variant no code can construct is a step a reader
@@ -281,6 +285,8 @@ impl std::fmt::Display for AtomicError {
             }
             AtomicStep::Temp => "temporary file in",
             AtomicStep::Write => "write",
+            #[cfg(unix)]
+            AtomicStep::PreserveOwnership => "preserve owner and group of",
             AtomicStep::PreservePermissions => "preserve permissions",
             #[cfg(unix)]
             AtomicStep::SetPermissions => "set permissions on",
@@ -382,20 +388,61 @@ fn sync_parent(_parent: &Path) -> Result<(), AtomicError> {
     Ok(())
 }
 
+/// Give the temporary file the replaced file's owner and group, as far as that
+/// keeps access where it was.
+///
+/// The owner is restored when the process may; a writer that is not the owner
+/// cannot give a file away, and becoming its owner widens nothing, because the
+/// owner bits then apply to the one who could already write it. The group is
+/// different: installed under another group, the group bits would hand this
+/// content to that group. So a group that cannot be restored refuses the write,
+/// unless the final `mode` grants the group nothing.
+#[cfg(unix)]
+fn preserve_ownership(file: &File, target: &fs::Metadata, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, fchown};
+    let current = file.metadata()?;
+    let uid = (current.uid() != target.uid()).then_some(target.uid());
+    let gid = (current.gid() != target.gid()).then_some(target.gid());
+    if uid.is_none() && gid.is_none() {
+        return Ok(());
+    }
+    let denied = |error: &std::io::Error| error.kind() == std::io::ErrorKind::PermissionDenied;
+    let result = match fchown(file, uid, gid) {
+        Err(error) if uid.is_some() && gid.is_some() && denied(&error) => fchown(file, None, gid),
+        Err(error) if uid.is_some() && gid.is_none() && denied(&error) => Ok(()),
+        other => other,
+    };
+    match result {
+        Err(error) if mode & 0o070 == 0 && denied(&error) => Ok(()),
+        other => other,
+    }
+}
+
 fn write_temp(
     mut temp_file: File,
     temp_path: &Path,
     target: &Path,
     request: &AtomicWrite<'_>,
-    permissions: Option<fs::Permissions>,
+    metadata: Option<fs::Metadata>,
     write: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
 ) -> Result<(), AtomicError> {
     write(&mut temp_file, request.bytes)
         .map_err(|error| AtomicError::at(AtomicStep::Write, target, error))?;
-    if let Some(permissions) = permissions {
-        temp_file
-            .set_permissions(permissions)
-            .map_err(|error| AtomicError::at(AtomicStep::PreservePermissions, target, error))?;
+    if let Some(metadata) = metadata {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = request
+                .unix_mode
+                .unwrap_or_else(|| metadata.permissions().mode());
+            preserve_ownership(&temp_file, &metadata, mode)
+                .map_err(|error| AtomicError::at(AtomicStep::PreserveOwnership, target, error))?;
+        }
+        if request.unix_mode.is_none() {
+            temp_file
+                .set_permissions(metadata.permissions())
+                .map_err(|error| AtomicError::at(AtomicStep::PreservePermissions, target, error))?;
+        }
     }
     #[cfg(unix)]
     if let Some(unix_mode) = request.unix_mode {
@@ -410,8 +457,7 @@ fn write_temp(
 }
 
 /// Install `request` at `path` atomically, with the caller's own guard already
-/// decided: `permissions` are the replaced file's, re-applied before any
-/// explicit mode.
+/// decided: `metadata` belongs to the replaced file.
 ///
 // The writer seam keeps disk-full, short-write, and interrupted-process
 // regressions at the primitive that owns publication, without exposing a
@@ -419,13 +465,13 @@ fn write_temp(
 fn install_with_writer(
     path: &Path,
     request: &AtomicWrite<'_>,
-    permissions: Option<fs::Permissions>,
+    metadata: Option<fs::Metadata>,
     write: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
 ) -> Result<(), AtomicError> {
     let (parent, file_name) = parent_and_name(path)?;
     let (temp_path, temp_file) = allocate_private_temp(parent, &file_name)?;
     let result = (|| -> Result<(), AtomicError> {
-        write_temp(temp_file, &temp_path, path, request, permissions, write)?;
+        write_temp(temp_file, &temp_path, path, request, metadata, write)?;
         match request.install_mode {
             InstallMode::Replace => {
                 fs::rename(&temp_path, path)
@@ -534,7 +580,7 @@ mod tests {
         symlink(&outside, &link).unwrap();
 
         AtomicWrite::new(b"new")
-            .with_permissions(None)
+            .with_target_metadata(None)
             .write(&link)
             .unwrap();
 
@@ -594,6 +640,64 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), b"old complete value");
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         }
+    }
+
+    /// Metadata of a file whose owner and group this process cannot take on,
+    /// or `None` on a runner privileged enough to apply them.
+    #[cfg(unix)]
+    fn foreign_ownership(probe: &Path) -> Option<fs::Metadata> {
+        use std::os::unix::fs::MetadataExt as _;
+        let foreign = fs::metadata("/").unwrap();
+        if fs::metadata(probe).unwrap().uid() == foreign.uid()
+            || std::os::unix::fs::chown(probe, None, Some(foreign.gid())).is_ok()
+        {
+            return None;
+        }
+        Some(foreign)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_ownership_change_does_not_install_the_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, b"old complete value").unwrap();
+        let Some(foreign) = foreign_ownership(&path) else {
+            return;
+        };
+        // `/` grants its group access, so a group this process cannot keep
+        // would hand the new contents to a different group.
+        let error = AtomicWrite::new(b"new complete value")
+            .with_target_metadata(Some(foreign))
+            .write(&path)
+            .unwrap_err();
+        assert_eq!(error.step, AtomicStep::PreserveOwnership);
+        assert!(!error.commit_uncertain());
+        assert_eq!(fs::read(&path).unwrap(), b"old complete value");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unkeepable_ownership_is_accepted_when_the_mode_grants_the_group_nothing() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, b"old complete value").unwrap();
+        let Some(foreign) = foreign_ownership(&path) else {
+            return;
+        };
+        let before = fs::metadata(&path).unwrap();
+        AtomicWrite::new(b"new complete value")
+            .with_target_metadata(Some(foreign))
+            .mode(0o600)
+            .write(&path)
+            .unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new complete value");
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        assert_eq!(after.permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

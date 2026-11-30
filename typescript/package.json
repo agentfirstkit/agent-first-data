@@ -1,6 +1,6 @@
 {
   "name": "agent-first-data",
-  "version": "0.39.1",
+  "version": "0.40.0",
   "description": "A naming convention that lets AI agents understand your data without being told what it means, plus the afdata CLI and a Rust library for reading Markdown structure and safely editing structured JSON, TOML, YAML, dotenv, and INI documents.",
   "license": "MIT",
   "repository": {
@@ -16,6 +16,12 @@
       "types": "./dist/index.d.ts"
     }
   },
+  "imports": {
+    "#process-output": {
+      "node": "./dist/process-output-node.js",
+      "default": "./dist/process-output-portable.js"
+    }
+  },
   "files": [
     "dist",
     "assets",
@@ -24,10 +30,11 @@
   "scripts": {
     "build": "tsc",
     "prepack": "npm run build",
-    "test": "node --import tsx --test src/*.test.ts"
+    "test": "npm run build && node --import tsx --test src/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "esbuild": "^0.28.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   },

@@ -26,7 +26,7 @@
 //!   (returns [`LogFilters`]) and [`CliEmitter`] (events, raw bytes, exit code).
 //! - Domain errors and validation: [`ErrorSpec`] / [`ErrorCatalog`] declare
 //!   stable public errors; [`lint_value`] and the `assert_*` helpers validate
-//!   real serialized values in tests.
+//!   deterministic field contracts, protocol events and rendered output in tests.
 //! - Documents: [`document::Document`] provides source-preserving in-memory
 //!   edits and typed [`document::Document::decode`]; [`document::DocumentFile`]
 //!   adds capped reads, safe first creation, atomic commits, and
@@ -97,12 +97,14 @@ mod cli_afdata;
 
 // The one atomic file installation every writer in this crate goes through.
 mod atomic_file;
-pub use atomic_file::AtomicWrite;
+pub use atomic_file::{AtomicError, AtomicStep, AtomicWrite, write_atomic};
 mod formatting;
 mod lint;
+mod lint_input;
 mod output;
 mod protocol;
 mod redaction;
+mod suffix;
 mod validation;
 
 #[cfg(feature = "cli")]
@@ -128,9 +130,8 @@ pub use cli_spec::{
 pub use error_catalog::{ErrorCatalog, ErrorCatalogError, ErrorSpec};
 pub use formatting::render;
 pub use lint::{
-    LintFinding, LintOptions, LintSeverity, RedactionCanaryError, assert_no_lint_findings,
-    assert_no_lint_findings_with_options, assert_redaction_canary_absent, assert_strict_event,
-    lint_field_value, lint_value,
+    LintFinding, LintOptions, RedactionCanaryError, assert_no_lint_findings,
+    assert_redaction_canary_absent, assert_strict_event, lint_field_value, lint_value,
 };
 pub use output::OutputFormat;
 #[cfg(feature = "cli")]

@@ -44,7 +44,14 @@ Use `afdata_args_option`, `afdata_args_flag`, `afdata_args_positional`, and
 `afdata_args_rest`. The kit owns help, usage errors, AFDATA output flags, and
 structured output routing — never redeclare `--output`, `--output-to`, or
 `--help`. `afdata_args_rest` takes only a display name and a description;
-trailing arguments always land in `AFDATA_ARGS_REST`, never a variable you name.
+trailing arguments always land in `AFDATA_ARGS_REST`, never a variable you name,
+and collect every positional after the declared ones; pass `--` first when a
+value may begin with `-`.
+`afdata_args_positional VAR NAME DESC [required|optional]` defaults to required;
+an optional one is empty when omitted and must come after all required ones.
+The optional `DEFAULT` of `afdata_args_option` appears in `--help`, which
+prints plain-text usage and must be the only argument. An option or flag given
+twice is `cli_duplicate_argument` (exit 2).
 Usage errors name the option or argument category but never echo a supplied
 value. Output selectors from an argv are committed only after that whole argv
 parses successfully, so a malformed call cannot redirect or reformat its own
@@ -56,7 +63,11 @@ usage error. Preserve both properties in wrapper diagnostics.
 - `afdata_into ARRAY VERB ARGS...` reads `values`, `keys` or `paths` into a Bash array, NUL-framed; call it as a plain command, not in `$(...)`.
 - `afdata_log LEVEL MESSAGE` emits a structured log.
 - `afdata_result MESSAGE` emits terminal success.
-- `afdata_error CODE MESSAGE` emits terminal failure.
+- `afdata_error CODE MESSAGE [HINT]` emits terminal failure.
+
+Event messages, error codes, and supplied hints must be nonempty. Invalid
+inherited `AFDATA_OUTPUT` or `AFDATA_OUTPUT_TO` produces a JSON usage
+diagnostic on stderr when `afdata_args_begin` runs.
 
 Keep secret values in `_secret`-named structured fields. Never interpolate a
 secret into a free-form message or child-command description.
@@ -164,7 +175,7 @@ helpers, never hand-rolled `kill` loops: `afdata_spawn OUT ERR COMMAND ...`
 `afdata_wait_line OUT PID SECONDS` (first line; `1` on timeout, `3` when the process
 exited without a complete line),
 `afdata_stop SIGNAL TARGET [SECONDS]` (`-pid` signals the group, escalates to
-KILL, always reaps) and `afdata_timeout SECONDS COMMAND ...` (`124` on timeout).
+KILL, always reaps) and `afdata_timeout SECONDS COMMAND ...` (`124` on timeout, `0` seconds allows unlimited runtime).
 SECONDS are whole numbers; a fraction or non-number is a usage error (status `2`).
 Always stop what you spawn before the script exits.
 

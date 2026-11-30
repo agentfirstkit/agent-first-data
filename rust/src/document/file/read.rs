@@ -74,7 +74,7 @@ pub(super) fn open_read_handle(path: &Path, symlink_policy: SymlinkPolicy) -> Do
     Ok(file)
 }
 
-#[cfg(any(feature = "cli", all(test, unix)))]
+#[cfg(feature = "cli")]
 pub(super) fn read_capped_source(
     file: File,
     path: &Path,

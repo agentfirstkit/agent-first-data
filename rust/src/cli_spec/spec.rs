@@ -130,7 +130,10 @@ impl CliSpec {
     pub fn build(mut self) -> Result<BuiltCliSpec, CliSpecError> {
         self.splice_shared_arguments()?;
         validate_spec(&self)?;
-        Ok(BuiltCliSpec { spec: self })
+        Ok(BuiltCliSpec {
+            spec: self,
+            hidden_help_defaults: Default::default(),
+        })
     }
 
     /// Copy the shared arguments into every command, and into every

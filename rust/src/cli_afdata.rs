@@ -384,57 +384,65 @@ fn stop_before_output(stop: CliStop) -> std::process::ExitCode {
 /// argument sensitive is the reverse mistake, so it fails the build instead of
 /// silently diverging.
 pub fn build_afdata_cli(mut spec: CliSpec) -> Result<BuiltCliSpec, CliSpecError> {
-    for command in &mut spec.commands {
-        for argument in &mut command.arguments {
-            let suffixed = argument.argument_id.ends_with("_secret");
-            let is_flag = matches!(argument.value_type, ArgValueType::Flag);
-            if argument.sensitive && !suffixed {
-                return Err(CliSpecError {
-                    rule: "sensitive_without_secret_suffix",
-                    message: format!(
-                        "argument `{}` is marked sensitive; rename it to `{}_secret` so AFDATA \
-                         redaction covers it too",
-                        argument.argument_id, argument.argument_id
-                    ),
-                });
-            }
-            if argument.sensitive && is_flag {
-                return Err(CliSpecError {
-                    rule: "sensitive_flag",
-                    message: format!(
-                        "flag `{}` is marked sensitive, but a flag carries no value to redact",
-                        argument.argument_id
-                    ),
-                });
-            }
-            // A flag has no value, so `_secret` in its name says what the flag
-            // is *about* — `--reveal-secret` asks to reveal one, it does not
-            // carry one. Marking it would put the sensitive bit on something
-            // that structurally cannot leak, which reads as a real credential
-            // to anything downstream that trusts the bit.
-            argument.sensitive = suffixed && !is_flag;
+    for argument in spec.shared_arguments.iter_mut().chain(
+        spec.commands
+            .iter_mut()
+            .flat_map(|command| &mut command.arguments),
+    ) {
+        let suffixed = argument.argument_id.ends_with("_secret");
+        let is_flag = matches!(argument.value_type, ArgValueType::Flag);
+        if argument.sensitive && !suffixed {
+            return Err(CliSpecError {
+                rule: "sensitive_without_secret_suffix",
+                message: format!(
+                    "argument `{}` is marked sensitive; rename it to `{}_secret` so AFDATA \
+                     redaction covers it too",
+                    argument.argument_id, argument.argument_id
+                ),
+            });
+        }
+        if argument.sensitive && is_flag {
+            return Err(CliSpecError {
+                rule: "sensitive_flag",
+                message: format!(
+                    "flag `{}` is marked sensitive, but a flag carries no value to redact",
+                    argument.argument_id
+                ),
+            });
+        }
+        // A flag has no value, so `_secret` in its name says what the flag
+        // is *about* — `--reveal-secret` asks to reveal one, it does not
+        // carry one. Marking it would put the sensitive bit on something
+        // that structurally cannot leak, which reads as a real credential
+        // to anything downstream that trusts the bit.
+        argument.sensitive = suffixed && !is_flag;
 
-            // A prompt suppresses terminal echo and blocks until a person
-            // types — the first only means something for a secret, and the
-            // second is a hang in the agent-run case this CLI is for. So the
-            // source is available exactly where it earns its cost.
-            if let Some(sources) = &argument.sources
-                && sources.accepts(SourceScheme::Prompt)
-                && !argument.sensitive
-            {
-                return Err(CliSpecError {
-                    rule: "prompt_source_without_secret",
-                    message: format!(
-                        "argument `{}` accepts the `prompt` source; rename it to `{}_secret`, or \
-                         drop the source — prompting blocks on a terminal for a value that is not \
-                         a credential",
-                        argument.argument_id, argument.argument_id
-                    ),
-                });
-            }
+        // A prompt suppresses terminal echo and blocks until a person
+        // types — the first only means something for a secret, and the
+        // second is a hang in the agent-run case this CLI is for. So the
+        // source is available exactly where it earns its cost.
+        if let Some(sources) = &argument.sources
+            && sources.accepts(SourceScheme::Prompt)
+            && !argument.sensitive
+        {
+            return Err(CliSpecError {
+                rule: "prompt_source_without_secret",
+                message: format!(
+                    "argument `{}` accepts the `prompt` source; rename it to `{}_secret`, or \
+                     drop the source — prompting blocks on a terminal for a value that is not \
+                     a credential",
+                    argument.argument_id, argument.argument_id
+                ),
+            });
         }
     }
-    spec.build()
+    let mut cli = spec.build()?;
+    let redactor = crate::Redactor::new();
+    cli.hide_help_defaults(|argument| {
+        redactor.is_url_name(&argument.argument_id)
+            || redactor.is_url_name(&crate::cli_spec::argument_key(argument).replace('-', "_"))
+    });
+    Ok(cli)
 }
 
 /// Wrap a resolved help response in a `cli-help-v2` result event.
@@ -488,9 +496,8 @@ const CLI_ERRORS_PROSE: &str = include_str!("cli_reference/cli-errors.md");
 ///
 /// What is deliberately *not* repeated: a lone combination's description and
 /// id — the command heading already carries the description, and the id only
-/// matters for telling siblings apart — plus the shared output defaults and
-/// each command's arguments per combination. help repeats those because each help
-/// response is read alone; a document is read in order.
+/// matters for telling siblings apart. Shared output and argument defaults
+/// are stated once at the widest scope at which they apply.
 pub fn render_cli_reference(cli: &BuiltCliSpec) -> String {
     let spec = cli.spec();
     let name = spec.name.as_str();
@@ -599,28 +606,40 @@ pub fn render_cli_reference(cli: &BuiltCliSpec) -> String {
             out.push_str(&format!("{about}\n\n"));
         }
 
-        let Some(model) = cli.help(&command.command_path) else {
-            continue;
-        };
-        for shape in &model.shapes {
+        let catalog = cli.help_catalog(command, false);
+        let model = catalog.model;
+        let output_varies = command
+            .combinations
+            .windows(2)
+            .any(|pair| describe_output(&pair[0].output) != describe_output(&pair[1].output));
+        let shapes = model.shapes.iter().zip(&catalog.shape_defaults);
+        for ((shape, defaults), combination) in shapes.zip(&command.combinations) {
             if model.shapes.len() > 1 {
                 let differs = shape.about.as_deref().unwrap_or_default();
                 out.push_str(&format!("#### `{}` — {differs}\n\n", shape.id));
             }
-            out.push_str(&format!(
-                "```\n{}\n```\n\n",
-                trim_output_arguments(&shape.usage)
-            ));
+            let usage = &shape.usage;
+            let fence = "`".repeat(backtick_fence_len(usage).max(3));
+            out.push_str(&format!("{fence}\n{usage}\n{fence}\n\n"));
+            if output_varies {
+                out.push_str(&format!(
+                    "Output: {}.\n\n",
+                    describe_output(&combination.output)
+                ));
+            }
+            render_reference_defaults(&mut out, defaults);
         }
 
-        let combinations: Vec<&crate::cli_spec::Combination> =
-            command.combinations.iter().collect();
-        let contracts = output_contracts(&combinations);
-        let is_baseline =
-            matches!((contracts.as_slice(), &baseline_line), ([only], Some(line)) if only == line);
-        if !is_baseline {
-            out.push_str(&render_output(&contracts));
+        if !output_varies {
+            let contract = describe_output(&command.combinations[0].output);
+            if Some(&contract) != baseline_line.as_ref() {
+                out.push_str(&format!("Output: {contract}.\n\n"));
+            }
         }
+        if model.shapes.len() > 1 && model.defaults.keys().any(|name| !is_output_default(name)) {
+            out.push_str("#### Shared defaults\n\n");
+        }
+        render_reference_defaults(&mut out, &model.defaults);
 
         let documented: Vec<(&crate::cli_spec::ArgSpec, String)> = command
             .arguments
@@ -713,18 +732,6 @@ fn describe_output(output: &crate::cli_spec::OutputSpec) -> String {
     }
 }
 
-/// Each distinct output contract a command exposes, in a stable order.
-fn output_contracts(combinations: &[&crate::cli_spec::Combination]) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for combination in combinations {
-        let line = describe_output(&combination.output);
-        if !lines.contains(&line) {
-            lines.push(line);
-        }
-    }
-    lines
-}
-
 /// The output contract most commands share, if there is one worth hoisting.
 ///
 /// Deterministic: ties break on the rendered description, never on registration
@@ -755,35 +762,47 @@ fn baseline_output(
         .map(|(_, (_, spec))| spec)
 }
 
-fn render_output(contracts: &[String]) -> String {
-    match contracts {
-        [] => String::new(),
-        [only] => format!("Output: {only}.\n\n"),
-        many => {
-            let mut out = String::from("Output differs by combination:\n\n");
-            for line in many {
-                out.push_str(&format!("- {line}\n"));
-            }
-            out.push('\n');
-            out
-        }
+fn is_output_default(name: &str) -> bool {
+    matches!(name, "--output" | "--output-to")
+}
+
+fn render_reference_defaults(
+    out: &mut String,
+    defaults: &std::collections::BTreeMap<String, crate::cli_spec::CliValue>,
+) {
+    let items: Vec<_> = defaults
+        .iter()
+        .filter(|(name, _)| !is_output_default(name))
+        .map(|(name, value)| {
+            let literal = crate::cli_spec::display_help_default(value);
+            format!("{} = {}", code_span(name), code_span(&literal))
+        })
+        .collect();
+    if !items.is_empty() {
+        out.push_str(&format!("If omitted, {}.\n\n", items.join(", ")));
     }
 }
 
-/// Drop the trailing AFDATA output arguments from a usage line.
-///
-/// The compiler always renders them last and in a fixed order, and their names
-/// are reserved, so no application argument can be mistaken for one. A document
-/// states the output contract once per command; only `--help`, whose response
-/// is read on its own, needs them inline.
-fn trim_output_arguments(usage: &str) -> &str {
-    let cut = ["[--output ", "[--stdout-file ", "[--stderr-file "]
-        .iter()
-        .filter_map(|marker| usage.find(marker))
-        .min();
-    match cut {
-        Some(index) => usage[..index].trim_end(),
-        None => usage,
+fn backtick_fence_len(text: &str) -> usize {
+    let mut longest = 0;
+    let mut run = 0;
+    for byte in text.bytes() {
+        if byte == b'`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    longest + 1
+}
+
+fn code_span(text: &str) -> String {
+    let fence = "`".repeat(backtick_fence_len(text));
+    if text.starts_with('`') || text.ends_with('`') {
+        format!("{fence} {text} {fence}")
+    } else {
+        format!("{fence}{text}{fence}")
     }
 }
 
@@ -933,6 +952,100 @@ mod tests {
             .unwrap_or_default()
             .to_string();
         assert!(note.contains("file[+FORMAT]:PATH[#DOT_PATH]"), "{model}");
+    }
+
+    #[test]
+    fn reference_and_help_scope_public_defaults_and_preserve_literals() {
+        let literal = "`<value>|[--output fake]\nnext\\line`";
+        let url = "https://reader:url-canary@sample.invalid/";
+        let spec = CliSpec::new("demo", "1")
+            .shared_arg(ArgSpec::option("--endpoint-url", "URL").default(url))
+            .command(
+                CommandSpec::root()
+                    .arg(ArgSpec::option("--text", "TEXT").default(literal))
+                    .arg(ArgSpec::option_enum("--mode", ["first", "second"]).default("first"))
+                    .arg(ArgSpec::option_enum("--backup-url", [url]).default(url))
+                    .combination(
+                        Combination::new("first")
+                            .about("First invocation")
+                            .action("first")
+                            .fixed("mode", "first")
+                            .optional(["text", "backup_url"])
+                            .output(output()),
+                    )
+                    .combination(
+                        Combination::new("second")
+                            .about("Second invocation")
+                            .action("second")
+                            .fixed("mode", "second")
+                            .output(OutputSpec::protocol_finite(
+                                ["plain"],
+                                ["split"],
+                                "plain",
+                                "split",
+                            )),
+                    ),
+            );
+        let built = build_afdata_cli(spec).expect("registry builds");
+        let CliOutcome::Help(help) = built.resolve_from(["demo", "--help"]).unwrap() else {
+            panic!("expected help");
+        };
+        let model = serde_json::to_value(help.model()).unwrap();
+        assert_eq!(
+            model["defaults"],
+            serde_json::json!({"--mode": "first", "--output-to": "split", "--text": literal})
+        );
+        let first_about = model["shapes"][0]["about"].as_str().unwrap();
+        let second_about = model["shapes"][1]["about"].as_str().unwrap();
+        assert!(
+            first_about.contains("--mode=first, --output=json, --text="),
+            "{first_about}"
+        );
+        assert!(
+            first_about.contains(&format!("{literal:?}")),
+            "{first_about}"
+        );
+        assert!(second_about.contains("--output=plain"), "{second_about}");
+        assert!(!second_about.contains("--mode=first"), "{second_about}");
+        assert!(model["notes"]["--text"].is_null());
+        assert!(!model.to_string().contains("url-canary"), "{model}");
+
+        let plain = help.plain();
+        assert!(plain.contains(first_about), "{plain}");
+        assert!(plain.contains(second_about), "{plain}");
+        assert!(!plain.contains("url-canary"), "{plain}");
+
+        let reference = render_cli_reference(&built);
+        let (first, second) = reference.split_once("#### `second`").unwrap();
+        assert!(
+            first.contains("If omitted, `--mode` = `first`, `--text` ="),
+            "{first}"
+        );
+        assert!(first.contains(&format!("``{literal:?}``")), "{first}");
+        assert!(first.contains("default `json`"), "{first}");
+        assert!(second.contains("default `plain`"), "{second}");
+        assert!(!second.contains("`--mode` = `first`"), "{second}");
+        assert!(!reference.contains("url-canary"), "{reference}");
+
+        let CliOutcome::Run(invocation) = built.resolve_from(["demo"]).unwrap() else {
+            panic!("expected default invocation");
+        };
+        assert_eq!(invocation.text("endpoint_url").unwrap(), url);
+    }
+
+    #[test]
+    fn a_shared_secret_cannot_declare_a_default() {
+        let error = build_afdata_cli(
+            CliSpec::new("demo", "1")
+                .shared_arg(ArgSpec::option("--token-secret", "TOKEN").default("secret-canary"))
+                .command(
+                    CommandSpec::root()
+                        .combination(Combination::new("only").action("only").output(output())),
+                ),
+        )
+        .expect_err("secret defaults must fail the build");
+        assert_eq!(error.rule, "sensitive_default");
+        assert!(!error.message.contains("secret-canary"));
     }
 
     /// A value naming a scheme the argument does not accept is a usage error,

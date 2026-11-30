@@ -870,3 +870,44 @@ it("redacts a selected node by structural route", () => {
     assert.equal(isSecretPath(tc.path, options), tc.secret);
   }
 });
+
+
+it("normalizes native values before rendering and redacts Map entries", () => {
+  const value = new Map<string, unknown>([
+    ["key\ud800", "a\udfffb"],
+    ["error", new Error("failed")],
+    ["time", new Date("2026-01-01T08:00:00.120+08:00")],
+    ["bytes", new Uint8Array([1, 2, 255])],
+    ["number", Infinity],
+    ["set", new Set([2, 1])],
+    ["boxed", new String("x")],
+    ["token_secret", "hidden"],
+    ["unsupported", new Map([[true, "value"]])],
+  ]);
+  assert.deepEqual(JSON.parse(render(value, "json")), {
+    "key\ufffd": "a\ufffdb",
+    error: "failed",
+    time: "2026-01-01T00:00:00.12Z",
+    bytes: "AQL/",
+    number: "<unsupported:number>",
+    set: [2, 1],
+    boxed: "x",
+    token_secret: "***",
+    unsupported: "<unsupported:Map>",
+  });
+  for (const format of ["yaml", "plain"] as const) {
+    const emitted = render(value, format);
+    assert.ok(emitted.includes("key\ufffd") && emitted.includes("a\ufffdb"));
+    assert.ok(!emitted.includes("hidden"));
+  }
+});
+
+it("admits string, integer number and bigint Map keys only", () => {
+  const out = JSON.parse(render({ m: new Map<unknown, unknown>([[1, "a"], [2n, "b"], ["c", "d"]]) }, "json"));
+  assert.deepEqual(out, { m: { "1": "a", "2": "b", c: "d" } });
+  for (const key of [1.5, null, Symbol.iterator, {}]) {
+    assert.deepEqual(JSON.parse(render({ m: new Map<unknown, unknown>([[key, 1]]) }, "json")), {
+      m: "<unsupported:Map>",
+    });
+  }
+});

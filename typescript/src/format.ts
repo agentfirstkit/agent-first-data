@@ -614,7 +614,7 @@ export function outputOptionsForPolicy(policy: RedactionPolicy): OutputOptions {
  * Internal: called by `render` in cli.ts, which is the single public render
  * entry point. Not re-exported from index.ts.
  */
-export function formatJsonValue(value: JsonValue | Event, options: OutputOptions = {}): string {
+export function formatJsonValue(value: unknown, options: OutputOptions = {}): string {
   const unwrapped = value instanceof Event ? (value.toJSON() as JsonValue) : value;
   return canonicalJsonString(redactedValue(unwrapped, options.redaction ?? {}));
 }
@@ -646,7 +646,7 @@ const NUMBER_STRINGIFIERS = [
  * Internal: called by `render` in cli.ts, which is the single public render
  * entry point. Not re-exported from index.ts.
  */
-export function formatYamlValue(value: JsonValue | Event, options: OutputOptions = {}): string {
+export function formatYamlValue(value: unknown, options: OutputOptions = {}): string {
   const unwrapped = value instanceof Event ? (value.toJSON() as JsonValue) : value;
   const redacted = redactedValue(unwrapped, options.redaction ?? {});
   const lines = ["---"];
@@ -659,11 +659,11 @@ export function formatYamlValue(value: JsonValue | Event, options: OutputOptions
  * Internal: called by `render` in cli.ts, which is the single public render
  * entry point. Not re-exported from index.ts.
  */
-export function formatPlainValue(value: JsonValue | Event, options: OutputOptions = {}): string {
+export function formatPlainValue(value: unknown, options: OutputOptions = {}): string {
   const unwrapped = value instanceof Event ? (value.toJSON() as JsonValue) : value;
   const redacted = redactedValue(unwrapped, options.redaction ?? {});
   if (!isObject(redacted)) {
-    return plainScalar(redacted);
+    return escapePlainControls(plainScalar(redacted));
   }
   const pairs: [string, string][] = [];
   if (options.style === PlainStyle.Raw) {
@@ -723,7 +723,6 @@ export function isSecretPath(path: readonly (string | null)[], options: Redactio
   if (options.policy === RedactionPolicy.Off) return false;
   if (options.policy === RedactionPolicy.TraceOnly) {
     if (path[0] !== "trace") return false;
-    path = path.slice(1);
   }
   const context = contextFromOptions(options);
   return path.some((step) => step !== null && isSecretKey(step, context.secretNames) && !context.revealNames.has(step));
@@ -920,14 +919,15 @@ function isRfc3339NumOffset(offset: string): boolean {
 export function isValidBcp47(value: string): boolean {
   if (!value) return false;
   const subtags = value.split("-");
+  if (subtags.findIndex((subtag) => subtag.toLowerCase() === "x") === subtags.length - 1 || value.toLowerCase() === "i") return false;
   for (let index = 0; index < subtags.length; index++) {
     const subtag = subtags[index];
-    if (subtag.length < 1 || subtag.length > 8 || !/^[A-Za-z0-9]+$/.test(subtag)) {
+    if (subtag.length < 1 || subtag.length > 8 || /[^A-Za-z0-9]/.test(subtag)) {
       return false;
     }
     if (index === 0) {
-      const isLanguage = subtag.length >= 2 && subtag.length <= 3 && /^[A-Za-z]+$/.test(subtag);
-      const isSpecial = subtag === "x" || subtag === "i";
+      const isLanguage = subtag.length >= 2 && subtag.length <= 3 && !/[^A-Za-z]/.test(subtag);
+      const isSpecial = /^[xi]$/i.test(subtag);
       if (!isLanguage && !isSpecial) return false;
     }
   }
@@ -1098,7 +1098,11 @@ function applyRedactionPolicyWithContext(
   switch (redactionPolicy) {
     case RedactionPolicy.TraceOnly:
       if (isObject(value) && value.trace !== undefined) {
-        redactSecrets(value.trace, context);
+        if (isSecretKey("trace", context.secretNames) && !context.revealNames.has("trace")) {
+          if (value.trace !== null) value.trace = REDACTED_MARKER;
+        } else {
+          redactSecrets(value.trace, context);
+        }
       }
       break;
     case RedactionPolicy.Off:
@@ -1173,6 +1177,16 @@ function redactUrlInStr(s: string, secretNames: ReadonlySet<string>, depth = 0):
 
   const newAuthority = redactUserinfoPassword(authority);
 
+  return `${scheme}://${newAuthority}${redactReferenceTail(remainder, secretNames, depth)}`;
+}
+
+/**
+ * Redact secret-named parameters of a `path[?query][#fragment]` tail. The tail
+ * of an absolute URL and a whole relative reference (`/cb?code_secret=x`,
+ * `?code_secret=x`) share this one rule: a relative `_url` value must not carry
+ * a secret that the same value spelled with a scheme and host would have lost.
+ */
+function redactReferenceTail(remainder: string, secretNames: ReadonlySet<string>, depth: number): string {
   // `remainder` is `path[?query][#fragment]`; '#' ends the query, so split the
   // fragment off first and the query out of what is left.
   const hash = remainder.indexOf("#");
@@ -1203,7 +1217,7 @@ function redactUrlInStr(s: string, secretNames: ReadonlySet<string>, depth = 0):
         : `#${params}`;
   }
 
-  return `${scheme}://${newAuthority}${newBeforeFragment}${newFragment}`;
+  return `${newBeforeFragment}${newFragment}`;
 }
 
 function redactUrlsInTextWithContext(text: string, context: RedactionContext): string {
@@ -1329,28 +1343,16 @@ function isTrailingTextUrlPunctuation(character: string): boolean {
 }
 
 function redactUrlFieldValue(s: string, secretNames: ReadonlySet<string>): string {
-  const redacted = redactUrlInStr(s, secretNames);
-  if (redacted !== null) return redacted;
   let start = 0;
   let end = s.length;
   while (start < end && isSpanTerminatorWhitespace(s.charCodeAt(start))) start += 1;
   while (end > start && isSpanTerminatorWhitespace(s.charCodeAt(end - 1))) end -= 1;
   const trimmed = s.slice(start, end);
-  if (trimmed !== s) {
-    const trimmedRedacted = redactUrlInStr(trimmed, secretNames);
-    if (trimmedRedacted !== null) return trimmedRedacted;
-  }
-  // Fail closed: a _url value we could not parse as a clean scheme-prefixed
-  // URL, yet which carries a credential sigil ('@' userinfo), internal
-  // whitespace, or a '://' scheme separator, is redacted wholesale rather than
-  // passed through. A schemeless connection string like user:pass@host/db
-  // has no scheme anchor for the surgical span logic above, and a URL behind
-  // a non-whitespace prefix (a BOM, a zero-width space, a label) has one the
-  // span logic cannot reach, so blanket redaction is the safe default.
-  if ([...s].some(c => isSpanTerminatorWhitespace(c.charCodeAt(0))) || s.includes("@") || s.includes("://")) {
-    return REDACTED_MARKER;
-  }
-  return s;
+  if ([...trimmed].some(c => isSpanTerminatorWhitespace(c.charCodeAt(0)))) return REDACTED_MARKER;
+  const redacted = redactUrlInStr(trimmed, secretNames);
+  if (redacted !== null) return redacted;
+  if (trimmed.includes("@") || trimmed.includes("://")) return REDACTED_MARKER;
+  return redactReferenceTail(trimmed, secretNames, 0);
 }
 
 /**
@@ -1385,7 +1387,12 @@ function redactQuery(query: string, secretNames: ReadonlySet<string>, depth: num
       // place, or the whole value when it arrived encoded.
       const rawValue = segment.slice(eq + 1);
       const value = formDecode(rawValue);
-      const redacted = redactUrlInStr(value, secretNames, depth + 1);
+      let redacted = redactUrlInStr(value, secretNames, depth + 1);
+      if (redacted === null && /[?#]/.test(value)
+        && !value.includes("@") && !value.includes("://")
+        && ![...value].some(c => isSpanTerminatorWhitespace(c.charCodeAt(0)))) {
+        redacted = depth + 1 >= 16 ? REDACTED_MARKER : redactReferenceTail(value, secretNames, depth + 1);
+      }
       if (redacted !== null && redacted !== value) {
         return value === rawValue ? `${rawKey}=${redacted}` : `${rawKey}=${REDACTED_MARKER}`;
       }
@@ -1922,7 +1929,7 @@ function escapeYamlStr(s: string): string {
   return s
     .replace(/\\/g, "\\\\")
     .replace(/"/g, '\\"')
-    .replace(/[\x00-\x1f]/g, (character) => {
+    .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\ufffe\uffff]/g, (character) => {
       switch (character) {
         case "\0": return "\\0";
         case "\b": return "\\b";
@@ -2112,18 +2119,15 @@ function plainScalarRaw(value: JsonValue): string {
   return plainScalar(value);
 }
 
+function escapePlainControls(value: string): string {
+  return value.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g,
+    (c) => "\\u{" + c.charCodeAt(0).toString(16).padStart(4, "0") + "}");
+}
+
 function quoteLogfmtValue(value: string): string {
-  if (value === "") return "";
-  if (!/[ \t\n\r\f\v\u00a0="\\]/.test(value)) return value;
-  const escaped = value
-    .replace(/\\/g, "\\\\")
-    .replace(/"/g, '\\"')
-    .replace(/\n/g, "\\n")
-    .replace(/\r/g, "\\r")
-    .replace(/\t/g, "\\t")
-    .replace(/\f/g, "\\f")
-    .replace(/\v/g, "\\v");
-  return `"${escaped}"`;
+  if (!/[ \x00-\x1f\x7f-\x9f\u00a0\u2028\u2029="\\]/.test(value)) return value;
+  const escaped = escapePlainControls(value.replace(/\\/g, "\\\\").replace(/"/g, '\\"'));
+  return '"' + escaped + '"';
 }
 
 function quoteLogfmtKey(key: string): string {
@@ -2141,11 +2145,17 @@ function setJsonField(target: Record<string, JsonValue>, key: string, value: Jso
   Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
+function unicodeScalarText(value: string): string {
+  const text = value as string & { toWellFormed?: () => string };
+  return text.toWellFormed?.()
+    ?? value.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "\ufffd");
+}
+
 function sanitizeForJson(value: unknown, stack = new WeakSet<object>(), depth = 0): JsonValue {
   if (depth >= MAX_DEPTH) return MAX_DEPTH_MARKER;
   if (value === null) return null;
   const t = typeof value;
-  if (t === "string") return value as string;
+  if (t === "string") return unicodeScalarText(value as string);
   if (t === "boolean") return value as boolean;
   if (t === "number") {
     const n = value as number;
@@ -2165,13 +2175,28 @@ function sanitizeForJson(value: unknown, stack = new WeakSet<object>(), depth = 
   // into its internal {value, isLosslessNumber} fields via Object.entries.
   if (isLosslessNumber(value)) return value as unknown as JsonValue;
 
-  if (value instanceof Error) return value.message;
-  if (value instanceof Date) return value.toISOString();
+  if (value instanceof String) return unicodeScalarText(value.valueOf());
+  if (value instanceof Boolean || value instanceof Number) return sanitizeForJson(value.valueOf(), stack, depth);
+  if (value instanceof Error) return unicodeScalarText(value.message);
+  if (value instanceof Date) {
+    if (!Number.isFinite(value.getTime()) || value.getUTCFullYear() < 1 || value.getUTCFullYear() > 9999) {
+      return "<unsupported:Date>";
+    }
+    return value.toISOString().replace(/0+Z$/, "Z").replace(/\.Z$/, "Z");
+  }
+  if (value instanceof ArrayBuffer || value instanceof Uint8Array || value instanceof Uint8ClampedArray || value instanceof DataView) {
+    const bytes = value instanceof ArrayBuffer
+      ? new Uint8Array(value)
+      : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(""));
+  }
 
-  if (Array.isArray(value)) {
+  if (ArrayBuffer.isView(value)) return "<unsupported:" + value.constructor.name + ">";
+
+  if (Array.isArray(value) || value instanceof Set) {
     if (stack.has(value)) return "<unsupported:circular>";
     stack.add(value);
-    const out = value.map((item) => sanitizeForJson(item, stack, depth + 1));
+    const out = Array.from(value, (item) => sanitizeForJson(item, stack, depth + 1));
     stack.delete(value);
     return out;
   }
@@ -2181,8 +2206,24 @@ function sanitizeForJson(value: unknown, stack = new WeakSet<object>(), depth = 
     if (stack.has(obj)) return "<unsupported:circular>";
     stack.add(obj);
     const out: { [key: string]: JsonValue } = {};
-    for (const [k, v] of Object.entries(obj)) {
-      setJsonField(out, k, sanitizeForJson(v, stack, depth + 1));
+    const entries = value instanceof Map ? value.entries() : Object.entries(obj);
+    if (Array.isArray(entries) && entries.length === 0) {
+      const prototype = Object.getPrototypeOf(obj);
+      const type = prototype?.constructor?.name;
+      if (type && prototype !== Object.prototype) {
+        stack.delete(obj);
+        return "<unsupported:" + type + ">";
+      }
+    }
+    for (const [k, v] of entries) {
+      let key: string;
+      if (typeof k === "string") key = k;
+      else if (typeof k === "bigint" || (typeof k === "number" && Number.isInteger(k))) key = String(k);
+      else {
+        stack.delete(obj);
+        return "<unsupported:Map>";
+      }
+      setJsonField(out, unicodeScalarText(key), sanitizeForJson(v, stack, depth + 1));
     }
     stack.delete(obj);
     return out;

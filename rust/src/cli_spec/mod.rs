@@ -40,8 +40,8 @@ mod tests;
 use super::output::{OutputFormat, OutputTo};
 
 pub use error::{CliError, CliErrorRule, InvocationReadError, InvocationReadProblem};
-pub(crate) use help::argument_key;
 pub use help::{CliHelpV2, CliShape, ResolvedDocs, ResolvedHelp, ResolvedVersion};
+pub(crate) use help::{argument_key, display_help_default};
 pub use resolve::{
     BoundCliSpec, BoundInvocation, BoundOutcome, BuiltCliSpec, CliOutcome, OutputPlan,
     ResolvedInvocation, SyntheticInvocation,
@@ -103,4 +103,9 @@ fn is_canonical_long(value: &str) -> bool {
         && name
             .chars()
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+}
+
+// A stdout file is meaningful only when protocol routing can write to stdout.
+fn stdout_file_allowed(destination: &str) -> bool {
+    destination != "stderr"
 }

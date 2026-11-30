@@ -1957,6 +1957,130 @@ mod cli_parse_tests {
         let f = cli_parse_log_filters(&["startup", "request", "retry"]);
         assert_eq!(f.as_slice(), &["startup", "request", "retry"]);
     }
+
+    fn strings(value: &Value) -> Vec<String> {
+        value
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|entry| entry.as_str().expect("string").to_string())
+            .collect()
+    }
+
+    fn optional_str(value: &Value) -> Option<&str> {
+        value.as_str()
+    }
+
+    #[test]
+    fn cli_primitives_fixture_log_filters() {
+        for case in load_fixture("cli_primitives.json")["log_filters"]
+            .as_array()
+            .expect("log_filters")
+        {
+            let name = case["name"].as_str().expect("name");
+            let filters = cli_parse_log_filters(&strings(&case["entries"]));
+            assert_eq!(
+                filters.as_slice(),
+                strings(&case["normalized"]).as_slice(),
+                "[cli_primitives/log_filters/{name}]"
+            );
+            assert_eq!(
+                filters,
+                LogFilters::new(strings(&case["entries"])),
+                "[cli_primitives/log_filters/{name}] constructor"
+            );
+            for (event, expected) in case["enabled"].as_object().expect("enabled") {
+                assert_eq!(
+                    filters.enabled(event),
+                    expected.as_bool().expect("bool"),
+                    "[cli_primitives/log_filters/{name}] enabled({event:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cli_primitives_fixture_parse_output() {
+        for case in load_fixture("cli_primitives.json")["parse_output"]
+            .as_array()
+            .expect("parse_output")
+        {
+            let name = case["name"].as_str().expect("name");
+            let got = cli_parse_output(case["input"].as_str().expect("input"));
+            match case.get("error") {
+                Some(error) => assert_eq!(
+                    got.unwrap_err(),
+                    error.as_str().expect("error"),
+                    "[cli_primitives/parse_output/{name}]"
+                ),
+                None => assert_eq!(
+                    got.expect(name).to_string(),
+                    case["format"].as_str().expect("format"),
+                    "[cli_primitives/parse_output/{name}]"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn cli_primitives_fixture_parse_output_to() {
+        for case in load_fixture("cli_primitives.json")["parse_output_to"]
+            .as_array()
+            .expect("parse_output_to")
+        {
+            let name = case["name"].as_str().expect("name");
+            let got = case["input"].as_str().expect("input").parse::<OutputTo>();
+            match case.get("error") {
+                Some(error) => assert_eq!(
+                    got.unwrap_err(),
+                    error.as_str().expect("error"),
+                    "[cli_primitives/parse_output_to/{name}]"
+                ),
+                None => assert_eq!(
+                    got.expect(name).to_string(),
+                    case["output_to"].as_str().expect("output_to"),
+                    "[cli_primitives/parse_output_to/{name}]"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn cli_primitives_fixture_builders() {
+        let fixture = load_fixture("cli_primitives.json");
+        for case in fixture["build_cli_error"]
+            .as_array()
+            .expect("build_cli_error")
+        {
+            let name = case["name"].as_str().expect("name");
+            let event = build_cli_error(
+                case["message"].as_str().expect("message"),
+                optional_str(&case["hint"]),
+            );
+            assert_eq!(
+                event.as_value(),
+                &case["expected"],
+                "[cli_primitives/build_cli_error/{name}]"
+            );
+        }
+        for case in fixture["build_cli_version"]
+            .as_array()
+            .expect("build_cli_version")
+        {
+            let name = case["name"].as_str().expect("name");
+            let event = build_cli_version(
+                case["cli_name"].as_str().expect("cli_name"),
+                optional_str(&case["display_name"]),
+                case["version"].as_str().expect("version"),
+                optional_str(&case["build"]),
+            );
+            assert_eq!(
+                event.as_value(),
+                &case["expected"],
+                "[cli_primitives/build_cli_version/{name}]"
+            );
+        }
+    }
 }
 
 #[test]

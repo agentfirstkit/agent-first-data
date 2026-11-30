@@ -1,4 +1,5 @@
 mod url;
+pub(crate) use url::valid_url_field;
 
 use self::url::{redact_url_field_value, redact_url_in_str, redact_urls_in_text_with_context};
 use crate::document::PathStep;
@@ -152,10 +153,10 @@ impl Redactor {
         if path.is_empty() {
             return self.redact_in_place(value);
         }
-        let Some(scope) = self.scope_of(path) else {
+        let context = RedactionContext::from_redactor(self);
+        let Some(scope) = self.scope_of(path, &context) else {
             return;
         };
-        let context = RedactionContext::from_redactor(self);
         match judge_route(scope, &context) {
             Route::Masked { at_node } => {
                 // The null exemption belongs to the secret field itself. A node
@@ -177,10 +178,10 @@ impl Redactor {
     /// strings carry a credential is a question about the value, which
     /// [`Redactor::value_at`] answers.
     pub fn is_secret_path(&self, path: &[PathStep]) -> bool {
-        let Some(scope) = self.scope_of(path) else {
+        let context = RedactionContext::from_redactor(self);
+        let Some(scope) = self.scope_of(path, &context) else {
             return false;
         };
-        let context = RedactionContext::from_redactor(self);
         scope.iter().any(|step| match step {
             PathStep::Field(key) => context.is_masked_key(key),
             PathStep::Element => false,
@@ -189,13 +190,23 @@ impl Redactor {
 
     /// The part of `path` this redactor's policy judges, measured from the
     /// root its walk starts at; `None` when the policy leaves the node alone.
-    fn scope_of<'p>(&self, path: &'p [PathStep]) -> Option<&'p [PathStep]> {
+    fn scope_of<'p>(
+        &self,
+        path: &'p [PathStep],
+        context: &RedactionContext,
+    ) -> Option<&'p [PathStep]> {
         match self.policy {
             RedactionPolicy::All => Some(path),
             // The whole render walks `trace` as its own root, so its route
             // starts below that key.
             RedactionPolicy::TraceOnly => match path.split_first() {
-                Some((PathStep::Field(key), rest)) if key == "trace" => Some(rest),
+                Some((PathStep::Field(key), rest)) if key == "trace" => {
+                    Some(if context.is_masked_key(key) {
+                        path
+                    } else {
+                        rest
+                    })
+                }
                 _ => None,
             },
             RedactionPolicy::Off => None,
@@ -573,7 +584,13 @@ fn apply_redaction_policy_with_context(
             if let Value::Object(map) = value
                 && let Some(trace) = map.get_mut("trace")
             {
-                redact_secrets_with_context(trace, context);
+                if context.is_masked_key("trace") {
+                    if !trace.is_null() {
+                        *trace = Value::String(REDACTED_MARKER.into());
+                    }
+                } else {
+                    redact_secrets_with_context(trace, context);
+                }
             }
         }
         RedactionPolicy::Off => {}

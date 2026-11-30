@@ -49,6 +49,19 @@ fn redact_url_in_str_depth(s: &str, context: &RedactionContext, depth: usize) ->
 
     let new_authority = redact_userinfo_password(authority);
 
+    Some(format!(
+        "{scheme}://{new_authority}{}",
+        redact_reference_tail(remainder, context, depth)
+    ))
+}
+
+/// Redact the secret-named parameters of a `path[?query][#fragment]` reference
+/// tail, preserving every other byte. The tail of an absolute URL and a whole
+/// relative reference (`/cb?code_secret=x`, `?code_secret=x`) are the same
+/// grammar after the authority, so they share this one rule: a relative
+/// `_url` value must not carry a secret that the same value spelled with a
+/// scheme and host would have lost.
+fn redact_reference_tail(remainder: &str, context: &RedactionContext, depth: usize) -> String {
     // `remainder` is `path[?query][#fragment]`; '#' ends the query, so split the
     // fragment off first and the query out of what is left.
     let (before_fragment, fragment) = match remainder.split_once('#') {
@@ -80,10 +93,7 @@ fn redact_url_in_str_depth(s: &str, context: &RedactionContext, depth: usize) ->
         }
         None => String::new(),
     };
-
-    Some(format!(
-        "{scheme}://{new_authority}{new_before_fragment}{new_fragment}"
-    ))
+    format!("{new_before_fragment}{new_fragment}")
 }
 
 pub(super) fn redact_urls_in_text_with_context(text: &str, context: &RedactionContext) -> String {
@@ -226,27 +236,39 @@ fn is_trailing_text_url_punctuation(character: char) -> bool {
     )
 }
 
-pub(super) fn redact_url_field_value(s: &str, context: &RedactionContext) -> String {
-    if let Some(redacted) = redact_url_in_str(s, context) {
-        return redacted;
-    }
+/// Relative references pass through. An unanchored scheme, whitespace, or
+/// bare userinfo prevents safe surgical redaction of the supplied spelling.
+enum UrlField<'a> {
+    Absolute(&'a str),
+    Relative(&'a str),
+    Invalid,
+}
+
+fn classify_url_field(s: &str) -> UrlField<'_> {
     let trimmed = s.trim_matches(is_span_terminator_whitespace);
-    if trimmed != s
-        && let Some(redacted) = redact_url_in_str(trimmed, context)
-    {
-        return redacted;
+    if trimmed.chars().any(is_span_terminator_whitespace) {
+        UrlField::Invalid
+    } else if is_single_url(trimmed) {
+        UrlField::Absolute(trimmed)
+    } else if trimmed.contains('@') || trimmed.contains("://") {
+        UrlField::Invalid
+    } else {
+        UrlField::Relative(trimmed)
     }
-    // Fail closed: a `_url` value we could not parse as a clean scheme-prefixed
-    // URL, yet which carries a credential sigil (`@` userinfo), internal
-    // whitespace, or a `://` scheme separator, is redacted wholesale rather than
-    // passed through. A schemeless connection string like `user:pass@host/db`
-    // has no scheme anchor for the surgical span logic above, and a URL behind
-    // a non-whitespace prefix (a BOM, a zero-width space, a label) has one the
-    // span logic cannot reach, so blanket redaction is the safe default.
-    if s.chars().any(is_span_terminator_whitespace) || s.contains('@') || s.contains("://") {
-        return REDACTED_MARKER.to_string();
+}
+
+pub(crate) fn valid_url_field(s: &str) -> bool {
+    !matches!(classify_url_field(s), UrlField::Invalid)
+}
+
+pub(super) fn redact_url_field_value(s: &str, context: &RedactionContext) -> String {
+    match classify_url_field(s) {
+        UrlField::Absolute(url) => {
+            redact_url_in_str(url, context).unwrap_or_else(|| REDACTED_MARKER.to_owned())
+        }
+        UrlField::Relative(reference) => redact_reference_tail(reference, context, 0),
+        UrlField::Invalid => REDACTED_MARKER.to_owned(),
     }
-    s.to_string()
 }
 
 /// Replace the userinfo password (`user:pass@`) with `***`, preserving the
@@ -299,7 +321,20 @@ fn redact_query(query: &str, context: &RedactionContext, depth: usize) -> String
             // A redirect target carries its own parameters: redact a nested
             // URL in place, or the whole value when it arrived encoded.
             let raw_value = &segment[eq + 1..];
-            match redact_url_in_str_depth(&value, context, depth + 1) {
+            let redacted = redact_url_in_str_depth(&value, context, depth + 1).or_else(|| {
+                (value.contains(['?', '#'])
+                    && !value.contains('@')
+                    && !value.contains("://")
+                    && !value.chars().any(is_span_terminator_whitespace))
+                .then(|| {
+                    if depth + 1 >= 16 {
+                        REDACTED_MARKER.to_owned()
+                    } else {
+                        redact_reference_tail(&value, context, depth + 1)
+                    }
+                })
+            });
+            match redacted {
                 Some(redacted) if redacted != value && value == raw_value => {
                     format!("{raw_key}={redacted}")
                 }

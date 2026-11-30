@@ -2,12 +2,16 @@
  * AFDATA CLI helpers — output format parsing, log filter normalization, error building.
  */
 
+import { processStdoutWriter, processStderrWriter } from "#process-output";
 import {
   JsonValue,
   type OutputOptions,
   Event,
   jsonError,
+  jsonLog,
+  jsonProgress,
   jsonResult,
+  type LogLevel,
   formatJsonValue,
   formatYamlValue,
   formatPlainValue,
@@ -33,21 +37,42 @@ export function cliParseOutput(s: string): OutputFormat {
   throw new Error("invalid --output format: expected json, yaml, or plain");
 }
 
+function asciiLower(text: string): string {
+  return text.replace(/[A-Z]+/gu, (run) => run.toLowerCase());
+}
+
 /**
- * Normalized log filter result with enabled() matching and readonly filters property.
+ * Normalized, immutable log filter set with enabled() prefix matching.
  */
 export class LogFilters {
-  readonly filters: readonly string[];
+  private readonly entries: readonly string[];
 
+  /**
+   * Normalize `entries`: trim ASCII whitespace, lowercase ASCII letters,
+   * de-duplicate in first-seen order, drop empty entries. Event names are
+   * identifiers, so the rule is the ASCII one in every SDK: Unicode case
+   * mapping and whitespace sets differ between runtimes, and a filter must
+   * select the same events whichever SDK parsed it.
+   */
   constructor(entries: readonly string[]) {
     const out: string[] = [];
     for (const entry of entries) {
-      const s = entry.trim().toLowerCase();
+      const s = asciiLower(entry.replace(/^[ \t\n\f\r]+|[ \t\n\f\r]+$/gu, ""));
       if (s && !out.includes(s)) {
         out.push(s);
       }
     }
-    this.filters = Object.freeze([...out]);
+    this.entries = Object.freeze([...out]);
+  }
+
+  /** The normalized filters, in first-seen order. */
+  values(): readonly string[] {
+    return this.entries;
+  }
+
+  /** True when no filter is set. */
+  isEmpty(): boolean {
+    return this.entries.length === 0;
   }
 
   /**
@@ -55,8 +80,8 @@ export class LogFilters {
    *
    * An empty filter set returns false (filtering is opt-in). The single
    * wildcard word "all" returns true ("*" is not special — one wildcard
-   * spelling, not two). Otherwise returns true iff event.toLowerCase() starts
-   * with any filter (prefix match); a mistyped filter simply matches nothing
+   * spelling, not two). Otherwise returns true iff the ASCII-lowercased event starts
+   * with any filter (prefix match, ASCII lowercase); a mistyped filter simply matches nothing
    * and silently emits no output.
    *
    * @example
@@ -71,10 +96,10 @@ export class LogFilters {
    * wild.enabled("anything") // → true
    */
   enabled(event: string): boolean {
-    if (this.filters.length === 0) return false;
-    if (this.filters.includes("all")) return true;
-    const eventLower = event.toLowerCase();
-    for (const filter of this.filters) {
+    if (this.entries.length === 0) return false;
+    if (this.entries.includes("all")) return true;
+    const eventLower = asciiLower(event);
+    for (const filter of this.entries) {
       if (eventLower.startsWith(filter)) {
         return true;
       }
@@ -84,13 +109,13 @@ export class LogFilters {
 }
 
 /**
- * Normalize --output flag entries: trim, lowercase, deduplicate, remove empty.
+ * Normalize --log flag entries: trim, lowercase (ASCII), deduplicate, remove empty.
  * Accepts pre-split entries (e.g. after splitting on comma).
  *
  * @example
  * const lf = cliParseLogFilters(["Query", " error ", "query"]);
  * lf.enabled("QueryStarted") // → true
- * lf.filters // → ["query", "error"]
+ * lf.values() // → ["query", "error"]
  */
 export function cliParseLogFilters(entries: string[]): LogFilters {
   return new LogFilters(entries);
@@ -105,8 +130,8 @@ export function cliParseLogFilters(entries: string[]): LogFilters {
  * @example
  * render(jsonResult({ ok: true }).build(), "plain") // → "kind=result result.ok=true"
  */
-export function render(value: JsonValue | Event, format: OutputFormat, options: OutputOptions = {}): string {
-  const jsonValue = value instanceof Event ? (value.toJSON() as JsonValue) : value;
+export function render(value: unknown, format: OutputFormat, options: OutputOptions = {}): string {
+  const jsonValue = value instanceof Event ? value.toJSON() : value;
   if (format === "yaml") return formatYamlValue(jsonValue, options);
   if (format === "plain") return formatPlainValue(jsonValue, options);
   return formatJsonValue(jsonValue, options);
@@ -142,35 +167,8 @@ export function parseOutputTo(value: string): OutputTo {
   if (value === "split" || value === "stdout" || value === "stderr") {
     return value;
   }
-  throw new Error("invalid --output-to: expected split, stdout, or stderr");
+  throw new Error("unsupported --output-to: expected split, stdout, or stderr");
 }
-
-const guardedProcessStreams = new WeakSet<NodeJS.WriteStream>();
-
-function guardProcessStream(stream: NodeJS.WriteStream): void {
-  if (guardedProcessStreams.has(stream)) return;
-  guardedProcessStreams.add(stream);
-  stream.on("error", (error: NodeJS.ErrnoException) => {
-    if (error.code !== "EPIPE") throw error;
-  });
-}
-
-/** Event writer bound to the process stdout stream. */
-const processStdoutWriter: CliEventWriter = (line) => {
-  guardProcessStream(process.stdout);
-  process.stdout.write(line);
-};
-
-/**
- * Event writer bound to the process stderr stream. This is the CliEmitter's
- * blessed diagnostic sink: stderr is sanctioned here, and only here, precisely
- * because output flows through the emitter rather than an ad-hoc write. The
- * `stderr-sink` marker is what no_stderr_policy.test.ts allows through.
- */
-const processStderrWriter: CliEventWriter = (line) => {
-  guardProcessStream(process.stderr); // stderr-sink: CliEmitter diagnostic channel
-  process.stderr.write(line); // stderr-sink: CliEmitter diagnostic channel
-};
 
 /**
  * Stateful emitter for structured CLI executions.
@@ -302,9 +300,33 @@ export class CliEmitter {
     this.writeEvent(event.toJSON() as Record<string, JsonValue>);
   }
 
+  /**
+   * Emit untyped JSON after strict validation. Use only when dynamic JSON must
+   * be accepted; prefer the typed `emit` and the helpers below.
+   */
   emitValidatedValue(value: JsonValue): void {
     validateProtocolEvent(value, true);
     this.writeEvent(value as Record<string, JsonValue>);
+  }
+
+  /** Emit a `result` event from a payload. */
+  emitResult(payload: JsonValue): void {
+    this.emit(jsonResult(payload).build());
+  }
+
+  /** Emit an `error` event with `retryable` defaulting to false. */
+  emitError(code: string, message: string): void {
+    this.emit(jsonError(code, message).build());
+  }
+
+  /** Emit a `progress` event carrying `message`. */
+  emitProgress(message: string): void {
+    this.emit(jsonProgress({ message }).build());
+  }
+
+  /** Emit a `log` event at `level` carrying `message`. */
+  emitLog(level: LogLevel, message: string): void {
+    this.emit(jsonLog({ level, message }).build());
   }
 
   private writeEvent(jsonValue: Record<string, JsonValue>): void {
@@ -397,7 +419,7 @@ export class CliEmitter {
  * `name` is the short/bin identity (e.g. `"afdata"`); `displayName` is an
  * optional human-facing product name (e.g. `"Agent-First Data"`); `build` is an
  * opaque caller-supplied identifier (a git commit SHA, for example) — its
- * meaning is entirely up to the caller. Both are `undefined` when unavailable,
+ * meaning is entirely up to the caller. Both are `undefined` or empty when unavailable,
  * and simply absent from the payload. Note the JSON field is `display_name`
  * (snake_case) even though the parameter is `displayName`.
  */
@@ -411,8 +433,8 @@ export function buildCliVersion(
     code: "version",
     name,
     version,
-    ...(displayName !== undefined ? { display_name: displayName } : {}),
-    ...(build !== undefined ? { build } : {}),
+    ...(displayName ? { display_name: displayName } : {}),
+    ...(build ? { build } : {}),
   }).build();
 }
 

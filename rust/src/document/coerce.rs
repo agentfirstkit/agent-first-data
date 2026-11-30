@@ -52,7 +52,7 @@ impl ValueType {
 ///
 /// `raw` is the VALUE positional; it must be `None` for [`ValueType::Null`]
 /// (null takes no payload) and `Some` for every other type. `number`/`bool`
-/// parse strictly (an invalid literal is a [`DocumentError::ParseError`],
+/// parse strictly (an invalid literal is a [`DocumentError::InvalidArgument`],
 /// not a silent fallback to string); `json` is the only entry point for
 /// arrays, objects, and an "exact-type scalar" (`--value-type json` value
 /// `"8080"` writes the *string* `"8080"`, not the number). `number` is
@@ -62,39 +62,34 @@ pub fn value_from_type(value_type: ValueType, raw: Option<&str>) -> DocumentResu
     match value_type {
         ValueType::Null => match raw {
             None => Ok(Value::Null),
-            Some(_) => Err(DocumentError::ParseError {
-                format: "value".to_string(),
+            Some(_) => Err(DocumentError::InvalidArgument {
                 detail: "--value-type null takes no VALUE".to_string(),
             }),
         },
         ValueType::String => Ok(Value::String(require_value(raw, value_type)?.to_string())),
         ValueType::Bool => {
             let raw = require_value(raw, value_type)?;
-            parse_bool(raw).map(Value::Bool).ok_or_else(|| {
-                DocumentError::ParseError {
-                    format: "boolean".to_string(),
-                    detail: format!(
-                        "invalid --value-type bool value `{raw}`; expected true/false, yes/no, on/off, or 1/0"
-                    ),
-                }
-            })
+            parse_bool(raw)
+                .map(Value::Bool)
+                .ok_or_else(|| DocumentError::InvalidArgument {
+                    detail: "VALUE is not a boolean for --value-type bool; expected true or false"
+                        .to_string(),
+                })
         }
         ValueType::Number => parse_number_literal(require_value(raw, value_type)?),
         ValueType::Json => {
             let raw = require_value(raw, value_type)?;
             serde_json::from_str::<serde_json::Value>(raw)
                 .map(Value::from)
-                .map_err(|error| DocumentError::ParseError {
-                    format: "JSON".to_string(),
-                    detail: error.to_string(),
+                .map_err(|error| DocumentError::InvalidArgument {
+                    detail: format!("VALUE is not valid JSON for --value-type json: {error}"),
                 })
         }
     }
 }
 
 fn require_value(raw: Option<&str>, value_type: ValueType) -> DocumentResult<&str> {
-    raw.ok_or_else(|| DocumentError::ParseError {
-        format: "value".to_string(),
+    raw.ok_or_else(|| DocumentError::InvalidArgument {
         detail: format!("--value-type {} requires a VALUE", value_type.name()),
     })
 }
@@ -111,16 +106,15 @@ fn parse_number_literal(text: &str) -> DocumentResult<Value> {
         .ok()
         .filter(serde_json::Value::is_number)
         .map(Value::from)
-        .ok_or_else(|| DocumentError::ParseError {
-            format: "number".to_string(),
-            detail: format!("invalid --value-type number literal `{text}`"),
+        .ok_or_else(|| DocumentError::InvalidArgument {
+            detail: "VALUE is not a number literal for --value-type number".to_string(),
         })
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
-    match value.to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" => Some(false),
+    match value {
+        "true" => Some(true),
+        "false" => Some(false),
         _ => None,
     }
 }
@@ -345,12 +339,16 @@ mod tests {
     }
 
     #[test]
-    fn value_type_bool_is_lenient() {
-        assert_eq!(
-            value_from_type(ValueType::Bool, Some("yes")).unwrap(),
-            Value::Bool(true)
-        );
-        assert!(value_from_type(ValueType::Bool, Some("nope")).is_err());
+    fn value_type_bool_accepts_only_json_boolean_literals() {
+        for (raw, expected) in [("true", true), ("false", false)] {
+            assert_eq!(
+                value_from_type(ValueType::Bool, Some(raw)).unwrap(),
+                Value::Bool(expected)
+            );
+        }
+        for raw in ["yes", "no", "on", "off", "1", "0", "TRUE", "nope"] {
+            assert!(value_from_type(ValueType::Bool, Some(raw)).is_err());
+        }
     }
 
     #[test]

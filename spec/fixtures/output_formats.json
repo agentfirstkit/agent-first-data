@@ -1,5 +1,26 @@
 [
   {
+    "name": "plain_escapes_terminal_controls",
+    "input": {
+      "k\u001b": "a\u0000\u0007\u001b[31m\u009f\u2029b"
+    },
+    "expected_json": {
+      "k\u001b": "a\u0000\u0007\u001b[31m\u009f\u2029b"
+    },
+    "expected_yaml": "---\n\"k\\u001b\": \"a\\0\\u0007\\u001b[31m\\u009f\\u2029b\"",
+    "expected_plain": "\"k\\u{001b}\"=\"a\\u{0000}\\u{0007}\\u{001b}[31m\\u{009f}\\u{2029}b\""
+  },
+  {
+    "name": "yaml_escapes_non_printable",
+    "input": {
+      "k\u007f": "a\u0085\u009f\u2028\u2029\ufffe\uffffb"
+    },
+    "expected_json": {
+      "k\u007f": "a\u0085\u009f\u2028\u2029\ufffe\uffffb"
+    },
+    "expected_yaml": "---\n\"k\\u007f\": \"a\\u0085\\u009f\\u2028\\u2029\\ufffe\\uffffb\""
+  },
+  {
     "name": "prototype_named_keys_are_ordinary_json_data",
     "input": {"__proto__":{"token_secret":"hidden","keep":"visible"},"constructor":"kept","toString":"also-kept"},
     "expected_json": {"__proto__":{"token_secret":"***","keep":"visible"},"constructor":"kept","toString":"also-kept"},
@@ -112,7 +133,7 @@
       "message": "hello = \"world\" \\ path\nnext\trow"
     },
     "expected_yaml": "---\nmessage: \"hello = \\\"world\\\" \\\\ path\\nnext\\trow\"",
-    "expected_plain": "message=\"hello = \\\"world\\\" \\\\ path\\nnext\\trow\""
+    "expected_plain": "message=\"hello = \\\"world\\\" \\\\ path\\u{000a}next\\u{0009}row\""
   },
   {
     "name": "integral_floats_render_without_trailing_decimal",
@@ -382,7 +403,7 @@
       "eq=key": "b"
     },
     "expected_yaml": "---\n\"eq=key\": \"b\"\n\"k\\nadmin: true\\nx\": \"v\"\n\"sp ace\": \"a\"",
-    "expected_plain": "\"eq=key\"=b \"k\\nadmin: true\\nx\"=v \"sp ace\"=a"
+    "expected_plain": "\"eq=key\"=b \"k\\u{000a}admin: true\\u{000a}x\"=v \"sp ace\"=a"
   },
   {
     "name": "generic_cents_requires_currency_code",
@@ -436,7 +457,7 @@
       "vertical_tab": "a\u000bb"
     },
     "expected_yaml": "---\nform_feed: \"a\\fb\"\nnbsp: \"a\u00a0b\"\nvertical_tab: \"a\\vb\"",
-    "expected_plain": "form_feed=\"a\\fb\" nbsp=\"a\u00a0b\" vertical_tab=\"a\\vb\""
+    "expected_plain": "form_feed=\"a\\u{000c}b\" nbsp=\"a\u00a0b\" vertical_tab=\"a\\u{000b}b\""
   },
   {
     "name": "url_params_redacted_not_reformatted",
@@ -533,8 +554,8 @@
       "line_separator": "a\u2028b",
       "unit_separator": "a\u001fb"
     },
-    "expected_yaml": "---\nbom: \"a\ufeffb\"\nideographic_space: \"a\u3000b\"\nline_separator: \"a\u2028b\"\nnel: \"a\u0085b\"\nunit_separator: \"a\\u001fb\"",
-    "expected_plain": "bom=a\ufeffb ideographic_space=a\u3000b line_separator=a\u2028b nel=a\u0085b unit_separator=a\u001fb"
+    "expected_yaml": "---\nbom: \"a\ufeffb\"\nideographic_space: \"a\u3000b\"\nline_separator: \"a\\u2028b\"\nnel: \"a\\u0085b\"\nunit_separator: \"a\\u001fb\"",
+    "expected_plain": "bom=a\ufeffb ideographic_space=a\u3000b line_separator=\"a\\u{2028}b\" nel=\"a\\u{0085}b\" unit_separator=\"a\\u{001f}b\""
   },
   {
     "name": "yaml_numeric_key_grammar",
@@ -586,8 +607,8 @@
       "url": "https://example.test/a?b=1&c=<2>"
     },
     "expected_json_text": "{\"l\":[{\"k\":\"x&y\u2028\"}],\"s\":\"a\u2028b\u2029c\",\"url\":\"https://example.test/a?b=1&c=<2>\"}",
-    "expected_yaml": "---\nl:\n  -\n    k: \"x&y\u2028\"\ns: \"a\u2028b\u2029c\"\nurl: \"https://example.test/a?b=1&c=<2>\"",
-    "expected_plain": "l=\"{\\\"k\\\":\\\"x&y\u2028\\\"}\" s=a\u2028b\u2029c url=\"https://example.test/a?b=1&c=<2>\""
+    "expected_yaml": "---\nl:\n  -\n    k: \"x&y\\u2028\"\ns: \"a\\u2028b\\u2029c\"\nurl: \"https://example.test/a?b=1&c=<2>\"",
+    "expected_plain": "l=\"{\\\"k\\\":\\\"x&y\\u{2028}\\\"}\" s=\"a\\u{2028}b\\u{2029}c\" url=\"https://example.test/a?b=1&c=<2>\""
   },
   {
     "name": "native_numbers_nested_in_plain_arrays_use_the_canonical_number_form",

@@ -1,5 +1,7 @@
 //! In-process AFDATA naming and serialized-output checks.
 
+use crate::lint_input::{Visitor, join_pointer, parse_json_number_text, walk};
+use crate::suffix::{currency_code, has_registered_suffix, has_suffix_ci};
 use crate::{
     ProtocolViolation, is_valid_bcp47, is_valid_rfc3339, is_valid_rfc3339_date,
     is_valid_rfc3339_time, normalize_utc_offset, validate_protocol_event,
@@ -10,115 +12,50 @@ use std::fmt;
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
-/// Finding severity, ordered from advisory to failing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LintSeverity {
-    Warning,
-    Error,
-}
-
-impl LintSeverity {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Warning => "warning",
-            Self::Error => "error",
-        }
-    }
-}
-
-impl fmt::Display for LintSeverity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
 /// One deterministic AFDATA lint finding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LintFinding {
     pub rule_id: String,
-    pub severity: LintSeverity,
     pub pointer: String,
     pub message: String,
 }
 
 impl LintFinding {
-    pub fn error(rule_id: &str, pointer: impl Into<String>, message: impl Into<String>) -> Self {
+    fn new(rule_id: &str, pointer: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
-            rule_id: rule_id.to_string(),
-            severity: LintSeverity::Error,
+            rule_id: rule_id.to_owned(),
             pointer: pointer.into(),
             message: message.into(),
         }
-    }
-
-    pub fn warning(rule_id: &str, pointer: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            rule_id: rule_id.to_string(),
-            severity: LintSeverity::Warning,
-            pointer: pointer.into(),
-            message: message.into(),
-        }
-    }
-
-    pub const fn is_error(&self) -> bool {
-        matches!(self.severity, LintSeverity::Error)
-    }
-
-    pub fn to_json(&self) -> Value {
-        serde_json::json!({
-            "rule_id": self.rule_id,
-            "severity": self.severity,
-            "pointer": self.pointer,
-            "message": self.message,
-        })
     }
 }
 
-/// Controls which deterministic findings are returned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Describes the input to contract validation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LintOptions {
-    minimum_severity: LintSeverity,
     untyped_text_scalars: bool,
-    runtime_values: bool,
+    schema_properties: bool,
 }
 
 impl LintOptions {
-    /// Include warnings and errors.
+    /// Typed runtime data, including ordinary fields named `properties`.
     pub const fn new() -> Self {
         Self {
-            minimum_severity: LintSeverity::Warning,
             untyped_text_scalars: false,
-            runtime_values: false,
+            schema_properties: false,
         }
     }
 
-    /// Return only findings at or above `minimum_severity`.
-    pub const fn minimum_severity(mut self, minimum_severity: LintSeverity) -> Self {
-        self.minimum_severity = minimum_severity;
-        self
-    }
-
-    /// Treat scalar strings as untyped text (for dotenv and INI).
+    /// Treat data scalars as untyped text (for dotenv and INI).
     pub const fn untyped_text_scalars(mut self, untyped_text_scalars: bool) -> Self {
         self.untyped_text_scalars = untyped_text_scalars;
         self
     }
 
-    /// Treat all objects as data, including fields named `properties`.
-    pub const fn runtime_values(mut self) -> Self {
-        self.runtime_values = true;
+    /// Interpret property declarations in a schema or API description.
+    pub const fn schema_properties(mut self) -> Self {
+        self.schema_properties = true;
         self
-    }
-
-    pub const fn errors_only() -> Self {
-        Self::new().minimum_severity(LintSeverity::Error)
-    }
-}
-
-impl Default for LintOptions {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -134,14 +71,52 @@ pub fn lint_field_value(key: &str, value: &Value, options: LintOptions) -> Vec<L
 }
 
 fn lint_value_with_key(value: &Value, key: Option<&str>, options: LintOptions) -> Vec<LintFinding> {
-    let mut findings = Vec::new();
-    if let Some(key) = key {
-        lint_field(key, value, "", options, &mut findings);
-    } else {
-        lint_value_at(value, "", None, options, &mut findings);
+    let mut checks = ContractChecks {
+        untyped: options.untyped_text_scalars,
+        findings: Vec::new(),
+    };
+    walk(&mut checks, value, key, "", options.schema_properties);
+    checks.findings
+}
+
+struct ContractChecks {
+    untyped: bool,
+    findings: Vec<LintFinding>,
+}
+
+impl Visitor for ContractChecks {
+    fn field(&mut self, key: &str, value: &Value, pointer: &str) {
+        lint_suffix_type(key, value, pointer, self.untyped, &mut self.findings);
     }
-    findings.retain(|finding| finding.severity >= options.minimum_severity);
-    findings
+
+    fn number(&mut self, number: &Number, pointer: &str) {
+        if crate::formatting::number_is_integer_literal(number)
+            && !number
+                .as_i64()
+                .is_some_and(|n| n.unsigned_abs() <= MAX_SAFE_INTEGER)
+        {
+            self.findings.push(LintFinding::new(
+                "unsafe_integer",
+                pointer,
+                "integer exceeds JavaScript safe integer range ±(2^53-1)",
+            ));
+        }
+    }
+
+    fn literal(&mut self, name: &str, value: &Value, pointer: &str) {
+        if has_suffix_ci(name, "_secret") && !is_redacted_secret_literal(value) {
+            self.findings.push(LintFinding::new(
+                "secret_schema_value_exposed",
+                pointer,
+                format!("schema property {name:?} exposes a secret literal"),
+            ));
+        }
+        self.field(name, value, pointer);
+    }
+
+    fn property(&mut self, name: &str, schema: &Value, pointer: &str) {
+        lint_schema_suffix_type(name, schema, pointer, &mut self.findings);
+    }
 }
 
 /// Assert the recommended strict protocol profile without spawning the CLI.
@@ -149,17 +124,9 @@ pub fn assert_strict_event(value: &Value) -> Result<(), ProtocolViolation> {
     validate_protocol_event(value, true)
 }
 
-/// Return every default lint finding as `Err`; useful in unit tests.
+/// Return all contract violations in typed runtime data.
 pub fn assert_no_lint_findings(value: &Value) -> Result<(), Vec<LintFinding>> {
-    assert_no_lint_findings_with_options(value, LintOptions::default())
-}
-
-/// As [`assert_no_lint_findings`], with explicit severity filtering.
-pub fn assert_no_lint_findings_with_options(
-    value: &Value,
-    options: LintOptions,
-) -> Result<(), Vec<LintFinding>> {
-    let findings = lint_value(value, options);
+    let findings = lint_value(value, LintOptions::default());
     if findings.is_empty() {
         Ok(())
     } else {
@@ -320,456 +287,121 @@ fn percent_byte(rest: &[u8]) -> Option<u8> {
         .and_then(|text| u8::from_str_radix(text, 16).ok())
 }
 
-fn lint_value_at(
-    value: &Value,
-    pointer: &str,
-    key: Option<&str>,
-    options: LintOptions,
-    findings: &mut Vec<LintFinding>,
-) {
-    lint_unsafe_integer(value, pointer, findings);
-    if options.minimum_severity == LintSeverity::Warning
-        && !options.untyped_text_scalars
-        && let Some(text) = value.as_str()
-    {
-        lint_formatted_quantity(key, text, pointer, findings);
-    }
-    match value {
-        Value::Object(map) => {
-            if !options.runtime_values
-                && let Some(Value::Object(properties)) = map.get("properties")
-            {
-                for (name, schema) in properties {
-                    lint_schema_property(
-                        name,
-                        schema,
-                        &join_pointer(pointer, "properties"),
-                        options,
-                        findings,
-                    );
-                }
-            }
-            for (key, child) in map {
-                // JSON Schema property descriptors are not runtime values.
-                if !options.runtime_values && key == "properties" && child.is_object() {
-                    continue;
-                }
-                let child_pointer = join_pointer(pointer, key);
-                lint_field(key, child, &child_pointer, options, findings);
-            }
-        }
-        Value::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                lint_value_at(
-                    item,
-                    &join_pointer(pointer, &index.to_string()),
-                    key,
-                    options,
-                    findings,
-                );
-            }
-        }
-        _ => {}
-    }
-}
-
-fn lint_field(
-    key: &str,
-    value: &Value,
-    pointer: &str,
-    options: LintOptions,
-    findings: &mut Vec<LintFinding>,
-) {
-    lint_suffix_type(key, value, pointer, options.untyped_text_scalars, findings);
-    if options.minimum_severity == LintSeverity::Warning {
-        lint_missing_suffix(key, value, pointer, options.untyped_text_scalars, findings);
-    }
-    lint_value_at(value, pointer, Some(key), options, findings);
-}
-
-fn lint_formatted_quantity(
-    key: Option<&str>,
-    text: &str,
-    pointer: &str,
-    findings: &mut Vec<LintFinding>,
-) {
-    let Some(advice) = formatted_quantity_advice(text) else {
-        return;
-    };
-    if let Some(key) = key {
-        let last_word = key.rsplit(['_', '-']).next().unwrap_or(key);
-        const TEXT_FIELDS: &[&str] = &[
-            "Version", "Id", "Code", "Zip", "Postcode", "Phone", "Sku", "Label", "Name", "Title",
-            "Sqlstate",
-        ];
-        let is_text = TEXT_FIELDS
-            .iter()
-            .any(|word| last_word.eq_ignore_ascii_case(word) || last_word.ends_with(word))
-            || last_word.ends_with("ID")
-            || last_word.ends_with("SKU");
-        let has_text_suffix = [
-            "_epoch_ns",
-            "_sats",
-            "_msats",
-            "_rfc3339",
-            "_rfc3339_date",
-            "_rfc3339_time",
-            "_bcp47",
-            "_utc_offset",
-            "_url",
-            "_secret",
-        ]
-        .iter()
-        .any(|suffix| crate::formatting::has_suffix_ci(key, suffix));
-        if is_text || has_text_suffix {
-            return;
-        }
-    }
-    findings.push(LintFinding::warning(
-        "formatted_quantity_string",
-        pointer,
-        format!("Value looks like a formatted quantity: {advice}. Format it for display at the presentation boundary"),
-    ));
-}
-
-fn ascii_digits(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-const GROUP_SEPARATORS: [char; 5] = [',', '.', ' ', '\u{a0}', '\u{202f}'];
-
-fn grouped_digits(text: &str) -> bool {
-    GROUP_SEPARATORS.into_iter().any(|separator| {
-        let Some((first, rest)) = text.split_once(separator) else {
-            return false;
-        };
-        first.len() <= 3
-            && ascii_digits(first)
-            && rest
-                .split(separator)
-                .all(|group| group.len() == 3 && ascii_digits(group))
-    })
-}
-
-fn decimal_quantity(text: &str) -> bool {
-    ascii_digits(text)
-        || grouped_digits(text)
-        || text
-            .rsplit_once(['.', ','])
-            .is_some_and(|(whole, fractional)| {
-                (ascii_digits(whole) || grouped_digits(whole)) && ascii_digits(fractional)
-            })
-}
-
-fn formatted_quantity_advice(text: &str) -> Option<&'static str> {
-    if matches!(text, "—" | "-")
-        || text.eq_ignore_ascii_case("n/a")
-        || text.eq_ignore_ascii_case("none")
-    {
-        return Some("send null for an absent value");
-    }
-    let text = text.strip_prefix(['-', '+', '−']).unwrap_or(text);
-    if ascii_digits(text) || grouped_digits(text) {
-        return Some("send a JSON number");
-    }
-    if let Some((hours, rest)) = text.split_once(':')
-        && let Some((minutes, seconds)) = rest.split_once(':')
-        && hours.len() >= 2
-        && ascii_digits(hours)
-        && [minutes, seconds]
-            .iter()
-            .all(|part| part.len() == 2 && ascii_digits(part) && *part < "60")
-    {
-        return Some("send a numeric duration with the _s suffix");
-    }
-    let duration_units = ['d', 'h', 'm', 's'];
-    let mut units = duration_units.iter();
-    if text.contains(' ')
-        && text.split(' ').all(|part| {
-            let number = part.trim_end_matches(duration_units);
-            ascii_digits(number) && units.any(|unit| part.strip_suffix(*unit) == Some(number))
-        })
-    {
-        return Some("send a numeric duration with the _s suffix");
-    }
-    if let Some((symbol, number)) = text.split_at_checked(text.chars().next()?.len_utf8())
-        && decimal_quantity(number.trim_start_matches([' ', '\u{a0}', '\u{202f}']))
-    {
-        match symbol {
-            "$" => return Some("send integer minor units with the currency-specific suffix"),
-            "€" => return Some("send integer cents with the _eur_cents suffix"),
-            "¥" => return Some("send integer yen with the _jpy suffix for JPY"),
-            "£" => return Some("send integer pence with the _gbp_cents suffix"),
-            _ => {}
-        }
-    }
-    let split = text.find(|c: char| !c.is_ascii_digit() && !GROUP_SEPARATORS.contains(&c))?;
-    // The unit follows the number; grouping whitespace can also precede it.
-    let (number, unit) = text.split_at(split);
-    if !decimal_quantity(number.trim_end_matches([' ', '\u{a0}', '\u{202f}'])) {
-        return None;
-    }
-    match unit {
-        "B" | "byte" | "bytes" | "kB" | "KB" | "MB" | "GB" | "TB" | "PB" | "EB" | "KiB" | "MiB"
-        | "GiB" | "TiB" | "PiB" | "EiB" => Some("send integer bytes with the _bytes suffix"),
-        "ns" | "nanosecond" | "nanoseconds" => Some("send a number with the _ns suffix"),
-        "us" | "µs" | "μs" | "microsecond" | "microseconds" => {
-            Some("send a number with the _us suffix")
-        }
-        "ms" | "millisecond" | "milliseconds" => Some("send a number with the _ms suffix"),
-        "s" | "sec" | "second" | "seconds" => Some("send a number with the _s suffix"),
-        "m" | "min" | "minute" | "minutes" => Some("send a number with the _minutes suffix"),
-        "h" | "hr" | "hour" | "hours" => Some("send a number with the _hours suffix"),
-        "d" | "day" | "days" => Some("send a number with the _days suffix"),
-        "%" | "percent" => Some("send a number with the _percent suffix"),
-        "°C" | "°F" | "K" => {
-            Some("send a number and identify the temperature scale in the field name")
-        }
-        "sat" | "sats" => Some("send an integer with the _sats suffix"),
-        "msat" | "msats" => Some("send an integer with the _msats suffix"),
-        "JPY" => Some("send integer yen with the _jpy suffix"),
-        "USD" => Some("send integer cents with the _usd_cents suffix"),
-        "EUR" => Some("send integer cents with the _eur_cents suffix"),
-        _ => None,
-    }
-}
-
-fn lint_schema_property(
-    name: &str,
-    schema: &Value,
-    properties_pointer: &str,
-    options: LintOptions,
-    findings: &mut Vec<LintFinding>,
-) {
-    let property_pointer = join_pointer(properties_pointer, name);
-    let normalized_name = name.to_ascii_lowercase();
-    if !matches!(schema, Value::Object(_) | Value::Bool(_)) {
-        lint_field(
-            name,
-            schema,
-            &property_pointer,
-            options.untyped_text_scalars(false),
-            findings,
-        );
-        return;
-    }
-    if normalized_name.ends_with("_secret")
-        && let Some(object) = schema.as_object()
-    {
-        for field in ["default", "example"] {
-            if let Some(value) = object.get(field)
-                && !is_redacted_secret_literal(value)
-            {
-                findings.push(LintFinding::error(
-                    "secret_schema_value_exposed",
-                    join_pointer(&property_pointer, field),
-                    format!("schema property {name:?} exposes secret {field}"),
-                ));
-            }
-        }
-        if let Some(Value::Array(examples)) = object.get("examples") {
-            for (index, value) in examples.iter().enumerate() {
-                if !is_redacted_secret_literal(value) {
-                    findings.push(LintFinding::error(
-                        "secret_schema_value_exposed",
-                        join_pointer(
-                            &join_pointer(&property_pointer, "examples"),
-                            &index.to_string(),
-                        ),
-                        format!("schema property {name:?} exposes secret example"),
-                    ));
-                }
-            }
-        }
-    }
-    lint_schema_suffix_type(name, schema, &property_pointer, findings);
-    lint_value_at(
-        schema,
-        &property_pointer,
-        Some(name),
-        options.untyped_text_scalars(false),
-        findings,
-    );
-}
-
 fn lint_schema_suffix_type(
     name: &str,
     schema: &Value,
     pointer: &str,
     findings: &mut Vec<LintFinding>,
 ) {
-    let normalized = name.to_ascii_lowercase();
-    let (expected, description): (&[&str], &str) = if normalized.ends_with("_bytes") {
+    let has = |suffix| has_suffix_ci(name, suffix);
+    let (types, description): (&[&str], &str) = if has("_bytes") {
         (&["integer"], "an integer byte count")
-    } else if normalized.ends_with("_epoch_s") || normalized.ends_with("_epoch_ms") {
+    } else if has("_epoch_s") || has("_epoch_ms") {
         (&["integer"], "an integer epoch timestamp")
-    } else if normalized.ends_with("_epoch_ns") {
+    } else if has("_epoch_ns") {
         (&["string"], "a decimal integer string")
-    } else if normalized.ends_with("_sats") || normalized.ends_with("_msats") {
+    } else if has("_sats") || has("_msats") {
         (
             &["integer", "string"],
             "an integer or decimal integer string",
         )
-    } else if normalized.ends_with("_percent") || is_duration_suffix(&normalized) {
+    } else if has("_percent") || is_duration_suffix(name) {
         (&["integer", "number"], "a numeric value")
-    } else if is_currency_minor_unit_suffix(&normalized) {
+    } else if is_currency_minor_unit_suffix(name) {
         (&["integer"], "an integer currency amount")
-    } else if normalized.ends_with("_rfc3339")
-        || normalized.ends_with("_url")
-        || normalized.ends_with("_bcp47")
-        || normalized.ends_with("_rfc3339_date")
-        || normalized.ends_with("_rfc3339_time")
-        || normalized.ends_with("_utc_offset")
+    } else if has("_url") {
+        (
+            &["string", "object"],
+            "a URL string or a collection of URLs",
+        )
+    } else if [
+        "_rfc3339",
+        "_bcp47",
+        "_rfc3339_date",
+        "_rfc3339_time",
+        "_utc_offset",
+    ]
+    .iter()
+    .any(|s| has(s))
     {
         (&["string"], "a string")
     } else {
         return;
     };
-
-    if !schema_accepts_any_type(schema, expected) {
-        findings.push(LintFinding::error(
+    if let Some(at) = incompatible_schema(schema, types, pointer, true) {
+        findings.push(LintFinding::new(
             "suffix_type_mismatch",
-            join_pointer(pointer, "type"),
+            at,
             format!("schema property {name:?} must allow {description}"),
         ));
     }
 }
 
-fn schema_accepts_any_type(schema: &Value, expected: &[&str]) -> bool {
-    let Some(object) = schema.as_object() else {
-        return true;
-    };
-
-    if let Some(schema_type) = object.get("type") {
-        let items_accepts = || match object.get("items") {
-            Some(items @ Value::Object(_)) => schema_accepts_any_type(items, expected),
-            _ => true,
+// Return the keyword that demonstrates a conflict. Unknown types of referenced
+// or unconstrained branches cannot supply evidence of incompatibility.
+fn incompatible_schema(
+    schema: &Value,
+    expected: &[&str],
+    pointer: &str,
+    allow_array: bool,
+) -> Option<String> {
+    let object = schema.as_object()?;
+    if let Some(ty) = object.get("type") {
+        let check = |name: &str| {
+            if name == "array" && allow_array {
+                return object.get("items").and_then(|items| {
+                    incompatible_schema(
+                        items,
+                        expected,
+                        &join_pointer(pointer, "items"),
+                        expected.contains(&"object"),
+                    )
+                });
+            }
+            if expected.contains(&name) || (name == "number" && expected.contains(&"integer")) {
+                None
+            } else {
+                Some(join_pointer(pointer, "type"))
+            }
         };
-        return match schema_type {
-            Value::String(value) if value == "array" => items_accepts(),
-            Value::String(value) => expected.contains(&value.as_str()),
-            Value::Array(values) => values.iter().any(|value| match value.as_str() {
-                Some("array") => items_accepts(),
-                Some(t) => expected.contains(&t),
-                None => false,
-            }),
-            _ => true,
+        let conflict = match ty {
+            Value::String(name) => check(name),
+            Value::Array(types)
+                if !types.is_empty()
+                    && types.iter().all(|ty| ty.as_str().and_then(check).is_some()) =>
+            {
+                Some(join_pointer(pointer, "type"))
+            }
+            _ => None,
         };
-    }
-
-    for keyword in ["anyOf", "oneOf"] {
-        if let Some(Value::Array(branches)) = object.get(keyword) {
-            return branches
-                .iter()
-                .any(|branch| schema_accepts_any_type(branch, expected));
+        if conflict.is_some() {
+            return conflict;
         }
     }
-    if let Some(Value::Array(branches)) = object.get("allOf") {
-        return branches
-            .iter()
-            .all(|branch| schema_accepts_any_type(branch, expected));
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Value::Array(branches)) = object.get(keyword) {
+            let at = join_pointer(pointer, keyword);
+            let mut conflicts = branches.iter().enumerate().map(|(i, branch)| {
+                incompatible_schema(branch, expected, &format!("{at}/{i}"), allow_array)
+            });
+            if keyword == "allOf" {
+                if let Some(conflict) = conflicts.find_map(|c| c) {
+                    return Some(conflict);
+                }
+            } else if conflicts.all(|c| c.is_some()) {
+                return Some(at);
+            }
+        }
     }
-    true
+    None
 }
 
 fn is_redacted_secret_literal(value: &Value) -> bool {
     matches!(value, Value::Null) || matches!(value, Value::String(text) if text == "***")
 }
 
-const REGISTERED_SUFFIXES: &[(&str, &[&str])] = &[
-    (
-        "duration",
-        &["_ns", "_us", "_ms", "_s", "_minutes", "_hours", "_days"],
-    ),
-    (
-        "timestamp",
-        &["_epoch_s", "_epoch_ms", "_epoch_ns", "_rfc3339"],
-    ),
-    (
-        "strict_string",
-        &["_rfc3339_date", "_rfc3339_time", "_bcp47", "_utc_offset"],
-    ),
-    ("size", &["_bytes"]),
-    ("percentage", &["_percent"]),
-    (
-        "currency",
-        &[
-            "_msats",
-            "_sats",
-            "_usd_cents",
-            "_eur_cents",
-            "_jpy",
-            "_{code}_cents",
-            "_{code}_micro",
-        ],
-    ),
-    ("sensitive", &["_secret", "_url"]),
-];
-
-const UNSUFFIXED_STEMS: &[(&str, &str)] = &[
-    ("timeout", "duration"),
-    ("elapsed", "duration"),
-    ("duration", "duration"),
-    ("ttl", "duration"),
-    ("interval", "duration"),
-    ("latency", "duration"),
-    ("delay", "duration"),
-    ("uptime", "duration"),
-    ("price", "currency"),
-    ("amount", "currency"),
-    ("cost", "currency"),
-    ("fee", "currency"),
-    ("balance", "currency"),
-    ("subtotal", "currency"),
-    ("revenue", "currency"),
-    ("created", "timestamp"),
-    ("updated", "timestamp"),
-    ("modified", "timestamp"),
-    ("expires", "timestamp"),
-    ("issued", "timestamp"),
-    ("timestamp", "timestamp"),
-    ("apikey", "sensitive"),
-    ("api_key", "sensitive"),
-    ("token", "sensitive"),
-    ("password", "sensitive"),
-    ("passwd", "sensitive"),
-    ("secret", "sensitive"),
-    ("credential", "sensitive"),
-];
-
-/// Whether a key already carries a suffix the renderer and redactor act on.
-///
-/// Matching is the convention's own rule — the suffix spelled all-lowercase or
-/// all-uppercase, never mixed — because this decides whether the linter stays
-/// quiet. Accepting `api_Secret` here would report a field as marked while
-/// `redaction.rs` leaves it in the clear, which is the one mistake a linter
-/// used as a leak guard must not make.
-fn has_registered_suffix(key: &str) -> bool {
-    REGISTERED_SUFFIXES
-        .iter()
-        .flat_map(|(_, suffixes)| suffixes.iter())
-        .any(|suffix| match suffix.strip_prefix("_{code}") {
-            Some(tail) => crate::formatting::strip_suffix_ci(key, tail)
-                .as_deref()
-                .and_then(|rest| rest.rsplit_once('_').map(|(_, code)| code.to_string()))
-                .is_some_and(|code| {
-                    (3..=4).contains(&code.len())
-                        && code
-                            .chars()
-                            .all(|character| character.is_ascii_alphabetic())
-                }),
-            None => crate::formatting::has_suffix_ci(key, suffix),
-        })
-}
-
-fn parse_json_number_text(text: &str) -> Option<Value> {
-    serde_json::from_str::<serde_json::Number>(text)
-        .ok()
-        .map(Value::Number)
-}
-
 fn is_numeric_suffix(key: &str) -> bool {
-    let has = |suffix: &str| crate::formatting::has_suffix_ci(key, suffix);
+    let has = |suffix: &str| has_suffix_ci(key, suffix);
     has("_bytes")
         || has("_epoch_s")
         || has("_epoch_ms")
@@ -780,91 +412,12 @@ fn is_numeric_suffix(key: &str) -> bool {
         || is_currency_minor_unit_suffix(key)
 }
 
-fn lint_missing_suffix(
-    key: &str,
-    value: &Value,
-    pointer: &str,
-    untyped_text_scalars: bool,
-    findings: &mut Vec<LintFinding>,
-) {
-    if value.is_null() || has_registered_suffix(key) {
-        return;
-    }
-    let lower = key.to_ascii_lowercase();
-    let category = if lower.ends_with("_at") {
-        Some("timestamp")
-    } else {
-        UNSUFFIXED_STEMS
-            .iter()
-            .find(|(stem, _)| {
-                lower == *stem
-                    || lower.ends_with(&format!("_{stem}"))
-                    || lower == format!("{stem}s")
-                    || lower.ends_with(&format!("_{stem}s"))
-            })
-            .map(|(_, category)| *category)
-    };
-    let Some(category) = category else {
-        return;
-    };
-    let is_plausible_scalar = |val: &Value| {
-        let is_numeric = val.is_number()
-            || (untyped_text_scalars && val.as_str().and_then(parse_json_number_text).is_some());
-        match category {
-            "duration" | "currency" | "size" | "percentage" => is_numeric,
-            "timestamp" => is_numeric || val.is_string(),
-            _ => val.is_string(),
-        }
-    };
-    let plausible = if let Some(items) = value.as_array() {
-        let mut has_non_null = false;
-        let mut all_valid = true;
-        for item in items {
-            if item.is_null() {
-                continue;
-            }
-            has_non_null = true;
-            if !is_plausible_scalar(item) {
-                all_valid = false;
-                break;
-            }
-        }
-        has_non_null && all_valid
-    } else {
-        is_plausible_scalar(value)
-    };
-    if !plausible {
-        return;
-    }
-    let suffixes = REGISTERED_SUFFIXES
-        .iter()
-        .find(|(name, _)| *name == category)
-        .map(|(_, suffixes)| suffixes.join(", "))
-        .unwrap_or_default();
-    let message = if category == "sensitive" {
-        format!(
-            "`{key}` looks like a credential but is not marked, so it is printed and logged in \
-             the clear. Rename it with one of: {suffixes}"
-        )
-    } else {
-        format!(
-            "`{key}` names a {category} but carries no unit, so a reader cannot tell what it \
-             means without asking. Rename it with one of: {suffixes}"
-        )
-    };
-    findings.push(LintFinding::warning(
-        "missing_suffix",
-        pointer.to_string(),
-        message,
-    ));
-}
-
 fn lint_suffix_scalar_message(key: &str, value: &Value) -> Option<String> {
     // Suffix recognition uses the convention's own matching rule, not a
     // case-folded approximation: a key the renderer treats as plain must not be
     // held to a suffix's type contract, or the fix the message asks for leaves
     // the field just as untreated as before.
-    let has = |suffix: &str| crate::formatting::has_suffix_ci(key, suffix);
+    let has = |suffix: &str| has_suffix_ci(key, suffix);
     if has("_bytes") {
         (!is_non_negative_integer(value))
             .then(|| format!("{key:?} must be a non-negative integer byte count"))
@@ -943,53 +496,29 @@ fn lint_suffix_type(
     untyped_text_scalars: bool,
     findings: &mut Vec<LintFinding>,
 ) {
-    if value.is_null() {
+    if value.is_null() || !has_registered_suffix(key) || has_suffix_ci(key, "_secret") {
         return;
     }
-    if untyped_text_scalars
-        && let Some(text) = value.as_str()
-        && is_numeric_suffix(key)
-    {
-        if text.is_empty() {
-            return;
-        }
-        let message = match parse_json_number_text(text) {
-            Some(num_val) => lint_suffix_scalar_message(key, &num_val),
-            None => Some(format!("{key:?} must be a decimal numeric text value")),
-        };
-        if let Some(message) = message {
-            findings.push(LintFinding::error(
-                "suffix_type_mismatch",
-                pointer.to_string(),
-                message,
-            ));
-        }
-        return;
-    }
-    let has = |suffix: &str| crate::formatting::has_suffix_ci(key, suffix);
-    if has("_url") {
+    if has_suffix_ci(key, "_url") {
         // Redaction walks a URL-marked collection into its string leaves, so a
         // collection is a shape the convention supports, not a type error. Only
         // the leaves are held to the single-URL rule.
         let message = match url_field_violation(value) {
             UrlFieldCheck::Ok => None,
             UrlFieldCheck::NotAUrl => Some(format!(
-                "{key:?} must be a single URL (no internal whitespace or bare credentials)"
+                "{key:?} must be a single URL (invalid URL spelling)"
             )),
             UrlFieldCheck::NotAString => Some(format!(
                 "{key:?} must be a URL string, or a collection whose leaves are URL strings"
             )),
         };
         if let Some(message) = message {
-            findings.push(LintFinding::error(
+            findings.push(LintFinding::new(
                 "suffix_type_mismatch",
                 pointer.to_string(),
                 message,
             ));
         }
-        return;
-    }
-    if has("_secret") {
         return;
     }
     if let Some(items) = value.as_array() {
@@ -998,16 +527,13 @@ fn lint_suffix_type(
                 continue;
             }
             let item_pointer = format!("{pointer}/{idx}");
-            // Only a suffix makes an element's type part of the contract: a
-            // plain collection name (`rows`, `edits`) may hold any shape.
             let message = if item.is_array() {
-                has_registered_suffix(key)
-                    .then(|| format!("{key:?} array elements must be scalar values"))
+                Some(format!("{key:?} array elements must be scalar values"))
             } else {
-                lint_suffix_scalar_message(key, item)
+                scalar_message(key, item, untyped_text_scalars)
             };
             if let Some(message) = message {
-                findings.push(LintFinding::error(
+                findings.push(LintFinding::new(
                     "suffix_type_mismatch",
                     item_pointer,
                     message,
@@ -1016,8 +542,8 @@ fn lint_suffix_type(
         }
         return;
     }
-    if let Some(message) = lint_suffix_scalar_message(key, value) {
-        findings.push(LintFinding::error(
+    if let Some(message) = scalar_message(key, value, untyped_text_scalars) {
+        findings.push(LintFinding::new(
             "suffix_type_mismatch",
             pointer.to_string(),
             message,
@@ -1025,35 +551,20 @@ fn lint_suffix_type(
     }
 }
 
-fn lint_unsafe_integer(value: &Value, pointer: &str, findings: &mut Vec<LintFinding>) {
-    let Value::Number(number) = value else {
-        return;
-    };
-    if !number_is_integer_literal(number) {
-        return;
+fn scalar_message(key: &str, value: &Value, untyped: bool) -> Option<String> {
+    if untyped
+        && let Some(text) = value.as_str()
+        && is_numeric_suffix(key)
+    {
+        if text.is_empty() {
+            return None;
+        }
+        return match parse_json_number_text(text) {
+            Some(number) => lint_suffix_scalar_message(key, &number),
+            None => Some(format!("{key:?} must be a decimal numeric text value")),
+        };
     }
-    let exceeds_safe_range = if let Some(value) = number.as_i128() {
-        value.unsigned_abs() > u128::from(MAX_SAFE_INTEGER)
-    } else if let Some(value) = number.as_u128() {
-        value > u128::from(MAX_SAFE_INTEGER)
-    } else if let Some(value) = number.as_f64() {
-        value.abs() > MAX_SAFE_INTEGER as f64
-    } else {
-        // An exact integer too large even for a finite f64 is necessarily
-        // outside JavaScript's safe-integer range.
-        true
-    };
-    if exceeds_safe_range {
-        findings.push(unsafe_integer_finding(pointer));
-    }
-}
-
-fn unsafe_integer_finding(pointer: &str) -> LintFinding {
-    LintFinding::error(
-        "unsafe_integer",
-        pointer.to_string(),
-        "integer exceeds JavaScript safe integer range ±(2^53-1)".to_string(),
-    )
+    lint_suffix_scalar_message(key, value)
 }
 
 fn is_integer(value: &Value) -> bool {
@@ -1078,17 +589,6 @@ fn is_non_negative_integer(value: &Value) -> bool {
 /// f64, while also accepting integers larger than u128.
 fn number_is_integer(number: &Number) -> bool {
     decimal_number_is_integer(&number.to_string())
-}
-
-/// Whether the producer wrote this number as an integer literal.
-///
-/// The unsafe-integer rule is about an integer that cannot survive a JavaScript
-/// round trip, so it keys off the written form rather than the mathematical
-/// value. `1.5e300` and `1.0e17` are float literals: already doubles by
-/// construction, carrying no exactness promise to break. `100000000000000000`
-/// does carry one, and breaks it.
-fn number_is_integer_literal(number: &Number) -> bool {
-    crate::formatting::number_is_integer_literal(number)
 }
 
 fn decimal_number_is_integer(text: &str) -> bool {
@@ -1157,7 +657,7 @@ fn is_decimal_integer_string(value: &Value) -> bool {
 fn is_duration_suffix(key: &str) -> bool {
     ["_ns", "_us", "_ms", "_s", "_minutes", "_hours", "_days"]
         .iter()
-        .any(|suffix| crate::formatting::has_suffix_ci(key, suffix))
+        .any(|suffix| has_suffix_ci(key, suffix))
 }
 
 /// Whether a key names a currency minor unit the formatter actually formats.
@@ -1166,9 +666,9 @@ fn is_duration_suffix(key: &str) -> bool {
 /// `total_cents` is not a registered suffix, and holding it to the integer rule
 /// would demand a fix that changes nothing about how the field is rendered.
 fn is_currency_minor_unit_suffix(key: &str) -> bool {
-    crate::formatting::extract_currency_code(key).is_some()
-        || crate::formatting::extract_currency_code_micro(key).is_some()
-        || crate::formatting::has_suffix_ci(key, "_jpy")
+    currency_code(key, "_cents").is_some()
+        || currency_code(key, "_micro").is_some()
+        || has_suffix_ci(key, "_jpy")
 }
 
 /// How a `_url`-marked value compares to the shapes redaction handles.
@@ -1184,14 +684,19 @@ fn url_field_violation(value: &Value) -> UrlFieldCheck {
     match value {
         Value::Null => UrlFieldCheck::Ok,
         Value::String(text) => {
-            if is_wellformed_url_field(text) {
+            if crate::redaction::valid_url_field(text) {
                 UrlFieldCheck::Ok
             } else {
                 UrlFieldCheck::NotAUrl
             }
         }
         Value::Array(items) => first_url_violation(items.iter()),
-        Value::Object(entries) => first_url_violation(entries.values()),
+        Value::Object(entries) => first_url_violation(
+            entries
+                .iter()
+                .filter(|(key, _)| !has_suffix_ci(key, "_secret"))
+                .map(|(_, value)| value),
+        ),
         _ => UrlFieldCheck::NotAString,
     }
 }
@@ -1206,78 +711,156 @@ fn first_url_violation<'value>(values: impl Iterator<Item = &'value Value>) -> U
     UrlFieldCheck::Ok
 }
 
-fn is_wellformed_url_field(value: &str) -> bool {
-    if is_scheme_prefixed_url(value) || is_scheme_prefixed_url(value.trim()) {
-        return true;
-    }
-    !value.chars().any(char::is_whitespace) && !value.contains('@')
-}
-
-fn is_scheme_prefixed_url(value: &str) -> bool {
-    if value.bytes().any(|byte| byte.is_ascii_whitespace()) {
-        return false;
-    }
-    let bytes = value.as_bytes();
-    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
-        return false;
-    }
-    let mut index = 1;
-    while index < bytes.len() {
-        let character = bytes[index];
-        if character.is_ascii_alphanumeric() || matches!(character, b'+' | b'-' | b'.') {
-            index += 1;
-        } else {
-            break;
-        }
-    }
-    value[index..].starts_with("://")
-}
-
-fn join_pointer(base: &str, token: &str) -> String {
-    let escaped = token.replace('~', "~0").replace('/', "~1");
-    if base.is_empty() {
-        format!("/{escaped}")
-    } else {
-        format!("{base}/{escaped}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        LintOptions, LintSeverity, REGISTERED_SUFFIXES, RedactionCanaryError,
-        assert_no_lint_findings, assert_redaction_canary_absent, assert_strict_event, lint_value,
+        LintOptions, RedactionCanaryError, assert_no_lint_findings, assert_redaction_canary_absent,
+        assert_strict_event, lint_value,
     };
+    use crate::suffix::REGISTERED_SUFFIXES;
     use serde_json::{Value, json};
 
     #[test]
-    fn lint_fields_separately_from_their_values() {
-        let options = LintOptions::default().runtime_values();
-        let findings = super::lint_field_value("total_bytes", &json!([12, "8 MB"]), options);
-        assert!(findings.iter().any(|finding| {
-            finding.rule_id == "suffix_type_mismatch" && finding.pointer == "/1"
-        }));
-        let findings = assert_no_lint_findings(&json!({"rows": "1,200"})).unwrap_err();
-        assert_eq!(findings[0].rule_id, "formatted_quantity_string");
-        assert_eq!(findings[0].pointer, "/rows");
+    fn assertions_return_only_contract_violations() {
+        let options = LintOptions::default();
+        let legal = json!({"build": "8165", "rows": "1,200", "timeout": 5});
+        assert_no_lint_findings(&legal).unwrap();
+        for (key, value) in legal.as_object().unwrap() {
+            assert!(super::lint_field_value(key, value, options).is_empty());
+        }
+
+        let mixed = json!({"rows": "1,200", "x~/size_bytes": [0, "8 MB"], "when_rfc3339": "today"});
+        let violations = assert_no_lint_findings(&mixed).unwrap_err();
+        assert_eq!(violations, lint_value(&mixed, options));
+        assert_eq!(violations.len(), 2);
+        for (pointer, finding) in ["/when_rfc3339", "/x~0~1size_bytes/1"]
+            .into_iter()
+            .zip(&violations)
+        {
+            assert_eq!(finding.pointer, pointer);
+            assert_eq!(finding.rule_id, "suffix_type_mismatch");
+            assert_eq!(
+                serde_json::to_value(finding).unwrap(),
+                json!({
+                    "rule_id": finding.rule_id, "pointer": pointer, "message": finding.message,
+                })
+            );
+        }
+        for (value, pointer) in [(json!("8 MB"), ""), (json!([12, "8 MB"]), "/1")] {
+            let findings = super::lint_field_value("total_bytes", &value, options);
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].pointer, pointer);
+        }
     }
 
     #[test]
-    fn public_lint_api_reports_and_filters_findings() {
-        let value = json!({
-            "timeout": 5,
-            "size_bytes": "large",
-            "created_rfc3339": "not-a-time"
-        });
-        let findings = lint_value(&value, LintOptions::default());
-        assert_eq!(findings.len(), 3);
+    fn only_integer_literals_outside_the_portable_range_fail() {
+        let values = serde_json::from_str(
+            r#"[-9007199254740991,9007199254740991,-9007199254740992,9007199254740992,9007199254740992.0,1e19,"9007199254740992"]"#,
+        ).unwrap();
+        let findings = assert_no_lint_findings(&values).unwrap_err();
+        assert_eq!(
+            findings
+                .iter()
+                .map(|f| (f.rule_id.as_str(), f.pointer.as_str()))
+                .collect::<Vec<_>>(),
+            [("unsafe_integer", "/2"), ("unsafe_integer", "/3")]
+        );
+    }
+
+    #[test]
+    fn schema_declarations_and_instances_have_distinct_roles() {
+        let schema = LintOptions::new().schema_properties();
+        let literal = json!({"properties":{"option_secret":{"default":"canary"}}});
+        assert_no_lint_findings(&literal).unwrap();
+        let findings = lint_value(&literal, schema);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].pointer, "/properties/option_secret/default");
+        assert!(!findings[0].message.contains("canary"));
+
+        let declarations = json!({"properties":{
+            "size_bytes":{"type":"number"}, "size_bYtEs":{"type":"string"},
+            "value_Secret":{"example":42}, "LINKS_URL":{"type":["object","array"],"items":{"type":"string"}},
+        }});
+        assert!(lint_value(&declarations, schema).is_empty());
+        assert!(assert_no_lint_findings(&declarations).is_err());
+        let nested = json!({"$defs":{"properties":{"properties":{
+            "sample":{"default":literal, "example":{"properties":{"size_bytes":{"type":"integer"}}}},
+            "bad_ms":{"allOf":[{"type":"array","items":{"type":"string"}}]},
+        }}}});
+        let errors = lint_value(&nested, schema);
+        let pointers: Vec<_> = errors.iter().map(|f| f.pointer.as_str()).collect();
+        assert_eq!(
+            pointers,
+            [
+                "/$defs/properties/properties/bad_ms/allOf/0/items/type",
+                "/$defs/properties/properties/sample/example/properties/size_bytes"
+            ]
+        );
+    }
+
+    #[test]
+    fn schema_const_and_enum_protect_secrets() {
+        let options = LintOptions::new().schema_properties();
+        let schema = json!({"properties": {
+            "api_key_secret": {"type": "string", "const": "sample", "enum": [null, "***", "sample"]}
+        }});
+        let findings = lint_value(&schema, options);
+        assert_eq!(
+            findings
+                .iter()
+                .map(|item| item.pointer.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/properties/api_key_secret/const",
+                "/properties/api_key_secret/enum/2"
+            ]
+        );
         assert!(
             findings
                 .iter()
-                .any(|finding| finding.severity == LintSeverity::Warning)
+                .all(|item| item.rule_id == "secret_schema_value_exposed")
         );
-        let errors = lint_value(&value, LintOptions::errors_only());
-        assert_eq!(errors.len(), 2);
+        let redacted = json!({"properties": {
+            "api_key_secret": {"type": "string", "const": "***", "enum": [null, "***"]}
+        }});
+        assert!(lint_value(&redacted, options).is_empty());
+    }
+
+    #[test]
+    fn untyped_input_applies_to_data_inside_schema_documents() {
+        let options = LintOptions::new()
+            .schema_properties()
+            .untyped_text_scalars(true);
+        let value = json!({"properties": {
+            "bad_ms": {"type":"string"},
+            "retry_ms": ["5000", "", null, "5s"],
+            "size_bytes": {"example":"1024"},
+            "sample": {"example":{"properties":{"size_bytes":"1024"}}},
+        }});
+        let errors = lint_value(&value, options);
+        assert_eq!(
+            errors
+                .iter()
+                .map(|f| f.pointer.as_str())
+                .collect::<Vec<_>>(),
+            ["/properties/bad_ms/type", "/properties/retry_ms/3"]
+        );
+    }
+
+    #[test]
+    fn url_shape_matches_redaction_at_collection_leaves() {
+        let good =
+            json!({"links_url":[{"token_secret":42, "next":"/cb"}, " https://example.org/ "]});
+        assert_no_lint_findings(&good).unwrap();
+        for bad in [
+            "prefix=https://host/",
+            "user@host",
+            "two paths",
+            "https://a\u{000b}b",
+        ] {
+            assert!(assert_no_lint_findings(&json!({"links_url":[bad]})).is_err());
+        }
     }
 
     #[test]
@@ -1292,7 +875,7 @@ mod tests {
         )
         .unwrap_or_else(|error| panic!("{error}"));
 
-        assert!(lint_value(&value, LintOptions::errors_only()).is_empty());
+        assert!(lint_value(&value, LintOptions::default()).is_empty());
     }
 
     #[test]
@@ -1312,7 +895,7 @@ mod tests {
             }"#,
         )
         .unwrap_or_else(|error| panic!("{error}"));
-        let findings = lint_value(&value, LintOptions::errors_only());
+        let findings = lint_value(&value, LintOptions::default());
 
         assert_eq!(
             findings
@@ -1328,7 +911,7 @@ mod tests {
         let value: Value =
             serde_json::from_str(r#"{"huge_count":340282366920938463463374607431768211456}"#)
                 .unwrap_or_else(|error| panic!("{error}"));
-        let findings = lint_value(&value, LintOptions::errors_only());
+        let findings = lint_value(&value, LintOptions::default());
 
         assert!(
             findings
@@ -1352,45 +935,6 @@ mod tests {
             assert_redaction_canary_absent("contains canary-42", "canary-42"),
             Err(RedactionCanaryError::Exposed)
         );
-    }
-
-    /// The missing-suffix rule reads intent from the name, so what it stays
-    /// quiet about matters as much as what it reports. Driven through the
-    /// public entry point rather than the private helper, so a later move of
-    /// the rule cannot take the pin with it.
-    #[test]
-    fn missing_suffix_reads_intent_from_the_name() {
-        for (label, value) in [
-            ("bare dimension name", json!({"timeout": 5000})),
-            ("suffixed dimension name", json!({"request_timeout": 1})),
-            ("_at timestamp", json!({"expires_at": 1})),
-        ] {
-            let findings = lint_value(&json!(value), LintOptions::default());
-            assert!(
-                findings.iter().any(|f| f.rule_id == "missing_suffix"),
-                "{label}: expected a missing_suffix warning, got {findings:?}"
-            );
-        }
-
-        for (label, value) in [
-            ("already labelled duration", json!({"timeout_ms": 5000})),
-            ("already labelled currency", json!({"price_gbp_cents": 1})),
-            ("already labelled secret", json!({"api_key_secret": "sk"})),
-            // A dimension name over a container is a config block, not a bare
-            // number. This is the guard that has no other test.
-            (
-                "dimension name over a container",
-                json!({"timeout": {"connect": 1}}),
-            ),
-            ("credentials block", json!({"credentials": {"user": "x"}})),
-            ("unrelated name", json!({"name": "demo"})),
-        ] {
-            let findings = lint_value(&json!(value), LintOptions::default());
-            assert!(
-                findings.is_empty(),
-                "{label}: expected no findings, got {findings:?}"
-            );
-        }
     }
 
     /// A canary is only useful if escaping cannot hide it. Every case here is a

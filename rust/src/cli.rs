@@ -12,6 +12,12 @@ use serde_json::Value;
 
 /// Parsed and normalized log filters (trimmed, lowercased, deduplicated).
 ///
+/// Normalization is ASCII-only in every SDK: entries are trimmed of ASCII
+/// whitespace (space, tab, LF, FF, CR) and only ASCII letters are lowercased.
+/// Event names are identifiers, and Unicode case mapping and whitespace sets
+/// differ between runtimes, so a filter must not select different events
+/// depending on which SDK parsed it.
+///
 /// Semantics (a stable contract):
 /// - An **empty** set emits no logs (filtering is opt-in, not opt-out).
 /// - The single wildcard word `"all"` emits every log. (`"*"` is not special —
@@ -25,8 +31,9 @@ use serde_json::Value;
 pub struct LogFilters(Vec<String>);
 
 impl LogFilters {
-    /// Create a new LogFilters from filter strings. Entries are trimmed,
-    /// lowercased, and de-duplicated; empty entries are dropped.
+    /// Create a new LogFilters from filter strings. Entries are trimmed
+    /// (ASCII whitespace), lowercased (ASCII letters), and de-duplicated; empty
+    /// entries are dropped. The set is immutable afterwards.
     pub fn new<I, S>(filters: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -34,7 +41,10 @@ impl LogFilters {
     {
         let mut out: Vec<String> = Vec::new();
         for entry in filters {
-            let s = entry.as_ref().trim().to_ascii_lowercase();
+            let s = entry
+                .as_ref()
+                .trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r'))
+                .to_ascii_lowercase();
             if !s.is_empty() && !out.contains(&s) {
                 out.push(s);
             }
@@ -350,6 +360,25 @@ impl<W: std::io::Write> CliEmitter<W> {
         self.finish(json_result(payload).build(), 0)
     }
 
+    /// Emit a result whose source can carry native non-finite numbers.
+    /// YAML preserves these numbers and plain displays their spellings.
+    /// JSON returns a document error before emitting anything.
+    pub fn finish_document_result(
+        &mut self,
+        payload: crate::document::Value,
+    ) -> crate::document::DocumentResult<u8> {
+        use crate::document::Value as DocumentValue;
+
+        let json = payload.project_output(self.format != OutputFormat::Json, &mut Vec::new())?;
+        let event = json_result(json).build().into_value();
+        let original = DocumentValue::Object([("result".into(), payload)].into_iter().collect());
+        let written = self.write_event_with_source(event, Some(&original));
+        Ok(match written {
+            Ok(()) | Err(CliEmitterError::Write(_)) => self.exit_code(0),
+            Err(_) => self.exit_code(1),
+        })
+    }
+
     /// The exit code a command that meant to exit `intended` must use, given
     /// everything this emitter has written.
     ///
@@ -419,6 +448,14 @@ impl<W: std::io::Write> CliEmitter<W> {
     }
 
     fn write_event(&mut self, event: Value) -> Result<(), CliEmitterError> {
+        self.write_event_with_source(event, None)
+    }
+
+    fn write_event_with_source(
+        &mut self,
+        event: Value,
+        source: Option<&crate::document::Value>,
+    ) -> Result<(), CliEmitterError> {
         validate_protocol_event(&event, self.strict_protocol)
             .map_err(CliEmitterError::Validation)?;
         let kind = event.get("kind").and_then(Value::as_str).ok_or_else(|| {
@@ -453,7 +490,14 @@ impl<W: std::io::Write> CliEmitter<W> {
         }
         self.ensure_writable()?;
         let terminal = matches!(kind, "result" | "error");
-        let rendered = crate::formatting::render(&event, self.format, &self.output_options);
+        let rendered = if let (OutputFormat::Yaml, Some(source)) = (self.format, source) {
+            crate::formatting::render_yaml_value(
+                &self.output_options.redaction.value(&event),
+                Some(source),
+            )
+        } else {
+            crate::formatting::render(&event, self.format, &self.output_options)
+        };
         // Finite mode (a diagnostic sink is present) splits by kind: `result`
         // stays on the primary writer (stdout), while `error`/`progress`/`log`
         // are diagnostics routed to the diagnostic writer (stderr). Event-stream
@@ -523,7 +567,7 @@ impl CliEmitter<Box<dyn std::io::Write>> {
 /// (e.g. `"afdata"`); `display_name` is an optional human-facing product name
 /// (e.g. `"Agent-First Data"`); `build` is an opaque caller-supplied identifier (a git
 /// commit SHA, for example) — its meaning is entirely up to the caller. Both
-/// are `None` when unavailable, and simply absent from the payload.
+/// are `None` or empty when unavailable, and simply absent from the payload.
 pub fn build_cli_version(
     name: &str,
     display_name: Option<&str>,
@@ -535,10 +579,10 @@ pub fn build_cli_version(
         "name": name,
         "version": version,
     });
-    if let Some(display_name) = display_name {
+    if let Some(display_name) = display_name.filter(|text| !text.is_empty()) {
         payload["display_name"] = Value::String(display_name.to_string());
     }
-    if let Some(build) = build {
+    if let Some(build) = build.filter(|text| !text.is_empty()) {
         payload["build"] = Value::String(build.to_string());
     }
     json_result(payload).build()

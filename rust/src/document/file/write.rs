@@ -56,7 +56,7 @@ fn document_io_error(operation: &str, error: crate::atomic_file::AtomicError) ->
 pub(super) fn write_atomic(path: &Path, bytes: &[u8], operation: &str) -> DocumentResult<()> {
     let metadata = guard_mutation(path, operation)?;
     crate::AtomicWrite::new(bytes)
-        .with_permissions(Some(metadata.permissions()))
+        .with_target_metadata(Some(metadata))
         .write(path)
         .map_err(|error| document_io_error(operation, error))
 }
@@ -67,7 +67,7 @@ pub(super) fn write_atomic_create(
     options: CreateOptions,
 ) -> DocumentResult<()> {
     let operation = "create";
-    let mut existing_permissions = None;
+    let mut existing_metadata = None;
     match fs::symlink_metadata(path) {
         Ok(_) => match options.mode {
             CreateMode::NewOnly => {
@@ -77,7 +77,7 @@ pub(super) fn write_atomic_create(
             }
             CreateMode::Replace => {
                 let metadata = guard_mutation(path, operation)?;
-                existing_permissions = Some(metadata.permissions());
+                existing_metadata = Some(metadata);
             }
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -90,13 +90,9 @@ pub(super) fn write_atomic_create(
 
     // A replace with no explicit mode keeps the target's own permissions,
     // exactly as `save()` does; only a first creation falls back to 0o600.
-    let unix_mode = options.effective_unix_mode(existing_permissions.is_some());
-    let preserved = unix_mode
-        .is_none()
-        .then(|| existing_permissions.clone())
-        .flatten();
+    let unix_mode = options.effective_unix_mode(existing_metadata.is_some());
     let mut request = crate::AtomicWrite::new(bytes)
-        .with_permissions(preserved)
+        .with_target_metadata(existing_metadata)
         .with_unix_mode(unix_mode);
     if options.mode == CreateMode::NewOnly {
         request = request.new_only();

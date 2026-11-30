@@ -271,6 +271,14 @@ fn help_is_generated_from_combinations() {
         help.model().defaults.get("--mode"),
         Some(&CliValue::String("cli".to_string()))
     );
+    let query_about = shapes[0].about.as_deref().unwrap();
+    let pipe_about = shapes[1].about.as_deref().unwrap();
+    assert!(query_about.contains("--mode=cli"));
+    assert!(query_about.contains("--output-to=split"));
+    assert!(!pipe_about.contains("--mode="));
+    assert!(pipe_about.contains("--output-to=stdout"));
+    assert_eq!(help.model().defaults["--output"].as_str(), Some("json"));
+    assert!(!help.model().defaults.contains_key("--output-to"));
     assert!(shapes.iter().all(|shape| shape.about.is_some()));
 }
 
@@ -1775,4 +1783,38 @@ fn a_literal_value_never_appears_in_a_read_error() {
     assert_eq!(error.problem, InvocationReadProblem::WrongType);
     assert!(!error.to_string().contains("hunter2"), "{error}");
     assert!(!format!("{error:?}").contains("hunter2"), "{error:?}");
+}
+
+#[test]
+fn stdout_file_conflict_uses_registered_stream_destinations() {
+    let spec = CliSpec::new("demo", "1.0.0")
+        .command(
+            CommandSpec::root().combination(
+                Combination::new("stream").action("stream").output(
+                    OutputSpec::protocol_stream(["json"], ["stdout", "stderr"], "json", "stdout")
+                        .file_sinks(["stdout"]),
+                ),
+            ),
+        )
+        .build()
+        .unwrap();
+    let CliOutcome::Help(help) = spec.resolve_from(["demo", "--help"]).unwrap() else {
+        panic!("expected help");
+    };
+    let expected = "Cannot be combined with --output-to stderr.";
+    assert_eq!(help.model().notes["--stdout-file"], expected);
+    assert!(help.plain().contains(expected));
+    let error = spec
+        .resolve_from([
+            "demo",
+            "--output-to",
+            "stderr",
+            "--stdout-file",
+            "output.json",
+        ])
+        .unwrap_err();
+    assert_eq!(
+        error.hint,
+        "drop --stdout-file or choose --output-to stdout"
+    );
 }

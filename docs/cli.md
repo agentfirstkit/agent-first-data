@@ -36,7 +36,7 @@ A **shape** is one legal set of arguments that may appear together, under a stab
 - [`afdata has`](#afdata-has) — Print true or false, with no trailing newline, for whether KEY exists; null counts as present
 - [`afdata json`](#afdata-json) — Read a document or subtree as one line of compact JSON with a trailing newline, no envelope; secrets are redacted as in get
 - [`afdata keys`](#afdata-keys) — List child names as raw lines, without their parent path
-- [`afdata lint`](#afdata-lint) — Lint structured data for deterministic AFDATA issues
+- [`afdata lint`](#afdata-lint) — Check AFDATA contracts and suggest naming or value improvements
 - [`afdata object`](#afdata-object) — Build one JSON object from arguments, as one line of compact JSON with a trailing newline
 - [`afdata path`](#afdata-path) — Join literal key segments into one dot-path, escaping backslash, `.` and `*`; raw stdout bytes with no trailing newline
 - [`afdata paths`](#afdata-paths) — List each child's full dot-path as raw lines
@@ -61,6 +61,8 @@ Add an element to a keyed list
 afdata add <FILE> <KEY> <SLUG> [<FIELD=VALUE>...] --slug-field <FIELD> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter>] [--max-file-bytes <BYTES>]
 ```
 
+If omitted, `--max-file-bytes` = `16777216`.
+
 | Argument | Meaning |
 |---|---|
 | `FILE` | Document file to mutate |
@@ -69,7 +71,7 @@ afdata add <FILE> <KEY> <SLUG> [<FIELD=VALUE>...] --slug-field <FIELD> [--input-
 | `FIELD=VALUE` | Additional string fields |
 | `--slug-field` | Field that identifies each list element |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document file to read, in bytes |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 
 ### `afdata array`
 
@@ -104,6 +106,10 @@ afdata count <FILE> <KEY> [--missing-ok] [--input-format <json|toml|yaml|yml|dot
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
+#### Shared defaults
+
+If omitted, `--max-file-bytes` = `16777216`.
+
 Arguments across every shape above:
 
 | Argument | Meaning |
@@ -112,7 +118,7 @@ Arguments across every shape above:
 | `KEY` | Optional dot-path to an object or array; omitted means the document root |
 | `--missing-ok` | Print 0 when the path leads to no container (missing, through a scalar, or null) |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document file to read, in bytes |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 | `--slug-field` | Field naming each element of an array on the path |
 
 ### `afdata emit error`
@@ -182,6 +188,10 @@ afdata get <FILE> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontm
 afdata get <FILE> <KEY> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>] [--secret-name <FIELD>...]
 ```
 
+#### Shared defaults
+
+If omitted, `--max-file-bytes` = `16777216`.
+
 Arguments across every shape above:
 
 | Argument | Meaning |
@@ -189,7 +199,7 @@ Arguments across every shape above:
 | `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
 | `KEY` | Optional dot-path |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document file to read, in bytes |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 | `--slug-field` | Field naming each element of an array on the path |
 | `--secret-name` | Extra exact field name to redact |
 
@@ -219,12 +229,14 @@ afdata has <FILE> <KEY> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
+If omitted, `--max-file-bytes` = `16777216`.
+
 | Argument | Meaning |
 |---|---|
 | `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
 | `KEY` | Dot-path to test |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document file to read, in bytes |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 | `--slug-field` | Field naming each element of an array on the path |
 
 ### `afdata json`
@@ -245,6 +257,10 @@ afdata json <FILE> <KEY> [--reveal-secret] [--default <JSON>] [--input-format <j
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
+#### Shared defaults
+
+If omitted, `--max-file-bytes` = `16777216`.
+
 Arguments across every shape above:
 
 | Argument | Meaning |
@@ -254,7 +270,7 @@ Arguments across every shape above:
 | `--reveal-secret` | Allow secret values and URL credentials |
 | `--default` | Fallback JSON text, printed as compact JSON, when the path leads to no value (missing, through a scalar, or null) |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document file to read, in bytes |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 | `--slug-field` | Field naming each element of an array on the path |
 | `--secret-name` | Extra exact field name to redact |
 
@@ -282,6 +298,10 @@ afdata keys <FILE> <KEY> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
+#### Shared defaults
+
+If omitted, `--max-file-bytes` = `16777216`.
+
 Arguments across every shape above:
 
 | Argument | Meaning |
@@ -289,7 +309,7 @@ Arguments across every shape above:
 | `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
 | `KEY` | Optional container dot-path |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document file to read, in bytes |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 | `--slug-field` | Field naming each element of an array on the path |
 | `--missing-ok` | Print nothing and succeed when the path leads to no container (missing, through a scalar, or null) |
 | `--slugs` | When KEY is an array, list each element's --slug-field value instead of its index |
@@ -297,18 +317,21 @@ Arguments across every shape above:
 
 ### `afdata lint`
 
-Lint structured data for deterministic AFDATA issues
+Check AFDATA contracts and suggest naming or value improvements
 
 ```
-afdata lint <INPUT> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|plist>] [--max-file-bytes <BYTES>] [--min-severity <warning|error>]
+afdata lint <INPUT> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|plist>] [--max-file-bytes <BYTES>] [--violations-only] [--schema]
 ```
+
+If omitted, `--max-file-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
 | `INPUT` | Input file, or - for stdin |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document file to read, in bytes |
-| `--min-severity` | Lowest severity to report; `error` drops the heuristic checks |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
+| `--violations-only` | Check contracts and skip advisory analysis |
+| `--schema` | Interpret schema property declarations in the input |
 
 ### `afdata object`
 
@@ -337,7 +360,7 @@ Output: raw bytes on success; rejects `--output` and `--output-to`; redirect wit
 
 | Argument | Meaning |
 |---|---|
-| `SEGMENT` | One literal key or index; must not be empty |
+| `SEGMENT` | One literal key or index. Empty keys are allowed in a multi-segment path |
 
 ### `afdata paths`
 
@@ -363,6 +386,10 @@ afdata paths <FILE> <KEY> [--input-format <json|toml|yaml|yml|dotenv|env|ini|tom
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
+#### Shared defaults
+
+If omitted, `--max-file-bytes` = `16777216`.
+
 Arguments across every shape above:
 
 | Argument | Meaning |
@@ -370,7 +397,7 @@ Arguments across every shape above:
 | `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
 | `KEY` | Optional container dot-path |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document file to read, in bytes |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 | `--slug-field` | Field naming each element of an array on the path |
 | `--missing-ok` | Print nothing and succeed when the path leads to no container (missing, through a scalar, or null) |
 | `--slugs` | When KEY is an array, list each element's --slug-field value instead of its index |
@@ -384,6 +411,8 @@ Remove a keyed-list element by slug
 afdata remove <FILE> <KEY> <SLUG> --slug-field <FIELD> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter>] [--max-file-bytes <BYTES>]
 ```
 
+If omitted, `--max-file-bytes` = `16777216`.
+
 | Argument | Meaning |
 |---|---|
 | `FILE` | Document file to mutate |
@@ -391,22 +420,25 @@ afdata remove <FILE> <KEY> <SLUG> --slug-field <FIELD> [--input-format <json|tom
 | `SLUG` | Element slug |
 | `--slug-field` | Field that identifies each list element |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document file to read, in bytes |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 
 ### `afdata render`
 
 Render JSON or JSONL through AFDATA redaction and formatting
 
 ```
-afdata render <INPUT> [--secret-name <FIELD>...]
+afdata render <INPUT> [--secret-name <FIELD>...] [--max-file-bytes <BYTES>]
 ```
+
+If omitted, `--max-file-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
 | `INPUT` | Input file, or - for stdin |
 | `--secret-name` | Extra exact field name to redact |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 
-**Output:** Rendered input values or JSONL, without a `result` envelope. Successful values follow `--output-to`; `split` writes them to stdout.
+**Output:** Rendered input values or JSONL, without a `result` envelope. A single value has no final newline. Multi-value JSONL input produces newline-terminated values, separated by YAML document markers in YAML mode. Successful values follow `--output-to`; `split` writes them to stdout.
 
 ### `afdata set`
 
@@ -417,6 +449,8 @@ Set a value at a dot-path, creating missing object parents
 ```
 afdata set <FILE> <KEY> <VALUE> [--value-type <string|number|bool|json>] [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>]
 ```
+
+If omitted, `--value-type` = `string`.
 
 #### `set-null` — Set the key to null; takes no VALUE
 
@@ -430,6 +464,10 @@ afdata set <FILE> <KEY> --value-type null [--input-format <json|toml|yaml|yml|do
 afdata set <FILE> <KEY> --secret-from <SOURCE> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>]
 ```
 
+#### Shared defaults
+
+If omitted, `--max-file-bytes` = `16777216`.
+
 Arguments across every shape above:
 
 | Argument | Meaning |
@@ -440,7 +478,7 @@ Arguments across every shape above:
 | `--value-type` | Exact VALUE type |
 | `--secret-from` | Read a secret string from stdin, prompt, fd:N, or env:VAR |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document file to read, in bytes |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 | `--slug-field` | Field naming each element of an array on the path |
 
 ### `afdata shell bash`
@@ -463,11 +501,17 @@ Install the Agent-First Data skill
 afdata skill install [--agent all] [--scope <personal|workspace>] [--force]
 ```
 
+If omitted, `--agent` = `all`.
+
 #### `skill-install-agent` — Install into one named agent; only this shape accepts --skills-dir
 
 ```
 afdata skill install --agent <codex|claude-code|opencode|hermes> [--scope <personal|workspace>] [--skills-dir <PATH>] [--force]
 ```
+
+#### Shared defaults
+
+If omitted, `--scope` = `personal`.
 
 Arguments across every shape above:
 
@@ -488,11 +532,17 @@ Report whether the Agent-First Data skill is installed, valid, and current
 afdata skill status [--agent all] [--scope <personal|workspace>]
 ```
 
+If omitted, `--agent` = `all`.
+
 #### `skill-status-agent` — Report on one named agent; only this shape accepts --skills-dir
 
 ```
 afdata skill status --agent <codex|claude-code|opencode|hermes> [--scope <personal|workspace>] [--skills-dir <PATH>]
 ```
+
+#### Shared defaults
+
+If omitted, `--scope` = `personal`.
 
 Arguments across every shape above:
 
@@ -512,11 +562,17 @@ Remove the Agent-First Data skill that afdata installed
 afdata skill uninstall [--agent all] [--scope <personal|workspace>] [--force]
 ```
 
+If omitted, `--agent` = `all`.
+
 #### `skill-uninstall-agent` — Remove from one named agent; only this shape accepts --skills-dir
 
 ```
 afdata skill uninstall --agent <codex|claude-code|opencode|hermes> [--scope <personal|workspace>] [--skills-dir <PATH>] [--force]
 ```
+
+#### Shared defaults
+
+If omitted, `--scope` = `personal`.
 
 Arguments across every shape above:
 
@@ -532,12 +588,15 @@ Arguments across every shape above:
 Validate an Agent Skill
 
 ```
-afdata skill validate <INPUT>
+afdata skill validate <INPUT> [--max-file-bytes <BYTES>]
 ```
+
+If omitted, `--max-file-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
 | `INPUT` | SKILL.md file, directory, or - for stdin |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 
 ### `afdata unset`
 
@@ -547,12 +606,14 @@ Remove one document entry
 afdata unset <FILE> <KEY> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>]
 ```
 
+If omitted, `--max-file-bytes` = `16777216`.
+
 | Argument | Meaning |
 |---|---|
 | `FILE` | Document file to mutate |
 | `KEY` | Dot-path to remove |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document file to read, in bytes |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 | `--slug-field` | Field naming each element of an array on the path |
 
 ### `afdata validate`
@@ -560,14 +621,17 @@ afdata unset <FILE> <KEY> [--input-format <json|toml|yaml|yml|dotenv|env|ini|tom
 Validate protocol-v1 events or a finite event stream
 
 ```
-afdata validate <INPUT> [--strict] [--per-event]
+afdata validate <INPUT> [--strict] [--per-event] [--max-file-bytes <BYTES>]
 ```
+
+If omitted, `--max-file-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
 | `INPUT` | Input file, or - for stdin |
 | `--strict` | Enforce the strict protocol profile |
 | `--per-event` | Validate values independently without stream lifecycle rules |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 
 ### `afdata value`
 
@@ -579,6 +643,8 @@ afdata value <FILE> <KEY> [--reveal-secret] [--default <VALUE>] [--input-format 
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
+If omitted, `--max-file-bytes` = `16777216`.
+
 | Argument | Meaning |
 |---|---|
 | `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
@@ -586,7 +652,7 @@ Output: raw bytes on success; rejects `--output` and `--output-to`; redirect wit
 | `--reveal-secret` | Allow secret values and URL credentials |
 | `--default` | Fallback when the path leads to no value (missing, through a scalar, or null) |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document file to read, in bytes |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 | `--slug-field` | Field naming each element of an array on the path |
 | `--secret-name` | Extra exact field name to redact |
 
@@ -600,6 +666,8 @@ afdata values <FILE> <KEY>... [--reveal-secret] [--default <VALUE>] [--missing-o
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
+If omitted, `--max-file-bytes` = `16777216`.
+
 | Argument | Meaning |
 |---|---|
 | `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
@@ -609,7 +677,7 @@ Output: raw bytes on success; rejects `--output` and `--output-to`; redirect wit
 | `--missing-ok` | A KEY whose `*` container, or any segment before it, is missing contributes no records; a missing leaf is still governed by --default |
 | `--null` | Use NUL separators, so values containing newlines are framed intact |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document file to read, in bytes |
+| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 | `--slug-field` | Field naming each element of an array on the path |
 | `--secret-name` | Extra exact field name to redact |
 

@@ -1,0 +1,194 @@
+{
+  "log_filters": [
+    {
+      "name": "trim_lowercase_dedupe_drop_empty",
+      "entries": ["Query", " error ", "query", "", "   "],
+      "normalized": ["query", "error"],
+      "enabled": {"QueryStarted": true, "ERROR_x": true, "debug": false}
+    },
+    {
+      "name": "empty_set_enables_nothing",
+      "entries": [],
+      "normalized": [],
+      "enabled": {"anything": false, "all": false}
+    },
+    {
+      "name": "all_is_the_only_wildcard",
+      "entries": ["ALL"],
+      "normalized": ["all"],
+      "enabled": {"anything": true, "": true}
+    },
+    {
+      "name": "all_among_other_filters",
+      "entries": ["query", " All "],
+      "normalized": ["query", "all"],
+      "enabled": {"retry": true}
+    },
+    {
+      "name": "star_is_not_special",
+      "entries": ["*"],
+      "normalized": ["*"],
+      "enabled": {"query": false, "*query": true}
+    },
+    {
+      "name": "prefix_match_not_substring",
+      "entries": ["quer"],
+      "normalized": ["quer"],
+      "enabled": {"Query": true, "my_query": false}
+    },
+    {
+      "name": "ascii_whitespace_set_is_trimmed",
+      "entries": ["\tquery\n", "\f retry\r"],
+      "normalized": ["query", "retry"],
+      "enabled": {"retry_1": true}
+    },
+    {
+      "name": "non_ascii_whitespace_is_not_trimmed",
+      "entries": [" query", "retry "],
+      "normalized": [" query", "retry "],
+      "enabled": {"query": false, "retry": false}
+    },
+    {
+      "name": "only_ascii_letters_are_lowercased",
+      "entries": ["ÉTAPE", "İSTANBUL"],
+      "normalized": ["Étape", "İstanbul"],
+      "enabled": {"ÉTAPE_X": true, "étape_x": false, "İSTANBUL": true, "istanbul": false}
+    }
+  ],
+  "parse_output": [
+    {"name": "json", "input": "json", "format": "json"},
+    {"name": "yaml", "input": "yaml", "format": "yaml"},
+    {"name": "plain", "input": "plain", "format": "plain"},
+    {
+      "name": "unknown_value",
+      "input": "xml",
+      "error": "invalid --output format: expected json, yaml, or plain"
+    },
+    {
+      "name": "case_is_exact",
+      "input": "JSON",
+      "error": "invalid --output format: expected json, yaml, or plain"
+    },
+    {
+      "name": "no_trimming",
+      "input": " json",
+      "error": "invalid --output format: expected json, yaml, or plain"
+    },
+    {
+      "name": "empty",
+      "input": "",
+      "error": "invalid --output format: expected json, yaml, or plain"
+    },
+    {
+      "name": "message_never_echoes_the_value",
+      "input": "canary-output-secret",
+      "error": "invalid --output format: expected json, yaml, or plain"
+    }
+  ],
+  "parse_output_to": [
+    {"name": "split", "input": "split", "output_to": "split"},
+    {"name": "stdout", "input": "stdout", "output_to": "stdout"},
+    {"name": "stderr", "input": "stderr", "output_to": "stderr"},
+    {
+      "name": "unknown_value",
+      "input": "both",
+      "error": "unsupported --output-to: expected split, stdout, or stderr"
+    },
+    {
+      "name": "case_is_exact",
+      "input": "STDOUT",
+      "error": "unsupported --output-to: expected split, stdout, or stderr"
+    },
+    {
+      "name": "empty",
+      "input": "",
+      "error": "unsupported --output-to: expected split, stdout, or stderr"
+    },
+    {
+      "name": "message_never_echoes_the_value",
+      "input": "canary-output-to-secret",
+      "error": "unsupported --output-to: expected split, stdout, or stderr"
+    }
+  ],
+  "build_cli_error": [
+    {
+      "name": "message_only",
+      "message": "missing --sql",
+      "hint": null,
+      "expected": {
+        "kind": "error",
+        "error": {"code": "cli_error", "message": "missing --sql", "retryable": false},
+        "trace": {}
+      }
+    },
+    {
+      "name": "with_hint",
+      "message": "unknown flag --bogus",
+      "hint": "try --help",
+      "expected": {
+        "kind": "error",
+        "error": {
+          "code": "cli_error",
+          "message": "unknown flag --bogus",
+          "hint": "try --help",
+          "retryable": false
+        },
+        "trace": {}
+      }
+    },
+    {
+      "name": "empty_message_is_replaced",
+      "message": "",
+      "hint": null,
+      "expected": {
+        "kind": "error",
+        "error": {"code": "cli_error", "message": "unspecified error", "retryable": false},
+        "trace": {}
+      }
+    }
+  ],
+  "build_cli_version": [
+    {
+      "name": "full",
+      "cli_name": "agent-cli",
+      "display_name": "Agent CLI Example",
+      "version": "1.2.3",
+      "build": "abc1234",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "code": "version",
+          "name": "agent-cli",
+          "display_name": "Agent CLI Example",
+          "version": "1.2.3",
+          "build": "abc1234"
+        },
+        "trace": {}
+      }
+    },
+    {
+      "name": "absent_display_name_and_build",
+      "cli_name": "agent-cli",
+      "display_name": null,
+      "version": "1.2.3",
+      "build": null,
+      "expected": {
+        "kind": "result",
+        "result": {"code": "version", "name": "agent-cli", "version": "1.2.3"},
+        "trace": {}
+      }
+    },
+    {
+      "name": "empty_display_name_and_build_are_absent",
+      "cli_name": "agent-cli",
+      "display_name": "",
+      "version": "1.2.3",
+      "build": "",
+      "expected": {
+        "kind": "result",
+        "result": {"code": "version", "name": "agent-cli", "version": "1.2.3"},
+        "trace": {}
+      }
+    }
+  ]
+}

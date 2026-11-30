@@ -1,18 +1,23 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod advisories;
 mod guard;
+#[path = "../../rust/src/lint_input.rs"]
+mod lint_input;
+#[path = "../../rust/src/suffix.rs"]
+mod suffix;
 
 use agent_first_data::document::{
     Addressing, ArrayRule, BareOverwrite, Document, DocumentError, DocumentFile,
-    Format as DocumentFormat, MatchKind, MissingContainer, Value as DocumentValue, ValueType,
-    expand_path_pattern, get_path, guard_bare_overwrite, join_path, locate, locate_with_route,
-    parse_path, value_from_type,
+    Format as DocumentFormat, MatchKind, MissingContainer, SymlinkPolicy, Value as DocumentValue,
+    ValueType, expand_path_pattern, get_path, guard_bare_overwrite, join_path, locate,
+    locate_with_route, parse_path, read_capped_file, value_from_type,
 };
 use agent_first_data::value_source::MAX_FILE_BYTES;
 use agent_first_data::{
     ArgSpec, CliHandler, CliMain, CliSpec, CliStop, Combination, CommandSpec, ErrorBuilder, Event,
-    LintFinding, LintOptions, LintSeverity, OutputFormat, OutputOptions, OutputSpec, PlainStyle,
-    ProcessEmitter, Redactor, ResolvedInvocation, SourceScheme, SourceSet, ValueSource,
+    LintOptions, OutputFormat, OutputOptions, OutputSpec, PlainStyle, ProcessEmitter,
+    ProtocolViolation, Redactor, ResolvedInvocation, SourceScheme, SourceSet, ValueSource,
     build_afdata_cli, build_cli_error, cli_invocation_invalid_event, json_error, json_log,
     json_result, lint_value as lint_serialized_value, render, validate_protocol_event,
     validate_protocol_stream,
@@ -21,8 +26,6 @@ use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-
-type Finding = LintFinding;
 
 enum ParsedInput {
     Single(Value),
@@ -157,13 +160,13 @@ fn read_slug_field_arg() -> ArgSpec {
 
 /// `--max-file-bytes`: the read budget for a document FILE. The default keeps
 /// a stray path from pulling an arbitrary file into memory; a caller that
-/// knows its document is larger states how much it means to read. Stdin
-/// (`-`) is a stream the caller already chose to send, and is not capped.
+/// knows its document is larger states how much it means to read. The budget
+/// covers stdin (`-`) as well: a stream is no more bounded than a file.
 fn max_file_bytes_arg() -> ArgSpec {
     ArgSpec::option_i64("--max-file-bytes", "BYTES")
         .range(1, i64::MAX)
         .default_i64(MAX_FILE_BYTES as i64)
-        .about("Largest document file to read, in bytes")
+        .about("Largest document to read from a file or stdin, in bytes")
 }
 
 fn secret_name_arg() -> ArgSpec {
@@ -188,7 +191,7 @@ fn afdata_cli_spec() -> Result<agent_first_data::BuiltCliSpec, agent_first_data:
         .command(CommandSpec::root())
         .command(
             CommandSpec::new(["lint"])
-                .about("Lint structured data for deterministic AFDATA issues")
+                .about("Check AFDATA contracts and suggest naming or value improvements")
                 .arg(positional(
                     "input",
                     0,
@@ -197,17 +200,13 @@ fn afdata_cli_spec() -> Result<agent_first_data::BuiltCliSpec, agent_first_data:
                 ))
                 .arg(lint_input_format_arg())
                 .arg(max_file_bytes_arg())
-                .arg(
-                    ArgSpec::option_enum("--min-severity", ["warning", "error"])
-                        .value_name("SEVERITY")
-                        .default("warning")
-                        .about("Lowest severity to report; `error` drops the heuristic checks"),
-                )
+                .arg(ArgSpec::flag("--violations-only").about("Check contracts and skip advisory analysis"))
+                .arg(ArgSpec::flag("--schema").about("Interpret schema property declarations in the input"))
                 .combination(
                     Combination::new("lint")
                         .action("lint")
                         .required(["input"])
-                        .optional(["input_format", "max_file_bytes", "min_severity"])
+                        .optional(["input_format", "max_file_bytes", "violations_only", "schema"])
                         .output(protocol.clone()),
                 ),
         )
@@ -225,18 +224,19 @@ fn afdata_cli_spec() -> Result<agent_first_data::BuiltCliSpec, agent_first_data:
                     ArgSpec::flag("--per-event")
                         .about("Validate values independently without stream lifecycle rules"),
                 )
+                .arg(max_file_bytes_arg())
                 .combination(
                     Combination::new("validate")
                         .action("validate")
                         .required(["input"])
-                        .optional(["strict", "per_event"])
+                        .optional(["strict", "per_event", "max_file_bytes"])
                         .output(protocol.clone()),
                 ),
         )
         .command(
             CommandSpec::new(["render"])
                 .about("Render JSON or JSONL through AFDATA redaction and formatting")
-                .reference_note("**Output:** Rendered input values or JSONL, without a `result` envelope. Successful values follow `--output-to`; `split` writes them to stdout.")
+                .reference_note("**Output:** Rendered input values or JSONL, without a `result` envelope. A single value has no final newline. Multi-value JSONL input produces newline-terminated values, separated by YAML document markers in YAML mode. Successful values follow `--output-to`; `split` writes them to stdout.")
                 .arg(positional(
                     "input",
                     0,
@@ -244,11 +244,12 @@ fn afdata_cli_spec() -> Result<agent_first_data::BuiltCliSpec, agent_first_data:
                     "Input file, or - for stdin",
                 ))
                 .arg(secret_name_arg())
+                .arg(max_file_bytes_arg())
                 .combination(
                     Combination::new("render")
                         .action("render")
                         .required(["input"])
-                        .optional(["secret_name"])
+                        .optional(["secret_name", "max_file_bytes"])
                         .output(protocol.clone()),
                 ),
         )
@@ -500,7 +501,7 @@ fn afdata_cli_spec() -> Result<agent_first_data::BuiltCliSpec, agent_first_data:
                 .arg(
                     ArgSpec::positional("segment", 0, "SEGMENT")
                         .repeatable()
-                        .about("One literal key or index; must not be empty"),
+                        .about("One literal key or index. Empty keys are allowed in a multi-segment path"),
                 )
                 .combination(
                     Combination::new("path")
@@ -791,10 +792,12 @@ fn afdata_cli_spec() -> Result<agent_first_data::BuiltCliSpec, agent_first_data:
                     "INPUT",
                     "SKILL.md file, directory, or - for stdin",
                 ))
+                .arg(max_file_bytes_arg())
                 .combination(
                     Combination::new("skill-validate")
                         .action("skill_validate")
                         .required(["input"])
+                        .optional(["max_file_bytes"])
                         .output(protocol.clone()),
                 ),
         );
@@ -945,6 +948,7 @@ fn action_handlers() -> Vec<(&'static str, CliHandler<Command>)> {
     handlers.push(("skill_validate", |invocation| {
         Ok(Command::SkillValidate {
             input: PathBuf::from(invocation.text("input")?),
+            max_bytes: read_max_bytes(invocation)?,
         })
     }));
     #[cfg(feature = "skill-admin")]
@@ -964,16 +968,19 @@ enum Command {
     Lint {
         input: PathBuf,
         input_format: Option<DocumentFormat>,
-        options: LintOptions,
+        schema: bool,
+        violations_only: bool,
         max_bytes: u64,
     },
     Validate {
         input: PathBuf,
+        max_bytes: u64,
         strict: bool,
         per_event: bool,
     },
     Render {
         input: PathBuf,
+        max_bytes: u64,
         secret_names: Vec<String>,
     },
     /// `emit`: the event is the whole command.
@@ -985,6 +992,7 @@ enum Command {
     #[cfg(feature = "skill")]
     SkillValidate {
         input: PathBuf,
+        max_bytes: u64,
     },
     #[cfg(feature = "skill-admin")]
     SkillAdmin(agent_first_data::skill::SkillCliRequest),
@@ -1020,7 +1028,7 @@ enum Command {
         file: PathBuf,
         key: Option<String>,
         reveal_secret: bool,
-        default: Option<String>,
+        default: Option<Value>,
         ctx: DocumentContext,
     },
     Has {
@@ -1075,8 +1083,9 @@ enum SetValue {
     /// A bare VALUE: always a string, and guarded against overwriting
     /// anything that is not already one.
     Bare(String),
-    /// An explicit `--value-type`, with the VALUE it applies to.
-    Typed(ValueType, Option<String>),
+    /// An explicit `--value-type`, already applied to its VALUE: a malformed
+    /// one is an argument error and never reaches the target.
+    Typed(DocumentValue),
     /// A `--secret-from` source, classified but not yet read.
     Secret(ValueSource),
 }
@@ -1090,25 +1099,37 @@ fn execute(
         Command::Lint {
             input,
             input_format,
-            options,
+            schema,
+            violations_only,
             max_bytes,
-        } => run_lint(&input, input_format, options, max_bytes, emitter),
+        } => run_lint(
+            &input,
+            input_format,
+            schema,
+            violations_only,
+            max_bytes,
+            emitter,
+        ),
         Command::Validate {
             input,
             strict,
             per_event,
-        } => run_validate(&input, strict, per_event, emitter),
+            max_bytes,
+        } => run_validate(&input, strict, per_event, max_bytes, emitter),
         Command::Render {
             input,
             secret_names,
-        } => run_render(&input, &secret_names, emitter),
+            max_bytes,
+        } => run_render(&input, &secret_names, max_bytes, emitter),
         Command::Emit { event, exit_code } => emitter.finish(event, exit_code),
         Command::ShellBash => {
             const BASH_SOURCE: &str = include_str!("../../bash/afdata.sh");
             write_raw(emitter, BASH_SOURCE.as_bytes())
         }
         #[cfg(feature = "skill")]
-        Command::SkillValidate { input } => run_skill_validate(&input, emitter),
+        Command::SkillValidate { input, max_bytes } => {
+            run_skill_validate(&input, max_bytes, emitter)
+        }
         #[cfg(feature = "skill-admin")]
         Command::SkillAdmin(request) => request.run(&SKILL_SPEC, emitter),
         Command::Raw(bytes) => write_raw(emitter, &bytes),
@@ -1121,7 +1142,29 @@ fn execute(
             emitter,
         ),
         Command::Get { file, key, ctx } => {
-            finish_document(compute_get(&file, key.as_deref(), &ctx), &ctx, emitter)
+            let result = compute_get(&file, key.as_deref(), &ctx);
+            emitter.set_options(document_output_options(&ctx));
+            let result = result.and_then(|payload| {
+                emitter.finish_document_result(payload).map_err(|error| {
+                    let error = match error {
+                        DocumentError::NonFiniteNumber { path } => {
+                            let path = path.strip_prefix("value.").unwrap_or("");
+                            DocumentError::NonFiniteNumber {
+                                path: document_relative_path(key.as_deref(), path),
+                            }
+                        }
+                        error => error,
+                    };
+                    CliDocError::from(error)
+                })
+            });
+            match result {
+                Ok(code) => code,
+                Err(error) => {
+                    let (event, code) = document_error_event(&error);
+                    emitter.finish(event, code)
+                }
+            }
         }
         Command::Value {
             file,
@@ -1162,13 +1205,7 @@ fn execute(
             default,
             ctx,
         } => finish_raw(
-            compute_json(
-                &file,
-                key.as_deref(),
-                reveal_secret,
-                default.as_deref(),
-                &ctx,
-            ),
+            compute_json(&file, key.as_deref(), reveal_secret, default, &ctx),
             &ctx,
             emitter,
         ),
@@ -1335,11 +1372,8 @@ fn project_lint(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
     Ok(Command::Lint {
         input: PathBuf::from(invocation.text("input")?),
         input_format: read_input_format(invocation)?,
-        options: if invocation.text("min_severity")? == "error" {
-            LintOptions::errors_only()
-        } else {
-            LintOptions::default()
-        },
+        schema: invocation.flag("schema")?,
+        violations_only: invocation.flag("violations_only")?,
         max_bytes: read_max_bytes(invocation)?,
     })
 }
@@ -1347,6 +1381,7 @@ fn project_lint(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
 fn project_validate(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
     Ok(Command::Validate {
         input: PathBuf::from(invocation.text("input")?),
+        max_bytes: read_max_bytes(invocation)?,
         strict: invocation.flag("strict")?,
         per_event: invocation.flag("per_event")?,
     })
@@ -1355,6 +1390,7 @@ fn project_validate(invocation: &ResolvedInvocation) -> Result<Command, CliStop>
 fn project_render(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
     Ok(Command::Render {
         input: PathBuf::from(invocation.text("input")?),
+        max_bytes: read_max_bytes(invocation)?,
         secret_names: owned_all(invocation.texts("secret_name")?),
     })
 }
@@ -1410,10 +1446,17 @@ fn project_emit_error(invocation: &ResolvedInvocation) -> Result<Command, CliSto
             "pass a nonempty CODE and MESSAGE; `afdata emit error --help` shows the shape",
         ));
     }
+    let hint = invocation.optional_text("hint")?;
+    if hint == Some("") {
+        return Err(CliStop::invalid_argument(
+            "--hint must not be empty",
+            "pass a nonempty hint or omit --hint. Run afdata emit error --help for usage.",
+        ));
+    }
     Ok(Command::Emit {
         event: build_error_event(
             json_error(code, message)
-                .hint_if_some(invocation.optional_text("hint")?)
+                .hint_if_some(hint)
                 .retryable_if(invocation.flag("retryable")?),
         ),
         exit_code: 1,
@@ -1475,7 +1518,10 @@ fn project_json(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
     let (key, default, slug_field) = match invocation.combination_id() {
         "json-value" => (
             Some(invocation.text("key")?.to_string()),
-            owned(invocation.optional_text("default")?),
+            invocation
+                .optional_text("default")?
+                .map(|text| parse_embedded_json(text, "--default"))
+                .transpose()?,
             owned(invocation.optional_text("slug_field")?),
         ),
         _ => (None, None, None),
@@ -1564,13 +1610,14 @@ fn project_enumerate(invocation: &ResolvedInvocation) -> Result<Command, CliStop
 
 fn project_path(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
     let segments = owned_all(invocation.texts("segment")?);
-    // An empty segment cannot be addressed, so it is refused rather than
-    // joined into a path that reads as something else.
-    if segments.is_empty() || segments.iter().any(String::is_empty) {
-        let (event, code) = document_error_event(&CliDocError::Document(DocumentError::EmptyPath));
-        return Err(CliStop::new(event, code));
+    let path = join_path(&segments);
+    if path.is_empty() {
+        return Err(CliStop::invalid_argument(
+            "SEGMENT values must form a nonempty dot-path",
+            "provide a nonempty segment or two or more segments",
+        ));
     }
-    Ok(Command::Raw(join_path(&segments).into_bytes()))
+    Ok(Command::Raw(path.into_bytes()))
 }
 
 /// `object`: argv-built JSON object. `FIELD=VALUE` is a string, `--json
@@ -1588,8 +1635,7 @@ fn project_object(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
         object.insert(name, Value::String(value));
     }
     for (name, text) in embedded {
-        let value = parse_embedded_json(&text, &format!("--json value for `{name}`"))
-            .map_err(projection_stop)?;
+        let value = parse_embedded_json(&text, &format!("--json value for `{name}`"))?;
         object.insert(name, value);
     }
     compact_json_line(&Value::Object(object))
@@ -1604,7 +1650,7 @@ fn project_array(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
     let mut items = Vec::new();
     for value in invocation.texts("values")? {
         items.push(if as_json {
-            parse_embedded_json(value, "array element").map_err(projection_stop)?
+            parse_embedded_json(value, "array element")?
         } else {
             Value::String(value.to_string())
         });
@@ -1659,7 +1705,12 @@ fn project_set(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
                         "invalid --value-type `{name}`; expected string, number, bool, null, or json"
                     ))
                 })?;
-                SetValue::Typed(value_type, value)
+                SetValue::Typed(value_from_type(value_type, value.as_deref()).map_err(|error| {
+                    CliStop::invalid_argument(
+                        &error.redacted_message(),
+                        "pass VALUE in the form --value-type names; `afdata set --help` lists the types",
+                    )
+                })?)
             } else {
                 SetValue::Bare(value.ok_or_else(|| {
                     usage_stop("set requires VALUE, --value-type null, or --secret-from")
@@ -1692,20 +1743,13 @@ fn project_unset(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
 }
 
 fn project_add(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
-    // An empty slug or field name would write an element keyed `""`, which no
-    // later read can address — and is how an unset shell variable arrives.
     let slug_field = nonempty_text(
         invocation,
         "slug_field",
         "--slug-field must not be empty",
         "name the field that identifies each element",
     )?;
-    let slug = nonempty_text(
-        invocation,
-        "slug",
-        "SLUG must not be empty",
-        "pass the identifier of the element to add",
-    )?;
+    let slug = invocation.text("slug")?;
     let mut seen = Vec::new();
     // add's FIELD=VALUE is always a string, the same zero-coercion rule as
     // set's bare VALUE — no separate type syntax.
@@ -1755,11 +1799,11 @@ fn compact_json_line(value: &Value) -> Result<Vec<u8>, CliDocError> {
     Ok(text.into_bytes())
 }
 
-fn parse_embedded_json(text: &str, what: &str) -> Result<Value, CliDocError> {
+fn parse_embedded_json(text: &str, what: &str) -> Result<Value, CliStop> {
     serde_json::from_str::<Value>(text).map_err(|err| {
-        CliDocError::runtime(
-            "json_parse_failed",
-            format!("{what} is not valid JSON: {err}"),
+        CliStop::invalid_argument(
+            &format!("{what} is not valid JSON: {err}"),
+            "pass valid JSON text, quoted so the shell keeps it as one argument",
         )
     })
 }
@@ -1773,12 +1817,9 @@ fn compute_json(
     file: &Path,
     key: Option<&str>,
     reveal_secret: bool,
-    default: Option<&str>,
+    fallback: Option<Value>,
     ctx: &DocumentContext,
 ) -> Result<Vec<u8>, CliDocError> {
-    let fallback = default
-        .map(|text| parse_embedded_json(text, "--default"))
-        .transpose()?;
     let input_format = ctx.input_format;
     let (root, doc_format) = read_document_input(file, input_format, ctx.max_bytes)?;
     let (route, mut value) = match key {
@@ -1789,7 +1830,7 @@ fn compute_json(
                 Ok(value) if value.is_null() && fallback.is_some() => {
                     fallback.unwrap_or(Value::Null)
                 }
-                Ok(value) => Value::try_from(value)?,
+                Ok(value) => project_json_node(value, key)?,
                 Err(err) => {
                     let err = CliDocError::Document(err);
                     match fallback {
@@ -1884,7 +1925,8 @@ fn compute_has(file: &Path, key: &str, ctx: &DocumentContext) -> Result<Vec<u8>,
 fn run_lint(
     input: &Path,
     resolved: Option<DocumentFormat>,
-    options: LintOptions,
+    schema: bool,
+    violations_only: bool,
     max_bytes: u64,
     emitter: &mut ProcessEmitter,
 ) -> u8 {
@@ -1903,17 +1945,28 @@ fn run_lint(
             }
         })
         .unwrap_or(DocumentFormat::Json);
-    let options = if Some(effective) == DocumentFormat::from_cli_name("dotenv")
-        || Some(effective) == DocumentFormat::from_cli_name("ini")
-    {
-        options.untyped_text_scalars(true)
-    } else {
-        options
+    let untyped = Some(effective) == DocumentFormat::from_cli_name("dotenv")
+        || Some(effective) == DocumentFormat::from_cli_name("ini");
+    let mut options = LintOptions::new().untyped_text_scalars(untyped);
+    if schema {
+        options = options.schema_properties();
+    }
+    let mut violations = Vec::new();
+    let mut advisories = Vec::new();
+    let mut check = |value: &Value, prefix: &str| {
+        let mut findings = lint_serialized_value(value, options);
+        if !prefix.is_empty() {
+            for finding in &mut findings {
+                finding.pointer.insert_str(0, prefix);
+            }
+        }
+        violations.extend(findings);
+        if !violations_only {
+            advisories.extend(advisories::advisories(value, prefix, schema, untyped));
+        }
     };
-
-    let mut findings = Vec::new();
     if effective == DocumentFormat::Json {
-        let text = match read_lint_json_input(input, max_bytes) {
+        let text = match read_input_or_stdin(input, max_bytes) {
             Ok(text) => text,
             Err(builder) => return emitter.finish(build_error_event(*builder), 1),
         };
@@ -1923,11 +1976,11 @@ fn run_lint(
         };
         match parsed {
             ParsedInput::Single(value) => {
-                append_lint_findings(&value, "", options, &mut findings);
+                check(&value, "");
             }
             ParsedInput::Lines(values) => {
                 for (idx, value) in values.iter().enumerate() {
-                    append_lint_findings(value, &format!("/{}", idx + 1), options, &mut findings);
+                    check(value, &format!("/{}", idx + 1));
                 }
             }
         }
@@ -1945,33 +1998,29 @@ fn run_lint(
                 return emitter.finish(event, 1);
             }
         };
-        append_lint_findings(&json_value, "", options, &mut findings);
+        check(&json_value, "");
     }
-    emit_findings("lint_failed", "lint failed", findings, emitter)
+    if violations.is_empty() {
+        let result =
+            json_result(json!({"ok": true, "violations": violations, "advisories": advisories}));
+        emitter.finish(result.build(), 0)
+    } else {
+        let error = json_error("lint_failed", "lint failed")
+            .fields(json!({"violations": violations, "advisories": advisories}));
+        emitter.finish(build_error_event(error), 1)
+    }
 }
 
-fn append_lint_findings(
-    value: &Value,
-    pointer_prefix: &str,
-    options: LintOptions,
-    findings: &mut Vec<Finding>,
-) {
-    let mut nested = lint_serialized_value(value, options);
-    if !pointer_prefix.is_empty() {
-        for finding in &mut nested {
-            finding.pointer = format!("{pointer_prefix}{}", finding.pointer);
-        }
-    }
-    findings.extend(nested);
-}
-
-fn run_validate(input: &Path, strict: bool, per_event: bool, emitter: &mut ProcessEmitter) -> u8 {
-    let text = match read_input_or_stdin(input) {
+fn run_validate(
+    input: &Path,
+    strict: bool,
+    per_event: bool,
+    max_bytes: u64,
+    emitter: &mut ProcessEmitter,
+) -> u8 {
+    let text = match read_input_or_stdin(input, max_bytes) {
         Ok(text) => text,
-        Err(message) => {
-            let event = build_error_event(json_error("read_failed", &message));
-            return emitter.finish(event, 1);
-        }
+        Err(builder) => return emitter.finish(build_error_event(*builder), 1),
     };
     let parsed = match parse_json_or_jsonl(&text) {
         Ok(parsed) => parsed,
@@ -1987,59 +2036,57 @@ fn run_validate(input: &Path, strict: bool, per_event: bool, emitter: &mut Proce
             }
             ParsedInput::Single(value) => validate_one_event(&value, strict, "", &mut findings),
         }
-        return emit_findings("validation_failed", "validation failed", findings, emitter);
+        return emit_validation(findings, emitter);
     }
     match parsed {
         ParsedInput::Single(Value::Array(events)) => {
             if let Err(vs) = validate_protocol_stream(&events, strict) {
-                for v in vs {
-                    findings.push(Finding::error(v.rule, v.pointer, v.message));
-                }
+                findings.extend(vs);
             }
         }
         ParsedInput::Single(value) => validate_single_input(value, strict, &mut findings),
         ParsedInput::Lines(values) => {
             if let Err(vs) = validate_protocol_stream(&values, strict) {
-                for v in vs {
-                    findings.push(Finding::error(v.rule, v.pointer, v.message));
-                }
+                findings.extend(vs);
             }
         }
     }
-    emit_findings("validation_failed", "validation failed", findings, emitter)
+    emit_validation(findings, emitter)
 }
 
-fn validate_single_input(value: Value, strict: bool, findings: &mut Vec<Finding>) {
+fn validate_single_input(value: Value, strict: bool, findings: &mut Vec<ProtocolViolation>) {
     let kind = value.get("kind").and_then(Value::as_str);
     if matches!(kind, Some("log" | "progress")) {
         if let Err(vs) = validate_protocol_stream(&[value], strict) {
-            for v in vs {
-                findings.push(Finding::error(v.rule, v.pointer, v.message));
-            }
+            findings.extend(vs);
         }
         return;
     }
     validate_one_event(&value, strict, "", findings);
 }
 
-fn validate_one_event(value: &Value, strict: bool, pointer: &str, findings: &mut Vec<Finding>) {
-    if let Err(v) = validate_protocol_event(value, strict) {
-        findings.push(Finding::error(
-            v.rule,
-            format!("{pointer}{}", v.pointer),
-            v.message,
-        ));
+fn validate_one_event(
+    value: &Value,
+    strict: bool,
+    pointer: &str,
+    findings: &mut Vec<ProtocolViolation>,
+) {
+    if let Err(mut violation) = validate_protocol_event(value, strict) {
+        violation.pointer.insert_str(0, pointer);
+        findings.push(violation);
     }
 }
 
-fn run_render(input: &Path, secret_names: &[String], emitter: &mut ProcessEmitter) -> u8 {
+fn run_render(
+    input: &Path,
+    secret_names: &[String],
+    max_bytes: u64,
+    emitter: &mut ProcessEmitter,
+) -> u8 {
     let format = emitter.format();
-    let text = match read_input_or_stdin(input) {
+    let text = match read_input_or_stdin(input, max_bytes) {
         Ok(text) => text,
-        Err(message) => {
-            let event = build_error_event(json_error("read_failed", &message));
-            return emitter.finish(event, 1);
-        }
+        Err(builder) => return emitter.finish(build_error_event(*builder), 1),
     };
     let parsed = match parse_json_or_jsonl(&text) {
         Ok(parsed) => parsed,
@@ -2073,13 +2120,10 @@ fn run_render(input: &Path, secret_names: &[String], emitter: &mut ProcessEmitte
 }
 
 #[cfg(feature = "skill")]
-fn run_skill_validate(input: &Path, emitter: &mut ProcessEmitter) -> u8 {
-    let (text, expected_name, display_path) = match read_skill_input(input) {
+fn run_skill_validate(input: &Path, max_bytes: u64, emitter: &mut ProcessEmitter) -> u8 {
+    let (text, expected_name, display_path) = match read_skill_input(input, max_bytes) {
         Ok(value) => value,
-        Err(message) => {
-            let event = build_error_event(json_error("read_failed", &message));
-            return emitter.finish(event, 1);
-        }
+        Err(builder) => return emitter.finish(build_error_event(*builder), 1),
     };
     let validation = match expected_name.as_deref() {
         Some(name) => agent_first_data::skill::validate_skill_named(&text, name),
@@ -2112,52 +2156,64 @@ fn run_skill_validate(input: &Path, emitter: &mut ProcessEmitter) -> u8 {
 }
 
 #[cfg(feature = "skill")]
-fn read_skill_input(input: &Path) -> Result<(String, Option<String>, String), String> {
+fn read_skill_input(
+    input: &Path,
+    max_bytes: u64,
+) -> Result<(String, Option<String>, String), Box<ErrorBuilder>> {
     if input == Path::new("-") {
-        return read_input_or_stdin(Path::new("-")).map(|text| (text, None, "<stdin>".to_string()));
+        return read_input_or_stdin(input, max_bytes)
+            .map(|text| (text, None, "<stdin>".to_string()));
     }
+    let read_failed = |detail| Box::new(document_error_builder(&DocumentError::IoError { detail }));
     let input_metadata = std::fs::symlink_metadata(input)
-        .map_err(|error| format!("failed to inspect {}: {error}", input.display()))?;
+        .map_err(|error| read_failed(format!("failed to inspect {}: {error}", input.display())))?;
     if input_metadata.file_type().is_symlink() {
-        return Err(format!(
+        return Err(read_failed(format!(
             "refusing to validate symlinked skill input at {}",
             input.display()
-        ));
+        )));
     }
 
     let (skill_path, expected_name) = if input_metadata.is_dir() {
-        let name = path_file_name(input)?;
+        let name = path_file_name(input).map_err(read_failed)?;
         (input.join("SKILL.md"), Some(name))
     } else if input_metadata.is_file() {
         let expected_name = if input.file_name().and_then(|name| name.to_str()) == Some("SKILL.md")
         {
-            input.parent().map(path_file_name).transpose()?
+            input
+                .parent()
+                .map(path_file_name)
+                .transpose()
+                .map_err(read_failed)?
         } else {
             None
         };
         (input.to_path_buf(), expected_name)
     } else {
-        return Err(format!(
+        return Err(read_failed(format!(
             "skill input is not a regular file or directory: {}",
             input.display()
-        ));
+        )));
     };
 
-    let skill_metadata = std::fs::symlink_metadata(&skill_path)
-        .map_err(|error| format!("failed to inspect {}: {error}", skill_path.display()))?;
-    if skill_metadata.file_type().is_symlink() || !skill_metadata.is_file() {
-        return Err(format!(
-            "skill document is not a regular file: {}",
-            skill_path.display()
-        ));
-    }
-    let text = std::fs::read_to_string(&skill_path)
-        .map_err(|error| format!("failed to read {}: {error}", skill_path.display()))?;
+    let text = read_cli_file(&skill_path, max_bytes, SymlinkPolicy::NoFollow)?;
     Ok((text, expected_name, skill_path.display().to_string()))
 }
 
 #[cfg(feature = "skill")]
 fn path_file_name(path: &Path) -> Result<String, String> {
+    let resolved;
+    let path = if path.file_name().is_some() {
+        path
+    } else {
+        resolved = std::fs::canonicalize(if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        })
+        .map_err(|error| format!("failed to resolve directory {}: {error}", path.display()))?;
+        &resolved
+    };
     path.file_name()
         .and_then(|name| name.to_str())
         .map(str::to_string)
@@ -2185,57 +2241,27 @@ fn is_yaml_format(format: OutputFormat) -> bool {
     format == OutputFormat::Yaml
 }
 
-/// Read `input` fully: `-` reads stdin to EOF, otherwise reads the file at
-/// that path. D1: no implicit stdin fallback and no TTY detection — every
-/// caller passes an explicit path or `-`, so there is no "maybe hangs"
-/// shape left to guard against; reading `-` on an interactive terminal is
-/// the user's explicit request, same as any other Unix tool.
-/// `lint`'s JSON/JSONL input: stdin as sent, or a file under the same
-/// `--max-file-bytes` budget as every other document file the CLI reads. The
-/// JSON path reads text rather than a [`DocumentFile`] because JSONL is not a
-/// document, so the cap is applied here with the same error the document
-/// layer reports.
-fn read_lint_json_input(input: &Path, max_bytes: u64) -> Result<String, Box<ErrorBuilder>> {
-    if input == Path::new("-") {
-        return read_input_or_stdin(input)
-            .map_err(|message| Box::new(json_error("read_failed", &message)));
+/// Read UTF-8 input from a file or explicit stdin under the same byte limit.
+fn read_input_or_stdin(input: &Path, max_bytes: u64) -> Result<String, Box<ErrorBuilder>> {
+    if input != Path::new("-") {
+        return read_cli_file(input, max_bytes, SymlinkPolicy::Follow);
     }
-    let read_failed = |err: std::io::Error| {
-        Box::new(json_error(
-            "read_failed",
-            &format!("failed to read {}: {err}", input.display()),
-        ))
-    };
-    let file = std::fs::File::open(input).map_err(read_failed)?;
-    let too_large = || {
-        Box::new(document_error_builder(&DocumentError::TooLarge {
-            path: input.display().to_string(),
-            max_bytes,
+    let bytes =
+        read_stdin_capped(max_bytes).map_err(|error| Box::new(document_error_builder(&error)))?;
+    String::from_utf8(bytes).map_err(|error| {
+        Box::new(document_error_builder(&DocumentError::IoError {
+            detail: format!("failed to read stdin: {error}"),
         }))
-    };
-    if file.metadata().map_err(read_failed)?.len() > max_bytes {
-        return Err(too_large());
-    }
-    let mut text = String::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_string(&mut text)
-        .map_err(read_failed)?;
-    if text.len() as u64 > max_bytes {
-        return Err(too_large());
-    }
-    Ok(text)
+    })
 }
 
-fn read_input_or_stdin(input: &Path) -> Result<String, String> {
-    if input == Path::new("-") {
-        let mut text = String::new();
-        std::io::stdin()
-            .read_to_string(&mut text)
-            .map_err(|err| format!("failed to read stdin: {err}"))?;
-        return Ok(text);
-    }
-    std::fs::read_to_string(input)
-        .map_err(|err| format!("failed to read {}: {err}", input.display()))
+fn read_cli_file(
+    path: &Path,
+    max_bytes: u64,
+    symlink_policy: SymlinkPolicy,
+) -> Result<String, Box<ErrorBuilder>> {
+    read_capped_file(path, max_bytes, symlink_policy)
+        .map_err(|error| Box::new(document_error_builder(&error)))
 }
 
 fn parse_json_or_jsonl(text: &str) -> Result<ParsedInput, ParseError> {
@@ -2305,27 +2331,21 @@ fn emit_parse_error(err: ParseError, emitter: &mut ProcessEmitter) -> u8 {
     emitter.finish(build_error_event(builder), 1)
 }
 
-fn emit_findings(
-    error_code: &'static str,
-    error_message: &'static str,
-    findings: Vec<Finding>,
-    emitter: &mut ProcessEmitter,
-) -> u8 {
-    let findings_json = Value::Array(findings.iter().map(Finding::to_json).collect());
-    if findings
-        .iter()
-        .any(|finding| finding.severity == LintSeverity::Error)
-    {
-        let event = build_error_event(
-            json_error(error_code, error_message).fields(json!({"findings": findings_json})),
-        );
-        return emitter.finish(event, 1);
+fn emit_validation(violations: Vec<ProtocolViolation>, emitter: &mut ProcessEmitter) -> u8 {
+    if violations.is_empty() {
+        return emitter.finish(json_result(json!({"ok": true, "findings": []})).build(), 0);
     }
-    // Warnings are reported but do not fail: they are heuristic. `ok` still
-    // turns false, so a caller reading one field learns there is something to
-    // read, and exit 0 keeps a heuristic from breaking a pipeline.
-    let event = json_result(json!({"ok": findings.is_empty(), "findings": findings_json})).build();
-    emitter.finish(event, 0)
+    let findings: Vec<_> = violations
+        .into_iter()
+        .map(|v| {
+            json!({
+                "rule_id": v.rule, "severity": "error", "pointer": v.pointer, "message": v.message,
+            })
+        })
+        .collect();
+    let error =
+        json_error("validation_failed", "validation failed").fields(json!({"findings": findings}));
+    emitter.finish(build_error_event(error), 1)
 }
 
 // ═══════════════════════════════════════════
@@ -2533,6 +2553,26 @@ fn parse_document_format(name: &str) -> Result<DocumentFormat, String> {
     })
 }
 
+/// Read stdin to EOF under the same byte budget a document file gets, so a
+/// stream cannot pull more into memory than `--max-file-bytes` allows.
+fn read_stdin_capped(max_bytes: u64) -> Result<Vec<u8>, DocumentError> {
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| DocumentError::IoError {
+            detail: format!("failed to read stdin: {error}"),
+        })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(DocumentError::TooLarge {
+            path: "stdin".to_string(),
+            max_bytes,
+        });
+    }
+    Ok(bytes)
+}
+
 /// Resolve `(value, format)` for a document read command from `FILE`
 /// (`-` reads stdin). `-` defaults to JSON unless `input_format` overrides
 /// it; a real path's format is detected from its extension unless
@@ -2544,13 +2584,13 @@ fn read_document_input(
 ) -> Result<(DocumentValue, DocumentFormat), DocumentError> {
     if file == Path::new("-") {
         let format = input_format.unwrap_or(DocumentFormat::Json);
-        let doc =
-            Document::from_reader(std::io::stdin().lock(), format).map_err(|err| match err {
-                DocumentError::EmptyInput { .. } => DocumentError::EmptyInput {
-                    source: "stdin".to_string(),
-                },
-                other => other,
-            })?;
+        let bytes = read_stdin_capped(max_bytes)?;
+        let doc = Document::from_reader(bytes.as_slice(), format).map_err(|err| match err {
+            DocumentError::EmptyInput { .. } => DocumentError::EmptyInput {
+                source: "stdin".to_string(),
+            },
+            other => other,
+        })?;
         return Ok((doc.value().clone(), doc.format()));
     }
     let doc = DocumentFile::open_capped(file, input_format, max_bytes)?;
@@ -2566,7 +2606,7 @@ fn read_document_input(
 /// is exactly the corruption path this variant exists to avoid. `value` is
 /// otherwise type-lossy (every scalar becomes plain text) but this makes it
 /// digit-faithful: the exact source digits, always.
-fn document_scalar_bytes(value: &DocumentValue, key: &str) -> Result<Vec<u8>, String> {
+fn document_scalar_bytes(value: &DocumentValue, key: &str) -> Result<Vec<u8>, CliDocError> {
     let text = match value {
         DocumentValue::String(value) => return Ok(value.as_bytes().to_vec()),
         DocumentValue::Bool(value) => value.to_string(),
@@ -2574,16 +2614,27 @@ fn document_scalar_bytes(value: &DocumentValue, key: &str) -> Result<Vec<u8>, St
         DocumentValue::Unsigned(value) => value.to_string(),
         DocumentValue::Float(value) => {
             if !value.is_finite() {
-                return Err(format!("non-finite scalar at `{key}`"));
+                return Err(DocumentError::NonFiniteNumber {
+                    path: key.to_owned(),
+                }
+                .into());
             }
             value.to_string()
         }
         DocumentValue::Number(text) => return Ok(text.clone().into_bytes()),
-        DocumentValue::Null => return Err(format!("path `{key}` is null")),
+        DocumentValue::Null => {
+            return Err(CliDocError::runtime(
+                "document_null_value",
+                format!("path `{key}` is null"),
+            ));
+        }
         DocumentValue::Array(_) | DocumentValue::Object(_) => {
-            return Err(format!(
-                "path `{key}` is a collection, not a scalar; list its children with `keys` \
+            return Err(CliDocError::runtime(
+                "document_not_scalar",
+                format!(
+                    "path `{key}` is a collection, not a scalar; list its children with `keys` \
                  or read it whole with `get`"
+                ),
             ));
         }
     };
@@ -2669,26 +2720,45 @@ fn compute_get(
     file: &Path,
     key: Option<&str>,
     ctx: &DocumentContext,
-) -> Result<Value, CliDocError> {
-    let input_format = ctx.input_format;
-    let (root, doc_format) = read_document_input(file, input_format, ctx.max_bytes)?;
-    let mut payload = serde_json::Map::new();
-    payload.insert("code".to_string(), json!("document"));
-    payload.insert("format".to_string(), json!(doc_format.cli_name()));
-    let json_value: Value = match key {
-        None => Value::try_from(root)?,
-        Some(key) => {
-            let located = locate(&root, key, ctx.addressing(doc_format))?;
-            payload.insert("key".to_string(), json!(key));
-            // Under the envelope's `value` key the node has lost the names
-            // above it, so it is redacted along its route first: exactly as
-            // it reads inside the whole redacted document.
-            ctx.redactor()
-                .value_at(&located.steps, &Value::try_from(located.value)?)
-        }
+) -> Result<DocumentValue, CliDocError> {
+    let (root, doc_format) = read_document_input(file, ctx.input_format, ctx.max_bytes)?;
+    let mut payload = std::collections::BTreeMap::new();
+    payload.insert(
+        "code".to_owned(),
+        DocumentValue::String("document".to_owned()),
+    );
+    payload.insert(
+        "format".to_owned(),
+        DocumentValue::String(doc_format.cli_name().to_owned()),
+    );
+    let value = if let Some(key) = key {
+        let located = locate(&root, key, ctx.addressing(doc_format))?;
+        payload.insert("key".to_owned(), DocumentValue::String(key.to_owned()));
+        // A selected value loses its public field names under the envelope.
+        // Apply the original route before moving the node.
+        located.value.redacted_at(&located.steps, &ctx.redactor())?
+    } else {
+        root
     };
-    payload.insert("value".to_string(), json_value);
-    Ok(Value::Object(payload))
+    payload.insert("value".to_owned(), value);
+    Ok(DocumentValue::Object(payload))
+}
+
+fn document_relative_path(prefix: Option<&str>, path: &str) -> String {
+    match prefix {
+        Some(prefix) if path.is_empty() => prefix.to_owned(),
+        Some(prefix) => format!("{prefix}.{path}"),
+        None => path.to_owned(),
+    }
+}
+
+fn project_json_node(value: &DocumentValue, key: &str) -> Result<Value, DocumentError> {
+    Value::try_from(value).map_err(|error| match error {
+        DocumentError::NonFiniteNumber { path } => DocumentError::NonFiniteNumber {
+            path: document_relative_path(Some(key), &path),
+        },
+        error => error,
+    })
 }
 
 /// `value`: like `get` with a required KEY, but writes only the scalar's raw
@@ -2841,7 +2911,6 @@ fn scalar_bytes_at(
         ));
     }
     document_scalar_bytes(&target, key)
-        .map_err(|message| CliDocError::runtime("document_not_scalar", message))
 }
 
 /// `paths`/`keys` share everything except how a child name becomes an output
@@ -3009,18 +3078,10 @@ fn compute_enumerate(
                 let path = join_path(&segments);
                 if ctx.list_slugs.is_some()
                     && matches!(target, DocumentValue::Array(_))
-                    && segments.last().is_none_or(|slug| {
-                        slug.is_empty() || slug.bytes().all(|byte| byte.is_ascii_digit())
-                    })
+                    && let Some(slug) = segments.last()
                 {
-                    return Err(CliDocError::runtime(
-                        "document_unaddressable_key",
-                        format!(
-                            "an element slug under `{}` is empty or all digits, which a path \
-                             reads as an index; use `keys` to list slugs",
-                            key.unwrap_or("<root>")
-                        ),
-                    ));
+                    agent_first_data::document::validate_array_slug(key.unwrap_or("<root>"), slug)
+                        .map_err(CliDocError::Document)?;
                 }
                 // Never hand back an address this tool cannot then read. A
                 // `""` key at the document root joins to the empty string,
@@ -3081,7 +3142,7 @@ fn compute_set(
             }
             DocumentValue::String(read_secret_from(&secret_source)?)
         }
-        SetValue::Typed(value_type, value) => value_from_type(value_type, value.as_deref())?,
+        SetValue::Typed(value) => value,
         SetValue::Bare(raw) => {
             // Heterogeneous-overwrite guard: a bare VALUE is always a string, so writing one over
             // anything that is not already a string rewrites what is there — an
@@ -3333,7 +3394,7 @@ mod skill_tests {
         assert_eq!(invocation.action_id(), "skill_validate");
         assert_eq!(invocation.text("input").unwrap(), "skills/agent-first-data");
 
-        let loaded = read_skill_input(Path::new("skills/agent-first-data"));
+        let loaded = read_skill_input(Path::new("skills/agent-first-data"), 1024 * 1024);
         assert!(matches!(
             loaded,
             Ok((text, Some(expected_name), _))

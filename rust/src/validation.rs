@@ -130,10 +130,16 @@ fn is_rfc3339_numoffset(o: &str) -> bool {
 /// hyphens, non-ASCII, and out-of-range primaries such as `chinese`. It does not check
 /// that subtags are registered with IANA; a tool needing that guarantee validates further.
 pub fn is_valid_bcp47(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-    for (index, subtag) in s.split('-').enumerate() {
+    let mut subtags = s.split('-').peekable();
+    let mut private_use = false;
+    let mut index = 0;
+    while let Some(subtag) = subtags.next() {
+        if !private_use && subtag.eq_ignore_ascii_case("x") {
+            if subtags.peek().is_none() {
+                return false;
+            }
+            private_use = true;
+        }
         let len = subtag.len();
         if len == 0 || len > 8 || !subtag.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return false;
@@ -141,11 +147,13 @@ pub fn is_valid_bcp47(s: &str) -> bool {
         if index == 0 {
             let is_language =
                 (2..=3).contains(&len) && subtag.bytes().all(|b| b.is_ascii_alphabetic());
-            let is_special = subtag == "x" || subtag == "i";
+            let is_special =
+                private_use || (subtag.eq_ignore_ascii_case("i") && subtags.peek().is_some());
             if !is_language && !is_special {
                 return false;
             }
         }
+        index += 1;
     }
     true
 }

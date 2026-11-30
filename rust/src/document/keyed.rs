@@ -13,11 +13,11 @@ pub struct KeyedList<'a> {
     pub slug_field: &'a str,
 }
 
-/// How a **non-numeric** path segment resolves against an array.
+/// How a path segment resolves against an array.
 ///
-/// A non-empty ASCII-decimal segment is always an index and never consults
-/// this (overflow is an error, not a slug fallback). Everything else has two
-/// possible sources, tried in this order:
+/// ASCII-decimal segments address indices. An exact slug that names a
+/// different element makes such a segment ambiguous. Overflow is an error.
+/// Named segments have two possible sources, tried in this order:
 ///
 /// - [`keyed_lists`](Self::keyed_lists) — the caller's own declarations, e.g.
 ///   "the array at `identities` is keyed by each element's `identity` field".
@@ -123,6 +123,16 @@ fn keyed_prefix_segments(prefix: &str) -> DocumentResult<Vec<String>> {
     crate::document::parse_path(prefix)
 }
 
+/// Validate that a slug can be used as an array path segment.
+pub fn validate_array_slug(prefix: &str, slug: &str) -> DocumentResult<()> {
+    if slug == "-" || slug.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(DocumentError::UnaddressableSlug {
+            prefix: prefix.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Add a new element to a keyed list.
 ///
 /// The new element is built in three layers:
@@ -140,16 +150,30 @@ pub fn add_keyed(
     // Resolve the prefix through the single path grammar so top-level and nested
     // (dotted or escaped) prefixes are all matched by their normalized segments.
     let segments = keyed_prefix_segments(prefix)?;
-    let registered = keyed_lists
+    let registration = keyed_lists
         .iter()
-        .any(|list| crate::document::keyed_prefix_matches(list, &segments));
-    if !registered {
-        return Err(DocumentError::UnregisteredArray {
+        .find(|list| crate::document::keyed_prefix_matches(list, &segments))
+        .ok_or_else(|| DocumentError::UnregisteredArray {
             path: prefix.to_string(),
+        })?;
+    validate_array_slug(prefix, slug)?;
+    if fields.iter().any(|(key, _)| key == registration.slug_field) {
+        return Err(DocumentError::InvalidArgument {
+            detail: format!(
+                "field `{}` cannot override slug field",
+                registration.slug_field
+            ),
         });
     }
-
-    add_keyed_segments(root, &segments, 0, slug, seed, fields, keyed_lists)
+    add_keyed_segments(
+        root,
+        &segments,
+        0,
+        slug,
+        seed,
+        fields,
+        registration.slug_field,
+    )
 }
 
 /// Remove the unique element named by `slug` and return its former index.
@@ -175,6 +199,18 @@ pub fn remove_keyed(
     remove_keyed_segments(root, &segments, 0, slug, keyed_lists)
 }
 
+fn keyed_index<'a>(
+    items: &'a mut [Value],
+    segment: &str,
+    path: &[String],
+) -> DocumentResult<&'a mut Value> {
+    super::traverse::array_index(segment)?
+        .and_then(|index| items.get_mut(index))
+        .ok_or_else(|| DocumentError::PathNotFound {
+            path: join_path(path),
+        })
+}
+
 fn add_keyed_segments(
     current: &mut Value,
     segments: &[String],
@@ -182,8 +218,14 @@ fn add_keyed_segments(
     slug: &str,
     seed: Option<&Value>,
     fields: &[(String, Value)],
-    keyed_lists: &[KeyedList<'_>],
+    slug_field: &str,
 ) -> DocumentResult<()> {
+    if let Some(segment) = segments.get(index)
+        && let Value::Array(items) = current
+    {
+        let next = keyed_index(items, segment, segments)?;
+        return add_keyed_segments(next, segments, index + 1, slug, seed, fields, slug_field);
+    }
     if index + 1 < segments.len() {
         let Value::Object(object) = current else {
             return Err(DocumentError::NotTraversable {
@@ -194,9 +236,9 @@ fn add_keyed_segments(
         let next = object
             .entry(segments[index].clone())
             .or_insert_with(|| Value::Object(Default::default()));
-        return add_keyed_segments(next, segments, index + 1, slug, seed, fields, keyed_lists);
+        return add_keyed_segments(next, segments, index + 1, slug, seed, fields, slug_field);
     }
-    let array = if segments.is_empty() {
+    let array = if index == segments.len() {
         current
     } else {
         let Value::Object(object) = current else {
@@ -215,16 +257,10 @@ fn add_keyed_segments(
             got: array.kind_name().to_string(),
         });
     };
-    let registration = keyed_lists
-        .iter()
-        .find(|list| crate::document::keyed_prefix_matches(list, segments))
-        .ok_or_else(|| DocumentError::UnregisteredArray {
-            path: join_path(segments),
-        })?;
     if array.iter().any(|entry| {
         entry
             .as_object()
-            .and_then(|object| object.get(registration.slug_field))
+            .and_then(|object| object.get(slug_field))
             .and_then(Value::as_str)
             == Some(slug)
     }) {
@@ -242,21 +278,13 @@ fn add_keyed_segments(
         })?;
     if let Some(seed) = seed.and_then(Value::as_object) {
         for (key, value) in seed {
-            if key != registration.slug_field {
+            if key != slug_field {
                 object.insert(key.clone(), value.clone());
             }
         }
     }
-    object.insert(
-        registration.slug_field.to_string(),
-        Value::String(slug.to_string()),
-    );
+    object.insert(slug_field.to_string(), Value::String(slug.to_string()));
     for (key, value) in fields {
-        if key == registration.slug_field {
-            return Err(DocumentError::InvalidArgument {
-                detail: format!("field `{key}` cannot override slug field"),
-            });
-        }
         object.insert(key.clone(), value.clone());
     }
     array.push(element);
@@ -270,6 +298,12 @@ fn remove_keyed_segments(
     slug: &str,
     keyed_lists: &[KeyedList<'_>],
 ) -> DocumentResult<usize> {
+    if let Some(segment) = segments.get(index)
+        && let Value::Array(items) = current
+    {
+        let next = keyed_index(items, segment, segments)?;
+        return remove_keyed_segments(next, segments, index + 1, slug, keyed_lists);
+    }
     if index + 1 < segments.len() {
         let Value::Object(object) = current else {
             return Err(DocumentError::NotTraversable {
@@ -284,7 +318,7 @@ fn remove_keyed_segments(
             })?;
         return remove_keyed_segments(next, segments, index + 1, slug, keyed_lists);
     }
-    let target = if segments.is_empty() {
+    let target = if index == segments.len() {
         current
     } else {
         let Value::Object(object) = current else {

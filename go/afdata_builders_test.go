@@ -219,8 +219,8 @@ func TestBuildJSONLogFreePayload(t *testing.T) {
 	}
 }
 
-func TestBuildCLIError(t *testing.T) {
-	event := BuildCLIError("missing flag", "try --help")
+func TestBuildCliError(t *testing.T) {
+	event := BuildCliError("missing flag", "try --help")
 	envelope := event.Value()
 	errPayload := envelope["error"].(map[string]any)
 	if errPayload["code"] != "cli_error" {
@@ -285,5 +285,19 @@ func TestTimestampNowLeavesNonObjectPayloadUnchanged(t *testing.T) {
 	got := NewJSONLog(payload).TimestampNow().Build().Value()["log"].([]any)
 	if len(got) != 2 || got[0] != "custom" {
 		t.Errorf("payload = %v", got)
+	}
+}
+
+func TestTimestampEpochMsStampsNativeObjects(t *testing.T) {
+	type phase struct {
+		Name string `json:"phase"`
+	}
+	for _, input := range []any{phase{"sync"}, &phase{"sync"}, map[string]string{"phase": "sync"}} {
+		progress := NewJSONProgress(input).TimestampEpochMs(5).Build().Value()["progress"]
+		log := NewJSONLog(input).TimestampEpochMs(5).Build().Value()["log"]
+		want := map[string]any{"phase": "sync", "timestamp_epoch_ms": 5}
+		if !deepEqual(progress, want) || !deepEqual(log, want) {
+			t.Errorf("%T: progress = %v, log = %v, want %v", input, progress, log, want)
+		}
 	}
 }

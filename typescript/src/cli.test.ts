@@ -1,6 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
 import {
   cliParseOutput,
   parseOutputTo,
@@ -80,27 +82,27 @@ describe("parseOutputTo", () => {
 describe("cliParseLogFilters", () => {
   it("trims and lowercases", () => {
     const lf = cliParseLogFilters(["  Query  ", "ERROR"]);
-    assert.deepEqual(Array.from(lf.filters), ["query", "error"]);
+    assert.deepEqual(Array.from(lf.values()), ["query", "error"]);
   });
 
   it("deduplicates", () => {
     const lf = cliParseLogFilters(["query", "error", "Query", "query"]);
-    assert.deepEqual(Array.from(lf.filters), ["query", "error"]);
+    assert.deepEqual(Array.from(lf.values()), ["query", "error"]);
   });
 
   it("removes empty entries", () => {
     const lf = cliParseLogFilters(["", "query", "  "]);
-    assert.deepEqual(Array.from(lf.filters), ["query"]);
+    assert.deepEqual(Array.from(lf.values()), ["query"]);
   });
 
   it("handles empty array", () => {
     const lf = cliParseLogFilters([]);
-    assert.deepEqual(Array.from(lf.filters), []);
+    assert.deepEqual(Array.from(lf.values()), []);
   });
 
   it("preserves order", () => {
     const lf = cliParseLogFilters(["startup", "request", "retry"]);
-    assert.deepEqual(Array.from(lf.filters), ["startup", "request", "retry"]);
+    assert.deepEqual(Array.from(lf.values()), ["startup", "request", "retry"]);
   });
 
   it("enabled() returns false for empty filters", () => {
@@ -513,4 +515,66 @@ it("real process stdout tolerates an asynchronously closed pipe", { skip: closed
   child.stdin.end();
   assert.equal(await completion, 0, stderr);
   assert.equal(stderr, "");
+});
+
+
+it("imports and writes to process stdout without SharedArrayBuffer", () => {
+  const moduleUrl = new URL("./index.ts", import.meta.url).href;
+  const script = `delete globalThis.SharedArrayBuffer;
+    const { CliEmitter } = await import(${JSON.stringify(moduleUrl)});
+    process.exitCode = CliEmitter.fromOutputTo("split", "json").finishResult({ ok: true });`;
+  const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+    encoding: "utf8",
+  });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(JSON.parse(child.stdout).result.ok, true);
+});
+
+it("writes process output to the worker's captured streams", () => {
+  const moduleUrl = new URL("./index.ts", import.meta.url).href;
+  const workerScript = `
+    import { CliEmitter } from ${JSON.stringify(moduleUrl)};
+    const emitter = CliEmitter.fromOutputTo("split", "json");
+    emitter.emitProgress("working");
+    process.exitCode = emitter.finishResult({ ok: true });
+  `;
+  const parentScript = `
+    import { Worker } from "node:worker_threads";
+    const url = new URL("data:text/javascript," + encodeURIComponent(${JSON.stringify(workerScript)}));
+    const worker = new Worker(url, { stdout: true, stderr: true });
+    let capturedOut = "";
+    let capturedErr = "";
+    worker.stdout.on("data", (chunk) => { capturedOut += chunk; });
+    worker.stderr.on("data", (chunk) => { capturedErr += chunk; });
+    worker.on("exit", (code) => {
+      process.exitCode = code;
+      process.stdout.write(JSON.stringify({ capturedOut, capturedErr }) + "\\n");
+    });
+  `;
+  const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", parentScript], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stderr, "");
+  const capture = JSON.parse(child.stdout);
+  assert.equal(JSON.parse(capture.capturedOut).result.ok, true);
+  assert.equal(JSON.parse(capture.capturedErr).progress.message, "working");
+});
+
+
+it("bundles the package root's data API for browsers", async () => {
+  const { outputFiles } = await build({
+    stdin: {
+      contents: `import { redactedValue } from "agent-first-data";
+        export const value = redactedValue({ sample_secret: "hidden" });`,
+      resolveDir: fileURLToPath(new URL("..", import.meta.url)),
+    },
+    bundle: true,
+    platform: "browser",
+    format: "esm",
+    write: false,
+  });
+  const url = `data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`;
+  assert.deepEqual((await import(url)).value, { sample_secret: "***" });
 });

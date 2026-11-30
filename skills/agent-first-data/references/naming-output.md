@@ -55,7 +55,10 @@ exception: use `_url` so embedded credentials can be scrubbed.
   deltas may be negative. Use `_{code}_micro` for millionths; never use
   floating cents.
 - `null` means absent/unset and is exempt from suffix type checks.
-- A suffixed field may be an array of that scalar type; objects are not allowed (write an array of records with suffixed fields instead).
+- Unit and format suffixes also accept arrays of their scalar type. A violation
+  identifies the element by its JSON Pointer. A secret marker covers an entire
+  subtree. URL collections accept URL strings at their leaves and honor
+  secret-marked children.
 
 Do not put magic values such as `"auto"` in strict-format fields. Define such
 behavior in the owning tool's config semantics.
@@ -133,11 +136,11 @@ If two Plain keys collide after suffix stripping, keep both original keys and
 raw values. Redaction happens first, so collision fallback never restores a
 secret.
 
-Plain nested keys use dot paths. A value is quoted when it contains ASCII
-space, tab, newline, carriage return, form feed, vertical tab, NBSP, `=`, `"`,
-or `\`; inside the quotes `\`, `"`, newline, carriage return, tab, form feed,
-and vertical tab are escaped, so one record remains one physical line. That
-set is explicit — other Unicode whitespace is not quoted. Arrays are comma-joined and null renders
+Plain nested keys use dot paths. Quote a key or value containing ASCII space,
+NBSP, a Unicode control character (category Cc), U+2028, U+2029, equals,
+a double quote, or a backslash. Escape double quotes and backslashes with
+a backslash. Escape controls, U+2028, and U+2029 as `\u{XXXX}` using four
+lowercase hexadecimal digits. Arrays are comma-joined and null renders
 as an empty value.
 
 ## Other naming surfaces
@@ -157,7 +160,9 @@ as an empty value.
 3. Confirm every secret-bearing path is named or explicitly configured.
 4. Apply redaction before every serializer, including HTTP/MCP/SSE.
 5. Keep JSON/YAML schema-preserving.
-6. Run `afdata lint` against representative serialized values.
+6. Run `afdata lint` against representative serialized values. Use `--schema`
+   for declarations and `--violations-only` for a contract gate. Library
+   assertions accept values that receive only CLI advisories.
 
 Use `reveal_names` (`revealNames` in TypeScript, `RevealNames` in Go) only at an
 intentional delivery boundary. Exact structured field names skip whole-value

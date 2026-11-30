@@ -452,25 +452,43 @@ fn toml_edits_keep_comments_and_inline_spacing() {
     );
 }
 
-/// Appending to an array of tables is refused with the array-of-tables reason,
-/// not as a key lookup inside a non-table value.
+/// Appending to an array of tables adds a table; a non-table cannot be an
+/// element, and the whole array cannot be replaced.
 #[cfg(feature = "toml")]
 #[test]
-fn toml_append_to_an_array_of_tables_explains_the_refusal() {
+fn toml_append_to_an_array_of_tables_adds_a_table() {
     let dir = TempDir::new().unwrap();
-    let contents = "[[x]]\nk = 1\n";
-    let path = write_temp(&dir, "tables.toml", contents);
-    let output = run(&["set", path.as_str(), "x.-", "{}", "--value-type", "json"]);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let response = json_stderr(&output);
+    let path = write_temp(&dir, "tables.toml", "[[x]]\nk = 1\n");
+    let output = run(&[
+        "set",
+        path.as_str(),
+        "x.-",
+        "{\"k\":2}",
+        "--value-type",
+        "json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
     assert_eq!(
-        response["error"]["code"], "document_unsupported_operation",
-        "{response}"
+        std::fs::read_to_string(&path).unwrap(),
+        "[[x]]\nk = 1\n\n[[x]]\nk = 2\n"
     );
-    let message = response["error"]["message"].as_str().unwrap();
-    assert!(message.contains("array of tables"), "{message}");
-    assert!(!message.contains("non-table"), "{message}");
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+    let contents = std::fs::read_to_string(&path).unwrap();
+    for arguments in [
+        vec!["set", path.as_str(), "x.-", "3", "--value-type", "number"],
+        vec!["set", path.as_str(), "x", "[]", "--value-type", "json"],
+    ] {
+        let output = run(&arguments);
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
+        let response = json_stderr(&output);
+        assert_eq!(
+            response["error"]["code"], "document_unsupported_operation",
+            "{response}"
+        );
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(message.contains("array of tables"), "{message}");
+        assert!(!message.contains("non-table"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+    }
 }
 
 /// An empty YAML flow sequence takes any string, including one with a
@@ -540,13 +558,13 @@ fn yaml_edits_through_an_alias_name_the_alias() {
         assert_eq!(output.status.code(), Some(1), "{full:?}: {output:?}");
         let response = json_stderr(&output);
         assert_eq!(
-            response["error"]["code"], "document_unsupported_operation",
+            response["error"]["code"], "document_shared_node",
             "{full:?}: {response}"
         );
         let message = response["error"]["message"].as_str().unwrap();
         assert!(
             message.contains("reached through the alias `*x`")
-                && message.contains("does not edit through YAML aliases"),
+                && message.contains("change every alias of it"),
             "{full:?}: {message}"
         );
         assert!(
@@ -555,17 +573,6 @@ fn yaml_edits_through_an_alias_name_the_alias() {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
     }
-}
-
-/// Stdin is a stream the caller chose to send, so no file budget applies to it.
-#[test]
-fn max_file_bytes_does_not_cap_stdin() {
-    let output = run_with_stdin(
-        &["value", "-", "plain_value", "--max-file-bytes", "1"],
-        br#"{"plain_value":"from-stdin"}"#,
-    );
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(output.stdout, b"from-stdin");
 }
 
 #[test]
@@ -1408,7 +1415,9 @@ fn test_value_type_null_bool_number_and_json() {
     let extra = run(&["set", &config_path, "a", "x", "--value-type", "null"]);
     assert!(!extra.status.success());
 
-    let boolean = run(&["set", &config_path, "b", "yes", "--value-type", "bool"]);
+    let rejected = run(&["set", &config_path, "b", "yes", "--value-type", "bool"]);
+    assert!(!rejected.status.success());
+    let boolean = run(&["set", &config_path, "b", "true", "--value-type", "bool"]);
     assert!(boolean.status.success());
     assert_eq!(run(&["value", &config_path, "b"]).stdout, b"true");
 
@@ -1473,32 +1482,56 @@ fn test_malformed_field_value_is_usage_error() {
     );
 }
 
-/// An empty slug or slug field would write an element keyed `""` that no read
-/// can address; both are argument errors and the file is left untouched.
 #[test]
-fn add_rejects_an_empty_slug_or_slug_field() {
+fn add_rejects_unaddressable_slugs_and_an_empty_slug_field() {
     let temp_dir = TempDir::new().unwrap();
     let source = "{\"items\":[]}\n";
     let config_path = write_temp(&temp_dir, "config.json", source);
-    for (slug, slug_field, message) in [
-        ("b", "", "--slug-field must not be empty"),
-        ("", "id", "SLUG must not be empty"),
-    ] {
+    for slug in ["", "7", "-"] {
         let output = run(&[
             "add",
             &config_path,
             "items",
-            slug,
             "--slug-field",
-            slug_field,
+            "id",
+            "--",
+            slug,
         ]);
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        assert!(output.stdout.is_empty());
-        let error = json_stderr(&output);
-        assert_eq!(error["error"]["code"], "cli_invalid_argument_value");
-        assert_eq!(error["error"]["message"], message);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(
+            json_stderr(&output)["error"]["code"],
+            "document_unaddressable_key"
+        );
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
     }
+    let output = run(&["add", &config_path, "items", "b", "--slug-field", ""]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(
+        json_stderr(&output)["error"]["message"],
+        "--slug-field must not be empty"
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
+}
+
+#[test]
+fn numeric_slug_collision_refuses_paths_but_remove_still_selects_by_slug() {
+    let dir = TempDir::new().unwrap();
+    let source = r#"{"srv":[{"id":"1","v":"first"},{"id":"0","v":"second"}]}"#;
+    let file = write_temp(&dir, "config.json", source);
+    for args in [
+        vec!["get", &file, "srv.1.v", "--slug-field", "id"],
+        vec!["set", &file, "srv.0.v", "X", "--slug-field", "id"],
+    ] {
+        let output = run(&args);
+        assert_eq!(
+            json_stderr(&output)["error"]["code"],
+            "document_ambiguous_match"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+    }
+    let output = run(&["remove", &file, "srv", "1", "--slug-field", "id"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(run(&["value", &file, "srv.0.v"]).stdout, b"second");
 }
 
 // ═══════════════════════════════════════════
@@ -1830,7 +1863,7 @@ fn test_lint_accepts_toml_document_via_extension_and_override() {
     let by_extension = run(&["lint", &config_path]);
     assert_eq!(by_extension.status.code(), Some(1));
     assert!(by_extension.stdout.is_empty());
-    let findings = json_stderr(&by_extension)["error"]["findings"].clone();
+    let findings = json_stderr(&by_extension)["error"]["violations"].clone();
     assert_eq!(findings[0]["rule_id"], "suffix_type_mismatch");
 
     let by_override = run_with_stdin(
@@ -2721,24 +2754,28 @@ fn test_frontmatter_secret_field_still_redacts_on_get() {
 #[cfg(feature = "markdown")]
 #[test]
 fn test_markdown_frontmatter_block_never_copies_metadata_text() {
-    let output = run_with_stdin(
-        &[
-            "get",
-            "-",
-            "preamble.blocks.0",
-            "--input-format",
-            "markdown",
-        ],
-        b"---\ntoken_secret: sk-live-TOPSECRET\n---\n\n# T\n",
-    );
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        json_stdout(&output)["result"]["value"]["type"],
-        "frontmatter"
-    );
-    assert_eq!(json_stdout(&output)["result"]["value"]["format"], "yaml");
-    assert_eq!(json_stdout(&output)["result"]["value"]["text"], "");
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("sk-live-TOPSECRET"));
+    for (format, source) in [
+        ("yaml", "---\ntoken_secret: sample-canary\n---\n# T\n"),
+        ("yaml", "---\n\ntoken_secret: sample-canary\n---\t\n# T\n"),
+        (
+            "toml",
+            "+++\r\n\r\ntoken_secret = \"sample-canary\"\r\n+++\r\n# T\r\n",
+        ),
+    ] {
+        let output = run_with_stdin(
+            &["get", "-", "--input-format", "markdown"],
+            source.as_bytes(),
+        );
+        assert!(output.status.success(), "{output:?}");
+        let stdout = json_stdout(&output);
+        let document = &stdout["result"]["value"];
+        let metadata = &document["preamble"]["blocks"][0];
+        assert_eq!(metadata["type"], "frontmatter");
+        assert_eq!(metadata["format"], format);
+        assert_eq!(metadata["text"], "");
+        assert_eq!(document["h1"][0]["text"], "T");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("sample-canary"));
+    }
 }
 
 #[cfg(feature = "markdown")]
@@ -3194,33 +3231,59 @@ fn test_markdown_reads_stdin() {
 
 #[test]
 fn test_lint_reports_unlabelled_fields_without_failing() {
-    // The four questions the README opens with. Before this, `lint` answered
-    // every one of them with `{"findings":[],"ok":true}`.
-    let output = run_with_stdin(
-        &["lint", "-"],
-        br#"{"timeout":5000,"price":1200,"created":1738886400,"api_key":"sk-live-abc123"}"#,
-    );
-    assert!(output.status.success(), "{output:?}");
-    let result = &json_stdout(&output)["result"];
-    assert_eq!(result["ok"], false);
-    let findings = result["findings"].as_array().expect("findings");
-    assert_eq!(findings.len(), 4);
-    assert!(
-        findings
-            .iter()
-            .all(|finding| finding["severity"] == "warning"
-                && finding["rule_id"] == "missing_suffix")
-    );
-
-    // Heuristics are opt-out: `error` leaves only what the tool is sure of.
-    let output = run_with_stdin(
-        &["lint", "-", "--min-severity", "error"],
-        br#"{"timeout":5000,"price":1200,"created":1738886400,"api_key":"sk-live-abc123"}"#,
-    );
+    let data = br#"{"timeout":5000,"price":1200,"created":1738886400,"api_key":"example"}"#;
+    let output = run_with_stdin(&["lint", "-"], data);
     assert!(output.status.success(), "{output:?}");
     let result = &json_stdout(&output)["result"];
     assert_eq!(result["ok"], true);
-    assert!(result["findings"].as_array().expect("findings").is_empty());
+    assert_eq!(result["violations"], serde_json::json!([]));
+    let advisories = result["advisories"].as_array().unwrap();
+    assert_eq!(advisories.len(), 4);
+    assert!(advisories.iter().all(|a| a["rule_id"] == "missing_suffix"));
+
+    let output = run_with_stdin(&["lint", "-", "--violations-only"], data);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        json_stdout(&output)["result"],
+        serde_json::json!({"ok":true, "violations":[], "advisories":[]})
+    );
+}
+
+#[test]
+fn lint_jsonl_reports_one_event_with_record_relative_pointers() {
+    let data = b"\n{\"a~/rows\":\"1,200\"}\n\n{\"total_bytes\":\"8 MB\"}\n";
+    let output = run_with_stdin(&["lint", "-", "--output-to", "stdout"], data);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let error = &json_stdout(&output)["error"];
+    assert_eq!(error["violations"][0]["pointer"], "/2/total_bytes");
+    assert_eq!(error["advisories"][0]["pointer"], "/1/a~0~1rows");
+    assert_eq!(error["advisories"][1]["pointer"], "/2/total_bytes");
+
+    for format in ["yaml", "plain"] {
+        let output = run_with_stdin(
+            &["lint", "-", "--output", format, "--output-to", "stdout"],
+            data,
+        );
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        for term in [
+            "lint_failed",
+            "violations",
+            "advisories",
+            "/1/a~0~1rows",
+            "/2/total_bytes",
+        ] {
+            assert!(text.contains(term), "{text}");
+        }
+    }
+    let output = run_with_stdin(&["lint", "-"], &[&data[..], b"bad"].concat());
+    assert!(output.stdout.is_empty());
+    let error = &json_stderr(&output)["error"];
+    assert_eq!(error["code"], "jsonl_parse_failed");
+    assert_eq!(error["line"], 5);
+    assert!(error.get("violations").is_none() && error.get("advisories").is_none());
 }
 
 #[test]
@@ -4789,9 +4852,12 @@ fn object_and_array_empty_forms() {
 #[test]
 fn object_rejects_bad_json_duplicates_and_malformed_fields() {
     let output = run(&["object", "--json", "a={nope"]);
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
-    assert_eq!(json_stderr(&output)["error"]["code"], "json_parse_failed");
+    assert_eq!(
+        json_stderr(&output)["error"]["code"],
+        "cli_invalid_argument_value"
+    );
 
     assert_usage_rejected(&run(&["object", "a=1", "a=2"]));
     assert_usage_rejected(&run(&["object", "a=1", "--json", "a=2"]));
@@ -4822,7 +4888,11 @@ fn array_strings_and_json_modes() {
     assert_eq!(output.stdout, b"[1,\"x\",null,[true]]\n");
 
     let output = run(&["array", "--json", "1", "{bad"]);
-    assert_eq!(json_stderr(&output)["error"]["code"], "json_parse_failed");
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        json_stderr(&output)["error"]["code"],
+        "cli_invalid_argument_value"
+    );
     assert!(output.stdout.is_empty());
 }
 
@@ -5022,11 +5092,11 @@ fn json_default_does_not_hide_ambiguity_bad_defaults_or_unreadable_documents() {
     // An invalid default is refused even when the key exists.
     for key in ["s", "missing"] {
         let bad = run_with_stdin(&["json", "-", key, "--default", "{bad"], DOC);
-        assert_eq!(bad.status.code(), Some(1), "{key}");
+        assert_eq!(bad.status.code(), Some(2), "{key}");
         assert!(bad.stdout.is_empty(), "{key}");
         assert_eq!(
             json_stderr(&bad)["error"]["code"],
-            "json_parse_failed",
+            "cli_invalid_argument_value",
             "{key}"
         );
     }
@@ -5258,7 +5328,7 @@ fn path_output_reads_back_the_original_node() {
 }
 
 #[test]
-fn path_refuses_zero_or_empty_segments_and_output_overrides() {
+fn path_accepts_empty_segments_with_a_nonempty_joined_path() {
     // No segment at all is a usage error, caught before the command runs.
     let output = run(&["path"]);
     assert_eq!(output.status.code(), Some(2));
@@ -5267,13 +5337,16 @@ fn path_refuses_zero_or_empty_segments_and_output_overrides() {
         json_stderr(&output)["error"]["code"],
         "cli_unregistered_combination"
     );
-    for args in [&["path", "a", ""][..], &["path", ""][..]] {
+    let output = run(&["path", "packages", "", "version"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"packages..version");
+    for args in [&["path", ""][..], &["path", "a", "--stdout-file", ""][..]] {
         let output = run(args);
-        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
         assert_eq!(
             json_stderr(&output)["error"]["code"],
-            "document_invalid_argument",
+            "cli_invalid_argument_value",
             "{args:?}"
         );
     }
@@ -5509,5 +5582,681 @@ fn xml_plist_on_stdin_names_the_flag() {
         let error = json_stderr(&output)["error"].clone();
         assert_eq!(error["code"], "document_parse_failed");
         assert_eq!(error["message"].as_str().unwrap(), expected);
+    }
+}
+
+fn error_code(output: &std::process::Output) -> String {
+    json_stderr(output)["error"]["code"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// `-` appends to an array that exists. Under a path that does not exist, it is
+/// refused in every format rather than written as a literal `-` key that a
+/// second append would overwrite.
+#[test]
+fn append_position_under_a_missing_parent_is_refused_in_every_format() {
+    let dir = TempDir::new().unwrap();
+    let mut cases = vec![("doc.json", "{\"a\":1}\n")];
+    #[cfg(feature = "toml")]
+    cases.push(("doc.toml", "a = 1\n"));
+    #[cfg(feature = "yaml")]
+    cases.push(("doc.yaml", "a: 1\n"));
+    for (name, contents) in cases {
+        let path = write_temp(&dir, name, contents);
+        for key in ["newarr.-", "deep.newarr.-"] {
+            let output = run(&["set", path.as_str(), key, "v"]);
+            assert_eq!(output.status.code(), Some(1), "{name} {key}: {output:?}");
+            assert_eq!(error_code(&output), "document_invalid_path", "{name} {key}");
+            let response = json_stderr(&output);
+            let message = response["error"]["message"].as_str().unwrap();
+            assert!(message.contains("create it first"), "{message}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        }
+    }
+}
+
+/// Once the array exists the same path appends, and again, without overwriting.
+#[test]
+fn append_position_extends_an_array_created_first() {
+    let dir = TempDir::new().unwrap();
+    let path = write_temp(&dir, "doc.json", "{\"a\":1}\n");
+    assert!(
+        run(&["set", &path, "list", "[]", "--value-type", "json"])
+            .status
+            .success()
+    );
+    for item in ["one", "two"] {
+        assert!(run(&["set", &path, "list.-", item]).status.success());
+    }
+    let output = run(&["json", &path, "list"]);
+    assert_eq!(output.stdout, b"[\"one\",\"two\"]\n");
+}
+
+#[cfg(feature = "toml")]
+#[test]
+fn toml_array_of_tables_is_edited_by_index_and_by_identity() {
+    let dir = TempDir::new().unwrap();
+    let path = write_temp(
+        &dir,
+        "tables.toml",
+        "[[items]]\nname = \"one\"\n\n# second\n[[items]]\nname = \"two\"\n",
+    );
+    let ok = |arguments: &[&str]| {
+        let output = run(arguments);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+    };
+    ok(&["set", &path, "items.1.name", "second"]);
+    assert_eq!(run(&["value", &path, "items.1.name"]).stdout, b"second");
+    ok(&[
+        "set",
+        &path,
+        "items.one.name",
+        "first",
+        "--slug-field",
+        "name",
+    ]);
+    assert_eq!(run(&["value", &path, "items.0.name"]).stdout, b"first");
+    ok(&["add", &path, "items", "three", "--slug-field", "name"]);
+    assert_eq!(run(&["value", &path, "items.2.name"]).stdout, b"three");
+    ok(&["remove", &path, "items", "first", "--slug-field", "name"]);
+    ok(&["unset", &path, "items.0"]);
+    let rest = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(rest, "\n[[items]]\nname = \"three\"\n");
+}
+
+#[cfg(feature = "toml")]
+#[test]
+fn toml_inline_array_of_tables_takes_add_and_remove() {
+    let dir = TempDir::new().unwrap();
+    let path = write_temp(&dir, "inline.toml", "deps = [{ name = \"a\" }]\n");
+    let output = run(&["add", &path, "deps", "b", "--slug-field", "name"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        run(&["json", &path, "deps"]).stdout,
+        b"[{\"name\":\"a\"},{\"name\":\"b\"}]\n"
+    );
+    let output = run(&["remove", &path, "deps", "a", "--slug-field", "name"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        run(&["json", &path, "deps"]).stdout,
+        b"[{\"name\":\"b\"}]\n"
+    );
+}
+
+/// A node that aliases share cannot be edited without changing every alias, so
+/// afdata refuses under its own code and wording; a mapping that only inherits
+/// a key through `<<` gets an overriding entry of its own.
+#[cfg(feature = "yaml")]
+#[test]
+fn yaml_shared_nodes_are_refused_by_afdata_and_merged_keys_are_overridden() {
+    let dir = TempDir::new().unwrap();
+    let source = "base: &b\n  k: 1\nm:\n  <<: *b\nref: *b\n";
+    let path = write_temp(&dir, "shared.yaml", source);
+    for arguments in [
+        vec!["set", &path, "base.k", "z", "--value-type", "string"],
+        vec!["unset", &path, "base.k"],
+        vec!["set", &path, "ref.k", "z", "--value-type", "string"],
+        vec!["unset", &path, "m.k"],
+    ] {
+        let output = run(&arguments);
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
+        assert_eq!(error_code(&output), "document_shared_node", "{arguments:?}");
+        let response = json_stderr(&output);
+        let message = response["error"]["message"].as_str().unwrap();
+        for leaked in ["materialise", "parse error", "splice"] {
+            assert!(!message.contains(leaked), "{message}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    }
+    // Replacing the alias site itself is the documented way out.
+    let output = run(&["set", &path, "ref", "own", "--value-type", "string"]);
+    assert!(output.status.success(), "{output:?}");
+    // A key the mapping only inherits is written as an entry of its own.
+    let output = run(&["set", &path, "m.k", "z", "--value-type", "string"]);
+    assert!(output.status.success(), "{output:?}");
+    let output = run(&["set", &path, "m.fresh", "x"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "base: &b\n  k: 1\nm:\n  <<: *b\n  k: z\n  fresh: x\nref: own\n"
+    );
+    assert_eq!(run(&["value", &path, "base.k"]).stdout, b"1");
+    assert_eq!(run(&["value", &path, "m.k"]).stdout, b"z");
+}
+
+/// New members follow the file's own line endings and indentation unit.
+#[test]
+fn json_inserts_follow_the_files_line_endings_and_indentation() {
+    let dir = TempDir::new().unwrap();
+    let crlf = write_temp(
+        &dir,
+        "crlf.json",
+        "{\r\n  \"c\": {\r\n    \"d\": 1\r\n  }\r\n}\r\n",
+    );
+    let output = run(&["set", &crlf, "c.e", "{\"f\":[1]}", "--value-type", "json"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = std::fs::read(&crlf).unwrap();
+    let bare_newlines = text
+        .iter()
+        .enumerate()
+        .filter(|(index, byte)| **byte == b'\n' && (*index == 0 || text[*index - 1] != b'\r'))
+        .count();
+    assert_eq!(bare_newlines, 0, "{:?}", String::from_utf8_lossy(&text));
+
+    let tabs = write_temp(&dir, "tabs.json", "{\n\t\"c\": {\n\t\t\"d\": 1\n\t}\n}\n");
+    let output = run(&["set", &tabs, "c.e", "{\"f\":[1]}", "--value-type", "json"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(&tabs).unwrap(),
+        "{\n\t\"c\": {\n\t\t\"d\": 1,\n\t\t\"e\": {\n\t\t\t\"f\": [\n\t\t\t\t1\n\t\t\t]\n\t\t}\n\t}\n}\n"
+    );
+}
+
+/// A malformed typed VALUE is an argument error: exit 2, and decided before the
+/// target is opened, so a missing file does not change the answer.
+#[test]
+fn malformed_typed_value_is_an_argument_error_before_any_io() {
+    let dir = TempDir::new().unwrap();
+    let existing = write_temp(&dir, "doc.yaml", "a: 1\n");
+    let missing = dir.path().join("missing.yaml");
+    let missing = missing.to_str().unwrap();
+    for target in [existing.as_str(), missing] {
+        for (value, value_type) in [("abc", "number"), ("maybe", "bool"), ("{bad", "json")] {
+            let output = run(&["set", target, "a", value, "--value-type", value_type]);
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "{target} {value_type}: {output:?}"
+            );
+            assert_eq!(
+                error_code(&output),
+                "cli_invalid_argument_value",
+                "{value_type}"
+            );
+            let message = json_stderr(&output)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(!message.contains(value), "{message}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "a: 1\n");
+}
+
+/// JSON text handed on the command line (`--default`, `array --json`,
+/// `object --json`) that does not parse is an argument error too.
+#[test]
+fn malformed_embedded_json_is_an_argument_error() {
+    let dir = TempDir::new().unwrap();
+    let file = write_temp(&dir, "doc.json", "{\"a\":1}");
+    for arguments in [
+        vec!["json", file.as_str(), "missing", "--default", "{bad"],
+        vec!["array", "{bad", "--json"],
+        vec!["object", "--json", "a={bad"],
+    ] {
+        let output = run(&arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+        assert_eq!(
+            error_code(&output),
+            "cli_invalid_argument_value",
+            "{arguments:?}"
+        );
+    }
+}
+
+/// `--max-file-bytes` bounds a document read from stdin exactly as it bounds
+/// one read from a file.
+#[test]
+fn max_file_bytes_caps_stdin() {
+    let document = b"{\"a\":1,\"pad\":\"xxxxxxxxxxxxxxxxxxxx\"}";
+    for arguments in [
+        vec!["value", "-", "a", "--max-file-bytes", "8"],
+        vec!["lint", "-", "--max-file-bytes", "8"],
+        vec!["validate", "-", "--max-file-bytes", "8"],
+        vec!["render", "-", "--max-file-bytes", "8"],
+        #[cfg(feature = "skill")]
+        vec!["skill", "validate", "-", "--max-file-bytes", "8"],
+    ] {
+        let output = run_with_stdin(&arguments, document);
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
+        assert_eq!(error_code(&output), "document_too_large", "{arguments:?}");
+    }
+    let output = run_with_stdin(&["value", "-", "a", "--max-file-bytes", "4096"], document);
+    assert_eq!(output.stdout, b"1");
+}
+
+/// With every protocol event routed to stderr nothing is written to stdout, so
+/// a stdout file sink is a contradiction: refused, and no empty file is left.
+#[test]
+fn stdout_file_with_output_to_stderr_is_refused_without_creating_it() {
+    let dir = TempDir::new().unwrap();
+    let file = write_temp(&dir, "doc.json", "{\"a\":1}");
+    let sink = dir.path().join("out.log");
+    let output = run(&[
+        "get",
+        &file,
+        "a",
+        "--output-to",
+        "stderr",
+        "--stdout-file",
+        sink.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(error_code(&output), "cli_unregistered_combination");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("--stdout-file cannot be combined with --output-to stderr"));
+    assert!(!sink.exists());
+}
+
+#[cfg(feature = "toml")]
+#[test]
+fn toml_cli_saves_only_round_trippable_values() {
+    let dir = TempDir::new().unwrap();
+    let path = write_temp(&dir, "sample.toml", "n = 0\n");
+    let output = run(&[
+        "set",
+        &path,
+        "n",
+        "9007199254740993.0",
+        "--value-type",
+        "number",
+    ]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("document_write_would_corrupt"),
+        "{output:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "n = 0\n");
+
+    std::fs::write(&path, "[a.b]\nleaf = 1\n").unwrap();
+    let output = run(&["unset", &path, "a.b"]);
+    assert!(output.status.success(), "{output:?}");
+    let output = run(&["json", &path]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"{\"a\":{}}\n");
+}
+
+#[test]
+fn paths_refuses_append_marker_slugs_but_keys_can_list_them() {
+    let dir = TempDir::new().unwrap();
+    let path = write_temp(&dir, "sample.json", "{\"items\":[{\"id\":\"-\"}],\"-\":7}");
+    let list = |verb| run(&[verb, &path, "items", "--slug-field", "id", "--slugs"]);
+    let output = list("paths");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("document_unaddressable_key"));
+    assert_eq!(list("keys").stdout, b"-\n");
+    assert_eq!(run(&["value", &path, "items.0.id"]).stdout, b"-");
+    assert_eq!(run(&["value", &path, "-"]).stdout, b"7");
+    assert!(
+        run(&["set", &path, "-", "8", "--value-type", "number"])
+            .status
+            .success()
+    );
+    assert_eq!(run(&["value", &path, "-"]).stdout, b"8");
+    assert!(
+        run(&[
+            "set",
+            &path,
+            "items.-",
+            "{\"id\":\"second\"}",
+            "--value-type",
+            "json"
+        ])
+        .status
+        .success()
+    );
+    assert_eq!(run(&["value", &path, "items.1.id"]).stdout, b"second");
+}
+
+#[cfg(unix)]
+#[test]
+fn set_preserves_unix_owner_group_and_mode() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, fchown};
+
+    let dir = TempDir::new().unwrap();
+    let path = write_temp(&dir, "group.json", "{\"a\":1}\n");
+    let file = std::fs::File::open(&path).unwrap();
+    let original = file.metadata().unwrap();
+    let groups = std::process::Command::new("id").arg("-G").output().unwrap();
+    assert!(groups.status.success());
+    let groups = String::from_utf8(groups.stdout).unwrap();
+    if let Some(group) = groups
+        .split_whitespace()
+        .filter_map(|value| value.parse().ok())
+        .find(|group| *group != original.gid())
+    {
+        fchown(&file, None, Some(group)).unwrap();
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o640))
+        .unwrap();
+    let expected = file.metadata().unwrap();
+    let output = run(&["set", &path, "b", "2", "--value-type", "number"]);
+    assert!(output.status.success(), "{output:?}");
+    let actual = std::fs::metadata(&path).unwrap();
+    assert_eq!(actual.uid(), expected.uid());
+    assert_eq!(actual.gid(), expected.gid());
+    assert_eq!(actual.mode() & 0o777, 0o640);
+}
+
+#[cfg(feature = "ini")]
+#[test]
+fn ini_preserves_bom_and_keeps_section_comments_attached() {
+    let dir = TempDir::new().unwrap();
+    let path = write_temp(&dir, "port.ini", "\u{feff}port=8080\r\n");
+    let output = run(&["value", &path, "port", "--default", "80"]);
+    assert_eq!(output.stdout, b"8080");
+    assert!(run(&["set", &path, "port", "9090"]).status.success());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "\u{feff}port=9090\r\n"
+    );
+
+    let path = write_temp(
+        &dir,
+        "sections.ini",
+        "\u{feff}[a]\nx=1\n\n; about b\n[b]\ny=2\n",
+    );
+    assert!(run(&["set", &path, "a.new", "v"]).status.success());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "\u{feff}[a]\nx=1\nnew=v\n\n; about b\n[b]\ny=2\n"
+    );
+    assert!(run(&["unset", &path, "a"]).status.success());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "\u{feff}\n; about b\n[b]\ny=2\n"
+    );
+}
+
+#[test]
+fn unsupported_bom_is_named_in_document_errors() {
+    let output = run_with_stdin(&["get", "-"], b"\xef\xbb\xbf{}");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        json_stderr(&output)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("BOM")
+    );
+    #[cfg(feature = "dotenv")]
+    {
+        let output = run_with_stdin(
+            &["get", "-", "--input-format", "dotenv"],
+            b"\xef\xbb\xbfPORT=80",
+        );
+        assert!(
+            json_stderr(&output)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("BOM")
+        );
+    }
+}
+
+#[cfg(feature = "toml")]
+#[test]
+fn unset_preserves_toml_header_before_a_key_or_table() {
+    let dir = TempDir::new().unwrap();
+    for (file, source, remaining) in [
+        ("key.toml", "# File header\n\na = 1\nb = 2\n", "b = 2\n"),
+        (
+            "table.toml",
+            "# File header\n\n[a]\nx = 1\n\n[b]\ny = 2\n",
+            "\n[b]\ny = 2\n",
+        ),
+    ] {
+        let path = write_temp(&dir, file, source);
+        let output = run(&["unset", &path, "a"]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("# File header\n\n{remaining}")
+        );
+    }
+}
+
+#[cfg(feature = "yaml")]
+#[test]
+fn yaml_writes_quote_legacy_scalar_spellings() {
+    let dir = TempDir::new().unwrap();
+    for source in [
+        "keep: ok\nexisting: before\n",
+        "{keep: ok, existing: before}\n",
+    ] {
+        let path = write_temp(&dir, "legacy.yaml", source);
+        for args in [
+            vec!["set", &path, "existing", "no"],
+            vec!["set", &path, "yes", "on"],
+            vec![
+                "set",
+                &path,
+                "nested",
+                r#"{"off":"y","n":"2024-01-01","value":"1_000"}"#,
+                "--value-type",
+                "json",
+            ],
+        ] {
+            let output = run(&args);
+            assert!(output.status.success(), "{output:?}");
+        }
+        let output = std::fs::read_to_string(&path).unwrap();
+        for spelling in ["no", "yes", "on", "off", "y", "n", "2024-01-01", "1_000"] {
+            assert!(
+                output.contains(&format!("\"{spelling}\"")),
+                "{spelling}: {output}"
+            );
+        }
+        assert!(output.contains("keep: ok"), "{output}");
+    }
+}
+
+#[cfg(feature = "yaml")]
+#[test]
+fn get_renders_non_finite_yaml_numbers_or_reports_the_document_path() {
+    let input = b"config:\n  offsets: [.inf, -.inf, .nan, '.inf']\n  offset_secret: .nan\n";
+    let output = run_with_stdin(&["get", "-", "config", "--input-format", "yaml"], input);
+    let error = json_stderr(&output)["error"].clone();
+    assert_eq!(error["code"], "document_non_finite_number");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("config.offsets.0")
+    );
+    let output = run_with_stdin(
+        &[
+            "get",
+            "-",
+            "config",
+            "--input-format",
+            "yaml",
+            "--output",
+            "yaml",
+        ],
+        input,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let yaml = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        yaml.contains("- .inf") && yaml.contains("- -.inf") && yaml.contains("- .nan"),
+        "{yaml}"
+    );
+    assert!(
+        yaml.contains("- \".inf\"") && yaml.contains("offset_secret: \"***\""),
+        "{yaml}"
+    );
+    let output = run_with_stdin(
+        &[
+            "get",
+            "-",
+            "config.offsets.0",
+            "--input-format",
+            "yaml",
+            "--output",
+            "plain",
+        ],
+        input,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("result.value=.inf"));
+}
+
+#[cfg(feature = "yaml")]
+#[test]
+fn yaml_multiple_documents_diagnostic_identifies_the_second_document() {
+    let output = run_with_stdin(
+        &["get", "-", "--input-format", "yaml"],
+        b"a: 1\n---\nb: 2\n",
+    );
+    let error = json_stderr(&output)["error"].clone();
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("multiple documents") && message.contains("line 2"),
+        "{message}"
+    );
+}
+
+#[test]
+fn json_removal_and_append_keep_local_spacing() {
+    let dir = TempDir::new().unwrap();
+    let path = write_temp(
+        &dir,
+        "spacing.json",
+        "{\"z\": 0, \"a\": [1, 2, 3], \"items\":[{\"id\":\"a\"}]}\n",
+    );
+    for args in [
+        vec!["unset", &path, "z"],
+        vec!["unset", &path, "a.1"],
+        vec!["add", &path, "items", "b", "--slug-field", "id"],
+    ] {
+        let output = run(&args);
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "{\"a\": [1, 3], \"items\":[{\"id\":\"a\"},{\"id\":\"b\"}]}\n"
+    );
+}
+
+/// `add` and `remove` resolve the address of the list through the walk `get`
+/// uses, so an index that names another element's slug is ambiguous for them
+/// too, and a slug-addressed parent is accepted.
+#[test]
+fn keyed_add_and_remove_share_the_read_addressing_of_their_parent() {
+    let dir = TempDir::new().unwrap();
+    let ambiguous = "{\"a\":[{\"id\":\"1\",\"items\":[]},{\"id\":\"0\",\"items\":[]}]}\n";
+    let path = write_temp(&dir, "ambiguous.json", ambiguous);
+    for arguments in [
+        vec!["get", path.as_str(), "a.1.items", "--slug-field", "id"],
+        vec!["add", path.as_str(), "a.1.items", "z", "--slug-field", "id"],
+        vec![
+            "remove",
+            path.as_str(),
+            "a.1.items",
+            "z",
+            "--slug-field",
+            "id",
+        ],
+    ] {
+        let output = run(&arguments);
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
+        assert_eq!(
+            json_stderr(&output)["error"]["code"],
+            "document_ambiguous_match",
+            "{arguments:?}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), ambiguous);
+
+    let path = write_temp(
+        &dir,
+        "named.json",
+        "{\"a\":[{\"id\":\"x\",\"items\":[]},{\"id\":\"y\",\"items\":[]}]}\n",
+    );
+    let output = run(&["add", path.as_str(), "a.y.items", "z", "--slug-field", "id"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "{\"a\":[{\"id\":\"x\",\"items\":[]},{\"id\":\"y\",\"items\":[{\"id\":\"z\"}]}]}\n"
+    );
+    let output = run(&[
+        "remove",
+        path.as_str(),
+        "a.y.items",
+        "z",
+        "--slug-field",
+        "id",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "{\"a\":[{\"id\":\"x\",\"items\":[]},{\"id\":\"y\",\"items\":[]}]}\n"
+    );
+}
+
+/// A whole-number float that reads back as the same f64 is not a corrupted
+/// write; a decimal the float cannot hold still is, and says what failed.
+#[cfg(feature = "toml")]
+#[test]
+fn toml_large_whole_number_floats_are_written_and_inexact_decimals_refused() {
+    let dir = TempDir::new().unwrap();
+    let path = write_temp(&dir, "w.toml", "x = 1\n");
+    for (key, value, kind) in [
+        ("b", "1e23", "number"),
+        ("c", "1e300", "number"),
+        ("d", "1.7976931348623157e308", "number"),
+        ("e", "{\"x\":1e23}", "json"),
+    ] {
+        let output = run(&["set", path.as_str(), key, value, "--value-type", kind]);
+        assert_eq!(output.status.code(), Some(0), "{key}: {output:?}");
+    }
+    let before = std::fs::read_to_string(&path).unwrap();
+    let output = run(&[
+        "set",
+        path.as_str(),
+        "f",
+        "0.10000000000000000001",
+        "--value-type",
+        "number",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let response = json_stderr(&output);
+    assert_eq!(response["error"]["code"], "document_write_would_corrupt");
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("did not read back as the requested document")
+            && !message.contains("parser rejects"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}
+
+/// A refused YAML edit says why. Merge keys are named only when one is the
+/// reason; a flow collection or tagged set that cannot take the edit is not
+/// blamed on them.
+#[cfg(feature = "yaml")]
+#[test]
+fn yaml_refusal_names_its_real_reason() {
+    let dir = TempDir::new().unwrap();
+    for (contents, key, reason) in [
+        (
+            "a: {\n  k: 1,\n  # c\n  j: 2\n}\n",
+            "a.n",
+            "the flow collection at `a` spans more than one line",
+        ),
+        ("a: !!set {x, y}\n", "a.z", "`a` does not address a mapping"),
+    ] {
+        let path = write_temp(&dir, "refused.yaml", contents);
+        let output = run(&["set", path.as_str(), key, "x"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let response = json_stderr(&output);
+        assert_eq!(response["error"]["code"], "document_unsupported_operation");
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{message}");
+        assert!(!message.contains("merge"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
     }
 }

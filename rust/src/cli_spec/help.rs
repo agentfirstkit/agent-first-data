@@ -1,6 +1,6 @@
 use super::*;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Agent-first help-v2 payload.
 ///
@@ -26,6 +26,7 @@ pub struct CliHelpV2 {
     /// so these are stated once rather than per shape.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub notes: BTreeMap<String, String>,
+    /// The single public default value for each applicable argument.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub defaults: BTreeMap<String, CliValue>,
 }
@@ -88,9 +89,8 @@ impl ResolvedHelp {
         }
         if !self.model.defaults.is_empty() {
             output.push_str("\ndefaults:");
-            for (name, value) in &self.model.defaults {
-                output.push_str(&format!(" {name}={}", plain_value(value)));
-            }
+            output.push(' ');
+            output.push_str(&describe_defaults(&self.model.defaults, " "));
             output.push('\n');
         }
         for (index, subcommand) in self.model.subcommands.iter().enumerate() {
@@ -162,7 +162,8 @@ pub(super) fn combination_usage(
     command: &CommandSpec,
     combination: &Combination,
     command_path: &str,
-    detail: bool,
+    hidden_defaults: Option<&BTreeSet<String>>,
+    include_output_usage: bool,
 ) -> (String, BTreeMap<String, String>, BTreeMap<String, CliValue>) {
     let mut parts = vec![command_path.to_string()];
     let mut notes = BTreeMap::new();
@@ -173,9 +174,6 @@ pub(super) fn combination_usage(
         let required = combination.required.iter().any(|candidate| candidate == id);
         let optional = combination.optional.iter().any(|candidate| candidate == id);
         if fixed.is_none() && !required && !optional {
-            continue;
-        }
-        if optional && !detail {
             continue;
         }
         // A fixed argument the caller may leave out: `matches_combination`
@@ -190,62 +188,139 @@ pub(super) fn combination_usage(
                 .is_some_and(|value| fixed.values().iter().any(|fixed| fixed == value))
         });
         let omittable = optional || default_satisfies_fixed;
-        let token = render_argument(argument, fixed, omittable);
+        let visible = !argument.sensitive && !hidden_defaults.is_some_and(|ids| ids.contains(id));
+        let token = render_argument(argument, fixed, omittable, visible);
         parts.push(token);
-        if detail {
-            let key = argument_key(argument);
-            if let Some(about) = argument.rendered_about() {
-                notes.insert(key.clone(), about);
-            }
-            // A default is only worth stating where leaving the argument out is
-            // legal; on a required argument it describes nothing the caller can
-            // reach.
-            if omittable
-                && !argument.sensitive
-                && let Some(default) = &argument.default
-            {
-                defaults.insert(key, default.clone());
-            }
+        let key = argument_key(argument);
+        if let Some(about) = argument.rendered_about() {
+            notes.insert(key.clone(), about);
+        }
+        // A default is only worth stating where leaving the argument out is
+        // legal; on a required argument it describes nothing the caller can
+        // reach.
+        if omittable
+            && visible
+            && let Some(default) = &argument.default
+        {
+            defaults.insert(key, default.clone());
         }
     }
-    if detail {
-        match &combination.output {
-            OutputSpec::Raw { file_sinks } => {
+    match &combination.output {
+        OutputSpec::Raw { file_sinks } => {
+            if include_output_usage {
                 render_file_sinks(&mut parts, file_sinks);
             }
-            OutputSpec::Protocol {
-                formats,
-                destinations,
-                default_format,
-                default_destination,
-                file_sinks,
-                ..
-            } => {
+        }
+        OutputSpec::Protocol {
+            formats,
+            destinations,
+            default_format,
+            default_destination,
+            file_sinks,
+            ..
+        } => {
+            if include_output_usage {
                 parts.push(format!("[--output <{}>]", formats.join("|")));
                 parts.push(format!("[--output-to <{}>]", destinations.join("|")));
                 render_file_sinks(&mut parts, file_sinks);
-                defaults.insert(
-                    "--output".to_string(),
-                    CliValue::String(default_format.clone()),
-                );
-                defaults.insert(
-                    "--output-to".to_string(),
-                    CliValue::String(default_destination.clone()),
+            }
+            if file_sinks.iter().any(|sink| sink == "stdout")
+                && let Some(destination) = destinations
+                    .iter()
+                    .find(|destination| !stdout_file_allowed(destination))
+            {
+                notes.insert(
+                    "--stdout-file".into(),
+                    format!("Cannot be combined with --output-to {destination}."),
                 );
             }
+            defaults.insert(
+                "--output".to_string(),
+                CliValue::String(default_format.clone()),
+            );
+            defaults.insert(
+                "--output-to".to_string(),
+                CliValue::String(default_destination.clone()),
+            );
         }
     }
     (parts.join(" "), notes, defaults)
 }
 
-/// A default rendered for the plain catalog, without JSON's quoting.
-fn plain_value(value: &CliValue) -> String {
+/// The same facts are projected into the existing help-v2 fields and the
+/// reference, where placement can express the scope directly.
+pub(crate) struct HelpCatalog {
+    /// Command defaults here apply to every shape.
+    pub(crate) model: CliHelpV2,
+    pub(crate) shape_defaults: Vec<BTreeMap<String, CliValue>>,
+}
+
+impl HelpCatalog {
+    pub(super) fn into_help_model(self) -> CliHelpV2 {
+        let mut model = self.model;
+        let mut conflicting = BTreeSet::new();
+
+        for (shape, defaults) in model.shapes.iter_mut().zip(self.shape_defaults) {
+            if defaults.is_empty() {
+                continue;
+            }
+
+            // The v2 wire contract has no structured field for scoped defaults.
+            // Retain typed values at command level when they agree and qualify
+            // applicability in the existing one-line shape description.
+            let about = shape.about.get_or_insert_with(String::new);
+            about.push_str(&format!(
+                " (defaults {} when omitted)",
+                describe_defaults(&defaults, ", ")
+            ));
+            for (name, value) in defaults {
+                if let Some(previous) = model.defaults.get(&name) {
+                    if previous != &value {
+                        conflicting.insert(name);
+                    }
+                } else {
+                    model.defaults.insert(name, value);
+                }
+            }
+        }
+        model.defaults.retain(|name, _| !conflicting.contains(name));
+        model
+    }
+}
+
+fn describe_defaults(defaults: &BTreeMap<String, CliValue>, separator: &str) -> String {
+    defaults
+        .iter()
+        .map(|(name, value)| format!("{name}={}", display_help_default(value)))
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+/// A compact literal for the plain catalog and Markdown reference.
+pub(crate) fn display_help_default(value: &CliValue) -> String {
     match value {
         CliValue::Bool(value) => value.to_string(),
-        CliValue::String(value) | CliValue::Json(value) => value.clone(),
+        CliValue::String(value) => display_help_string(value),
+        CliValue::Json(value) => value.clone(),
         CliValue::I64(value) => value.to_string(),
         CliValue::FiniteF64(value) => value.to_string(),
-        CliValue::List(values) => values.iter().map(plain_value).collect::<Vec<_>>().join(","),
+        CliValue::List(values) => values
+            .iter()
+            .map(display_help_default)
+            .collect::<Vec<_>>()
+            .join(","),
+    }
+}
+
+fn display_help_string(value: &str) -> String {
+    if value.is_empty()
+        || value.contains(|ch: char| {
+            ch.is_whitespace() || ch.is_control() || matches!(ch, ',' | '"' | '\\')
+        })
+    {
+        format!("{value:?}")
+    } else {
+        value.to_owned()
     }
 }
 
@@ -266,19 +341,24 @@ pub(crate) fn argument_key(argument: &ArgSpec) -> String {
     }
 }
 
-fn render_argument(argument: &ArgSpec, fixed: Option<&FixedValue>, optional: bool) -> String {
-    let value = if let Some(fixed) = fixed {
-        match fixed {
-            FixedValue::Value(value) => value.clone(),
-            FixedValue::OneOf { one_of } => format!("<{}>", one_of.join("|")),
-        }
-    } else if argument.value_type == ArgValueType::Flag {
+fn render_argument(
+    argument: &ArgSpec,
+    fixed: Option<&FixedValue>,
+    optional: bool,
+    show_values: bool,
+) -> String {
+    let value = if argument.value_type == ArgValueType::Flag {
         String::new()
-    } else if !argument.enum_values.is_empty() {
+    } else if let Some(fixed) = fixed.filter(|_| show_values) {
+        match fixed {
+            FixedValue::Value(value) => display_usage_choice(value),
+            FixedValue::OneOf { one_of } => render_usage_choices(one_of),
+        }
+    } else if show_values && !argument.enum_values.is_empty() {
         // A closed value set is the argument's contract. Printing only the
         // placeholder would leave those values registered but undiscoverable —
         // the caller would have to provoke an error to be told what they are.
-        format!("<{}>", argument.enum_values.join("|"))
+        render_usage_choices(&argument.enum_values)
     } else {
         format!(
             "<{}>",
@@ -305,6 +385,22 @@ fn render_argument(argument: &ArgSpec, fixed: Option<&FixedValue>, optional: boo
         token = format!("[{token}]");
     }
     token
+}
+
+fn render_usage_choices(values: &[String]) -> String {
+    let choices = values
+        .iter()
+        .map(|value| display_usage_choice(value))
+        .collect::<Vec<_>>();
+    format!("<{}>", choices.join("|"))
+}
+
+fn display_usage_choice(value: &str) -> String {
+    if value.contains(['<', '>', '[', ']', '|']) {
+        format!("{value:?}")
+    } else {
+        display_help_string(value)
+    }
 }
 
 fn render_file_sinks(parts: &mut Vec<String>, file_sinks: &[String]) {

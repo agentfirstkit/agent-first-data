@@ -22,12 +22,14 @@ Read only the route needed for the task:
 | Read or safely mutate JSON/TOML/YAML/dotenv/INI or Markdown frontmatter, read a property list (plist), or read a Markdown file's heading sections | [documents.md](references/documents.md) |
 | Author an AFDATA-style Bash 3.2+ executable | [bash.md](references/bash.md) |
 
-In a repository checkout, the formal contract is `spec/agent-first-data.md`.
-Use it only when changing the contract or resolving an ambiguity; use
-`spec/registry.json`, `spec/protocol-v1.schema.json`,
-`spec/cli-spec-v1.schema.json`, and `spec/cli-help-v2.schema.json` for exact
-machine-readable CLI constraints. The
-focused references above are the offline installed-skill equivalents.
+The formal contract is `spec/agent-first-data.md` in a repository checkout,
+published at https://agentfirstkit.com/agent-first-data/docs/specification.
+Use it only when changing the contract or resolving an ambiguity. The JSON
+files above are byte-identical copies of `spec/registry.json`,
+`spec/protocol-v1.schema.json`, `spec/cli-spec-v1.schema.json`, and
+`spec/cli-help-v2.schema.json`, so they are exact offline. The focused Markdown
+references are the offline equivalents of the prose. For a command's exact
+shapes, run `afdata <command> --help`.
 
 If a README or example conflicts with the formal spec or schema, follow the
 formal source and report the discrepancy. Do not invent suffix meanings,
@@ -49,11 +51,9 @@ protocol fields, or help fields.
   `redact_urls_in_text` helper only for complete scheme URLs embedded in prose.
 - Keep JSON and YAML schema-preserving. Use plain output only as the lossy,
   human-readable form.
-- Register legal invocation combinations; do not infer legality from parser
-  permissiveness, output differences, or post-parse ignored flags.
-- Declare accepted value sources on the argument. Classify them before domain
-  I/O, read credentials through `read_secret()`, and keep host schemes distinct
-  from the built-in grammar.
+- For closed-world CLIs, register every legal invocation shape.
+- When using Rust sourced arguments, declare the accepted sources, classify
+  them before domain I/O, and read credentials through `read_secret()`.
 - Use one protocol envelope shape across CLI, HTTP, MCP, SSE, and logs when
   claiming AFDATA protocol compatibility.
 - Before renaming a public API, wire, database, or persistent field, explain
@@ -69,15 +69,18 @@ protocol fields, or help fields.
 4. Redact before serialization. For HTTP/MCP/SSE paths that bypass `render`,
    call `redacted_value`; use `redact_url_secrets` for one URL or
    `redact_urls_in_text` for scheme URLs already embedded in prose.
-5. For new CLIs, construct one `CliSpec`, register every executable
-   `Combination`, resolve to `CliOutcome`, and dispatch only by `action_id`.
-   Parser, combination matching, typed values, output planning, and help must
-   all come from that registry.
+5. For a Rust closed-world CLI, build one `CliSpec`, bind handlers by
+   `action_id`, and read arguments through typed `ResolvedInvocation` accessors.
+   Go, Python, and TypeScript provide emitters and readers while the
+   application manages argv and lifecycle. Bash has its own argument kit.
+   Use the protocol schema when implementing compatible event output.
 6. Validate examples and emitted data with the checks below.
 
-Runtime API names follow native casing. In a checkout, consult only the relevant
-`rust/README.md`, `go/README.md`, `python/README.md`, or
-`typescript/README.md` for imports and signatures.
+Runtime API names follow native casing. For imports and signatures, consult only
+the relevant language guide: `rust/README.md`, `go/README.md`,
+`python/README.md`, or `typescript/README.md` in a checkout, published under
+https://agentfirstkit.com/agent-first-data/docs/ as `rust`, `go`, `python`, and
+`typescript`.
 
 ## CLI checks
 
@@ -85,14 +88,19 @@ Use `afdata` when it is available:
 
 ```bash
 afdata lint payload.json
+afdata lint --schema schema.json
+afdata lint --violations-only payload.json
+afdata validate event.json --per-event --strict
 afdata validate events.jsonl --strict
 afdata render payload.json --output yaml
 afdata skill validate skills/example-skill
 ```
 
-- Run `lint` for JSON/JSONL samples, JSON Schema, MCP schemas, configs, or
-  serialized output.
-- Run `validate` for protocol events and finite event streams.
+- Run `lint` on serialized data and `lint --schema` on JSON Schema or API
+  declarations. A completed report contains `violations` and `advisories`.
+  Suggestions alone produce `ok: true` and exit 0. `--violations-only` skips suggestions.
+- Run `validate --per-event` for independent events and `validate` for a finite
+  stream. Add `--strict` to either command to require the strict profile.
 - Use `render` to apply AFDATA redaction and formatting.
 - `skill validate` checks metadata and directory naming, not the Markdown body's
   instructions, links, or bundled references. Review those and verify an actual
@@ -105,15 +113,16 @@ afdata skill validate skills/example-skill
   JSON types.
 - Secrets redact on every output path, including defaults shown in help.
 - JSON/YAML retain original keys and scalar types.
-- Protocol events use `kind`, the same-named payload, and top-level `trace`.
+- Protocol events use `kind` and a same-named payload. Every error has
+  non-empty `code` and `message`. Strict events also require object-valued
+  `trace` and strict errors require boolean `retryable`.
 - Finite output and event streams use the correct channel policy.
-- Every application argument belongs to at least one combination, combinations
-  do not overlap, and unregistered mixtures fail before domain I/O.
-- Value-source sets are non-empty and unambiguous, malformed or unaccepted
+- In a closed-world CLI, every application argument belongs to a combination,
+  combinations are disjoint, and unregistered mixtures fail before domain I/O.
+- Declared value-source sets are non-empty and unambiguous, malformed or unaccepted
   sources fail before I/O, and credential reads return a redacting type.
-- Structured help validates against help-v2, gives one minimal generated
-  template per combination, and contains no embedded version values or
-  long-form Markdown.
+- Help-v2 output validates against its schema, describes each registered
+  shape, and keeps version values and long-form Markdown out.
 - Config/document edits preserve unrelated source text and avoid exposing
   secrets in argv.
 - No compatibility-sensitive name changed without explicit approval.

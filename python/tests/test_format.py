@@ -2,6 +2,7 @@
 
 import json
 import os
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -880,3 +881,46 @@ def test_structural_route_redaction():
         path = case["path"]
         assert redacted_value_at(path, case["input"], policy=RedactionPolicy.TraceOnly) == case["expected"]
         assert is_secret_path(path, policy=RedactionPolicy.TraceOnly) is case["secret"]
+
+
+def test_native_values_normalize_before_rendering():
+    value = {
+        "key\ud800": "a\udfffb",
+        "error": RuntimeError("failed"),
+        "time": datetime(2026, 1, 1, 8, 0, 0, 120000, timezone(timedelta(hours=8))),
+        "bytes": b"\x01\x02\xff",
+        "number": float("inf"),
+        "set": {2, 1},
+    }
+    assert redacted_value(value) == {
+        "key\ufffd": "a\ufffdb",
+        "error": "failed",
+        "time": "2026-01-01T00:00:00.12Z",
+        "bytes": "AQL/",
+        "number": "<unsupported:number>",
+        "set": [1, 2],
+    }
+    for fmt in OutputFormat:
+        emitted = render(value, fmt).encode("utf-8")
+        assert "key\ufffd".encode("utf-8") in emitted
+        assert "a\ufffdb".encode("utf-8") in emitted
+
+
+def test_mapping_keys_admit_strings_and_integers_only():
+    assert json.loads(render({1: "a", "b": 2, -3: 4}, OutputFormat.JSON)) == {"1": "a", "b": 2, "-3": 4}
+    for key in (None, (1, 2), 1.5, b"k"):
+        assert json.loads(render({"m": {key: 1}}, OutputFormat.JSON)) == {"m": "<unsupported:dict>"}
+
+
+def test_datetime_beyond_utc_range_is_unsupported():
+    late = datetime(9999, 12, 31, 23, 0, tzinfo=timezone(timedelta(hours=-5)))
+    assert json.loads(render({"at": late}, OutputFormat.JSON)) == {"at": "<unsupported:datetime>"}
+
+
+def test_decimal_is_a_number_when_finite():
+    from decimal import Decimal
+
+    assert render({"n": Decimal("1.50")}, OutputFormat.JSON) == '{"n":1.50}'
+    assert render({"n": Decimal("1E+3")}, OutputFormat.PLAIN) == "n=1000"
+    for text in ("NaN", "Infinity", "-Infinity"):
+        assert json.loads(render({"n": Decimal(text)}, OutputFormat.JSON)) == {"n": "<unsupported:number>"}

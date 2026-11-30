@@ -51,7 +51,7 @@ func TestDecodeProtocolEventError(t *testing.T) {
 	if errEvent.Retryable == nil || !*errEvent.Retryable {
 		t.Errorf("retryable = %v, want true", errEvent.Retryable)
 	}
-	if errEvent.Hint != "try again" {
+	if errEvent.Hint == nil || *errEvent.Hint != "try again" {
 		t.Errorf("hint = %v", errEvent.Hint)
 	}
 	if errEvent.Fields["field"] != "email" {
@@ -71,8 +71,8 @@ func TestDecodeProtocolEventErrorWithoutHint(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	errEvent := decoded.(*DecodedError)
-	if errEvent.Hint != "" {
-		t.Errorf("hint = %q, want empty", errEvent.Hint)
+	if errEvent.Hint != nil {
+		t.Errorf("hint = %v, want nil", errEvent.Hint)
 	}
 	if errEvent.Retryable == nil || *errEvent.Retryable {
 		t.Errorf("retryable = true, want false")
@@ -123,6 +123,20 @@ func TestDecodeProtocolEventInvalidJSON(t *testing.T) {
 	var decodeErr *EventDecodeError
 	if !asEventDecodeError(err, &decodeErr) {
 		t.Fatalf("expected *EventDecodeError, got %T", err)
+	}
+}
+
+func TestDecodeProtocolEventRejectsInvalidUTF8(t *testing.T) {
+	for _, line := range []string{
+		"{\"kind\":\"result\",\"result\":\"\xff\"}",
+		"{\"kind\":\"result\",\"result\":{\"\xff\":1}}",
+		"{\"kind\":\"result\",\"result\":\"\xff\",\"result\":null}",
+	} {
+		_, err := DecodeProtocolEvent(line)
+		var decodeErr *EventDecodeError
+		if !asEventDecodeError(err, &decodeErr) {
+			t.Errorf("DecodeProtocolEvent(%q) error = %v, want *EventDecodeError", line, err)
+		}
 	}
 }
 
@@ -234,5 +248,15 @@ func TestNumberFidelityDoesNotRegressOrdinaryDecodedNumbersInPlainOutput(t *test
 	want := "cpu=85.5% duration=42ms size=5.0MiB"
 	if got != want {
 		t.Errorf("plain got %q, want %q", got, want)
+	}
+}
+
+func TestDecodeProtocolEventPreservesEmptyHint(t *testing.T) {
+	event, err := DecodeProtocolEvent(`{"kind":"error","error":{"code":"failed","message":"failed","hint":""}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hint := event.(*DecodedError).Hint; hint == nil || *hint != "" {
+		t.Errorf("hint = %v, want a pointer to an empty string", hint)
 	}
 }

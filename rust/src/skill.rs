@@ -1198,7 +1198,7 @@ fn write_skill_atomic(target: &SkillTarget, content: &str) -> Result<(), SkillEr
 /// world-readable, which is what a skill an agent must load has to be.
 fn write_file_atomic(path: &Path, content: &str, action: &str) -> Result<(), SkillError> {
     let preserved = match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => Some(metadata.permissions()),
+        Ok(metadata) if metadata.file_type().is_file() => Some(metadata),
         _ => None,
     };
     let unix_mode = if preserved.is_some() {
@@ -1207,7 +1207,7 @@ fn write_file_atomic(path: &Path, content: &str, action: &str) -> Result<(), Ski
         Some(0o644)
     };
     crate::AtomicWrite::new(content.as_bytes())
-        .with_permissions(preserved)
+        .with_target_metadata(preserved)
         .with_unix_mode(unix_mode)
         .write(path)
         .map_err(|err| SkillError::write_failed(action, err))

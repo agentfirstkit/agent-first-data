@@ -1,5 +1,13 @@
 [
   {
+    "name": "trace only masks the trace field when explicitly secret",
+    "input": {"result":{"token_secret":"visible-by-policy"},"trace":{"a":1}},
+    "options": {"policy":"TraceOnly","secret_names":["trace"]},
+    "expected": {"result":{"token_secret":"visible-by-policy"},"trace":"***"},
+    "expected_yaml": "---\nresult:\n  token_secret: \"visible-by-policy\"\ntrace: \"***\"",
+    "expected_plain": "result.token_secret=visible-by-policy trace=***"
+  },
+  {
     "name": "legacy api_key scalar",
     "input": {
       "api_key": "sk-123",
@@ -313,6 +321,12 @@
     "expected": {
       "url": "https://u:pw@h/?token_secret=one"
     }
+  },
+  {
+    "name": "custom URL name uses the same Unicode whitespace rule",
+    "input": {"endpoint": [" /cb?page=2 ", "https://example.test/path\u00a0", "https://example.test/a\u3000b"]},
+    "options": {"url_names": ["endpoint"]},
+    "expected": {"endpoint": ["/cb?page=2", "https://example.test/path", "***"]}
   },
   {
     "name": "reveal keeps nested credentials and URL parameters protected",

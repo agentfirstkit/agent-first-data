@@ -296,6 +296,11 @@
   {
     "name": "is_valid_bcp47",
     "cases": [
+      ["X-private", true],
+      ["x", false],
+      ["i", false],
+      ["en-x", false],
+      ["x-x", true],
       [
         "zh-CN",
         true

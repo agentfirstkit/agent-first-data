@@ -23,15 +23,15 @@ pub fn load(content: &str) -> DocumentResult<Value> {
 }
 
 /// Replace one value in a YAML source document while retaining all unrelated
-/// source bytes. Escaped keys and keyed-list routes are still rejected until
-/// they have a lossless CST path adapter.
+/// source bytes. The document layer resolves keyed-list routes to indices before
+/// editing. Escaped keys still lack a lossless CST path adapter.
 ///
 /// Scalars go through the CST's own `set_value`, which matches the site's
 /// quoting. Collections cannot: noyalib's `set_value` refuses to grow a scalar
 /// site into a sequence or mapping under any circumstances, so a collection is
 /// emitted as a block fragment and spliced over the value's span — see
 /// `replace_collection_in_place`, which also documents what that costs.
-pub fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResult<String> {
+pub(crate) fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResult<String> {
     let segments = crate::document::parse_path(path)?;
     if is_blank_document(content) {
         return set_in_blank_document(content, &segments, value);
@@ -61,11 +61,23 @@ pub fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResul
     })?;
     // The leaf itself may be an alias site: a scalar written there replaces the
     // `*name` reference, which is the key the caller named.
-    refuse_through_alias(&document, &segments, segments.len() - 1, "set")?;
+    refuse_shared_nodes(
+        &document,
+        content,
+        &segments,
+        segments.len() - 1,
+        "set",
+        true,
+    )?;
     // Existing leaf: replace in place (preserves the scalar's style). Missing
     // leaf under an existing mapping: splice a sibling entry via `insert_entry`.
     let mut expected = load(content)?;
-    let exists = crate::document::get_path_ref(&expected, path, Addressing::INDEX_ONLY).is_ok();
+    // A key the mapping only inherits through a `<<` merge reads as present but
+    // has no entry in the source: writing it adds one, which overrides the merge.
+    let exists = crate::document::get_path_ref(&expected, path, Addressing::INDEX_ONLY).is_ok()
+        && segments.last().is_some_and(|last| {
+            last.parse::<usize>().is_ok() || document.key_span(&yaml_path).is_some()
+        });
     // Float and small unsigned inputs canonicalize to the reader's numeric
     // variants. Compare that representation while retaining exact literals.
     let canonical = load(&save(value)?)?;
@@ -75,14 +87,14 @@ pub fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResul
     } else if exists {
         let result = if let Value::Number(text) = value {
             document.set(&yaml_path, text)
+        } else if let Value::String(text) = value
+            && yaml_needs_legacy_quotes(text)
+        {
+            document.set(&yaml_path, &quoted_yaml_string(text))
         } else {
             document.set_value(&yaml_path, &to_noyalib_value(value)?)
         };
-        result.map_err(|error| DocumentError::UnsupportedOperation {
-            format: "YAML".to_string(),
-            operation: "set".to_string(),
-            detail: error.to_string(),
-        })?;
+        result.map_err(|error| edit_refused("set", &error))?;
     } else {
         // Grow missing mapping parents from the deepest existing ancestor.
         let original = load(content)?;
@@ -157,22 +169,22 @@ pub fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResul
                 document.insert_entry_value(&parent_path, last, &to_noyalib_value(value)?)
             };
             if let Err(error) = retry {
-                // noyalib finds no anchor in a sequence item's mapping that
-                // holds a single key (`- name: web`), which is exactly what
-                // `add` leaves behind; lay the entry out under the dash.
+                // noyalib finds no anchor in a mapping whose only own entry is
+                // a `<<` merge, nor in a sequence item's mapping that holds a
+                // single key (`- name: web`, which is exactly what `add` leaves
+                // behind); lay the entry out beside the merge key or under the
+                // dash itself.
                 // Upstream: https://github.com/sebastienrousseau/noyalib/issues/499
-                if !append_to_sequence_item_mapping(
-                    &mut document,
-                    content,
-                    &parent_path,
-                    last,
-                    value,
-                )? {
-                    return Err(DocumentError::UnsupportedOperation {
-                        format: "YAML".to_string(),
-                        operation: "set".to_string(),
-                        detail: error.to_string(),
-                    });
+                if !insert_beside_merge_key(&mut document, content, &parent_path, last, value)?
+                    && !append_to_sequence_item_mapping(
+                        &mut document,
+                        content,
+                        &parent_path,
+                        last,
+                        value,
+                    )?
+                {
+                    return Err(edit_refused("set", &error));
                 }
             }
         }
@@ -183,7 +195,11 @@ pub fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResul
             format: "YAML".to_string(),
             detail: error.to_string(),
         })?;
-    let output = document.to_string();
+    let output = if exists {
+        document.to_string()
+    } else {
+        quote_inserted_scalars(&document, &yaml_path)
+    };
     if load(&output)? != expected {
         return Err(DocumentError::UnsupportedOperation {
             format: "YAML".to_string(),
@@ -314,7 +330,7 @@ fn replace_collection_in_place(
         let end = end_of_trailing_inline_comment(content, value_end);
         return document
             .replace_span(value_start, end, inline)
-            .map_err(|error| unsupported(error.to_string()));
+            .map_err(|error| edit_refused("set", &error));
     };
     if value_start < key_end {
         return Err(through_alias_refused(
@@ -338,7 +354,7 @@ fn replace_collection_in_place(
     let fragment = block_fragment(value, document.indent_unit(), indent, newline)?;
     document
         .replace_span(start, end, &fragment)
-        .map_err(|error| unsupported(error.to_string()))
+        .map_err(|error| edit_refused("set", &error))
 }
 
 /// Append `key: value` to the block mapping at `parent_path` when that mapping
@@ -368,13 +384,70 @@ fn append_to_sequence_item_mapping(
     let entry = Value::Object([(key.to_string(), value.clone())].into_iter().collect());
     let fragment = block_fragment(&entry, document.indent_unit(), dash_column + 2, newline)?;
     let at = end_of_trailing_inline_comment(content, end);
-    document.replace_span(at, at, &fragment).map_err(|error| {
-        DocumentError::UnsupportedOperation {
-            format: "YAML".to_string(),
-            operation: "set".to_string(),
-            detail: error.to_string(),
-        }
-    })?;
+    document
+        .replace_span(at, at, &fragment)
+        .map_err(|error| edit_refused("set", &error))?;
+    Ok(true)
+}
+
+/// Add `key: value` as an own entry of the block mapping at `parent_path`,
+/// laid out on the line after its `<<` merge key. Returns `false` when the
+/// mapping has no such key or its layout is not one this can place an entry in,
+/// leaving the caller's own error to report.
+///
+/// An own entry wins over a merged one, so this is also how a merged key is
+/// overridden.
+fn insert_beside_merge_key(
+    document: &mut noyalib::cst::Document,
+    content: &str,
+    parent_path: &str,
+    key: &str,
+    value: &Value,
+) -> DocumentResult<bool> {
+    // The CST has no key span for `<<`, but a mapping whose only own entry is the
+    // merge begins with it.
+    // The span of a block mapping includes its first line's indentation.
+    let Some(key_start) = document.span_at(parent_path).and_then(|(start, end)| {
+        let text = &content[start..end];
+        let key_start = start + (text.len() - text.trim_start_matches(' ').len());
+        content[key_start..].starts_with("<<").then_some(key_start)
+    }) else {
+        return Ok(false);
+    };
+    let line_start = content[..key_start]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    if !content[line_start..key_start]
+        .bytes()
+        .all(|byte| byte == b' ')
+    {
+        return Ok(false);
+    }
+    let column = key_start - line_start;
+    let mut at = content[key_start..]
+        .find('\n')
+        .map_or(content.len(), |offset| key_start + offset);
+    // A merge value spread over several lines would put the new entry inside it.
+    let next_line = content[at..].trim_start_matches(['\r', '\n']);
+    let continues = next_line.lines().next().is_some_and(|line| {
+        !line.trim().is_empty() && line.len() - line.trim_start().len() > column
+    });
+    if continues {
+        return Ok(false);
+    }
+    if at > key_start && content.as_bytes()[at - 1] == b'\r' {
+        at -= 1;
+    }
+    let newline = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let entry = Value::Object([(key.to_string(), value.clone())].into_iter().collect());
+    let fragment = block_fragment(&entry, document.indent_unit(), column, newline)?;
+    document
+        .replace_span(at, at, &fragment)
+        .map_err(|error| edit_refused("set", &error))?;
     Ok(true)
 }
 
@@ -400,12 +473,7 @@ fn block_fragment(
     // Emitted by noyalib rather than by hand: element quoting has to survive
     // values like `true`, `123`, `a: b` and `#c`, which are only scalars
     // because they are quoted.
-    let rendered = noyalib::to_string_value_with_config(&to_noyalib_value(value)?, &config)
-        .map_err(|error| DocumentError::UnsupportedOperation {
-            format: "YAML".to_string(),
-            operation: "set".to_string(),
-            detail: error.to_string(),
-        })?;
+    let rendered = render(value, Some(&config))?;
     let pad = " ".repeat(indent);
     let mut fragment = String::new();
     for line in rendered.trim_end_matches(['\r', '\n']).lines() {
@@ -446,22 +514,36 @@ fn end_of_trailing_inline_comment(content: &str, value_end: usize) -> usize {
 }
 
 /// Remove an existing YAML entry through the lossless CST editor.
-pub fn unset_preserving(content: &str, path: &str) -> DocumentResult<String> {
+pub(crate) fn unset_preserving(content: &str, path: &str) -> DocumentResult<String> {
     let segments = crate::document::parse_path(path)?;
+    let (leaf, parents) = segments.split_last().ok_or(DocumentError::EmptyPath)?;
+    let parent_path = crate::document::join_path(parents);
+    let root = load(content)?;
+    let parent = if parents.is_empty() {
+        &root
+    } else {
+        crate::document::get_path_ref(&root, &parent_path, Addressing::INDEX_ONLY)?
+    };
+    if let (Value::Array(_), Ok(index)) = (parent, leaf.parse::<usize>()) {
+        return remove_array_item(content, &parent_path, index, "unset");
+    }
     let yaml_path = cst_path(&segments, "unset")?;
     guard_cst_segments(content, &segments, "unset", false)?;
     let mut document = parse_document(content).map_err(|error| DocumentError::ParseError {
         format: "YAML".to_string(),
         detail: error.to_string(),
     })?;
-    refuse_through_alias(&document, &segments, segments.len() - 1, "unset")?;
+    refuse_shared_nodes(
+        &document,
+        content,
+        &segments,
+        segments.len() - 1,
+        "unset",
+        false,
+    )?;
     document
         .remove(&yaml_path)
-        .map_err(|error| DocumentError::UnsupportedOperation {
-            format: "YAML".to_string(),
-            operation: "unset".to_string(),
-            detail: error.to_string(),
-        })?;
+        .map_err(|error| edit_refused("unset", &error))?;
     document
         .validate()
         .map_err(|error| DocumentError::ParseError {
@@ -473,7 +555,7 @@ pub fn unset_preserving(content: &str, path: &str) -> DocumentResult<String> {
 
 /// Append an item to an existing block YAML sequence using the CST's
 /// indentation-aware editor.
-pub fn append_array_item_preserving(
+pub(crate) fn append_array_item_preserving(
     content: &str,
     path: &str,
     item: &Value,
@@ -484,7 +566,7 @@ pub fn append_array_item_preserving(
         format: "YAML".to_string(),
         detail: error.to_string(),
     })?;
-    refuse_through_alias(&document, &segments, segments.len(), "add")?;
+    refuse_shared_nodes(&document, content, &segments, segments.len(), "add", false)?;
     let loaded = load(content)?;
     let existing = array_at_path(&loaded, path, "add")?;
     let previous_len = existing.len();
@@ -513,11 +595,7 @@ pub fn append_array_item_preserving(
             let replacement = flow_fragment(&Value::Array(vec![item.clone()]))?;
             document
                 .replace_span(start, end, &replacement)
-                .map_err(|error| DocumentError::UnsupportedOperation {
-                    format: "YAML".into(),
-                    operation: "add".into(),
-                    detail: error.to_string(),
-                })?;
+                .map_err(|error| edit_refused("add", &error))?;
             let output = document.to_string();
             let edited = load(&output)?;
             if array_at_path(&edited, path, "add")?.as_slice()
@@ -556,11 +634,7 @@ pub fn append_array_item_preserving(
     }
     document
         .push_back(&yaml_path, fragment.trim_end())
-        .map_err(|error| DocumentError::UnsupportedOperation {
-            format: "YAML".to_string(),
-            operation: "add".to_string(),
-            detail: error.to_string(),
-        })?;
+        .map_err(|error| edit_refused("add", &error))?;
     document
         .validate()
         .map_err(|error| DocumentError::ParseError {
@@ -581,34 +655,81 @@ pub fn append_array_item_preserving(
 }
 
 /// Remove one item from a YAML sequence by numeric index.
-pub fn remove_array_item_preserving(
+pub(crate) fn remove_array_item_preserving(
     content: &str,
     path: &str,
     index: usize,
 ) -> DocumentResult<String> {
+    remove_array_item(content, path, index, "remove")
+}
+
+fn remove_array_item(
+    content: &str,
+    path: &str,
+    index: usize,
+    operation: &str,
+) -> DocumentResult<String> {
     let segments = array_path_segments(path)?;
+    let mut item_segments = segments.clone();
+    item_segments.push(index.to_string());
+    guard_cst_segments(content, &item_segments, operation, false)?;
     let loaded = load(content)?;
-    if array_at_path(&loaded, path, "remove")?.len() == 1 && index == 0 {
-        // The CST refuses to delete a sequence's only entry — removing the last
-        // `- item` line would leave a bare `key:`, which reads back as null
-        // rather than as an empty sequence. Writing the empty sequence says
-        // that outright, and mirrors the append path, which likewise falls back
-        // to a whole-value write when there is no item to anchor to.
-        return set_preserving(content, path, &Value::Array(Vec::new()));
-    }
+    let len = array_at_path(&loaded, path, operation)?.len();
     let mut document = parse_document(content).map_err(|error| DocumentError::ParseError {
         format: "YAML".to_string(),
         detail: error.to_string(),
     })?;
-    refuse_through_alias(&document, &segments, segments.len(), "remove")?;
-    let yaml_path = cst_path(&segments, "remove")?;
+    refuse_shared_nodes(
+        &document,
+        content,
+        &item_segments,
+        segments.len(),
+        operation,
+        false,
+    )?;
+    let yaml_path = cst_path(&segments, operation)?;
+    if len == 1 && index == 0 {
+        if !path.is_empty()
+            && segments
+                .last()
+                .is_some_and(|part| part.parse::<usize>().is_err())
+        {
+            return set_preserving(content, path, &Value::Array(Vec::new()));
+        }
+        let (start, end) = if path.is_empty() {
+            root_value_span(document.syntax(), 0)
+        } else {
+            document.span_at(&yaml_path)
+        }
+        .ok_or_else(|| DocumentError::PathNotFound { path: path.into() })?;
+        let end = start + content[start..end].trim_end().len();
+        let prefix = &content[..start];
+        let before_space = prefix.trim_end_matches([' ', '\t', '\r', '\n']);
+        let (start, replacement) = if !path.is_empty()
+            && prefix[before_space.len()..].contains('\n')
+            && before_space.ends_with('-')
+        {
+            // A block sequence may start on the line after its parent's dash.
+            // Keep the replacement flow sequence on the parent item's line.
+            (before_space.len(), " []")
+        } else {
+            (start, "[]")
+        };
+        document
+            .replace_span(start, end, replacement)
+            .map_err(|error| edit_refused(operation, &error))?;
+        let output = document.to_string();
+        if array_at_path(&load(&output)?, path, operation)?.is_empty() {
+            return Ok(output);
+        }
+        return Err(DocumentError::WriteWouldCorrupt {
+            format: "YAML".into(),
+            detail: "edited source did not reproduce an empty sequence".into(),
+        });
+    }
     document
         .remove(&format!("{yaml_path}[{index}]"))
-        .map_err(|error| DocumentError::UnsupportedOperation {
-            format: "YAML".to_string(),
-            operation: "remove".to_string(),
-            detail: error.to_string(),
-        })?;
+        .map_err(|error| edit_refused(operation, &error))?;
     document
         .validate()
         .map_err(|error| DocumentError::ParseError {
@@ -616,6 +737,35 @@ pub fn remove_array_item_preserving(
             detail: error.to_string(),
         })?;
     Ok(document.to_string())
+}
+
+// The root sequence span can include comments and document framing. Its
+// significant CST tokens delimit the value while leaving that trivia in place.
+fn root_value_span(node: &GreenNode, mut offset: usize) -> Option<(usize, usize)> {
+    let mut span: Option<(usize, usize)> = None;
+    for child in node.children() {
+        let end = offset + child.text_len();
+        let child_span = match child {
+            GreenChild::Node(inner) => root_value_span(inner, offset),
+            GreenChild::Token {
+                kind:
+                    SyntaxKind::Whitespace
+                    | SyntaxKind::Newline
+                    | SyntaxKind::Comment
+                    | SyntaxKind::Bom
+                    | SyntaxKind::Directive
+                    | SyntaxKind::DocStart
+                    | SyntaxKind::DocEnd,
+                ..
+            } => None,
+            GreenChild::Token { .. } => Some((offset, end)),
+        };
+        if let Some((first, last)) = child_span {
+            span = Some((span.map_or(first, |(start, _)| start), last));
+        }
+        offset = end;
+    }
+    span
 }
 
 /// An empty keyed-list prefix names a root sequence. Ordinary set/unset paths
@@ -707,6 +857,37 @@ fn cst_path(segments: &[String], operation: &str) -> DocumentResult<String> {
     Ok(path)
 }
 
+/// The editor's own reason an in-place edit was refused, with the name of the
+/// internal routine that raised it and its own advice dropped. Merge keys need
+/// no advice here: the edits a `<<` merge affects are recognized structurally
+/// before the editor is asked.
+fn edit_refused(operation: &str, error: &noyalib::Error) -> DocumentError {
+    let reason = match error {
+        noyalib::Error::Parse(message) | noyalib::Error::ParseWithLocation { message, .. } => {
+            message.clone()
+        }
+        other => other.to_string(),
+    };
+    let reason = match reason.split_once(": ") {
+        Some((routine, rest))
+            if !routine.is_empty()
+                && routine.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') =>
+        {
+            rest.to_string()
+        }
+        _ => reason,
+    };
+    // Past the first em dash the editor advises in terms of its own verbs,
+    // which are not this command's; keep the diagnosis only.
+    let diagnosis = reason.split(" \u{2014} ").next().unwrap_or(&reason);
+    let detail = format!("cannot safely edit this YAML layout in place: {diagnosis}");
+    DocumentError::UnsupportedOperation {
+        format: "YAML".to_string(),
+        operation: operation.to_string(),
+        detail,
+    }
+}
+
 /// The refusal for an edit whose target is reached through `*alias`.
 ///
 /// Every CST write resolves an alias to its anchor's bytes, so the edit would
@@ -726,14 +907,48 @@ fn through_alias_refused(
     } else {
         format!(" at `{site}`")
     };
-    DocumentError::UnsupportedOperation {
-        format: "YAML".to_string(),
+    DocumentError::SharedNode {
         operation: operation.to_string(),
+        path: target,
         detail: format!(
-            "`{target}` is reached through the alias {alias}{location}; afdata does not edit \
-             through YAML aliases, because the edit would change the anchored value and every \
-             alias of it. Edit the anchor's own path instead"
+            "it is reached through the alias {alias}{location}, so the edit would land in the \
+             anchored value and change every alias of it; write the alias site itself to give \
+             it a value of its own"
         ),
+    }
+}
+
+/// The refusal for an edit inside a value that `*alias` sites share: the write
+/// would show up at every one of them, which is more keys than the one named.
+fn shared_by_aliases_refused(
+    target: &[String],
+    anchored: &[String],
+    anchor: &str,
+    sites: usize,
+    operation: &str,
+) -> DocumentError {
+    let anchored = crate::document::join_path(anchored);
+    DocumentError::SharedNode {
+        operation: operation.to_string(),
+        path: crate::document::join_path(target),
+        detail: format!(
+            "`{anchored}` is anchored as `&{anchor}` and aliased at {sites} other site(s), so \
+             the edit would change every one of them; write each alias site to give it a value \
+             of its own first"
+        ),
+    }
+}
+
+/// The refusal for an edit of a key that a `<<` merge supplies: the mapping has
+/// no entry of its own to write or remove, only the one it inherits.
+fn inherited_by_merge_refused(target: &[String], operation: &str) -> DocumentError {
+    DocumentError::SharedNode {
+        operation: operation.to_string(),
+        path: crate::document::join_path(target),
+        detail: "the mapping inherits this key through a `<<` merge and has no entry of its \
+                 own to change in place; `set` it to give the mapping an entry that \
+                 overrides the merge"
+            .to_string(),
     }
 }
 
@@ -748,38 +963,66 @@ fn anchor_before(document: &noyalib::cst::Document, value_start: usize) -> Optio
         .map(|anchor| anchor.name)
 }
 
-/// Refuse when any of the first `walked` nodes along `target` is reached
-/// through an alias. A writer that replaces the node at `target` itself passes
-/// one less than its length, since an alias site written over is the key the
-/// caller named.
+/// Refuse an edit whose route runs through nodes it would change beyond the
+/// key named. Three shapes, all of them bytes shared with another site:
+///
+/// * a node reached through an alias (`ref.k` where `ref: *b`), among the first
+///   `walked` ones. A writer that replaces the node at `target` itself passes
+///   one less than its length, since an alias site written over is the key the
+///   caller named;
+/// * a node anchored with live aliases (`base` in `base: &b`, `ref: *b`), at any
+///   depth including the target: its text is every alias's text;
+/// * a key the mapping only inherits through a `<<` merge, which has no entry of
+///   its own to write or remove.
 ///
 /// `span_at` resolves an alias to its anchor's value, which always sits
 /// earlier in the source than the alias site. So a node is reached through an
 /// alias exactly when its value starts before something that must precede it:
 /// its own key, the end of the previous sequence element, or its parent's
 /// start. The value view cannot tell; only positions can.
-fn refuse_through_alias(
+fn refuse_shared_nodes(
     document: &noyalib::cst::Document,
+    content: &str,
     target: &[String],
     walked: usize,
     operation: &str,
+    leaf_may_be_inherited: bool,
 ) -> DocumentResult<()> {
-    let segments = &target[..walked.min(target.len())];
-    for (index, segment) in segments.iter().enumerate() {
-        let prefix = &segments[..=index];
-        let Some((start, _)) = document.span_at(&cst_path(prefix, operation)?) else {
-            // Missing, or an implicit null: nothing below it to reach.
+    let loaded = load(content)?;
+    let mut current = Some(&loaded);
+    for (index, segment) in target.iter().enumerate() {
+        let prefix = &target[..=index];
+        let yaml_prefix = cst_path(prefix, operation)?;
+        current = match current {
+            Some(Value::Object(object)) => object.get(segment),
+            Some(Value::Array(items)) => segment
+                .parse::<usize>()
+                .ok()
+                .and_then(|position| items.get(position)),
+            _ => None,
+        };
+        let Some((start, _)) = document.span_at(&yaml_prefix) else {
+            // A value the reader sees but the source holds no entry for: the
+            // mapping inherits it through a merge. Otherwise it is missing, or
+            // an implicit null, and nothing below it can be reached.
+            if current.is_some()
+                && segment.parse::<usize>().is_err()
+                && document.key_span(&yaml_prefix).is_none()
+                && !(leaf_may_be_inherited && index + 1 == target.len())
+            {
+                return Err(inherited_by_merge_refused(prefix, operation));
+            }
             return Ok(());
         };
         let through_alias = match segment.parse::<usize>() {
             Ok(0) if index > 0 => document
-                .span_at(&cst_path(&segments[..index], operation)?)
+                .span_at(&cst_path(&target[..index], operation)?)
                 .is_some_and(|(parent_start, _)| start < parent_start),
             Ok(0) => false,
             Ok(position) => {
                 let previous = format!(
                     "{}[{}]",
-                    cst_path(&segments[..index], operation)?,
+                    cst_path(&target[..index], operation)?,
                     position - 1
                 );
                 document
@@ -787,10 +1030,14 @@ fn refuse_through_alias(
                     .is_some_and(|(_, previous_end)| start < previous_end)
             }
             Err(_) => document
-                .key_span(&cst_path(prefix, operation)?)
+                .key_span(&yaml_prefix)
                 .is_some_and(|(_, key_end)| start < key_end),
         };
         if through_alias {
+            if index >= walked {
+                // The alias site itself is being replaced, not the resolved subtree.
+                return Ok(());
+            }
             return Err(through_alias_refused(
                 target,
                 prefix,
@@ -798,8 +1045,58 @@ fn refuse_through_alias(
                 operation,
             ));
         }
+        if let Some((anchor, sites)) = anchor_with_sites(document, content, start) {
+            return Err(shared_by_aliases_refused(
+                target, prefix, &anchor, sites, operation,
+            ));
+        }
+    }
+    if operation != "add"
+        && let Some((start, end)) = document.span_at(&cst_path(target, operation)?)
+    {
+        for anchor in document.anchors() {
+            if anchor.mark_span.0 < start || anchor.mark_span.1 > end {
+                continue;
+            }
+            let external = document
+                .aliases_of(&anchor.name)
+                .iter()
+                .filter(|alias| alias.mark_span.0 < start || alias.mark_span.1 > end)
+                .count();
+            if external > 0 {
+                return Err(shared_by_aliases_refused(
+                    target,
+                    target,
+                    &anchor.name,
+                    external,
+                    operation,
+                ));
+            }
+        }
     }
     Ok(())
+}
+
+/// The anchor attached to the node whose value starts at `value_start` when
+/// aliases refer to it, and how many. An anchor mark sits directly in front of
+/// the value it names, with nothing but whitespace between.
+fn anchor_with_sites(
+    document: &noyalib::cst::Document,
+    content: &str,
+    value_start: usize,
+) -> Option<(String, usize)> {
+    document.anchors().into_iter().find_map(|anchor| {
+        // The reported value span may begin at the mark itself or just after it.
+        let attached = anchor.mark_span.0 == value_start
+            || content
+                .get(anchor.mark_span.1..value_start)
+                .is_some_and(|between| between.trim().is_empty());
+        if !attached {
+            return None;
+        }
+        let sites = document.aliases_of(&anchor.name).len();
+        (sites > 0).then_some((anchor.name, sites))
+    })
 }
 
 fn guard_cst_segments(
@@ -1032,7 +1329,7 @@ fn our_value_to_yaml_value(
             literals.push((sentinel.clone(), text.clone()));
             Ok(YamlValue::String(sentinel))
         }
-        Value::String(s) => Ok(YamlValue::String(s.clone())),
+        Value::String(s) => Ok(YamlValue::String(protect_yaml_string(s, prefix, literals))),
         Value::Array(a) => {
             let seq = a
                 .iter()
@@ -1043,14 +1340,131 @@ fn our_value_to_yaml_value(
         Value::Object(o) => {
             let mut mapping = YamlMapping::new();
             for (k, v) in o {
-                mapping.insert(k.clone(), our_value_to_yaml_value(v, prefix, literals)?);
+                mapping.insert(
+                    protect_yaml_string(k, prefix, literals),
+                    our_value_to_yaml_value(v, prefix, literals)?,
+                );
             }
             Ok(YamlValue::Mapping(mapping))
         }
     }
 }
 
+fn quoted_yaml_string(text: &str) -> String {
+    format!("\"{}\"", crate::formatting::escape_yaml_str(text))
+}
+
+fn protect_yaml_string(text: &str, prefix: &str, literals: &mut Vec<(String, String)>) -> String {
+    if yaml_needs_legacy_quotes(text) {
+        let placeholder = format!("{prefix}{}__", literals.len());
+        literals.push((placeholder.clone(), quoted_yaml_string(text)));
+        placeholder
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Strings whose plain spelling can resolve to a non-string under YAML 1.1.
+fn yaml_needs_legacy_quotes(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "" | "y" | "n" | "yes" | "no" | "on" | "off" | "true" | "false" | "null" | "~"
+    ) {
+        return true;
+    }
+    let unsigned = lower.strip_prefix(['+', '-']).unwrap_or(&lower);
+    if matches!(unsigned, ".inf" | ".nan") {
+        return true;
+    }
+    let number = unsigned.replace('_', "");
+    if number.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        && (number.parse::<f64>().is_ok()
+            || ["0b", "0o", "0x"]
+                .into_iter()
+                .zip([2, 8, 16])
+                .any(|(prefix, radix)| {
+                    number.strip_prefix(prefix).is_some_and(|digits| {
+                        !digits.is_empty() && digits.chars().all(|c| c.is_digit(radix))
+                    })
+                })
+            || number.split_once(':').is_some_and(|(first, rest)| {
+                !first.is_empty()
+                    && first.bytes().all(|c| c.is_ascii_digit())
+                    && rest.split(':').all(|part| part.parse::<f64>().is_ok())
+            }))
+    {
+        return true;
+    }
+    text.as_bytes().get(4) == Some(&b'-')
+        && text.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+        && text[5..].split_once('-').is_some_and(|(month, day)| {
+            (1..=2).contains(&month.len())
+                && month.bytes().all(|c| c.is_ascii_digit())
+                && day.starts_with(|c: char| c.is_ascii_digit())
+        })
+}
+
+/// Typed CST insertion may choose its own flow or block emitter. Apply the
+/// same legacy-scalar rule to the inserted subtree while leaving siblings
+/// and existing keys byte-for-byte intact.
+fn quote_inserted_scalars(document: &noyalib::cst::Document, path: &str) -> String {
+    let source = document.source();
+    let mut spans = Vec::new();
+    if let Some((start, end)) = document.key_span(path)
+        && yaml_needs_legacy_quotes(&source[start..end])
+    {
+        spans.push((start, end));
+    }
+    if let Some((start, end)) = document.span_at(path) {
+        collect_legacy_string_spans(document.syntax(), source, 0, start..end, &mut spans);
+    }
+    let mut output = source.to_owned();
+    for (start, end) in spans.into_iter().rev() {
+        output.replace_range(start..end, &quoted_yaml_string(&source[start..end]));
+    }
+    output
+}
+
+fn collect_legacy_string_spans(
+    node: &GreenNode,
+    source: &str,
+    mut offset: usize,
+    range: std::ops::Range<usize>,
+    spans: &mut Vec<(usize, usize)>,
+) {
+    for child in node.children() {
+        let end = offset + child.text_len();
+        if offset < range.end && end > range.start {
+            match child {
+                GreenChild::Node(node) => {
+                    collect_legacy_string_spans(node, source, offset, range.clone(), spans)
+                }
+                GreenChild::Token {
+                    kind: SyntaxKind::PlainScalar,
+                    ..
+                } if offset >= range.start => {
+                    let text = source[offset..end].trim_end();
+                    if yaml_needs_legacy_quotes(text)
+                        && noyalib::from_str::<YamlValue>(text)
+                            .is_ok_and(|value| matches!(value, YamlValue::String(_)))
+                    {
+                        spans.push((offset, offset + text.len()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        offset = end;
+    }
+}
+
 fn yaml_fragment(value: &Value, operation: &str) -> DocumentResult<String> {
+    if let Value::String(text) = value
+        && yaml_needs_legacy_quotes(text)
+    {
+        return Ok(quoted_yaml_string(text));
+    }
     if let Value::Number(text) = value
         && is_json_number(text)
     {
@@ -1069,9 +1483,20 @@ fn yaml_fragment(value: &Value, operation: &str) -> DocumentResult<String> {
 fn protect_exact_numbers(
     content: &str,
 ) -> DocumentResult<(String, std::collections::HashMap<String, String>)> {
-    let document = parse_document(content).map_err(|error| DocumentError::ParseError {
-        format: "YAML".to_string(),
-        detail: error.to_string(),
+    let document = parse_document(content).map_err(|error| match error {
+        noyalib::Error::MoreThanOneDocument => {
+            let first_end = noyalib::cst::parse_stream(content).ok()
+                .and_then(|documents| documents.first().map(|document| document.source().len()));
+            let line = first_end.map(|end| content[..end].lines().count() + 1);
+            DocumentError::SourceRefused {
+                format: "YAML".to_string(),
+                detail: match line {
+                    Some(line) => format!("multiple documents are not supported (second document starts near line {line})"),
+                    None => "multiple documents are not supported".to_string(),
+                },
+            }
+        }
+        other => DocumentError::ParseError { format: "YAML".to_string(), detail: other.to_string() },
     })?;
     let mut spans = Vec::new();
     collect_exact_number_spans(document.syntax(), content, 0, &mut spans);

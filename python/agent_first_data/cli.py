@@ -5,7 +5,7 @@ from __future__ import annotations
 import enum
 import os
 import sys
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from agent_first_data.format import (
     Event,
@@ -71,28 +71,60 @@ class OutputTo(enum.Enum):
             ) from None
 
 
-class LogFilters:
-    """Log event filter matcher."""
+_ASCII_WHITESPACE = " \t\n\r\f"
+_ASCII_LOWER = {c: c + 32 for c in range(ord("A"), ord("Z") + 1)}
 
-    def __init__(self, filters: list[str]) -> None:
-        """Initialize with a normalized filter list."""
-        self._filters = filters
+
+def _normalize_log_filter(entry: str) -> str:
+    """Trim ASCII whitespace and lowercase ASCII letters.
+
+    Event names are identifiers, so the rule is the ASCII one in every SDK:
+    Unicode case mapping and whitespace sets differ between runtimes, and a
+    filter must select the same events no matter which SDK parsed it.
+    """
+    return entry.strip(_ASCII_WHITESPACE).translate(_ASCII_LOWER)
+
+
+class LogFilters:
+    """Log event filter matcher.
+
+    The constructor normalizes: entries are trimmed (ASCII whitespace),
+    lowercased (ASCII letters), de-duplicated in first-seen order, and empty
+    entries are dropped. The set is immutable afterwards.
+    """
+
+    def __init__(self, filters: Iterable[str]) -> None:
+        """Normalize ``filters`` into an immutable filter set."""
+        out: list[str] = []
+        for entry in filters:
+            s = _normalize_log_filter(entry)
+            if s and s not in out:
+                out.append(s)
+        self._filters = tuple(out)
 
     def enabled(self, event: str) -> bool:
         """Check if event should be logged.
 
         An empty filter list returns False (filtering is opt-in). The single
         wildcard word 'all' returns True ('*' is not special — one wildcard
-        spelling, not two). Otherwise returns True iff event (lowercased) starts
-        with any filter (prefix match); a mistyped filter simply matches nothing
-        and silently emits no output.
+        spelling, not two). Otherwise returns True iff event (ASCII-lowercased)
+        starts with any filter (prefix match); a mistyped filter simply matches
+        nothing and silently emits no output.
         """
         if not self._filters:
             return False
         if "all" in self._filters:
             return True
-        event_lower = event.lower()
+        event_lower = event.translate(_ASCII_LOWER)
         return any(event_lower.startswith(f) for f in self._filters)
+
+    def values(self) -> list[str]:
+        """The normalized filters, in first-seen order (a copy)."""
+        return list(self._filters)
+
+    def is_empty(self) -> bool:
+        """True when no filter is set."""
+        return not self._filters
 
     def __bool__(self) -> bool:
         """True if the filter list is non-empty."""
@@ -106,9 +138,11 @@ class LogFilters:
         """Return the number of filters."""
         return len(self._filters)
 
-    def append(self, item: str) -> None:
-        """Append a filter entry."""
-        self._filters.append(item)
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, LogFilters) and self._filters == other._filters
+
+    def __hash__(self) -> int:
+        return hash(self._filters)
 
 
 def cli_parse_output(s: str) -> OutputFormat:
@@ -135,19 +169,15 @@ def cli_parse_output(s: str) -> OutputFormat:
 def cli_parse_log_filters(entries: list[str]) -> LogFilters:
     """Normalize --log flag entries and return a LogFilters matcher.
 
-    Trims, lowercases, deduplicates, and removes empty entries.
+    Trims ASCII whitespace, lowercases ASCII letters, deduplicates, and removes
+    empty entries (see :class:`LogFilters`).
     Accepts pre-split entries (e.g. after splitting on comma).
 
     >>> filters = cli_parse_log_filters(["Query", " error ", "query"])
     >>> list(filters)
     ['query', 'error']
     """
-    out: list[str] = []
-    for entry in entries:
-        s = entry.strip().lower()
-        if s and s not in out:
-            out.append(s)
-    return LogFilters(out)
+    return LogFilters(entries)
 
 
 def render(value: Any, format: OutputFormat, *, options: OutputOptions | None = None) -> str:
@@ -161,6 +191,8 @@ def render(value: Any, format: OutputFormat, *, options: OutputOptions | None = 
     >>> render(v, OutputFormat.JSON).startswith('{"code"')
     True
     """
+    if isinstance(value, Event):
+        value = value.to_dict()
     if format is OutputFormat.YAML:
         return _format_yaml(value, options=options)
     if format is OutputFormat.PLAIN:
@@ -257,25 +289,28 @@ class CliEmitter:
                 if flush is not None:
                     flush()
                 sink = getattr(sink, "buffer", sink)
-            sink.write(data)
+            offset = 0
+            while offset < len(data):
+                written = sink.write(data[offset:])
+                if written is None or not 0 < written <= len(data) - offset:
+                    raise OSError("output writer returned an invalid write count")
+                offset += written
             flush = getattr(sink, "flush", None)
             if flush is not None:
                 flush()
         except BrokenPipeError as error:
             # A failed flush leaves buffered bytes for interpreter shutdown to
             # retry. Redirect the closed descriptor before exit_code returns 0.
-            fileno = getattr(sink, "fileno", None)
-            if fileno is not None:
-                try:
-                    descriptor = fileno()
-                except (OSError, ValueError):
-                    descriptor = None
-                if descriptor is not None:
+            try:
+                fileno = getattr(sink, "fileno", None)
+                if fileno is not None and (descriptor := fileno()) in (1, 2):
                     null_descriptor = os.open(os.devnull, os.O_WRONLY)
                     try:
                         os.dup2(null_descriptor, descriptor)
                     finally:
                         os.close(null_descriptor)
+            except (OSError, ValueError):
+                pass
             self._failed_sink = destination
             self._record(error)
             raise
@@ -314,13 +349,13 @@ class CliEmitter:
             self._terminal_emitted = True
         return self.exit_code(0)
 
-    def emit(self, event: Event | dict) -> None:
-        """Emit a typed Event or a dict (for compatibility)."""
-        if isinstance(event, Event):
-            envelope = event.to_dict()
-        else:
-            envelope = event
+    def emit(self, event: Event) -> None:
+        """Emit a typed Event. Dynamic JSON goes through
+        :meth:`emit_validated_value`.
+        """
+        self._emit_envelope(event.to_dict())
 
+    def _emit_envelope(self, envelope: dict) -> None:
         validate_protocol_event(envelope, strict=self._strict_protocol)
         kind = envelope["kind"]
         if kind in ("log", "progress"):
@@ -350,7 +385,7 @@ class CliEmitter:
             validate_protocol_event(value, strict=True)
         except ValueError as e:
             raise ValueError(f"emit_validated_value failed validation: {e}") from e
-        self.emit(value)
+        self._emit_envelope(value)
 
     def emit_result(self, result: Any) -> None:
         """Emit a result event from a payload."""
@@ -364,8 +399,8 @@ class CliEmitter:
 
     def emit_progress(self, message: str) -> None:
         """Emit a progress event."""
-        if not message or not isinstance(message, str):
-            raise ValueError("message must be a non-empty string")
+        if not isinstance(message, str):
+            raise ValueError("message must be a string")
         # Use the builder to get default trace: {}
         event = json_progress({"message": message}).build()
         self.emit(event)
@@ -374,12 +409,12 @@ class CliEmitter:
         """Emit a log event."""
         if isinstance(level, str):
             level = LogLevel(level)
-        if not message or not isinstance(message, str):
-            raise ValueError("message must be a non-empty string")
+        if not isinstance(message, str):
+            raise ValueError("message must be a string")
         event = json_log({"level": level.value, "message": message}).build()
         self.emit(event)
 
-    def finish(self, event: Event | dict, success_code: int) -> int:
+    def finish(self, event: Event, success_code: int) -> int:
         """Emit ``event`` as the terminal event and resolve the process exit
         code: :meth:`exit_code` of ``success_code`` when the event was written
         or only its write failed, of ``1`` when the emitter refused the event
@@ -443,7 +478,7 @@ def build_cli_version(
     display_name: str | None,
     version: str,
     build: str | None,
-) -> dict:
+) -> Event:
     """Build a standard CLI version result event.
 
     The result payload always carries ``code: "version"`` alongside ``name`` and
@@ -452,15 +487,15 @@ def build_cli_version(
     (e.g. ``"afdata"``); ``display_name`` is an optional human-facing product
     name (e.g. ``"Agent-First Data"``); ``build`` is an opaque caller-supplied
     identifier (a git commit SHA, for example) — its meaning is entirely up to
-    the caller. Both ``display_name`` and ``build`` are ``None`` when
+    the caller. Both ``display_name`` and ``build`` are ``None`` or empty when
     unavailable, and simply absent from the payload.
     """
     payload: dict[str, Any] = {"code": "version", "name": name, "version": version}
-    if display_name is not None:
+    if display_name:
         payload["display_name"] = display_name
-    if build is not None:
+    if build:
         payload["build"] = build
-    return json_result(payload).build().to_dict()
+    return json_result(payload).build()
 
 
 def cli_render_version(
@@ -480,7 +515,7 @@ def cli_render_version(
 
 
 
-def build_cli_error(message: str, hint: str | None = None) -> dict | Event:
+def build_cli_error(message: str, hint: str | None = None) -> Event:
     """Build a standard CLI parse error event.
 
     Use when argument parsing fails or a flag value is invalid.
@@ -490,11 +525,10 @@ def build_cli_error(message: str, hint: str | None = None) -> dict | Event:
     ``"cli_error"``. Never raises: an empty ``message`` is replaced with a
     generic placeholder so the returned event stays strict-valid.
 
-    Returns the event envelope as a dict.
     """
     if not message:
         message = "unspecified error"
     event = json_error("cli_error", message)
     if hint is not None:
         event = event.hint(hint)
-    return event.build().to_dict()
+    return event.build()

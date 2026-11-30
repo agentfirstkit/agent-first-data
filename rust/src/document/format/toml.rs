@@ -1,5 +1,6 @@
 //! TOML format backend (format-preserving via toml_edit).
 
+use super::keep_bom;
 use crate::document::{DocumentError, DocumentResult, Value};
 
 /// Edit an existing TOML item without reserializing the surrounding document.
@@ -8,9 +9,10 @@ use crate::document::{DocumentError, DocumentResult, Value};
 /// collection nodes are updated in place so their outer decor, element/key
 /// decor, ordering, multiline layout, comments, and trailing-comma style stay
 /// attached to the target wherever the replacement still has a corresponding
-/// element or key. Arrays of tables remain deliberately unsupported because
-/// replacing one safely requires an explicit identity policy.
-pub fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResult<String> {
+/// element or key. Arrays of tables are addressed element by element (the
+/// caller has already resolved any element identity to an index); replacing
+/// one wholesale is refused.
+pub(crate) fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResult<String> {
     keep_bom(content, |body| set_body(body, path, value))
 }
 
@@ -29,15 +31,11 @@ fn set_body(content: &str, path: &str, value: &Value) -> DocumentResult<String> 
     let (last, parents) = segments.split_last().ok_or(DocumentError::EmptyPath)?;
     let mut current = document.as_item_mut();
     for parent in parents {
-        if current.is_array_of_tables() {
-            return Err(collection_refusal(
-                "editing an array of tables requires an explicit element identity",
-            ));
-        }
-        if current
-            .as_value()
-            .and_then(toml_edit::Value::as_array)
-            .is_some()
+        if current.is_array_of_tables()
+            || current
+                .as_value()
+                .and_then(toml_edit::Value::as_array)
+                .is_some()
         {
             let index = parent
                 .parse::<usize>()
@@ -91,13 +89,13 @@ fn set_body(content: &str, path: &str, value: &Value) -> DocumentResult<String> 
                 crate::document::Addressing::INDEX_ONLY,
             )? {
                 Value::Array(values) => values,
-                _ => return Err(collection_refusal("append target is not an array")),
+                _ => return Err(collection_refusal("set", "append target is not an array")),
             };
             let unchanged = values.len();
             values.push(value.clone());
             let existing = current
                 .as_array()
-                .ok_or_else(|| collection_refusal("append target is not an array"))?;
+                .ok_or_else(|| collection_refusal("set", "append target is not an array"))?;
             *current = toml_edit::Item::Value(array_value_with_prefix(
                 &values,
                 Some(existing),
@@ -116,12 +114,8 @@ fn set_body(content: &str, path: &str, value: &Value) -> DocumentResult<String> 
                 path: path.to_string(),
             })?;
         replace_item_preserving(target, value)?;
-    } else if current.is_array_of_tables() {
-        // The same refusal the parent walk and `unset` give, rather than a
-        // "non-table value" error about a node that is made of tables.
-        return Err(collection_refusal(
-            "editing an array of tables requires an explicit element identity",
-        ));
+    } else if let Some(tables) = current.as_array_of_tables_mut() {
+        set_table_element(tables, last, value, path)?;
     } else {
         let table =
             current
@@ -170,7 +164,7 @@ fn hand_closing_space_to_new_entry(item: &mut toml_edit::Item) {
 }
 
 /// Remove an existing TOML item through `toml_edit`, retaining document decor.
-pub fn unset_preserving(content: &str, path: &str) -> DocumentResult<String> {
+pub(crate) fn unset_preserving(content: &str, path: &str) -> DocumentResult<String> {
     keep_bom(content, |body| unset_body(body, path))
 }
 
@@ -187,16 +181,20 @@ fn unset_body(content: &str, path: &str) -> DocumentResult<String> {
     // The same walk `set` makes: an array is entered by index, so the two
     // verbs reach the same nodes.
     let mut current = document.as_item_mut();
-    for parent in parents {
-        if current.is_array_of_tables() {
-            return Err(DocumentError::UnsupportedOperation {
-                format: "TOML".to_string(),
-                operation: "unset".to_string(),
-                detail: "editing an array of tables requires an explicit element identity"
-                    .to_string(),
-            });
+    for (depth, parent) in parents.iter().enumerate() {
+        if let Some(table) = current.as_table_mut()
+            && table.get(parent).is_some_and(|item| {
+                item.as_array_of_tables()
+                    .is_some_and(|tables| tables.len() == 1)
+            })
+            && depth + 1 == parents.len()
+        {
+            table.set_implicit(false);
+            if let Some(mut key) = table.key_mut(parent) {
+                key.leaf_decor_mut().set_suffix(" ");
+            }
         }
-        let next = if current.as_array().is_some() {
+        let next = if current.as_array().is_some() || current.is_array_of_tables() {
             parent
                 .parse::<usize>()
                 .ok()
@@ -210,12 +208,27 @@ fn unset_body(content: &str, path: &str) -> DocumentResult<String> {
                     path: path.to_string(),
                 })?;
     }
-    if current.is_array_of_tables() {
-        return Err(DocumentError::UnsupportedOperation {
-            format: "TOML".to_string(),
-            operation: "unset".to_string(),
-            detail: "editing an array of tables requires an explicit element identity".to_string(),
-        });
+    if let Some(tables) = current.as_array_of_tables_mut() {
+        let index = last
+            .parse::<usize>()
+            .ok()
+            .filter(|index| *index < tables.len())
+            .ok_or_else(|| DocumentError::PathNotFound {
+                path: path.to_string(),
+            })?;
+        // toml_edit stores the document preamble on the first table's
+        // decor. Keep the part separated from that table by a blank line.
+        let preamble = document_preamble(
+            content,
+            tables.get(index).map(toml_edit::Table::decor),
+            removed_leads_document(content, &segments),
+        );
+        tables.remove(index);
+        if tables.is_empty() {
+            *current = toml_edit::Item::Value(toml_edit::Value::Array(toml_edit::Array::new()));
+        }
+        let rendered = format!("{preamble}{document}");
+        return Ok(preserve_line_endings(content, rendered));
     }
     if let Some(array) = current.as_array_mut() {
         let index = last
@@ -240,6 +253,15 @@ fn unset_body(content: &str, path: &str) -> DocumentResult<String> {
             operation: "unset".to_string(),
             detail: "cannot address a key inside a non-table TOML value".to_string(),
         })?;
+    let decor = table
+        .get(last)
+        .and_then(|item| {
+            item.as_table()
+                .or_else(|| item.as_array_of_tables()?.get(0))
+                .map(toml_edit::Table::decor)
+        })
+        .or_else(|| table.key(last).map(toml_edit::Key::leaf_decor));
+    let preamble = document_preamble(content, decor, removed_leads_document(content, &segments));
     let Some(removed) = table.remove(last) else {
         return Err(DocumentError::PathNotFound {
             path: path.to_string(),
@@ -265,19 +287,98 @@ fn unset_body(content: &str, path: &str) -> DocumentResult<String> {
             final_value.decor_mut().set_suffix(suffix);
         }
     }
-    Ok(preserve_line_endings(content, document.to_string()))
+    // An implicit TOML parent disappears when its last child is removed.
+    // Emit an explicit header so the staged empty object survives reopening.
+    if let Some(table) = current.as_table_mut()
+        && table.is_empty()
+    {
+        table.set_implicit(false);
+        table.set_dotted(false);
+    }
+    Ok(preserve_line_endings(
+        content,
+        format!("{preamble}{document}"),
+    ))
 }
 
-/// `toml_edit` drops a leading byte-order mark, so a one-key edit would
-/// rewrite the file's first bytes. Edit the body and put the mark back.
-fn keep_bom(
-    content: &str,
-    edit: impl FnOnce(&str) -> DocumentResult<String>,
-) -> DocumentResult<String> {
-    match content.strip_prefix('\u{feff}') {
-        Some(body) => edit(body).map(|edited| format!("\u{feff}{edited}")),
-        None => edit(content),
+/// Whether the item at `segments` is the first thing in the document. A
+/// span-carrying parse answers positionally: the item's decor prefix begins at
+/// byte 0 only for the document's first item. Comparing prefix text with the
+/// file's opening text cannot, since a later item may repeat that text.
+fn removed_leads_document(content: &str, segments: &[String]) -> bool {
+    let Ok(document) = toml_edit::Document::parse(content) else {
+        return false;
+    };
+    let Some((last, parents)) = segments.split_last() else {
+        return false;
+    };
+    let mut current = document.as_item();
+    for parent in parents {
+        let next = if current.as_array().is_some() || current.is_array_of_tables() {
+            parent
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| current.get(index))
+        } else {
+            current.get(parent.as_str())
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        current = next;
     }
+    let prefix_start = |decor: &toml_edit::Decor| {
+        decor
+            .prefix()
+            .and_then(toml_edit::RawString::span)
+            .map(|span| span.start)
+    };
+    if let Some(tables) = current.as_array_of_tables() {
+        return last
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| tables.get(index))
+            .and_then(|table| prefix_start(table.decor()))
+            == Some(0);
+    }
+    let Some(table) = current.as_table_like() else {
+        return false;
+    };
+    let start = table.get(last).and_then(|item| {
+        item.as_table()
+            .or_else(|| item.as_array_of_tables().and_then(|tables| tables.get(0)))
+            .and_then(|table| prefix_start(table.decor()))
+            .or_else(|| {
+                table
+                    .get_key_value(last)
+                    .and_then(|(key, _)| prefix_start(key.leaf_decor()))
+            })
+    });
+    start == Some(0)
+}
+
+fn document_preamble<'a>(
+    content: &'a str,
+    decor: Option<&toml_edit::Decor>,
+    leads_document: bool,
+) -> &'a str {
+    let Some(prefix) = decor
+        .and_then(toml_edit::Decor::prefix)
+        .and_then(toml_edit::RawString::as_str)
+        .filter(|_| leads_document)
+    else {
+        return "";
+    };
+    let mut end = 0;
+    let mut preamble_end = 0;
+    for line in prefix.split_inclusive('\n') {
+        end += line.len();
+        if line.ends_with('\n') && line.trim().is_empty() {
+            preamble_end = end;
+        }
+    }
+    let preamble = &content[..preamble_end];
+    if preamble.contains('#') { preamble } else { "" }
 }
 
 fn preserve_line_endings(content: &str, rendered: String) -> String {
@@ -723,7 +824,9 @@ fn replace_item_preserving(target: &mut toml_edit::Item, value: &Value) -> Docum
         return Err(DocumentError::UnsupportedOperation {
             format: "TOML".to_string(),
             operation: "set".to_string(),
-            detail: "editing an array of tables requires an explicit element identity".to_string(),
+            detail:
+                "an array of tables cannot be replaced as a whole; set, add, or unset its elements"
+                    .to_string(),
         });
     }
     if let (Some(table), Value::Object(values)) = (target.as_table_mut(), value) {
@@ -749,10 +852,88 @@ fn sync_table(
     Ok(())
 }
 
-fn collection_refusal(detail: &str) -> DocumentError {
+/// Append `item` to the array at `key`: an inline array, or an array of tables.
+pub(crate) fn append_array_item_preserving(
+    content: &str,
+    key: &str,
+    item: &Value,
+) -> DocumentResult<String> {
+    if key.is_empty() {
+        return Err(collection_refusal(
+            "add",
+            "a TOML document root is a table, so it has no array to append to",
+        ));
+    }
+    keep_bom(content, |body| {
+        let loaded = load(body)?;
+        let target =
+            crate::document::get_path_ref(&loaded, key, crate::document::Addressing::INDEX_ONLY)?;
+        if !matches!(target, Value::Array(_)) {
+            return Err(collection_refusal("add", "target is not an array"));
+        }
+        set_body(body, &format!("{key}.-"), item).map_err(|error| match error {
+            DocumentError::UnsupportedOperation { detail, .. } => {
+                collection_refusal("add", &detail)
+            }
+            other => other,
+        })
+    })
+}
+
+/// Remove the element at `index` from the array at `key`: an inline array, or
+/// an array of tables.
+pub(crate) fn remove_array_item_preserving(
+    content: &str,
+    key: &str,
+    index: usize,
+) -> DocumentResult<String> {
+    if key.is_empty() {
+        return Err(collection_refusal(
+            "remove",
+            "a TOML document root is a table, so it has no array to remove from",
+        ));
+    }
+    keep_bom(content, |body| unset_body(body, &format!("{key}.{index}")))
+}
+
+/// Edit one element of an array of tables: `-` appends a table, an index
+/// replaces the table there. An element of this kind is a table, so only an
+/// object can be written to it.
+fn set_table_element(
+    tables: &mut toml_edit::ArrayOfTables,
+    last: &str,
+    value: &Value,
+    path: &str,
+) -> DocumentResult<()> {
+    let Value::Object(fields) = value else {
+        return Err(collection_refusal(
+            "set",
+            "an element of an array of tables is a table; write an object",
+        ));
+    };
+    if last == "-" {
+        let mut table = toml_edit::Table::new();
+        sync_table(&mut table, fields)?;
+        tables.push(table);
+        return Ok(());
+    }
+    let index = last
+        .parse::<usize>()
+        .map_err(|_| DocumentError::UnregisteredArray {
+            path: path.to_string(),
+        })?;
+    let table = tables
+        .get_mut(index)
+        .ok_or_else(|| DocumentError::PathNotFound {
+            path: path.to_string(),
+        })?;
+    sync_table(table, fields)
+}
+
+fn collection_refusal(operation: &str, detail: &str) -> DocumentError {
     DocumentError::UnsupportedOperation {
         format: "TOML".to_string(),
-        operation: "set".to_string(),
+        operation: operation.to_string(),
         detail: detail.to_string(),
     }
 }

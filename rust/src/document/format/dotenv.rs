@@ -37,6 +37,12 @@ pub fn load(content: &str) -> DocumentResult<Value> {
 }
 
 fn parse_semantic(content: &str) -> DocumentResult<Value> {
+    if content.starts_with('\u{feff}') {
+        return Err(DocumentError::SourceRefused {
+            format: "dotenv".to_string(),
+            detail: "line 1, column 1: unexpected UTF-8 byte-order mark (BOM)".to_string(),
+        });
+    }
     let mut values = BTreeMap::new();
 
     for (line_number, raw_line) in logical_lines(content)? {
@@ -154,7 +160,10 @@ fn logical_lines(content: &str) -> DocumentResult<Vec<(usize, &str)>> {
     Ok(lines)
 }
 
-/// dotenv is intentionally read-only because the generic IR loses source formatting.
+/// dotenv has no whole-document writer: re-rendering from the generic value would
+/// lose comments, ordering, and quoting. [`Format::save`](super::Format::save)
+/// therefore refuses; edits go through `set_preserving` / `unset_preserving`,
+/// which splice only the touched assignment.
 pub fn save(_value: &Value) -> DocumentResult<String> {
     Err(DocumentError::UnsupportedOperation {
         format: "dotenv".to_string(),
@@ -164,8 +173,9 @@ pub fn save(_value: &Value) -> DocumentResult<String> {
     })
 }
 
-/// Replace one existing assignment while preserving every other source byte.
-pub fn set_preserving(content: &str, key: &str, value: &Value) -> DocumentResult<String> {
+/// Set one variable while preserving every other source byte: an existing
+/// assignment is rewritten in place, and a missing one is appended as a new line.
+pub(crate) fn set_preserving(content: &str, key: &str, value: &Value) -> DocumentResult<String> {
     let Value::String(value) = value else {
         return Err(unsupported("set", "dotenv values are strings"));
     };
@@ -174,7 +184,7 @@ pub fn set_preserving(content: &str, key: &str, value: &Value) -> DocumentResult
 }
 
 /// Remove one existing assignment while preserving every other source byte.
-pub fn unset_preserving(content: &str, key: &str) -> DocumentResult<String> {
+pub(crate) fn unset_preserving(content: &str, key: &str) -> DocumentResult<String> {
     edit_line(content, key, None)
 }
 

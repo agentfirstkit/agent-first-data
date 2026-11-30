@@ -12,6 +12,11 @@ and diffs it against each SDK's real exports:
   its equivalents in the other three languages, or it's an internal helper
   that shouldn't be exported).
 
+A group of kind "type" may carry `members`: its method set, checked in both
+directions per language (see check_members). That is what keeps a convenience
+emitter or a builder step from existing in three SDKs and quietly missing from
+the fourth.
+
 Scope: the shared contract surface (protocol builders/reader, output,
 redaction, CLI primitives, and core types) plus explicit Rust-only entries for
 the reference `CliSpec` compiler. Skill admin, tracing, and stream redirection
@@ -157,6 +162,117 @@ def extract_go() -> set[str]:
     return names
 
 
+def rust_members(type_name: str) -> set[str]:
+    """Public inherent methods of `type_name`, across every `impl` block of it.
+
+    Trait impls (`impl Trait for Type`) are excluded: they are not the type's
+    own surface. `document/` is out of scope for the manifest.
+    """
+    members: set[str] = set()
+    header = re.compile(r"^impl(?:<[^>]*>)?\s+" + re.escape(type_name) + r"(?:<.*>)?\s*\{$")
+    for path in sorted((ROOT / "rust" / "src").glob("*.rs")):
+        inside = False
+        for line in path.read_text().splitlines():
+            if not inside:
+                inside = bool(header.match(line))
+                continue
+            if line == "}":
+                inside = False
+                continue
+            m = re.match(r"    pub (?:const )?fn (\w+)", line)
+            if m:
+                members.add(m.group(1))
+    return members
+
+
+def python_members(type_name: str) -> set[str]:
+    """Public methods of a class (dunders and `_private` names excluded)."""
+    members: set[str] = set()
+    for path in sorted((ROOT / "python" / "agent_first_data").glob("*.py")):
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == type_name:
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("_"):
+                        members.add(item.name)
+    return members
+
+
+def typescript_members(type_name: str) -> set[str]:
+    """Public methods of an exported class (`private` members and the constructor excluded)."""
+    members: set[str] = set()
+    for path in sorted((ROOT / "typescript" / "src").glob("*.ts")):
+        if path.name.endswith(".test.ts"):
+            continue
+        text = path.read_text()
+        m = re.search(r"^export class " + re.escape(type_name) + r"\b[^\n]*\{\n(.*?)^\}\n", text, re.M | re.S)
+        if not m:
+            continue
+        for line in m.group(1).splitlines():
+            mm = re.match(r"  (?:static )?(?:get )?([a-z]\w*)\s*[(<]", line)
+            if mm and mm.group(1) != "constructor":
+                members.add(mm.group(1))
+    return members
+
+
+def go_members(type_name: str) -> set[str]:
+    """Exported methods of a type."""
+    members: set[str] = set()
+    pattern = re.compile(r"^func \(\w+ \*?" + re.escape(type_name) + r"\) ([A-Z]\w*)\(", re.M)
+    for path in sorted((ROOT / "go").glob("*.go")):
+        if path.name.endswith("_test.go"):
+            continue
+        members.update(pattern.findall(path.read_text()))
+    return members
+
+
+MEMBER_EXTRACTORS = {
+    "rust": rust_members,
+    "python": python_members,
+    "typescript": typescript_members,
+    "go": go_members,
+}
+
+
+def check_members(group: dict, real: dict[str, set[str]]) -> list[str]:
+    """Check the method set of a type group, in both directions, per language.
+
+    A member naming a method that does not exist is stale; a public method the
+    manifest does not declare is an undeclared addition. A Go member may also
+    name a free constructor (`NewX`), which must be a real top-level export.
+    """
+    failures: list[str] = []
+    gid = group["id"]
+    for lang in LANGUAGES:
+        type_name = group.get(lang)
+        if type_name is None:
+            continue
+        actual = MEMBER_EXTRACTORS[lang](type_name)
+        declared: set[str] = set()
+        free_constructors: set[str] = set()
+        for member in group["members"]:
+            name = member.get(lang)
+            if name is None:
+                continue
+            declared.add(name)
+            if name in actual:
+                continue
+            if lang == "go" and name in real["go"]:
+                free_constructors.add(name)
+                continue
+            failures.append(
+                f"{lang}: '{gid}' member '{member['id']}' names '{name}', which is not a "
+                f"public method of {type_name}"
+            )
+        undeclared = sorted(actual - declared)
+        if undeclared:
+            failures.append(
+                f"{lang}: '{gid}' ({type_name}) has public methods not in the manifest: "
+                f"{', '.join(undeclared)} (declare them alongside their equivalents, or make them private)"
+            )
+    return failures
+
+
 EXTRACTORS = {
     "python": extract_python,
     "typescript": extract_typescript,
@@ -188,6 +304,13 @@ def main() -> int:
                     f"in the SDK's actual exports (renamed, deleted, or manifest is stale)"
                 )
 
+    for group in groups:
+        if "members" in group:
+            failures.extend(check_members(group, real))
+            # A Go member that names a free constructor is declared by that.
+            for member in group["members"]:
+                if member.get("go") in real["go"]:
+                    declared["go"].add(member["go"])
     for lang in LANGUAGES:
         undeclared = sorted(real[lang] - declared[lang])
         if undeclared:
@@ -200,7 +323,11 @@ def main() -> int:
     if failures:
         fail(failures)
 
-    print(f"api-surface ok: {len(groups)} shared symbols cross-checked across {len(LANGUAGES)} languages")
+    typed = sum(1 for group in groups if "members" in group)
+    print(
+        f"api-surface ok: {len(groups)} shared symbols cross-checked across {len(LANGUAGES)} "
+        f"languages; method sets checked for {typed} types"
+    )
     return 0
 
 

@@ -36,6 +36,16 @@ pub enum Value {
     Object(BTreeMap<String, Value>),
 }
 
+pub(crate) fn non_finite_spelling(value: f64) -> &'static str {
+    if value.is_nan() {
+        ".nan"
+    } else if value.is_sign_negative() {
+        "-.inf"
+    } else {
+        ".inf"
+    }
+}
+
 impl Value {
     /// Stable value-kind label for diagnostics and machine-readable metadata.
     ///
@@ -357,41 +367,111 @@ mod json_convert {
         }
     }
 
+    use super::super::PathStep;
+
+    impl Value {
+        /// Redact a selected document node in context while retaining native
+        /// numeric values that survive redaction.
+        pub fn redacted_at(
+            &self,
+            path: &[PathStep],
+            redactor: &crate::Redactor,
+        ) -> Result<Self, DocumentError> {
+            let projection = self.project_output(true, &mut Vec::new())?;
+            Ok(restore_non_finite(
+                self,
+                redactor.value_at(path, &projection),
+            ))
+        }
+    }
+
+    fn restore_non_finite(original: &Value, shown: serde_json::Value) -> Value {
+        match (original, shown) {
+            (Value::Float(value), serde_json::Value::String(text))
+                if !value.is_finite() && text == non_finite_spelling(*value) =>
+            {
+                Value::Float(*value)
+            }
+            (Value::Array(original), serde_json::Value::Array(shown)) => Value::Array(
+                original
+                    .iter()
+                    .zip(shown)
+                    .map(|(original, shown)| restore_non_finite(original, shown))
+                    .collect(),
+            ),
+            (Value::Object(original), serde_json::Value::Object(shown)) => Value::Object(
+                shown
+                    .into_iter()
+                    .map(|(key, shown)| {
+                        let value = if let Some(original) = original.get(&key) {
+                            restore_non_finite(original, shown)
+                        } else {
+                            Value::from(shown)
+                        };
+                        (key, value)
+                    })
+                    .collect(),
+            ),
+            (_, shown) => Value::from(shown),
+        }
+    }
+
     impl TryFrom<&Value> for serde_json::Value {
         type Error = DocumentError;
 
         fn try_from(value: &Value) -> Result<Self, Self::Error> {
-            let unsupported = |detail: String| DocumentError::UnsupportedOperation {
-                format: "JSON".to_string(),
-                operation: "serialize".to_string(),
-                detail,
-            };
-            match value {
-                Value::Null => Ok(Self::Null),
-                Value::Bool(value) => Ok(Self::Bool(*value)),
-                Value::Integer(value) => Ok(Self::Number((*value).into())),
-                Value::Unsigned(value) => Ok(Self::Number((*value).into())),
-                Value::Float(value) => serde_json::Number::from_f64(*value)
-                    .map(Self::Number)
-                    .ok_or_else(|| {
-                        unsupported("non-finite float is not representable in JSON".to_string())
-                    }),
-                Value::Number(text) => serde_json::from_str::<Self>(text)
-                    .ok()
-                    .filter(Self::is_number)
-                    .ok_or_else(|| unsupported("invalid number literal".to_string())),
-                Value::String(value) => Ok(Self::String(value.clone())),
-                Value::Array(values) => values
-                    .iter()
-                    .map(Self::try_from)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map(Self::Array),
-                Value::Object(values) => {
-                    let mut object = serde_json::Map::new();
-                    for (key, value) in values {
-                        object.insert(key.clone(), Self::try_from(value)?);
+            value.project_output(false, &mut Vec::new())
+        }
+    }
+
+    impl Value {
+        pub(crate) fn project_output(
+            &self,
+            allow_non_finite: bool,
+            path: &mut Vec<String>,
+        ) -> Result<serde_json::Value, DocumentError> {
+            use serde_json::Value as Json;
+
+            match self {
+                Self::Null => Ok(Json::Null),
+                Self::Bool(value) => Ok(Json::Bool(*value)),
+                Self::Integer(value) => Ok(Json::Number((*value).into())),
+                Self::Unsigned(value) => Ok(Json::Number((*value).into())),
+                Self::Float(value) => match serde_json::Number::from_f64(*value) {
+                    Some(value) => Ok(Json::Number(value)),
+                    None if allow_non_finite => {
+                        Ok(Json::String(super::non_finite_spelling(*value).to_owned()))
                     }
-                    Ok(Self::Object(object))
+                    None => Err(DocumentError::NonFiniteNumber {
+                        path: crate::document::join_path(path),
+                    }),
+                },
+                Self::Number(text) => serde_json::from_str::<Json>(text)
+                    .ok()
+                    .filter(Json::is_number)
+                    .ok_or_else(|| DocumentError::UnsupportedOperation {
+                        format: "JSON".to_string(),
+                        operation: "serialize".to_string(),
+                        detail: "invalid number literal".to_string(),
+                    }),
+                Self::String(value) => Ok(Json::String(value.clone())),
+                Self::Array(values) => {
+                    let mut output = Vec::with_capacity(values.len());
+                    for (index, value) in values.iter().enumerate() {
+                        path.push(index.to_string());
+                        output.push(value.project_output(allow_non_finite, path)?);
+                        path.pop();
+                    }
+                    Ok(Json::Array(output))
+                }
+                Self::Object(values) => {
+                    let mut output = serde_json::Map::new();
+                    for (key, value) in values {
+                        path.push(key.clone());
+                        output.insert(key.clone(), value.project_output(allow_non_finite, path)?);
+                        path.pop();
+                    }
+                    Ok(Json::Object(output))
                 }
             }
         }
@@ -435,7 +515,7 @@ mod tests {
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let error = serde_json::Value::try_from(Value::Float(value))
                 .expect_err("non-finite float must fail");
-            assert_eq!(error.code(), "document_unsupported_operation");
+            assert_eq!(error.code(), "document_non_finite_number");
             assert!(error.to_string().contains("non-finite"));
         }
     }

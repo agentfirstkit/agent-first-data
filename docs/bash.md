@@ -100,6 +100,18 @@ Declarations assign directly to their named Bash variables. Flags become
 `true` or `false`; options and positional arguments are strings; trailing
 arguments are preserved byte-for-byte in `AFDATA_ARGS_REST`. Both
 `--config value` and `--config=value` work, and `--` ends option parsing.
+An option or flag may be supplied once: a repeat (`--tag a --tag b`,
+`--dry-run --dry-run`, a second `--output`) emits `cli_duplicate_argument` and
+exits `2`, as the CLI does.
+
+`afdata_args_positional VAR NAME DESC [required|optional]` defaults to
+`required`; an optional positional is shown as `[NAME]` in help, is the empty
+string when omitted, and no required positional may follow it. The optional
+`DEFAULT` of `afdata_args_option` is the variable's initial value and is listed
+in the `defaults:` line of `--help`, as the CLI lists its own defaults. Declared
+positionals fill first; every further positional lands in `AFDATA_ARGS_REST`,
+shown in help as `[NAME ...]`. Put the rest after `--` when it may begin with
+`-`, so it is not read as an option.
 Application variable names may not start with the reserved `_afdata_`,
 `_AFDATA_`, or `AFDATA_` prefixes.
 
@@ -109,8 +121,11 @@ Every parser automatically supports:
 - `--output json|yaml|plain`
 - `--output-to split|stdout|stderr`
 
-Only long kebab-case application flags are accepted. Help exits with status
-`0`; malformed arguments emit a `cli_error` event and exit with status `2`.
+Only long kebab-case application flags are accepted. `--help` prints
+plain-text usage and must stand alone: combined with `--output`, `--output-to`,
+or any other argument it is a usage error. Help exits with status `0`;
+malformed arguments emit a `cli_error` event (or `cli_duplicate_argument` for a
+repeat) and exit with status `2`.
 The selected `AFDATA_OUTPUT` and `AFDATA_OUTPUT_TO` values are exported so a
 child Bash script using this authoring kit keeps the same event format and
 routing.
@@ -169,14 +184,16 @@ token_secret="$(afdata_cli value config.toml service.token_secret --reveal-secre
 
 To build the JSON a config file or `afdata_result --json` needs, use
 `afdata object` and `afdata array` instead of `printf` templates; see the
-documents reference, "Building JSON in a shell".
+[documents reference](../skills/agent-first-data/references/documents.md), "Building JSON in a shell".
 
 ### Iterating a container safely
 
 `afdata paths`, `keys` and `values` print one entry per line, which is
-convenient until a key or value contains a newline — JSON permits it, and a
-line-based loop then silently reads one entry as two. It does not fail; it just
-quietly does the wrong thing.
+convenient until a key or value contains a newline, which JSON permits. The line
+form cannot frame such data, so it refuses: `paths` or `keys` on a name with a
+newline exits 1 with `document_unframeable_name`, and `values` on a multiline
+value exits 1 with `document_multiline_value`. Use `--null` or `afdata_into` for
+data you do not control.
 
 `afdata_into ARRAY_NAME VERB ARGS...` reads the entries into a Bash array with
 NUL framing, so every entry survives intact and an empty entry stays an empty
@@ -200,16 +217,11 @@ When you would rather not fill an array, use `--null` yourself; NUL is the one
 byte a key or value cannot contain:
 
 ```bash
-# Wrong for a key like "weird\nkey" — no error, just an extra iteration.
-afdata paths config.json | while IFS= read -r path; do ...; done
-
-# Unambiguous.
+afdata_mktemp tmp
+afdata_cli paths config.json --null > "$tmp"
 while IFS= read -r -d "" path; do
   afdata_log info "found ${path}"
-done < <(afdata paths config.json --null)
-
-# Or hand the whole set to another program.
-afdata paths config.json --null | xargs -0 -n1 echo
+done < "$tmp"
 ```
 
 Use `--null` whenever the output is consumed by a program rather than read by a
@@ -223,6 +235,12 @@ afdata_result "Build complete"         # result event, stdout
 afdata_result --json '{"duration_ms":12,"count":3}'  # typed, redacted result
 afdata_error build_failed "Build failed" "Inspect the compiler output"
 ```
+
+Log levels are `debug`, `info`, `warn`, and `error`. Event messages, error
+codes, and supplied hints must be nonempty. `afdata_args_begin` checks
+inherited `AFDATA_OUTPUT` and `AFDATA_OUTPUT_TO` and reports invalid values
+as JSON on stderr with the script's usage.
+
 
 `afdata_error` returns status `1`. AFDATA deliberately does not scan free-form
 messages for secrets, so never interpolate a secret into a message. Keep
@@ -373,9 +391,8 @@ a protocol-only stream with exactly one terminal event.
 
 ### Background processes
 
-A script that starts a daemon for an acceptance run needs the same four
-steps every time: start it, wait for its first line, wait for it with a
-deadline, and stop it without leaving a zombie. The kit provides them:
+A script that starts a daemon for an acceptance run needs the same steps every time: start it, wait for its first line, wait for it
+with a deadline, and stop it without leaving a zombie. The kit provides them:
 
 ```bash
 afdata_spawn out.log "&1" my-daemon --port 0   # sets AFDATA_SPAWN_PID
@@ -402,12 +419,13 @@ afdata_timeout 30 some-command arg             # 124 when it ran past 30 seconds
   redirections and runs the command in its own process group. A command that
   runs too long has its whole group stopped with `afdata_stop TERM` (KILL after
   5 seconds), so children it started cannot hold a `$(...)` pipe open; it logs a
-  `warn` and returns `124`. Otherwise it returns the command's own status. The
+  `warn` and returns `124`. A timeout of `0` runs the command without a time
+  limit in the caller's foreground process group. A command that finishes
+  returns its own exit status. The
   command runs in a subshell: a function's variable assignments do not reach the
   caller. The wait uses `command sleep`, so a caller-defined `sleep` function
-  does not affect the deadline. Its own process group is not the terminal's
-  foreground group, so a command that reads the terminal (a password prompt)
-  is stopped until the deadline; give it non-interactive input instead.
+  does not affect the deadline. With a positive limit, give the command
+  non-interactive input because its process group runs in the background.
 - A command started by `afdata_spawn` or `afdata_timeout` never carries the
   caller's `EXIT` trap, so stopping it early cannot run the caller's cleanup
   in the child.

@@ -2,7 +2,7 @@
   "$schema": "https://cmn.dev/schemas/v1/spore-core.json",
   "id": "agent-first-data",
   "name": "Agent-First Data",
-  "version": "0.39.1",
+  "version": "0.40.0",
   "domain": "agentfirstkit.com",
   "key": "ed25519.BwbSzqdDYyMN1pPW5snRk3afrJAovHn8aueMvDpfNKVw",
   "synopsis": "A naming convention that lets AI agents understand your data without being told what it means, plus the afdata CLI and a Rust library for reading Markdown structure and safely editing structured JSON, TOML, YAML, dotenv, and INI documents.",
@@ -13,7 +13,11 @@
   ],
   "license": "MIT",
   "mutations": [
-    "Accept nested arrays under keys that carry no suffix"
+    "Every document write reads back as the requested value before install",
+    "Lint separates contract violations from CLI advisories",
+    "Native values convert the same way in all four SDKs",
+    "Plain and YAML output escape every control character",
+    "CLI primitives match across Rust, Go, Python and TypeScript"
   ],
   "bonds": [],
   "tree": {

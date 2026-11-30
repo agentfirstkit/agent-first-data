@@ -12,12 +12,14 @@ private per-format renderers it dispatches to.
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from enum import Enum
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import unquote_plus
@@ -510,6 +512,16 @@ def _has_lone_surrogate(value: Any) -> bool:
     return False
 
 
+def _decode_protocol_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Keep the last value, checking discarded values before they disappear."""
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj and _has_lone_surrogate(obj[key]):
+            raise ValueError("lone surrogate in a string")
+        obj[key] = value
+    return obj
+
+
 def decode_protocol_event(
     text: str,
 ) -> DecodedResult | DecodedError | DecodedProgress | DecodedLog:
@@ -536,6 +548,7 @@ def decode_protocol_event(
             parse_int=_parse_int_lossless,
             parse_float=_parse_float_lossless,
             parse_constant=_reject_non_json_constant,
+            object_pairs_hook=_decode_protocol_object,
         )
     except (ValueError, TypeError) as exc:
         raise EventDecodeError(f"invalid JSON: {exc}") from exc
@@ -711,7 +724,7 @@ def _format_plain(value: Any, *, options: OutputOptions | None = None) -> str:
         policy=output_options.policy,
     )
     if not isinstance(value, dict):
-        return _plain_scalar(value)
+        return _escape_plain_controls(_plain_scalar(value))
     pairs: list[tuple[str, str]] = []
     if output_options.style is PlainStyle.Raw:
         _collect_plain_pairs_raw(value, "", pairs)
@@ -788,7 +801,6 @@ def is_secret_path(
     if policy == RedactionPolicy.TraceOnly:
         if not path or path[0] != "trace":
             return False
-        path = path[1:]
     context = _RedactionContext.from_names(secret_names, (), reveal_names)
     return any(step is not None and context.is_secret_key(step) and step not in context.reveal_names
                for step in path)
@@ -919,7 +931,11 @@ def _apply_redaction_policy_with_context(
 ) -> None:
     if redaction_policy == RedactionPolicy.TraceOnly:
         if isinstance(value, dict) and "trace" in value:
-            _redact_secrets(value["trace"], context)
+            if context.is_secret_key("trace") and "trace" not in context.reveal_names:
+                if value["trace"] is not None:
+                    value["trace"] = REDACTED_MARKER
+            else:
+                _redact_secrets(value["trace"], context)
         return
     if redaction_policy == RedactionPolicy.Off:
         return
@@ -1034,12 +1050,15 @@ def is_valid_bcp47(value: str) -> bool:
     """
     if not isinstance(value, str) or not value:
         return False
+    subtags = value.lower().split("-")
+    if ("x" in subtags and subtags.index("x") == len(subtags) - 1) or subtags == ["i"]:
+        return False
     for index, subtag in enumerate(value.split("-")):
         if not (1 <= len(subtag) <= 8) or not subtag.isascii() or not subtag.isalnum():
             return False
         if index == 0:
             is_language = 2 <= len(subtag) <= 3 and subtag.isalpha()
-            is_special = subtag in ("x", "i")
+            is_special = subtag.lower() in ("x", "i")
             if not is_language and not is_special:
                 return False
     return True
@@ -1122,6 +1141,10 @@ def _exact_scalar(value: Any) -> Any:
     return int(value)
 
 
+def _unicode_scalar_text(value: str) -> str:
+    return re.sub(r"[\ud800-\udfff]", "\ufffd", value)
+
+
 def _sanitize_for_json(value: Any, stack: set[int] | None = None, depth: int = 0) -> Any:
     if depth >= MAX_DEPTH:
         return MAX_DEPTH_MARKER
@@ -1132,16 +1155,34 @@ def _sanitize_for_json(value: Any, stack: set[int] | None = None, depth: int = 0
     # normalized to 1/0 by _exact_scalar.
     if value is None or isinstance(value, bool):
         return value
-    if isinstance(value, (str, int)):
+    if isinstance(value, str):
+        return _unicode_scalar_text(_exact_scalar(value))
+    if isinstance(value, int):
         return _exact_scalar(value)
     if isinstance(value, float):
         if math.isfinite(value):
             return value
-        return "<unsupported:float>"
+        return "<unsupported:number>"
     if isinstance(value, _RawNumber):
         return value
+    if isinstance(value, Decimal):
+        if value.is_finite():
+            return _RawNumber(str(value))
+        return "<unsupported:number>"
     if isinstance(value, BaseException):
-        return str(value)
+        return _unicode_scalar_text(str(value))
+    if isinstance(value, datetime):
+        if value.utcoffset() is None:
+            return "<unsupported:datetime>"
+        try:
+            utc = value.astimezone(timezone.utc).replace(tzinfo=None)
+        except OverflowError:
+            return "<unsupported:datetime>"
+        text = utc.isoformat()
+        return (text.rstrip("0").rstrip(".") if utc.microsecond else text) + "Z"
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return base64.b64encode(bytes(value)).decode("ascii")
+
 
     if isinstance(value, dict):
         obj_id = id(value)
@@ -1150,18 +1191,26 @@ def _sanitize_for_json(value: Any, stack: set[int] | None = None, depth: int = 0
         stack.add(obj_id)
         out: dict[str, Any] = {}
         for k, v in value.items():
-            key = _exact_scalar(k) if isinstance(k, str) else str(k)
+            if isinstance(k, str):
+                key = _unicode_scalar_text(_exact_scalar(k))
+            elif isinstance(k, int) and not isinstance(k, bool):
+                key = str(_exact_scalar(k))
+            else:
+                stack.remove(obj_id)
+                return "<unsupported:dict>"
             out[key] = _sanitize_for_json(v, stack, depth + 1)
         stack.remove(obj_id)
         return out
 
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, (list, tuple, set, frozenset)):
         obj_id = id(value)
         if obj_id in stack:
             return "<unsupported:circular>"
         stack.add(obj_id)
         out = [_sanitize_for_json(item, stack, depth + 1) for item in value]
         stack.remove(obj_id)
+        if isinstance(value, (set, frozenset)):
+            out.sort(key=lambda item: _embedded_json(item).encode("utf-16-be"))
         return out
 
     return f"<unsupported:{type(value).__name__}>"
@@ -1305,6 +1354,17 @@ def _redact_url_in_str(s: str, context: _RedactionContext, depth: int = 0) -> st
 
     new_authority = _redact_userinfo_password(authority)
 
+    return f"{scheme}://{new_authority}{_redact_reference_tail(remainder, context, depth)}"
+
+
+def _redact_reference_tail(remainder: str, context: _RedactionContext, depth: int) -> str:
+    """Redact secret-named parameters of a ``path[?query][#fragment]`` tail.
+
+    The tail of an absolute URL and a whole relative reference
+    (``/cb?code_secret=x``, ``?code_secret=x``) share this one rule: a relative
+    ``_url`` value must not carry a secret that the same value spelled with a
+    scheme and host would have lost.
+    """
     # `remainder` is `path[?query][#fragment]`; '#' ends the query, so split the
     # fragment off first and the query out of what is left.
     before_fragment, hash_sep, fragment = remainder.partition("#")
@@ -1332,7 +1392,7 @@ def _redact_url_in_str(s: str, context: _RedactionContext, depth: int = 0) -> st
         else:
             new_fragment = f"#{params}"
 
-    return f"{scheme}://{new_authority}{new_before_fragment}{new_fragment}"
+    return f"{new_before_fragment}{new_fragment}"
 
 
 def _redact_urls_in_text_with_context(text: str, context: _RedactionContext) -> str:
@@ -1445,24 +1505,15 @@ def _is_trailing_text_url_punctuation(character: str) -> bool:
 
 
 def _redact_url_field_value(s: str, context: _RedactionContext) -> str:
-    redacted = _redact_url_in_str(s, context)
+    trimmed = s.strip("".join(_SPAN_TERMINATOR_WHITESPACE))
+    if any(_is_span_terminator_whitespace(c) for c in trimmed):
+        return REDACTED_MARKER
+    redacted = _redact_url_in_str(trimmed, context)
     if redacted is not None:
         return redacted
-    trimmed = s.strip("".join(_SPAN_TERMINATOR_WHITESPACE))
-    if trimmed != s:
-        redacted = _redact_url_in_str(trimmed, context)
-        if redacted is not None:
-            return redacted
-    # Fail closed: a _url value we could not parse as a clean scheme-prefixed
-    # URL, yet which carries a credential sigil ('@' userinfo), internal
-    # whitespace, or a '://' scheme separator, is redacted wholesale rather than
-    # passed through. A schemeless connection string like user:pass@host/db
-    # has no scheme anchor for the surgical span logic above, and a URL behind
-    # a non-whitespace prefix (a BOM, a zero-width space, a label) has one the
-    # span logic cannot reach, so blanket redaction is the safe default.
-    if any(_is_span_terminator_whitespace(c) for c in s) or "@" in s or "://" in s:
+    if "@" in trimmed or "://" in trimmed:
         return REDACTED_MARKER
-    return s
+    return _redact_reference_tail(trimmed, context, 0)
 
 
 def _redact_userinfo_password(authority: str) -> str:
@@ -1505,6 +1556,17 @@ def _redact_query(query: str, context: _RedactionContext, depth: int) -> str:
         raw_value = segment[eq + 1 :]
         value = unquote_plus(raw_value)
         redacted = _redact_url_in_str(value, context, depth + 1)
+        if (
+            redacted is None
+            and ("?" in value or "#" in value)
+            and "@" not in value
+            and "://" not in value
+            and not any(_is_span_terminator_whitespace(c) for c in value)
+        ):
+            redacted = (
+                REDACTED_MARKER if depth + 1 >= 16
+                else _redact_reference_tail(value, context, depth + 1)
+            )
         if redacted is not None and redacted != value:
             if value == raw_value:
                 segments.append(f"{raw_key}={redacted}")
@@ -2132,7 +2194,8 @@ def _escape_yaml_str(s: str) -> str:
     for character in s:
         if character in short:
             escaped.append(short[character])
-        elif ord(character) <= 0x1F:
+        elif (ord(character) <= 0x1F or 0x7F <= ord(character) <= 0x9F
+              or character in "\u2028\u2029\ufffe\uffff"):
             escaped.append(f"\\u{ord(character):04x}")
         else:
             escaped.append(character)
@@ -2249,23 +2312,20 @@ def _plain_scalar_raw(value: Any) -> str:
     return _plain_scalar(value)
 
 
-def _quote_logfmt_value(value: str) -> str:
-    if value == "":
-        return ""
-    needs_quote = any(c in ' \t\n\r\f\v\u00a0="\\' for c in value)
-    if not needs_quote:
-        return value
-    escaped = (
-        value.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-        .replace("\f", "\\f")
-        .replace("\v", "\\v")
-    )
-    return f'"{escaped}"'
+_LOGFMT_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_LOGFMT_QUOTE = re.compile(r'[ \x00-\x1f\x7f-\x9f\u00a0\u2028\u2029="\\]')
 
+
+def _escape_plain_controls(value: str) -> str:
+    return _LOGFMT_CONTROL.sub(lambda m: f"\\u{{{ord(m[0]):04x}}}", value)
+
+
+def _quote_logfmt_value(value: str) -> str:
+    if not _LOGFMT_QUOTE.search(value):
+        return value
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    escaped = _escape_plain_controls(escaped)
+    return f'"{escaped}"'
 
 def _quote_logfmt_key(key: str) -> str:
     if re.fullmatch(r"[A-Za-z0-9_.-]+", key):

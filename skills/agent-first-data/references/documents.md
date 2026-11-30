@@ -38,9 +38,9 @@ preserve unrelated comments, order, quoting, anchors, and body text.
 | Remove a slug-keyed item | `remove FILE KEY SLUG` |
 | Remove one dot-path | `unset FILE KEY` |
 
-The first positional is always the file. Reads accept `-` for explicit stdin,
-parsed as JSON unless `--input-format` names another format; mutations reject
-stdin.
+For file-oriented commands the first positional is the file. Reads accept
+`-` for stdin and parse it as JSON by default. Use `--input-format` for another
+format. Mutations reject stdin.
 
 ## Read safely
 
@@ -71,8 +71,9 @@ Build a path from free text (URLs, file paths, versions) with
 `afdata path -- SEGMENT...`, never with a hand-written replacement: it escapes
 `\`, `.` and `*` exactly as the path parser reads them back, and prints the
 path with no trailing newline. Assign it first, then read:
-`p="$(afdata path -- "$url")"; afdata value urls.json -- "$p"`. Zero segments is a usage
-error (exit 2); an empty segment is `document_invalid_argument`.
+`p="$(afdata path -- "$url")" && afdata value urls.json -- "$p"`. Zero segments is a usage
+error (exit 2). Empty keys are allowed in multi-segment paths. A single empty
+segment is `cli_invalid_argument_value` (exit 2).
 
 `get` preserves JSON types and structure inside its result envelope. `value`
 deliberately stringifies one scalar into raw shell bytes. Use `get` (or the
@@ -83,36 +84,26 @@ typed value from `get` and write it with the matching `set --value-type`
 
 CLI document file reads and edits (and `lint`) accept regular files up to
 16 MiB by default. When a `document_too_large` error names a file you mean to
-read, pass `--max-file-bytes BYTES`; stdin (`-`) is not capped.
+read, pass `--max-file-bytes BYTES`; the same budget caps stdin (`-`).
 
-In Rust, echo one value the same way: `Document::locate(path)` (or
-`document::locate` with keyed lists) returns the value with its structural
-route, `Redactor::value_at(&located.steps, &value)` renders it as the whole
-redacted document shows it, and `Redactor::is_secret_path(&located.steps)`
-gates a raw read. `document::expand_path_pattern` turns a `*` pattern into the
-concrete paths it names.
-
-For untrusted or secret-bearing paths in Rust, prefer
-`DocumentFile::open_capped`. It opens once, checks regular-file metadata on
-that handle, and limits the actual read to one byte beyond the cap so a path
-replacement or later growth cannot bypass the limit. Choose
-`SymlinkPolicy::NoFollow` when the final path component must not be a symlink;
-on Unix this requires the default-on Cargo feature `libc`, and
-`stream-redirect` enables that feature automatically. Builds without `libc`
-and platforms without an atomic no-follow open refuse that policy instead of
-simulating it with a racy precheck. Without `libc`, a normal `Follow` read
-retains the single-handle and byte-cap guarantees, but opening a special file
-can block before its type is rejected.
+Rust callers: the Document API section of the Rust crate README covers `locate`, capped opens, typed decode and edit, and atomic writes.
 
 ### Existence and null
 
 `has` answers "is the key there"; `--default` and `--missing-ok` answer "is there a
 readable value".
 
-`has` prints `true` or `false` (no trailing newline) and exits 0 either way:
-`present="$(afdata has config.toml server.port)"; [ "$present" = true ]`. Assign
-first: inside `[ "$(...)" = true ]` an unreadable file would read as "absent"
-and the script would go on. A key holding `null`
+`has` prints `true` or `false` (no trailing newline) and exits 0 either way.
+In a script, check the command status before branching on the text:
+
+```bash
+present="$(afdata has config.toml server.port)" || exit "$?"
+if [ "$present" = true ]; then
+  printf '%s\n' 'server.port exists'
+fi
+```
+
+A key holding `null`
 exists (`has` prints `true`), but it is not a readable value: `count`, `keys`,
 `paths` and a `*` container read it as empty only with `--missing-ok`, and
 without it fail with `document_null_value`. A missing segment, or a path that runs
@@ -125,7 +116,9 @@ reads every failure as "absent".
 
 `--default VALUE` applies when the path leads to no value (absent, running through
 a scalar such as `b.version` when `b` is a string, or null); an empty string is a
-real value. Without `--default` that same path is `document_type_mismatch`.
+real value. Without `--default` the same situations are errors:
+`document_path_not_found` for a missing key, `document_type_mismatch` when the
+path runs through a scalar, and `document_null_value` for null.
 
 `json` writes the value at KEY (the whole document without KEY) as one line of
 compact JSON and a newline, with no envelope: the shell equivalent of
@@ -135,7 +128,7 @@ next consumer wants a document or subtree as JSON, `value` when it wants a
 scalar's bytes. A missing KEY is `document_path_not_found`; `--default JSON`
 prints the given JSON (re-serialized compact) for a missing, scalar-blocked or null KEY instead,
 so a missing subtree can read as `[]` in one call. An invalid default is
-`json_parse_failed`, and an ambiguous match never falls back. `value` never
+`cli_invalid_argument_value` (exit 2), and an ambiguous match never falls back. `value` never
 prints a container, so the string `{}` and the object `{}` stay distinguishable.
 
 ### Counting
@@ -159,7 +152,8 @@ and write verb — `get`/`value`/`set`/`unset` — unchanged. Pass the same
 that cannot resolve it. `keys` emits raw immediate names for external tools.
 They differ when a key contains a dot or space.
 
-Consume either line stream with `while IFS= read -r`; never use command
+Read either stream into an array with `afdata_into` (NUL-framed), or redirect a
+`--null` run from a temporary file into `read -r -d ''`; never use command
 substitution in a `for` loop. Path grammar escapes a literal dot as `\.` and a
 literal backslash as `\\`, and a literal star as `\*`. Unknown escapes are
 errors. Empty segments address empty-string keys (`packages..version`); an
@@ -170,9 +164,8 @@ unrepresentable name returns `document_unframeable_name` with empty stdout.
 
 #### Iterating an array
 
-Prefer one `values` call per field with a `*` segment. `*` expands to every
-child in index order, so each field comes back as a column and line N is
-element N. With `--default ''` a missing or null field is an empty line:
+Use a `*` segment to read one column in index order. With `--default ''` a
+missing or null field is an empty line:
 
 ```bash
 afdata values Cargo.toml 'bin.*.name' 'bin.*.path' --default ''
@@ -232,9 +225,10 @@ a file first:
 ```bash
 afdata_mktemp file
 cat > "$file"   # stdin is consumed once; keep it for every pass below
-afdata_into indices keys "$file" identities
+afdata_into indices keys "$file" identities --input-format json
 for index in ${indices[@]+"${indices[@]}"}; do
-  afdata_into fields values "$file" "identities.$index.id" "identities.$index.email" --default ''
+  afdata_into fields values "$file" "identities.$index.id" "identities.$index.email" \
+    --input-format json --default ''
   printf '%s %s\n' "${fields[0]}" "${fields[1]}"
 done
 ```
@@ -272,27 +266,25 @@ position and never an element, even under `--slug-field` when an element's
 slug is `-` (address that one by index): it is valid only as the last segment
 of a `set` path, and `get`, `value`, `unset` or a mid-path `-` fail with
 `document_invalid_path`. Object key `-` is ordinary; out-of-range numeric
-indices still fail. A YAML flow sequence (`features: [a, b]`) is refused like
-any non-empty YAML flow collection; rewrite it as a block sequence first.
+indices still fail. Appending to a YAML flow sequence (`features: [a, b]`) is
+`document_unsupported_operation`; its existing elements can still be set.
+Rewrite it as a block sequence to append.
 Missing object parents are created, including YAML block mappings. No array
-parents or holes are created.
+parents or holes are created: `-` under a path that does not exist is
+`document_invalid_path` (create the array first with `--value-type json` and
+`[]`), never a literal `-` key.
 
 TOML source-preserving edits support arrays, numeric array elements, inline
 tables, and ordinary tables. They retain surrounding comments, decor, key
 order, trailing-comma style, and untouched datetime syntax. Arrays of tables
-are explicitly refused because this editor has no caller-declared element
-identity policy; do not fall back to a generic TOML reserializer.
+are edited element by element, addressed by index or by a keyed-list identity;
+replacing one whole is refused. Do not fall back to a generic TOML reserializer.
 
 INI entries before the first `[section]` header are document-root strings and
 use a bare path (`http-password`); section entries use `section.key`. A root key
 and section cannot share a name, because both would occupy the same top-level
 address. For an extensionless or `.conf` file used as a value source, name the
 format explicitly: `file+ini:PATH#DOT_PATH`.
-
-In Rust, `Document::decode<T>()` deserializes the complete document, and
-`DocumentFile::edit_and_validate<T>(...)` stages edits on a clone, decodes the
-typed model, then commits once. An edit or type failure rolls back both the
-in-memory handle and disk state.
 
 For secrets, do not put values in argv. Use
 `--secret-from stdin|prompt|fd:<N>|env:<VAR>`. There is no inline argv form.
@@ -312,7 +304,7 @@ JSONL stream, or `afdata json -`. Both are raw-output verbs: no `--output` or
 literal, a `.` is not a path) and `--json FIELD=JSON` for anything that is not
 a string. A FIELD without `=`, an empty key, or a repeated key is
 `cli_invalid_argument_value` (exit 2); invalid JSON text is
-`json_parse_failed`; no fields prints `{}`.
+`cli_invalid_argument_value` too; no fields prints `{}`.
 
 ```bash
 # a config file
@@ -341,10 +333,13 @@ processes: write secrets with `set --secret-from`.
 ## Keyed lists
 
 `add` and `remove` operate on arrays of objects addressed by a slug and always
-require `--slug-field FIELD`; identity is never inferred. Keyed editing is
-implemented for JSON and YAML only.
+require `--slug-field FIELD`; identity is never inferred. Keyed lists exist in
+JSON, YAML, and TOML (an array of tables or an inline array of inline tables);
+dotenv and INI have no arrays to key.
 
-An existing slug on `add` is `document_slug_exists`; a missing slug on
+Empty, all-digit, and `-` slugs are reserved for path syntax and `add`
+rejects them with `document_unaddressable_key`. An existing slug on `add`
+is `document_slug_exists`. A missing slug on
 `remove` is `document_slug_not_found`. Wrap the command deliberately if
 idempotence is required. If `remove` finds the same exact slug more than once,
 it reports `document_ambiguous_match` and leaves the document unchanged rather
@@ -356,8 +351,8 @@ array, pass an explicit empty argument: `afdata add FILE "" SLUG ...` or
 
 ## Addressing an array element by content
 
-A non-empty ASCII-decimal path segment is always an index (and overflow is an
-error, never a slug fallback). Anything else has to be declared, because
+A nonempty ASCII-decimal path segment addresses an index. An index beyond
+the platform's range is an error. Named segments need a declaration because
 nothing in `identities.me.email` tells afdata which field of an `identities`
 element `me` is supposed to match:
 
@@ -365,10 +360,9 @@ element `me` is supposed to match:
 afdata value config.json identities.me.email --slug-field identity
 ```
 
-`--slug-field` works on every **addressed** read form (`get`, `value`, `values`,
-`keys`, `paths`) and on every write (`set`, `unset`, `add`, `remove`), so an
-address that reads also writes. Whole-document `get` and root-level
-`keys`/`paths` reject it because no address exists for the option to affect.
+`--slug-field` works on addressed reads (`get`, `json`, `value`, `values`,
+`has`, `count`, `keys`, `paths`) and writes (`set`, `unset`, `add`, `remove`).
+Whole-document `get`/`json` and root-level `count`/`keys`/`paths` reject it.
 Without it a non-numeric segment is `document_path_not_found`. A slug that
 matches nothing is `document_slug_not_found` — never a scan for something close,
 and on `unset` an error rather than a silent "nothing to remove". If an external
@@ -376,8 +370,9 @@ document contains the same exact slug more than once, the read *or write* is
 `document_ambiguous_match` with candidate indices; afdata never takes the first,
 so no edit lands on a guessed element.
 Slug text uses the normal path grammar: for example, `case.add` is addressed as
-`items.case\.add`. An ASCII-decimal segment is always an array index, even when
-the declared field contains the same digits.
+`items.case\.add`. If a decimal segment also matches a slug on a different element, the read
+or write reports `document_ambiguous_match`. `remove` selects by the exact
+slug and can remove legacy elements with numeric slugs.
 
 Markdown needs no declaration: its value is a tree afdata built, so the format
 states its own rule (see below). Passing `--slug-field` anyway overrides that
@@ -442,11 +437,17 @@ h1.0.blocks        that section's blocks, all kinds, in source order
 h1.0.h2.0          its first level-2 subsection
 ```
 
-A leading `+++`/`---` frontmatter block is recognised as
-`{type: "frontmatter", format: "toml"|"yaml", text: ""}` rather than read as
-prose. Its raw metadata is deliberately not copied into this structural view:
-use `--input-format toml-frontmatter` or `yaml-frontmatter` to read its fields
-with normal secret redaction.
+A first-line `+++` or `---` and a matching closing line at column zero
+bracket frontmatter, even when a blank line follows the opening fence. The
+Markdown parser can also recognise YAML metadata closed by `...`; that closing
+line can come before a later `---` in the body. A standalone `---` with no
+closing delimiter is a thematic break. Use `***` for an unambiguous opening
+thematic break.
+
+The structural view represents frontmatter as
+`{type: "frontmatter", format: "toml"|"yaml", text: ""}`. To read the fields of
+a matching-fence block with secret redaction, use
+`--input-format toml-frontmatter` or `yaml-frontmatter`.
 
 Each block carries `type`, `text`, and 1-based inclusive `source_start_line` /
 `source_end_line`, plus `language` on a code block, `format` on a
@@ -511,8 +512,8 @@ rules, so assert them. A README opening with a badge line puts that badge in
 is an `h2`, or which has no heading at all, has no `h1` key, and reading
 `h1.0.text` fails loudly rather than inventing one.
 
-Pure CommonMark only: no GFM tables, footnotes, task lists, or strikethrough
-(table rows read as a paragraph, which is the specification's answer). Heading
+Outside metadata blocks, the reader uses CommonMark. GFM tables read as
+paragraphs, and footnotes, task lists, and strikethrough are disabled. Heading
 sections nest by level; a blockquote, a list, and each list `item` also report
 their child blocks under `blocks`, so walk `blocks` recursively to find every
 `code` fence, including one inside a list item.
@@ -556,31 +557,6 @@ the committed state before retrying. Saves are last-writer-wins: if two handles
 edit the same file, the later save replaces the earlier one. Callers must
 serialize concurrent edits themselves.
 
-Rust `document::write_atomic(path, bytes)` exposes the same durable atomic file
-replacement primitive: existing regular-file permissions survive, new files
-start owner-only on Unix (Windows inherits the directory ACL), and
-symlinks/special files are refused. Unlike the document mutations it does not
-check hard links, so a hard-linked target is split from its other links; write
-through `DocumentFile` when that must be refused. Parent directories
-must exist; inspect `AtomicError::commit_uncertain()` after a directory-sync
-failure because installation has already happened.
-
-`AtomicWrite::new(bytes)` is the same write with options, exported at the
-crate root: `.mode(0o600)` sets explicit permission bits on the new file (Unix
-only; the method does not exist on Windows, where a new file takes the
-directory's inherited ACL, so a caller writes the `cfg(unix)` itself), and
-`.new_only()` refuses an existing target of any kind without touching it —
-`AtomicError::target_exists()` is the distinguishable refusal. `.write(path)`
-runs the same sequence, including the directory fsync.
-
-For a Rust library caller's first write, use
-`DocumentFile::create_atomic(path, document, CreateOptions::new())`. It accepts
-only an already-parsed `Document`, creates a private same-directory temporary
-file, fsyncs it, and defaults to no-clobber mode with Unix permissions `0o600`.
-Choose `.unix_mode(...)` deliberately when different permissions are required,
-and `.replace()` only when replacing an existing target is intended. The raw
-atomic text writer is not public.
-
 Branch on stable `error.code`, not message text. Common runtime codes include:
 
 - `document_path_not_found`
@@ -589,8 +565,12 @@ Branch on stable `error.code`, not message text. Common runtime codes include:
 - `document_slug_not_found`
 - `document_slug_exists`
 - `document_ambiguous_match`
+- `document_non_finite_number` — JSON and raw scalar reads refuse the named
+  non-finite number. `get --output yaml` preserves it as a number.
+  `get --output plain` shows its spelling.
 - `document_parse_failed`
 - `document_source_refused`
+- `document_shared_node`
 - `document_format_unknown`
 - `document_unsupported_operation`
 - `document_invalid_argument`
@@ -626,16 +606,22 @@ and the difference is what to fix:
   about it anyway. Markdown containing a bare `\r` is one case: CommonMark
   ends a line there and `sed`/`awk`/`git` do not, so no single
   `source_start_line` would be right for both; convert the file to LF or CRLF.
-  Markdown blocks nested more than 128 levels deep is the other.
+  Markdown blocks and inline spans nested more than 48 levels deep are the other.
 
 `document_unsupported_operation` means the format cannot express the edit —
-a read-only backend, an escaped or keyed-list route through YAML, a YAML
-path that resolves through an alias (editing it would rewrite the anchor, a
-different key than the one named), or an INI name or value that would not read
-back unchanged (INI has no quoting for a newline, edge whitespace, or a
-delimiter in a name). A TOML array of tables is refused because the editor has
-no explicit element-identity policy. It is not retryable as-is;
+a read-only backend, an escaped key (`a\.b`) on a YAML write path, an append
+to a YAML flow sequence, or an INI name or value that would not read back
+unchanged (INI has no quoting for a newline, edge whitespace, or a
+delimiter in a name). Replacing a TOML array of tables whole is refused; its
+elements are edited, added, and removed one by one. It is not retryable as-is;
 change the verb, the path, or the format.
+
+`document_shared_node` means a YAML edit would change more keys than the one
+named, because the bytes are shared: the path runs through an alias, sits inside
+a value that other sites alias, or names a key a mapping only inherits through
+a `<<` merge (`unset` cannot remove one; `set` writes an entry of its own that
+overrides it). Write the alias site itself to give it a value of its own, then
+edit.
 
 `document_target_exists` is the expected no-clobber result from
 `create_atomic`; decide explicitly whether the existing file wins or a
@@ -651,7 +637,11 @@ default with `--max-file-bytes`.
 `create_atomic` also refuses a document whose format disagrees with the path
 (`document_unsupported_operation`), because installing it would produce a file
 the next `open` rejects. Replacing an existing file keeps that file's
-permissions unless a mode is named explicitly.
+permissions unless a mode is named explicitly. Replacement also preserves the
+Unix owner and group where the process may apply them. An owner that cannot be
+restored becomes the writer, as with `sed -i`; a group that cannot be restored
+leaves the original in place when the mode grants that group access. Extended
+attributes and ACLs are not copied.
 
 Writing a whole sequence or mapping into YAML *is* supported, including inside
 Markdown frontmatter, and keeps every byte outside that value: surrounding
@@ -661,7 +651,7 @@ those go with the value they annotated. Editing a single element (`tags.1`) or
 appending one leaves its neighbours, and their comments, untouched.
 
 `document_write_would_corrupt` means the edit was rendered, read back, and
-found unparseable, so it was refused before reaching disk. The file is
+found unparseable or different from the requested value, so it was refused before reaching disk. The file is
 unchanged. Treat it as a bug in the tool, not as something to retry.
 
 No error message quotes document content: a parse failure reports the format
@@ -673,7 +663,7 @@ errors exit 1. A `cli_*` code (also exit 2) means the arguments did not parse
 into a registered command shape — an unknown flag, a missing positional — and
 nothing was read; `cli_invalid_argument_value` also covers a value outside its
 declared range (`--max-file-bytes 0`), a malformed `FIELD=VALUE`, a repeated
-field, and an empty SLUG or `--slug-field`. `document_usage_error` means the
+field, and an empty `--slug-field`. `document_usage_error` means the
 shape parsed but a value is unusable for the command: `-` given to a mutation,
 a malformed `--secret-from` source, or a bare value that would overwrite a
 non-string without `--value-type`. A successful mutation result

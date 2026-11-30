@@ -79,8 +79,27 @@ pub fn split(source: &str, delim: Delimiter) -> DocumentResult<Parts<'_>> {
         // A bare `+++`/`---` with no trailing newline: opened, never closed.
         return Err(unterminated(delim));
     };
-    let block_start = nl + 1;
+    split_at_closing_line(source, nl + 1, marker).ok_or_else(|| unterminated(delim))
+}
 
+/// Find leading frontmatter without allocating an error for ordinary Markdown.
+#[cfg(feature = "markdown")]
+pub(super) fn leading(source: &str) -> Option<(Delimiter, Parts<'_>)> {
+    let nl = source.find('\n')?;
+    let delimiter = match source[..nl].trim_end() {
+        "+++" => Delimiter::Plus,
+        "---" => Delimiter::Dash,
+        _ => return None,
+    };
+    let parts = split_at_closing_line(source, nl + 1, delimiter.marker())?;
+    Some((delimiter, parts))
+}
+
+fn split_at_closing_line<'a>(
+    source: &'a str,
+    block_start: usize,
+    marker: &str,
+) -> Option<Parts<'a>> {
     // The closing delimiter is the next line whose trimmed content is the
     // marker. Leading whitespace disqualifies it (an indented `+++` is content,
     // not a fence); trailing whitespace/CR is tolerated.
@@ -92,14 +111,14 @@ pub fn split(source: &str, delim: Delimiter) -> DocumentResult<Parts<'_>> {
             .unwrap_or(source.len());
         let line = &source[idx..line_end];
         if line.trim_end() == marker {
-            return Ok(Parts {
+            return Some(Parts {
                 pre: &source[..block_start],
                 frontmatter: &source[block_start..idx],
                 post: &source[idx..],
             });
         }
         if line_end == source.len() {
-            return Err(unterminated(delim));
+            return None;
         }
         idx = line_end + 1;
     }

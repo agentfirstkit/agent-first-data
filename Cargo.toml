@@ -1,6 +1,6 @@
 [package]
 name = "agent-first-data"
-version = "0.39.1"
+version = "0.40.0"
 edition = "2024"
 rust-version = "1.100"
 description = "A naming convention that lets AI agents understand your data without being told what it means, plus the afdata CLI and a Rust library for reading Markdown structure and safely editing structured JSON, TOML, YAML, dotenv, and INI documents."
@@ -19,6 +19,11 @@ required-features = ["cli"]
 [[example]]
 name = "agent_cli"
 path = "rust/examples/agent_cli.rs"
+required-features = ["cli"]
+
+[[example]]
+name = "closed_reader"
+path = "rust/examples/closed_reader.rs"
 required-features = ["cli"]
 
 [[example]]
@@ -54,7 +59,7 @@ default = [
 # `output` module.
 cli = []
 tracing = ["dep:tracing", "dep:tracing-subscriber"]
-skill = ["dep:noyalib"]
+skill = ["dep:noyalib", "libc"]
 skill-admin = ["skill"]
 # Unix hardened document opens: `O_NONBLOCK` keeps special-file rejection from
 # blocking, and `O_NOFOLLOW` implements `SymlinkPolicy::NoFollow` atomically.

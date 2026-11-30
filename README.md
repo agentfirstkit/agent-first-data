@@ -120,50 +120,11 @@ redacted however you address it, and revealing it is an auditable opt-in.
 Errors carry stable codes and never quote the document, because an error event
 is the thing an agent logs.
 
-TOML edits support scalars, arrays, array elements, inline tables, and ordinary
-tables while preserving surrounding decor, comments, order, trailing commas,
-and untouched datetime syntax. Arrays of tables are refused because this editor
-does not define an element-identity policy; afdata never guesses which repeated
-table an object should replace.
-
-INI accepts both section entries (`section.key`) and flat `key=value` entries
-before the first section header (addressed as a bare `key`). A root key and a
-section cannot share a name. When a config filename such as `phoenix.conf`
-does not identify its parser, a Rust value source can say so explicitly:
-`file+ini:PATH#DOT_PATH`.
-
-A Markdown file is read in an explicitly named mode, never a guessed one: name
-`toml-frontmatter` or `yaml-frontmatter` to edit its metadata block with the body
-frozen, or `markdown` to read the body as a tree of heading sections. The last is
-read-only, and reports structure rather than what a project means by it — whether
-the H1 is the title is a layout convention, and stays with the caller that holds
-it. Inline structure survives the flattening: each paragraph, heading, and
-section also reports an `inlines` tree, where links and images carry their
-`destination_url`.
+TOML, YAML, JSON, dotenv, and INI edits preserve the surrounding source: comments, order, and the syntax of every untouched value. Markdown is read in an explicitly named mode, never a guessed one: its frontmatter can be edited with the body frozen, and its body is read-only structure with source line ranges that `sed`, `awk`, and `git diff` understand. An array element can be addressed by content instead of position, so an address survives an edit above it. The per-format rules, address grammar, and error recovery are in the [skill reference](skills/agent-first-data/references/documents.md).
 
 ```bash
 afdata value README.md h1.0.paragraph.0.text --input-format markdown  # the synopsis
-afdata value README.md h1.0.h2.suffixes.text --input-format markdown  # a section by name
-afdata value README.md h1.0.paragraph.0.source_end_line \
-  --input-format markdown                                             # source cut point
 ```
-
-An array element can be addressed by content rather than position, which is what
-makes an address survive an edit above it: a Markdown section matches a word of
-its heading, and any other document declares the field to match with
-`--slug-field` (`identities.me.email --slug-field identity`). Matching several
-elements is an error reporting their indices, never their document text and
-never the first one.
-
-Every Markdown block reports 1-based inclusive `source_start_line` and
-`source_end_line` — the lines `sed`, `awk`, `head`, and `git diff` count, so a
-range can be handed straight to them without Markdown reserialization or UTF-8
-byte indexing. A section's range covers the whole section; it additionally
-reports `heading_end_line`, where its own heading ends, which is what tells a
-setext heading's two lines from the body below. A recognised frontmatter block
-reports `type: "frontmatter"` and `format: "toml"|"yaml"` with empty `text` —
-read its fields through the matching frontmatter mode, where normal secret
-redaction applies.
 
 Flags and exit codes are in [`docs/cli.md`](docs/cli.md) and `afdata <command>
 --help`; the error codes and recovery rules are in the
@@ -253,11 +214,16 @@ returns a `SecretString` that redacts under `Debug` and `Display`; the host must
 call `expose_secret` only where the credential is consumed.
 
 Rust also provides `ErrorSpec` / `ErrorCatalog` for stable public domain errors,
-in-process `lint_value` and assertion helpers, and a composable
+in-process `lint_value` and assertions for deterministic data contracts, and a composable
 `afdata_tracing::AfdataLayer` with an injectable writer and
 `StructuredLogHandle` for nested JSON. The shared surface is enumerated in
 [`spec/api-surface.json`](spec/api-surface.json). Go, Python, and TypeScript
 provide emitters/readers; argv parsing belongs to the application.
+
+`afdata lint` reports contract violations and optional suggestions. For example,
+`{"rows":"1,200"}` passes with a representation advisory, while
+`{"total_bytes":"8 MB"}` fails its declared byte-count contract.
+Use `--schema` for schema declarations and `--violations-only` for a contract gate.
 
 ## Adopt it: hand the convention to your coding agent
 
@@ -291,12 +257,24 @@ cargo install agent-first-data
 Prebuilt archives are also available from
 [GitHub Releases](https://github.com/agentfirstkit/agent-first-data/releases).
 
+## Install the Agent Skill
+
+Install the skill and its offline references for your agent. For Codex:
+
+```bash
+afdata skill install --agent codex --scope personal
+afdata skill status --agent codex --scope personal
+```
+
+Use `--scope workspace` for a project-local installation. Run
+`afdata skill install --help` to see the supported agents and options.
+`afdata skill uninstall` removes managed installations.
+
 ## Validate an Agent Skill
 
 `afdata skill validate` checks a `SKILL.md` against the official metadata
 constraints with a strict YAML parser. Passing a directory also verifies that
-its name matches the front-matter `name`. Use `afdata skill install`, `status`,
-and `uninstall` to manage the bundled skill.
+its name matches the front-matter `name`.
 
 ```bash
 afdata skill validate skills/agent-first-data
@@ -304,7 +282,7 @@ afdata skill validate skills/agent-first-data
 
 ## Docs
 
-- [Specification](spec/agent-first-data.md) — the full convention: every suffix, output formats, protocol, and logging
+- [Specification](spec/agent-first-data.md) — the full convention: every suffix, output formats, protocol, and logging; the [suffix registry](spec/registry.json) is its machine-readable form
 - [CLI reference](docs/cli.md) — discovery and registered-combination examples
 - [CLI spec v1](spec/cli-spec-v1.schema.json) and [help v2](spec/cli-help-v2.schema.json) — the closed invocation registry and token-efficient help contracts
 - [Protocol v1](docs/protocol-v1.md) and [transport mappings](docs/transport-mappings.md) — the event envelope across CLI, HTTP, MCP, and SSE

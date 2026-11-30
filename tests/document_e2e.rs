@@ -21,6 +21,58 @@ use agent_first_data::document::{
 };
 use std::collections::BTreeMap;
 
+/// Source-preserving single edits, driven through the public [`Document`] verbs
+/// (the format backends are crate-private), returning the edited source.
+/// `unset` reports a missing path as an error, so a test can assert one.
+mod preserving {
+    use super::{Document, DocumentError, Format, Value};
+    use agent_first_data::document::DocumentResult;
+
+    fn set(format: Format, source: &str, path: &str, value: &Value) -> DocumentResult<String> {
+        let mut document = Document::parse(source, format)?;
+        document.set(path, value.clone())?;
+        Ok(document.source().to_string())
+    }
+
+    fn unset(format: Format, source: &str, path: &str) -> DocumentResult<String> {
+        let mut document = Document::parse(source, format)?;
+        if !document.unset(path)? {
+            return Err(DocumentError::PathNotFound { path: path.into() });
+        }
+        Ok(document.source().to_string())
+    }
+
+    macro_rules! backend {
+        ($name:ident, $format:expr, $feature:literal) => {
+            #[cfg(feature = $feature)]
+            pub mod $name {
+                use super::*;
+                pub fn set(source: &str, path: &str, value: &Value) -> DocumentResult<String> {
+                    super::set($format, source, path, value)
+                }
+                #[allow(dead_code)]
+                pub fn unset(source: &str, path: &str) -> DocumentResult<String> {
+                    super::unset($format, source, path)
+                }
+            }
+        };
+    }
+
+    pub mod json {
+        use super::*;
+        pub fn set(source: &str, path: &str, value: &Value) -> DocumentResult<String> {
+            super::set(Format::Json, source, path, value)
+        }
+        pub fn unset(source: &str, path: &str) -> DocumentResult<String> {
+            super::unset(Format::Json, source, path)
+        }
+    }
+    backend!(toml, Format::Toml, "toml");
+    backend!(yaml, Format::Yaml, "yaml");
+    backend!(ini, Format::Ini, "ini");
+    backend!(dotenv, Format::Dotenv, "dotenv");
+}
+
 #[cfg(all(unix, feature = "libc"))]
 #[test]
 fn a_saved_document_refuses_a_target_replaced_by_a_fifo() {
@@ -166,12 +218,7 @@ fn test_json_round_trip() {
 #[test]
 fn test_json_scalar_edit_preserves_unrelated_source() {
     let source = "{\n  \"z\": 1e+3,\n  \"nested\": { \"keep\": \"\\u0061\", \"target\": 2 }\n}\n";
-    let edited = agent_first_data::document::format::json::set_preserving(
-        source,
-        "nested.target",
-        &Value::Integer(7),
-    )
-    .unwrap();
+    let edited = preserving::json::set(source, "nested.target", &Value::Integer(7)).unwrap();
     assert_eq!(
         edited,
         "{\n  \"z\": 1e+3,\n  \"nested\": { \"keep\": \"\\u0061\", \"target\": 7 }\n}\n"
@@ -181,8 +228,7 @@ fn test_json_scalar_edit_preserves_unrelated_source() {
 #[test]
 fn test_json_unset_preserves_unrelated_source() {
     let source = "{\n  \"keep\": 1e+3,\n  \"remove\": 2,\n  \"last\": \"x\"\n}\n";
-    let edited =
-        agent_first_data::document::format::json::unset_preserving(source, "remove").unwrap();
+    let edited = preserving::json::unset(source, "remove").unwrap();
     assert_eq!(edited, "{\n  \"keep\": 1e+3,\n  \"last\": \"x\"\n}\n");
 }
 
@@ -192,26 +238,20 @@ fn test_json_unset_last_member_stays_inside_parent() {
     // grab a comma from an enclosing container. Here the comma after `arr`
     // belongs to the root, not to `b`.
     let source = r#"{"arr": [{"n": 1}], "b": {"x": 2}}"#;
-    let edited = agent_first_data::document::format::json::unset_preserving(source, "b.x").unwrap();
+    let edited = preserving::json::unset(source, "b.x").unwrap();
     assert_eq!(edited, r#"{"arr": [{"n": 1}], "b": {}}"#);
 }
 
 #[test]
 fn test_json_golden_variants_preserve_untouched_source() {
     let compact = "{\"keep\":\"\\u0061\",\"target\":1e+3,\"tail\":[1,2]}";
-    let edited = agent_first_data::document::format::json::set_preserving(
-        compact,
-        "target",
-        &Value::Integer(7),
-    )
-    .unwrap();
+    let edited = preserving::json::set(compact, "target", &Value::Integer(7)).unwrap();
     assert!(edited.contains("\\u0061"));
     assert!(edited.contains("[1,2]"));
     assert_eq!(edited, "{\"keep\":\"\\u0061\",\"target\":7,\"tail\":[1,2]}");
 
     let crlf = "{\r\n  \"keep\": 1e+3,\r\n  \"target\": 2\r\n}\r\n";
-    let edited =
-        agent_first_data::document::format::json::unset_preserving(crlf, "target").unwrap();
+    let edited = preserving::json::unset(crlf, "target").unwrap();
     assert_eq!(edited, "{\r\n  \"keep\": 1e+3\r\n}\r\n");
 }
 
@@ -220,7 +260,7 @@ fn test_json_set_creates_missing_parent_objects() {
     // Sparse config: `imap` does not exist yet, so setting `imap.host` must
     // create the intermediate object, indented to match the sibling member.
     let source = "{\n  \"a\": 1\n}\n";
-    let edited = agent_first_data::document::format::json::set_preserving(
+    let edited = preserving::json::set(
         source,
         "imap.host",
         &Value::String("mail.example.com".to_string()),
@@ -235,12 +275,7 @@ fn test_json_set_creates_missing_parent_objects() {
 #[test]
 fn test_json_set_creates_deep_missing_parents_in_empty_object() {
     let source = "{\n  \"a\": {}\n}\n";
-    let edited = agent_first_data::document::format::json::set_preserving(
-        source,
-        "a.b.c",
-        &Value::Integer(1),
-    )
-    .unwrap();
+    let edited = preserving::json::set(source, "a.b.c", &Value::Integer(1)).unwrap();
     // The whole nested chain is created; unrelated source is untouched.
     let parsed: serde_json::Value = serde_json::from_str(&edited).unwrap();
     assert_eq!(parsed["a"]["b"]["c"], serde_json::json!(1));
@@ -249,7 +284,7 @@ fn test_json_set_creates_deep_missing_parents_in_empty_object() {
 #[test]
 fn test_json_set_replaces_existing_array_value() {
     let source = "{\n  \"steps\": [1, 2]\n}\n";
-    let edited = agent_first_data::document::format::json::set_preserving(
+    let edited = preserving::json::set(
         source,
         "steps",
         &Value::Array(vec![Value::Integer(3), Value::Integer(4)]),
@@ -261,24 +296,15 @@ fn test_json_set_replaces_existing_array_value() {
 #[test]
 fn test_json_set_replaces_scalar_with_empty_array() {
     let source = "{\n  \"steps\": \"none\"\n}\n";
-    let edited = agent_first_data::document::format::json::set_preserving(
-        source,
-        "steps",
-        &Value::Array(vec![]),
-    )
-    .unwrap();
+    let edited = preserving::json::set(source, "steps", &Value::Array(vec![])).unwrap();
     assert_eq!(edited, "{\n  \"steps\": []\n}\n");
 }
 
 #[test]
 fn test_json_set_rejects_child_under_scalar() {
     let source = "{\n  \"a\": 1\n}\n";
-    let error =
-        agent_first_data::document::format::json::set_preserving(source, "a.b", &Value::Integer(2));
-    assert!(matches!(
-        error,
-        Err(DocumentError::UnsupportedOperation { .. })
-    ));
+    let error = preserving::json::set(source, "a.b", &Value::Integer(2));
+    assert!(matches!(error, Err(DocumentError::NotTraversable { .. })));
 }
 
 #[cfg(feature = "toml")]
@@ -314,12 +340,7 @@ port = 5432
 #[test]
 fn test_toml_scalar_edit_preserves_comments_and_datetime() {
     let source = "# keep\n[database]\nport = 5432 # note\nwhen = 2024-01-01T00:00:00Z\n";
-    let edited = agent_first_data::document::format::toml::set_preserving(
-        source,
-        "database.port",
-        &Value::Integer(3306),
-    )
-    .unwrap();
+    let edited = preserving::toml::set(source, "database.port", &Value::Integer(3306)).unwrap();
     assert_eq!(
         edited,
         "# keep\n[database]\nport = 3306 # note\nwhen = 2024-01-01T00:00:00Z\n"
@@ -330,9 +351,7 @@ fn test_toml_scalar_edit_preserves_comments_and_datetime() {
 #[test]
 fn test_toml_unset_preserves_comments() {
     let source = "# keep\n[database]\nremove = 1 # remove\nkeep = 2024-01-01T00:00:00Z\n";
-    let edited =
-        agent_first_data::document::format::toml::unset_preserving(source, "database.remove")
-            .unwrap();
+    let edited = preserving::toml::unset(source, "database.remove").unwrap();
     assert_eq!(edited, "# keep\n[database]\nkeep = 2024-01-01T00:00:00Z\n");
 }
 
@@ -343,7 +362,7 @@ fn test_toml_set_and_unset_address_the_same_inline_table_keys() {
     // could be written and then not removed. Whatever one verb can address, the
     // other must.
     let source = "[dependencies]\nfoo = { version = \"1\", path = \"../foo\" } # pinned\n";
-    let edited = agent_first_data::document::format::toml::set_preserving(
+    let edited = preserving::toml::set(
         source,
         "dependencies.foo.path",
         &Value::String("../bar".to_string()),
@@ -354,11 +373,7 @@ fn test_toml_set_and_unset_address_the_same_inline_table_keys() {
         "[dependencies]\nfoo = { version = \"1\", path = \"../bar\" } # pinned\n"
     );
 
-    let removed = agent_first_data::document::format::toml::unset_preserving(
-        &edited,
-        "dependencies.foo.path",
-    )
-    .unwrap();
+    let removed = preserving::toml::unset(&edited, "dependencies.foo.path").unwrap();
     assert_eq!(
         removed,
         "[dependencies]\nfoo = { version = \"1\" } # pinned\n"
@@ -366,11 +381,7 @@ fn test_toml_set_and_unset_address_the_same_inline_table_keys() {
 
     // An absent key inside an inline table is still a path error, not a silent
     // success — the parent being addressable must not weaken that.
-    let missing = agent_first_data::document::format::toml::unset_preserving(
-        &removed,
-        "dependencies.foo.absent",
-    )
-    .unwrap_err();
+    let missing = preserving::toml::unset(&removed, "dependencies.foo.absent").unwrap_err();
     assert!(
         matches!(
             missing,
@@ -383,7 +394,7 @@ fn test_toml_set_and_unset_address_the_same_inline_table_keys() {
 #[cfg(feature = "toml")]
 #[test]
 fn test_toml_set_and_unset_address_the_same_array_elements() {
-    use agent_first_data::document::format::toml::{set_preserving, unset_preserving};
+    use preserving::toml::{set as set_preserving, unset as unset_preserving};
     let source = "arr = [{ k = 1, j = 2 }, { k = 3 }] # keep\nn = [1, 2, 3]\n";
     let set = set_preserving(source, "arr.1.k", &Value::Integer(9)).unwrap();
     assert_eq!(
@@ -401,13 +412,7 @@ fn test_toml_set_and_unset_address_the_same_array_elements() {
     assert_eq!(first, "arr = [{ k = 1 }] # keep\nn = [2, 3]\n");
     for missing in ["n.5", "n.x", "arr.3.k"] {
         let error = unset_preserving(&first, missing).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                agent_first_data::document::DocumentError::PathNotFound { .. }
-            ),
-            "{missing}: {error:?}"
-        );
+        assert!(error.is_address_miss(), "{missing}: {error:?}");
     }
 }
 
@@ -416,7 +421,7 @@ fn test_toml_set_and_unset_address_the_same_array_elements() {
 #[cfg(feature = "toml")]
 #[test]
 fn test_toml_escaped_dot_keys_round_trip_through_set_and_unset() {
-    use agent_first_data::document::format::toml::{set_preserving, unset_preserving};
+    use preserving::toml::{set as set_preserving, unset as unset_preserving};
     let source = "[hosts]\n\"example.com\" = 1 # primary\n";
     let set = set_preserving(source, "hosts.example\\.com", &Value::Integer(2)).unwrap();
     assert_eq!(set, "[hosts]\n\"example.com\" = 2 # primary\n");
@@ -432,7 +437,7 @@ fn test_toml_escaped_dot_keys_round_trip_through_set_and_unset() {
 #[cfg(feature = "toml")]
 #[test]
 fn test_toml_edits_keep_a_byte_order_mark() {
-    use agent_first_data::document::format::toml::{set_preserving, unset_preserving};
+    use preserving::toml::{set as set_preserving, unset as unset_preserving};
     for source in [
         "\u{feff}title = \"a\"\nx = 1\n",
         "\u{feff}title = \"a\"\r\nx = 1\r\n",
@@ -451,7 +456,7 @@ fn test_toml_edits_keep_a_byte_order_mark() {
 #[cfg(feature = "toml")]
 #[test]
 fn test_toml_append_and_new_inline_key_keep_layout() {
-    use agent_first_data::document::format::toml::set_preserving;
+    use preserving::toml::set as set_preserving;
     let three = Value::Integer(3);
     for (source, expected) in [
         ("a = [1]\n", "a = [1, 3]\n"),
@@ -493,7 +498,7 @@ fn test_toml_append_and_new_inline_key_keep_layout() {
 #[cfg(feature = "toml")]
 #[test]
 fn test_toml_unset_array_element_keeps_comments_with_their_elements() {
-    use agent_first_data::document::format::toml::unset_preserving;
+    use preserving::toml::unset as unset_preserving;
     for (source, path, expected) in [
         (
             "a = [\n  1, # one\n  2, # two\n  3, # three\n]\n",
@@ -561,24 +566,14 @@ fn test_toml_unset_array_element_keeps_comments_with_their_elements() {
 #[test]
 fn test_toml_golden_array_and_datetime_bytes() {
     let source = "# keep\nwhen = 2024-01-01T00:00:00Z\nvalues = [1, 2, 3]\ntarget = 1\n";
-    let edited = agent_first_data::document::format::toml::set_preserving(
-        source,
-        "target",
-        &Value::Integer(2),
-    )
-    .unwrap();
+    let edited = preserving::toml::set(source, "target", &Value::Integer(2)).unwrap();
     assert!(edited.contains("when = 2024-01-01T00:00:00Z"));
     assert!(edited.contains("values = [1, 2, 3]"));
     assert!(edited.ends_with("target = 2\n"));
 
     let arrays =
         "global_target = 1\n\n[[servers]]\nname = \"one\"\n\n[[servers]]\nname = \"two\"\n";
-    let edited = agent_first_data::document::format::toml::set_preserving(
-        arrays,
-        "global_target",
-        &Value::Integer(2),
-    )
-    .unwrap();
+    let edited = preserving::toml::set(arrays, "global_target", &Value::Integer(2)).unwrap();
     assert!(edited.contains("[[servers]]\nname = \"one\""));
     assert!(edited.contains("global_target = 2"), "{edited}");
     assert!(edited.contains("[[servers]]\nname = \"two\""), "{edited}");
@@ -587,19 +582,10 @@ fn test_toml_golden_array_and_datetime_bytes() {
 #[cfg(feature = "toml")]
 #[test]
 fn test_toml_rejects_unrepresentable_null_and_u64() {
-    let null_error = agent_first_data::document::format::toml::set_preserving(
-        "value = 1\n",
-        "value",
-        &Value::Null,
-    )
-    .unwrap_err();
+    let null_error = preserving::toml::set("value = 1\n", "value", &Value::Null).unwrap_err();
     assert!(null_error.to_string().contains("no null"));
-    let unsigned_error = agent_first_data::document::format::toml::set_preserving(
-        "value = 1\n",
-        "value",
-        &Value::Unsigned(u64::MAX),
-    )
-    .unwrap_err();
+    let unsigned_error =
+        preserving::toml::set("value = 1\n", "value", &Value::Unsigned(u64::MAX)).unwrap_err();
     assert!(unsigned_error.to_string().contains("exceeds TOML"));
 }
 
@@ -636,7 +622,7 @@ server:
 #[test]
 fn test_yaml_scalar_edit_preserves_comments_and_float() {
     let source = "# keep\nserver:\n  host: localhost # host\n  ratio: 1.0\n";
-    let edited = agent_first_data::document::format::yaml::set_preserving(
+    let edited = preserving::yaml::set(
         source,
         "server.host",
         &Value::String("example.com".to_string()),
@@ -652,9 +638,7 @@ fn test_yaml_scalar_edit_preserves_comments_and_float() {
 #[test]
 fn test_yaml_unset_preserves_comments() {
     let source = "# keep\nserver:\n  remove: 1 # remove\n  keep: 1.0\n";
-    let edited =
-        agent_first_data::document::format::yaml::unset_preserving(source, "server.remove")
-            .unwrap();
+    let edited = preserving::yaml::unset(source, "server.remove").unwrap();
     assert_eq!(edited, "# keep\nserver:\n  keep: 1.0\n");
 }
 
@@ -663,12 +647,7 @@ fn test_yaml_unset_preserves_comments() {
 fn test_yaml_golden_styles_and_crlf() {
     let source =
         "# keep\r\nroot:\r\n  quoted: 'old'\r\n  literal: |\r\n    unchanged\r\n  target: 1.0\r\n";
-    let edited = agent_first_data::document::format::yaml::set_preserving(
-        source,
-        "root.target",
-        &Value::Float(2.0),
-    )
-    .unwrap();
+    let edited = preserving::yaml::set(source, "root.target", &Value::Float(2.0)).unwrap();
     assert!(edited.contains("# keep\r\n"));
     assert!(edited.contains("quoted: 'old'\r\n"));
     assert!(edited.contains("literal: |\r\n    unchanged\r\n"));
@@ -678,12 +657,7 @@ fn test_yaml_golden_styles_and_crlf() {
 #[test]
 fn test_yaml_golden_flow_tag_anchor_and_alias_untouched() {
     let source = "defaults: &defaults {name: old}\ncopy: *defaults\ntarget: 1\nflow: [1, 2]\n";
-    let edited = agent_first_data::document::format::yaml::set_preserving(
-        source,
-        "target",
-        &Value::Integer(2),
-    )
-    .unwrap();
+    let edited = preserving::yaml::set(source, "target", &Value::Integer(2)).unwrap();
     assert!(edited.contains("defaults: &defaults {name: old}"));
     assert!(edited.contains("copy: *defaults"));
     assert!(edited.contains("flow: [1, 2]"));
@@ -693,14 +667,16 @@ fn test_yaml_golden_flow_tag_anchor_and_alias_untouched() {
 #[test]
 fn test_yaml_keyed_collection_edit_preserves_unrelated_source() {
     let source = "# keep\nitems:\n  - id: a\n    name: A\nkeep: 1.0\n";
-    let item = Value::Object(BTreeMap::from([
-        ("id".to_string(), Value::String("b".to_string())),
-        ("name".to_string(), Value::String("B".to_string())),
-    ]));
-    let added = agent_first_data::document::format::yaml::append_array_item_preserving(
-        source, "items", &item,
-    )
-    .unwrap();
+    let mut document = Document::parse(source, Format::Yaml).unwrap();
+    document
+        .add(
+            "items",
+            "b",
+            "id",
+            &[("name".to_string(), Value::String("B".to_string()))],
+        )
+        .unwrap();
+    let added = document.source().to_string();
     assert!(added.contains("keep: 1.0"));
     let parsed = Format::Yaml.load(&added).unwrap();
     let items = parsed.get("items").unwrap().as_array().unwrap();
@@ -708,9 +684,8 @@ fn test_yaml_keyed_collection_edit_preserves_unrelated_source() {
     assert_eq!(items[1].get("id").and_then(Value::as_str), Some("b"));
     assert_eq!(items[1].get("name").and_then(Value::as_str), Some("B"));
     assert!(parsed.get("name").is_none());
-    let removed =
-        agent_first_data::document::format::yaml::remove_array_item_preserving(&added, "items", 1)
-            .unwrap();
+    document.remove("items", "b", "id").unwrap();
+    let removed = document.source().to_string();
     assert!(removed.contains("keep: 1.0"));
     assert_eq!(
         Format::Yaml
@@ -729,7 +704,7 @@ fn test_yaml_keyed_collection_edit_preserves_unrelated_source() {
 #[test]
 fn test_yaml_cst_numeric_path_adapter_and_unsupported_escaped_keys() {
     let source = "items:\n  - name: first\n  - name: second\nkeep: 1.0\n";
-    let edited = agent_first_data::document::format::yaml::set_preserving(
+    let edited = preserving::yaml::set(
         source,
         "items.1.name",
         &Value::String("changed".to_string()),
@@ -737,9 +712,9 @@ fn test_yaml_cst_numeric_path_adapter_and_unsupported_escaped_keys() {
     .unwrap();
     assert!(edited.contains("name: changed"));
     assert!(edited.contains("keep: 1.0"));
-    let error = agent_first_data::document::format::yaml::set_preserving(
-        source,
-        r"items.key\.with.dot",
+    let error = preserving::yaml::set(
+        "map:\n  x: 1\n",
+        r"map.key\.with.dot",
         &Value::String("x".to_string()),
     )
     .unwrap_err();
@@ -1344,14 +1319,7 @@ fn test_toml_numeric_boundary_matrix() {
         Some(9_007_199_254_740_993)
     );
     assert!(Format::Toml.load("bad = 1e9999\n").is_err());
-    assert!(
-        agent_first_data::document::format::toml::set_preserving(
-            "value = 1\n",
-            "value",
-            &Value::Float(f64::NAN)
-        )
-        .is_err()
-    );
+    assert!(preserving::toml::set("value = 1\n", "value", &Value::Float(f64::NAN)).is_err());
 }
 
 #[test]
@@ -1461,7 +1429,7 @@ fn test_ini_fixtures_and_source_editor() {
         Some("value # literal")
     );
     assert!(Format::Ini.load("[s]\na: b\n").is_err());
-    let edited = agent_first_data::document::format::ini::set_preserving(
+    let edited = preserving::ini::set(
         source,
         r"Database.key\.with\.dot",
         &Value::String("changed".to_string()),
@@ -1469,19 +1437,45 @@ fn test_ini_fixtures_and_source_editor() {
     .unwrap();
     assert!(edited.contains("; comment\r\n"));
     assert!(edited.contains("key.with.dot = changed\r\n"));
-    let removed =
-        agent_first_data::document::format::ini::unset_preserving(&edited, "Database.empty")
-            .unwrap();
+    let removed = preserving::ini::unset(&edited, "Database.empty").unwrap();
     assert!(removed.contains("[empty]\r\n"));
 
     let no_final_newline = "[section]\r\nkey = old";
-    let edited = agent_first_data::document::format::ini::set_preserving(
+    let edited = preserving::ini::set(
         no_final_newline,
         "section.key",
         &Value::String("new".to_string()),
     )
     .unwrap();
     assert_eq!(edited, "[section]\r\nkey = new");
+}
+
+/// A comment block at the very top is the file header only up to its last
+/// blank line; the comments after it belong to the first section, exactly as
+/// in TOML.
+#[cfg(feature = "ini")]
+#[test]
+fn ini_top_of_file_comments_follow_the_blank_line_rule() {
+    for (source, expected) in [
+        (
+            "; file header\n\n; about a\n[a]\nk=1\n[b]\nj=1\n",
+            "; file header\n\n[b]\nj=1\n",
+        ),
+        ("; about a\n[a]\nk=1\n[b]\nj=1\n", "[b]\nj=1\n"),
+    ] {
+        let removed = preserving::ini::unset(source, "a").unwrap();
+        assert_eq!(removed, expected, "unset a on {source:?}");
+    }
+    for (source, expected) in [
+        ("; about a\n[a]\nk=1\n", "top=1\n; about a\n[a]\nk=1\n"),
+        (
+            "; file header\n\n; about a\n[a]\nk=1\n",
+            "; file header\n\ntop=1\n; about a\n[a]\nk=1\n",
+        ),
+    ] {
+        let added = preserving::ini::set(source, "top", &Value::String("1".into())).unwrap();
+        assert_eq!(added, expected, "set top on {source:?}");
+    }
 }
 
 /// A flat `key=value` file — phoenixd's `phoenix.conf`, most of `/etc/*.conf`,
@@ -1516,24 +1510,14 @@ fn test_ini_root_entries_are_addressed_bare() {
     // source that this parser rejects would make a direct library call unsafe
     // even though DocumentFile's final save also has a read-back guard.
     assert!(
-        agent_first_data::document::format::ini::set_preserving(
-            "[same]\nk=v\n",
-            "same",
-            &Value::String("root".to_string()),
-        )
-        .is_err()
+        preserving::ini::set("[same]\nk=v\n", "same", &Value::String("root".to_string()),).is_err()
     );
     assert!(
-        agent_first_data::document::format::ini::set_preserving(
-            "same=v\n",
-            "same.k",
-            &Value::String("nested".to_string()),
-        )
-        .is_err()
+        preserving::ini::set("same=v\n", "same.k", &Value::String("nested".to_string()),).is_err()
     );
 
     // Editing a root entry rewrites it in place…
-    let edited = agent_first_data::document::format::ini::set_preserving(
+    let edited = preserving::ini::set(
         source,
         "http-password",
         &Value::String("changed".to_string()),
@@ -1545,12 +1529,7 @@ fn test_ini_root_entries_are_addressed_bare() {
     // …and a new one lands before the first header. At end of file it would
     // join whatever section closes the document, which is a `set` that writes
     // to a different key than the one asked for.
-    let added = agent_first_data::document::format::ini::set_preserving(
-        source,
-        "new-key",
-        &Value::String("v".to_string()),
-    )
-    .unwrap();
+    let added = preserving::ini::set(source, "new-key", &Value::String("v".to_string())).unwrap();
     let added_at = added.find("new-key=v").expect("the new entry");
     assert!(
         added_at < added.find("[extra]").expect("the header"),
@@ -1567,9 +1546,7 @@ fn test_ini_root_entries_are_addressed_bare() {
         Some("v")
     );
 
-    let removed =
-        agent_first_data::document::format::ini::unset_preserving(source, "auto-liquidity")
-            .unwrap();
+    let removed = preserving::ini::unset(source, "auto-liquidity").unwrap();
     assert!(!removed.contains("auto-liquidity"), "{removed}");
     assert!(Format::Ini.load(&removed).is_ok());
 
@@ -1640,16 +1617,12 @@ fn test_dotenv_multiline_and_missing_set_preserve_source() {
             .as_str(),
         Some("first\nsecond")
     );
-    let edited = agent_first_data::document::format::dotenv::set_preserving(
-        source,
-        "NEW",
-        &Value::String("value".to_string()),
-    )
-    .unwrap();
+    let edited =
+        preserving::dotenv::set(source, "NEW", &Value::String("value".to_string())).unwrap();
     assert!(edited.starts_with(source));
 
     let no_final_newline = "export KEY='old'";
-    let edited = agent_first_data::document::format::dotenv::set_preserving(
+    let edited = preserving::dotenv::set(
         no_final_newline,
         "KEY",
         &Value::String("new value".to_string()),
@@ -1686,24 +1659,14 @@ fn test_json_set_missing_key_inserts_preserving_layout() {
     // A new leaf under an existing object is spliced with sibling indentation;
     // every untouched byte (including number spelling) is preserved.
     let source = "{\n  \"keep\": 1e+3,\n  \"obj\": {\n    \"a\": 1\n  }\n}\n";
-    let edited = agent_first_data::document::format::json::set_preserving(
-        source,
-        "obj.b",
-        &Value::Integer(2),
-    )
-    .unwrap();
+    let edited = preserving::json::set(source, "obj.b", &Value::Integer(2)).unwrap();
     assert_eq!(
         edited,
         "{\n  \"keep\": 1e+3,\n  \"obj\": {\n    \"a\": 1,\n    \"b\": 2\n  }\n}\n"
     );
     // A missing intermediate parent is now created under the deepest existing
     // object, leaving every untouched byte (including number spelling) intact.
-    let created = agent_first_data::document::format::json::set_preserving(
-        source,
-        "nope.deep",
-        &Value::Integer(1),
-    )
-    .unwrap();
+    let created = preserving::json::set(source, "nope.deep", &Value::Integer(1)).unwrap();
     assert_eq!(
         created,
         "{\n  \"keep\": 1e+3,\n  \"obj\": {\n    \"a\": 1\n  },\n  \"nope\": {\n    \"deep\": 1\n  }\n}\n"
@@ -1832,7 +1795,7 @@ fn test_document_unset_is_idempotent_at_any_depth() {
     // A real removal still reports true, and the surrounding source survives
     // (the editor preserves layout rather than reformatting the parent).
     assert!(doc.unset("a.b").unwrap());
-    assert_eq!(doc.source(), "{\n  \"a\": {\n\n  }\n}\n");
+    assert_eq!(doc.source(), "{\n  \"a\": {}\n}\n");
 }
 
 #[test]
@@ -1849,7 +1812,7 @@ fn test_document_unset_still_rejects_an_incoherent_path() {
 #[test]
 fn test_toml_set_creates_missing_parent_table() {
     let source = "title = \"cfg\"\n";
-    let edited = agent_first_data::document::format::toml::set_preserving(
+    let edited = preserving::toml::set(
         source,
         "imap.host",
         &Value::String("mail.example.com".to_string()),
@@ -2049,23 +2012,23 @@ fn array_append_preserves_source_and_comments() {
 #[cfg(feature = "yaml")]
 #[test]
 fn yaml_creates_missing_mapping_chain_and_distinguishes_missing_paths() {
-    use agent_first_data::document::format::yaml;
+    use preserving::yaml;
     let source = "a: 1\n";
-    let output = yaml::set_preserving(source, "new.deep.key", &Value::String("v".into())).unwrap();
+    let output = yaml::set(source, "new.deep.key", &Value::String("v".into())).unwrap();
     assert_eq!(output, "a: 1\nnew:\n  deep:\n    key: v\n");
     assert!(matches!(
-        yaml::unset_preserving(source, "missing.key"),
+        yaml::unset(source, "missing.key"),
         Err(DocumentError::PathNotFound { .. })
     ));
     assert!(matches!(
-        yaml::set_preserving("{a: 1}\n", "new.deep.key", &Value::String("v".into())),
+        yaml::set("{a: 1}\n", "new.deep.key", &Value::String("v".into())),
         Err(DocumentError::UnsupportedOperation { .. })
     ));
 }
 
 #[test]
 fn public_atomic_writer_replaces_bytes_preserves_permissions_and_refuses_links() {
-    use agent_first_data::document::{AtomicStep, write_atomic};
+    use agent_first_data::{AtomicStep, write_atomic};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.json");
     write_atomic(&path, b"first").unwrap();
@@ -2234,4 +2197,445 @@ fn binary_plist_parses_like_xml_and_has_no_source() {
     let error = Document::from_reader(std::io::Cursor::new(&bytes), Format::Json).unwrap_err();
     assert_eq!(error.code(), "document_parse_failed");
     assert!(error.redacted_message().contains("--input-format plist"));
+}
+
+#[test]
+fn append_position_needs_an_existing_array_in_every_format() {
+    let mut cases = vec![(Format::Json, r#"{"a":1}"#)];
+    #[cfg(feature = "toml")]
+    cases.push((Format::Toml, "a = 1\n"));
+    #[cfg(feature = "yaml")]
+    cases.push((Format::Yaml, "a: 1\n"));
+    for (format, source) in cases {
+        let mut document = Document::parse(source, format).unwrap();
+        let error = document
+            .set("fresh.-", Value::String("v".into()))
+            .unwrap_err();
+        assert_eq!(error.code(), "document_invalid_path", "{format:?}");
+        assert_eq!(document.source(), source);
+    }
+    let mut root = Value::Object(Default::default());
+    let error = set_path(
+        &mut root,
+        "fresh.-",
+        &Value::Integer(1),
+        Addressing::INDEX_ONLY,
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "document_invalid_path");
+    assert_eq!(root, Value::Object(Default::default()));
+}
+
+#[test]
+fn typed_value_errors_are_argument_errors_not_parse_errors() {
+    use agent_first_data::document::{ValueType, value_from_type};
+    for (value_type, raw) in [
+        (ValueType::Number, Some("abc")),
+        (ValueType::Bool, Some("maybe")),
+        (ValueType::Json, Some("{bad")),
+        (ValueType::Null, Some("x")),
+        (ValueType::Number, None),
+    ] {
+        let error = value_from_type(value_type, raw).unwrap_err();
+        assert_eq!(error.code(), "document_invalid_argument", "{value_type:?}");
+    }
+}
+
+#[test]
+fn json_set_follows_crlf_and_tab_layout() {
+    let nested = Value::Object(BTreeMap::from([(
+        "f".to_string(),
+        Value::Array(vec![Value::Integer(1)]),
+    )]));
+    let mut crlf = Document::parse(
+        "{\r\n  \"c\": {\r\n    \"d\": 1\r\n  }\r\n}\r\n",
+        Format::Json,
+    )
+    .unwrap();
+    crlf.set("c.e", nested.clone()).unwrap();
+    assert!(
+        crlf.source()
+            .split('\n')
+            .filter(|line| !line.is_empty())
+            .all(|line| line.ends_with('\r')),
+        "{:?}",
+        crlf.source()
+    );
+    let mut tabs = Document::parse("{\n\t\"c\": {\n\t\t\"d\": 1\n\t}\n}\n", Format::Json).unwrap();
+    tabs.set("c.e", nested).unwrap();
+    assert!(
+        tabs.source()
+            .lines()
+            .all(|line| !line.trim_start_matches('\t').starts_with(' ')),
+        "{:?}",
+        tabs.source()
+    );
+}
+
+#[cfg(feature = "yaml")]
+#[test]
+fn yaml_shared_nodes_report_their_own_code() {
+    let source = "base: &b\n  k: 1\nm:\n  <<: *b\nref: *b\n";
+    for path in ["base.k", "ref.k", "base.new"] {
+        let mut document = Document::parse(source, Format::Yaml).unwrap();
+        let error = document.set(path, Value::String("z".into())).unwrap_err();
+        assert_eq!(error.code(), "document_shared_node", "{path}: {error}");
+        assert_eq!(document.source(), source);
+    }
+    let mut document = Document::parse(source, Format::Yaml).unwrap();
+    assert_eq!(
+        document.unset("m.k").unwrap_err().code(),
+        "document_shared_node"
+    );
+    assert_eq!(
+        document.unset("base.k").unwrap_err().code(),
+        "document_shared_node"
+    );
+}
+
+#[cfg(feature = "toml")]
+#[test]
+fn toml_array_of_tables_elements_edit_in_place() {
+    let source = "[[items]]\nname = \"one\" # keep\n\n[[items]]\nname = \"two\"\n";
+    let mut document = Document::parse(source, Format::Toml).unwrap();
+    document
+        .set("items.1.name", Value::String("x".into()))
+        .unwrap();
+    assert_eq!(
+        document.source(),
+        "[[items]]\nname = \"one\" # keep\n\n[[items]]\nname = \"x\"\n"
+    );
+    assert!(document.unset("items.0").unwrap());
+    assert_eq!(document.source(), "\n[[items]]\nname = \"x\"\n");
+    assert!(matches!(
+        document.set("items", Value::Array(Vec::new())),
+        Err(DocumentError::UnsupportedOperation { .. })
+    ));
+}
+
+#[cfg(feature = "toml")]
+#[test]
+fn toml_last_table_leaves_an_appendable_empty_array() {
+    use agent_first_data::document::DocumentFile;
+    let dir = tempfile::tempdir().unwrap();
+    for (source, key, unset) in [
+        ("[[items]]\nid = \"one\"\n", "items", false),
+        ("[[a.items]]\nid = \"one\"\n", "a.items", false),
+        ("[[a.items]]\nid = \"one\"\n", "a.items", true),
+    ] {
+        let path = dir.path().join("items.toml");
+        std::fs::write(&path, source).unwrap();
+        let mut doc = DocumentFile::open(&path, None).unwrap();
+        if unset {
+            assert!(doc.unset(&format!("{key}.0")).unwrap());
+        } else {
+            doc.remove(key, "one", "id").unwrap();
+        }
+        doc.save().unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("items = []")
+        );
+        let mut doc = DocumentFile::open(&path, None).unwrap();
+        assert_eq!(doc.value_at(key).unwrap(), Value::Array(vec![]));
+        doc.add(key, "two", "id", &[]).unwrap();
+        doc.save().unwrap();
+        let doc = DocumentFile::open(&path, None).unwrap();
+        assert_eq!(
+            doc.value_at(&format!("{key}.0.id")).unwrap().as_str(),
+            Some("two")
+        );
+    }
+    let source = "other = []\n";
+    let mut doc = Document::parse(source, Format::Toml).unwrap();
+    assert_eq!(
+        doc.add("items", "two", "id", &[]).unwrap_err().code(),
+        "document_path_not_found"
+    );
+    assert_eq!(doc.source(), source);
+}
+
+#[cfg(feature = "yaml")]
+#[test]
+fn yaml_empty_sequence_round_trips() {
+    for (source, path) in [
+        ("- id: a\n", ""),
+        ("# keep\n- id: a\n", ""),
+        ("-\n  - id: a\n", "0"),
+    ] {
+        let mut doc = Document::parse(source, Format::Yaml).unwrap();
+        doc.remove(path, "a", "id")
+            .unwrap_or_else(|error| panic!("{source:?}: {error}"));
+        if source.starts_with('#') {
+            assert!(doc.source().starts_with("# keep\n"));
+        }
+        assert!(doc.source().ends_with("[]\n"), "{:?}", doc.source());
+        let mut doc = Document::parse(doc.source(), Format::Yaml).unwrap();
+        doc.add(path, "b", "id", &[]).unwrap();
+        assert!(doc.source().contains("id: b") || doc.source().contains("id: \"b\""));
+    }
+}
+
+#[cfg(feature = "yaml")]
+#[test]
+fn yaml_subtree_edits_protect_external_aliases() {
+    let source = "defaults:\n  item: &a\n    host: old\nref: *a\n";
+    let mut doc = Document::parse(source, Format::Yaml).unwrap();
+    assert_eq!(
+        doc.unset("defaults").unwrap_err().code(),
+        "document_shared_node"
+    );
+    assert_eq!(
+        doc.set("defaults", Value::Integer(1)).unwrap_err().code(),
+        "document_shared_node"
+    );
+    assert_eq!(doc.source(), source);
+    let source = "items:\n  - id: a\n    nested: &x\n      value: 1\n  - id: b\nref: *x\n";
+    let mut doc = Document::parse(source, Format::Yaml).unwrap();
+    assert_eq!(
+        doc.remove("items", "a", "id").unwrap_err().code(),
+        "document_shared_node"
+    );
+    assert_eq!(doc.source(), source);
+    let source = "base: &b\n  k: 1\nm:\n  <<:\n    - *b\n";
+    let mut doc = Document::parse(source, Format::Yaml).unwrap();
+    let error = doc.set("m.k", Value::Integer(2)).unwrap_err();
+    assert_eq!(error.code(), "document_unsupported_operation");
+    assert!(!error.to_string().contains("fragment"));
+    assert!(!error.to_string().contains("splice"));
+}
+
+#[test]
+fn json_append_follows_sibling_layout() {
+    let mut doc = Document::parse(
+        "{\r\n\t\"items\": [\r\n\t\t{\"id\": \"a\"}\r\n\t]\r\n}\r\n",
+        Format::Json,
+    )
+    .unwrap();
+    doc.add("items", "b", "id", &[]).unwrap();
+    doc.set("items.-", Value::Integer(3)).unwrap();
+    assert!(
+        doc.source()
+            .contains(",\r\n\t\t{\r\n\t\t\t\"id\": \"b\"\r\n\t\t},\r\n\t\t3")
+    );
+    assert!(!doc.source().replace("\r\n", "").contains('\n'));
+    let mut doc = Document::parse("{\n  \"items\": [1, 2]\n}", Format::Json).unwrap();
+    doc.set("items.-", Value::Integer(3)).unwrap();
+    assert_eq!(doc.source(), "{\n  \"items\": [1, 2, 3]\n}");
+}
+
+#[cfg(feature = "toml")]
+#[test]
+fn toml_save_requires_the_staged_value_to_survive_reopening() {
+    use agent_first_data::document::{DocumentFile, ValueType};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.toml");
+    let original = "n = 0\n";
+    std::fs::write(&path, original).unwrap();
+    let mut doc = DocumentFile::open(&path, None).unwrap();
+    doc.set_typed("n", Some("9007199254740993.0"), ValueType::Number)
+        .unwrap();
+    assert_eq!(
+        doc.save().unwrap_err().code(),
+        "document_write_would_corrupt"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+    for original in ["[a.b]\nleaf = 1\n", "a.b.leaf = 1\n"] {
+        std::fs::write(&path, original).unwrap();
+        let mut doc = DocumentFile::open(&path, None).unwrap();
+        assert!(doc.unset("a.b").unwrap());
+        doc.save().unwrap();
+        let reopened = DocumentFile::open(&path, None).unwrap();
+        assert_eq!(reopened.value(), doc.value());
+        assert_eq!(
+            reopened.value().as_object().unwrap()["a"],
+            Value::Object(BTreeMap::new())
+        );
+    }
+}
+
+#[test]
+fn add_keyed_rejects_slug_override_before_creating_parents() {
+    let mut root = Value::Object(BTreeMap::new());
+    let original = root.clone();
+    let lists = [KeyedList {
+        prefix: "cfg.users",
+        slug_field: "id",
+    }];
+    assert!(
+        add_keyed(
+            &mut root,
+            "cfg.users",
+            "one",
+            &lists,
+            None,
+            &[("id".into(), Value::Null)]
+        )
+        .is_err()
+    );
+    assert_eq!(root, original);
+    add_keyed(&mut root, "cfg.users", "one", &lists, None, &[]).unwrap();
+    assert_eq!(
+        get_path(&root, "cfg.users.0.id", Addressing::INDEX_ONLY).unwrap(),
+        Value::String("one".into())
+    );
+}
+
+#[cfg(feature = "toml")]
+#[test]
+fn toml_removing_first_array_table_keeps_the_document_preamble() {
+    for newline in ["\n", "\r\n"] {
+        for remaining in ["", "\n# second table\n[[servers]]\nname = \"b\"\n"] {
+            let source = format!(
+                "# document header\n\n# first table\n[[servers]]\nname = \"a\"\n{remaining}"
+            )
+            .replace('\n', newline);
+            let mut indexed = Document::parse(&source, Format::Toml).unwrap();
+            let mut keyed = indexed.clone();
+            assert!(indexed.unset("servers.0").unwrap());
+            keyed.remove("servers", "a", "name").unwrap();
+            assert_eq!(indexed.source(), keyed.source());
+            assert!(
+                indexed
+                    .source()
+                    .starts_with(&format!("# document header{newline}{newline}"))
+            );
+            assert!(!indexed.source().contains("# first table"));
+            assert_eq!(
+                indexed.source().contains("# second table"),
+                !remaining.is_empty()
+            );
+            assert_eq!(
+                Document::parse(indexed.source(), Format::Toml)
+                    .unwrap()
+                    .value(),
+                indexed.value()
+            );
+        }
+    }
+}
+
+/// The header is kept only when the removed item is positionally first. An
+/// item further down whose leading comment merely repeats the file's opening
+/// text must not have that text prepended again.
+#[cfg(feature = "toml")]
+#[test]
+fn toml_unset_never_duplicates_the_header_for_later_items() {
+    for (source, path, expected) in [
+        ("# c\n\nx = 1\n# c\n\ny = 2\n", "y", "# c\n\nx = 1\n"),
+        (
+            "# c\n\n[s]\nx = 1\n# c\n\n[a]\nk = 1\n",
+            "a",
+            "# c\n\n[s]\nx = 1\n",
+        ),
+        (
+            "# c\n\n[s]\na = 1\n# c\n\nb = 2\n",
+            "s.b",
+            "# c\n\n[s]\na = 1\n",
+        ),
+        (
+            "# c\n\n[[t]]\nn = 1\n# c\n\n[[t]]\nn = 2\n",
+            "t.1",
+            "# c\n\n[[t]]\nn = 1\n",
+        ),
+        (
+            "# header\n\n# about x\nx = 1\ny = 2\n",
+            "x",
+            "# header\n\ny = 2\n",
+        ),
+    ] {
+        let mut document = Document::parse(source, Format::Toml).unwrap();
+        assert!(document.unset(path).unwrap());
+        assert_eq!(document.source(), expected, "unset {path} on {source:?}");
+    }
+}
+
+#[test]
+fn json_new_members_follow_inline_object_spacing() {
+    for (source, expected) in [
+        (r#"{"name":"a"}"#, r#"{"name":"a","port":1}"#),
+        (r#"{"name": "a"}"#, r#"{"name": "a", "port": 1}"#),
+        (
+            r#"{"name":"a", "enabled": true}"#,
+            r#"{"name":"a", "enabled": true, "port": 1}"#,
+        ),
+    ] {
+        let mut doc = Document::parse(source, Format::Json).unwrap();
+        doc.set("port", Value::Integer(1)).unwrap();
+        assert_eq!(doc.source(), expected);
+        assert_eq!(
+            Document::parse(doc.source(), Format::Json).unwrap().value(),
+            doc.value()
+        );
+    }
+}
+
+#[test]
+fn json_first_items_follow_the_empty_containers_layout() {
+    let source = "{\r\n\t\"items\": [\r\n\t],\r\n\t\"options\": {\r\n\t}\r\n}\r\n";
+    let mut doc = Document::parse(source, Format::Json).unwrap();
+    doc.set("items.-", Value::Integer(1)).unwrap();
+    doc.set("options.enabled", Value::Bool(true)).unwrap();
+    assert_eq!(
+        doc.source(),
+        "{\r\n\t\"items\": [\r\n\t\t1\r\n\t],\r\n\t\"options\": {\r\n\t\t\"enabled\": true\r\n\t}\r\n}\r\n"
+    );
+    assert_eq!(
+        Document::parse(doc.source(), Format::Json).unwrap().value(),
+        doc.value()
+    );
+
+    for (source, expected) in [
+        ("{\"items\":[]}", "{\"items\":[{\"id\":\"one\"}]}"),
+        (
+            "{\n  \"items\": [\n  ]\n}\n",
+            "{\n  \"items\": [\n    {\n      \"id\": \"one\"\n    }\n  ]\n}\n",
+        ),
+    ] {
+        let mut doc = Document::parse(source, Format::Json).unwrap();
+        doc.add("items", "one", "id", &[]).unwrap();
+        assert_eq!(doc.source(), expected);
+        assert_eq!(
+            Document::parse(doc.source(), Format::Json).unwrap().value(),
+            doc.value()
+        );
+    }
+}
+
+#[cfg(feature = "yaml")]
+#[test]
+fn yaml_removes_sequence_items_consistently_by_index_and_slug() {
+    let source = "base: &base {id: a}\nitems: [*base, {id: b}]\n";
+    let mut indexed = Document::parse(source, Format::Yaml).unwrap();
+    let mut keyed = indexed.clone();
+    assert!(indexed.unset("items.0").unwrap());
+    keyed.remove("items", "a", "id").unwrap();
+    assert_eq!(indexed.source(), "base: &base {id: a}\nitems: [{id: b}]\n");
+    assert_eq!(keyed.source(), indexed.source());
+
+    let source = "items: [&base {id: a}, *base]\n";
+    let mut doc = Document::parse(source, Format::Yaml).unwrap();
+    assert_eq!(
+        doc.unset("items.0").unwrap_err().code(),
+        "document_shared_node"
+    );
+    assert_eq!(doc.source(), source);
+
+    for source in ["# head\n- id: a\n# tail\n", "# head\n[{id: a}]\n# tail\n"] {
+        let mut indexed = Document::parse(source, Format::Yaml).unwrap();
+        let mut keyed = indexed.clone();
+        assert!(indexed.unset("0").unwrap());
+        keyed.remove("", "a", "id").unwrap();
+        assert_eq!(indexed.source(), "# head\n[]\n# tail\n");
+        assert_eq!(keyed.source(), indexed.source());
+        assert_eq!(
+            Document::parse(keyed.source(), Format::Yaml)
+                .unwrap()
+                .value(),
+            &Value::Array(vec![])
+        );
+    }
 }

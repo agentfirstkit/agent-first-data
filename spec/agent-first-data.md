@@ -61,34 +61,31 @@ Applies to all structured data: JSON, YAML, TOML, CLI arguments, environment var
 
 `afdata lint` type-checks every suffix below, but only for a present, non-null value: a `null` value means the field is absent/unset, not present-with-the-wrong-type, so it is exempt from the suffix's type constraint. Absence may be written as an omitted key or as an explicit `null` — both are valid; a bare `law_repeal_at_epoch_s: null` is not a `suffix_type_mismatch`.
 
-**Arrays.** A suffix describes scalar values, and an array under a suffixed key is a list of them: `retry_delays_ms: [100, 2500]` is a list of millisecond durations, `seen_epoch_ms: [1707868800000]` a list of instants, `accepted_bcp47: ["zh-CN", "en"]` a list of language tags. This holds for every suffix. Each element is held to the suffix's scalar rule on its own, and a violation is reported at the element (`/retry_delays_ms/1`), so `[100, "2500"]` is a `suffix_type_mismatch` while the field's being an array is not. A `null` element is an absent entry and is exempt, as a `null` field is. An array inside the array is not a list of scalars and is a `suffix_type_mismatch`.
+**Arrays.** A suffix describes scalar values, and an array under a suffixed key is a list of them: `retry_delays_ms: [100, 2500]` is a list of millisecond durations, `seen_epoch_ms: [1707868800000]` a list of instants, `accepted_bcp47: ["zh-CN", "en"]` a list of language tags. The secret and URL collection rules appear under *Sensitive*. Each element is held to the suffix's scalar rule on its own, and a violation is reported at the element (`/retry_delays_ms/1`), so `[100, "2500"]` is a `suffix_type_mismatch` while the field's being an array is not. A `null` element is an absent entry and is exempt, as a `null` field is. An array inside the array is not a list of scalars and is a `suffix_type_mismatch`.
 
 **Text-only formats.** Dotenv and INI carry only text: every value is read as a string. Under a numeric suffix, the string's content must be the decimal spelling of a number accepted by that suffix (`TIMEOUT_MS=5000` passes; `TIMEOUT_MS=5s` is a `suffix_type_mismatch`, and `SIZE_BYTES=-1` still fails the non-negative integer rule). An empty string is equivalent to an absent value and is exempt. This relaxation applies only to untyped text formats; `"5000"` in JSON, YAML, TOML, or plist remains a `suffix_type_mismatch`.
 
 An object under a unit or format suffix is still a `suffix_type_mismatch`: its keys are names, and a name carries its own suffix. Write fixed keys as fields (`latency_p50_ms`, `latency_p99_ms`). Where the keys are data, or the entries mix units, write an array of records whose fields are suffixed — `[{"host": "a.example", "timeout_ms": 5000}]` rather than `timeout_ms: {"a.example": 5000}`, and `[{"seen_epoch_ms": 1707868800000, "count": 5}]` rather than `[[1707868800000, 5]]`. (`_secret` and `_url` are the exceptions described under *Sensitive*: redaction has to reach every leaf of whatever was marked.)
 
-**Schema input.** An object's `properties` map is read as a JSON Schema property map, not as data: each key is checked as a field name and its value as that field's *schema*, so `duration_ms: {"type": "integer"}` satisfies the `_ms` check instead of being read as an object-valued duration. What is checked there is the declared type — it must admit the suffix's type, through `type` arrays (`{"type": ["integer", "null"]}` passes), `anyOf`/`oneOf` (any branch), and `allOf` (every branch), while `{"type": "string"}` under `duration_ms` is a `suffix_type_mismatch`. A property declared `{"type": "array"}` is checked through its `items` by the same rule — `retry_delays_ms: {"type": "array", "items": {"type": "integer"}}` passes and `"items": {"type": "string"}` does not — and an array schema with no `items` constrains no element type and is left alone. A schema that constrains no primitive type at that location — a `$ref`, a bare `const`, a boolean schema — is left alone rather than guessed at, and the value-level checks below (RFC 3339 structure, BCP 47 well-formedness, URL shape, non-negativity) have no schema counterpart: a `_rfc3339` property is only required to declare a string. Because a JSON Schema is always an object or a boolean, a `properties` entry whose value is a scalar or an array is data rather than a schema and keeps the ordinary runtime check — `{"properties": {"timeout_ms": "5000"}}` is still a `suffix_type_mismatch`. A `_secret` property's `default`, `example`, and `examples` must each be absent (`null`) or already redacted (`***`); a literal there is a `secret_schema_value_exposed` error, since a schema is published far more widely than the value it describes.
+**Integer portability.** Throughout the tree, a JSON number written as an integer literal must lie in the inclusive range from −9,007,199,254,740,991 to 9,007,199,254,740,991. An integer literal outside that range produces `unsafe_integer` at its JSON Pointer. Decimal and exponent literals carry floating-point semantics. Strings retain their field's string contract.
 
-### Lint warning for formatted quantity strings
+**Schema input.** By default, every object is data, including one named `properties`. Use `afdata lint --schema` or Rust's `LintOptions::schema_properties()` for a JSON Schema or a description containing schemas. In this mode an object or boolean entry in a `properties` map declares a property. A scalar or array entry receives the ordinary data check. For example, `{"properties":{"size_bytes":{"type":"integer"}}}` declares a valid schema. As runtime data, its byte count is an object and fails validation. The same lowercase and uppercase suffix spellings apply in both modes.
 
-`formatted_quantity_string` is a warning for typed data. It matches complete
-strings shaped like integers, grouped numbers (comma, period, space, nonbreaking
-space or narrow nonbreaking space), quantities with recognized display units,
-compact or clock-style durations, or absence placeholders (`—`, `-`, `n/a`
-and `none`, with case ignored for words). Prose such as `3 tables · 1 view`
-does not match. Send numbers or `null` and format them for display at the
-presentation boundary. For recognized units the finding suggests the applicable
-field suffix or unit convention.
+A declared type must admit a value of the suffix's type. For example, both `integer` and `number` admit integer bytes. A URL field can admit a string or a collection of URLs. For a type union, `anyOf`, or `oneOf`, a compatible alternative suffices. Each `allOf` constraint must be compatible. Array element types are checked through `items`. A type conflict is reported at the keyword that demonstrates it. Boolean schemas, unresolved references and declarations without a type supply no type evidence.
 
-Fields ending in the word `version`, `id`, `code`, `zip`, `postcode`, `phone`,
-`sku`, `label`, `name`, `title` or `sqlstate` are exempt. This includes underscore,
-hyphen and camel-case word boundaries. Fields suffixed `_epoch_ns`, `_sats`,
-`_msats`, `_rfc3339`, `_rfc3339_date`, `_rfc3339_time`, `_bcp47`,
-`_utc_offset`, `_url` or `_secret` are also exempt from this warning because
-their conventions allow strings. Suffix errors still apply. The warning is
-included by default, excluded by `--min-severity error`, and treated as a
-finding by `assert_no_lint_findings`. Untyped dotenv and INI scalars keep their
-text-format rules.
+Definition names and schema keywords describe declarations. The contents of `default`, `example`, `examples`, `const` and `enum` are instance data, including any nested fields named `properties`. A secret-marked property's `default`, `example`, `const` and each entry in its `examples` and `enum` arrays must be omitted, `null` or the redaction marker `"***"`. A supplied unredacted value produces `secret_schema_value_exposed` at its pointer. Each literal is checked against the enclosing field’s suffix contract, including literals in same-instance branches such as `anyOf`. Each entry in `examples` and `enum` is a separate literal.
+
+### Contract violations and CLI advisories
+
+Library assertions check only deterministic contracts. Heuristics belong to the CLI. A field named `size_bytes` holding `"8 MB"` violates its declared type. A field named `rows` holding `"1,200"` makes no such declaration and passes the library assertion.
+
+The CLI's `formatted_quantity_string` advisory recognizes complete strings shaped like integers, grouped numbers (comma, period, space, nonbreaking space or narrow nonbreaking space), quantities with display units, compact or clock-style durations, and absence placeholders (`—`, `-`, `n/a` or `none`, with case ignored for words). Prose such as `3 tables · 1 view` passes. If the field carries a quantity, send a number or `null` and format it for display.
+
+Fields ending in the word `version`, `build`, `id`, `code`, `zip`, `postcode`, `phone`, `sku`, `label`, `name`, `title` or `sqlstate` are exempt. Word boundaries include underscores, hyphens and camel case. The same exemption applies to `_epoch_ns`, `_sats`, `_msats`, `_rfc3339`, `_rfc3339_date`, `_rfc3339_time`, `_bcp47`, `_utc_offset`, `_url` and `_secret`, and to untyped text scalars.
+
+The `missing_suffix` advisory suggests a unit, format or sensitivity marker when an unmarked field name and its scalar or array elements suggest a duration, monetary amount, timestamp or credential. The author decides whether that interpretation applies.
+
+A completed `afdata lint` report always has `violations` and `advisories` arrays. Every entry has `rule_id`, `pointer` and `message`. With zero violations, the CLI emits a result with `ok: true` and exits 0, including when it has suggestions. With any violation it emits a `lint_failed` error with both arrays and exits 1. `--violations-only` skips advisory analysis and leaves `advisories` empty. For JSONL, pointers start with the one-based nonempty record number. A parse error identifies the physical line.
 
 ### Duration
 
@@ -126,7 +123,7 @@ These suffixes identify strings with a strict external format. They are semantic
 | `_rfc3339_date` | RFC 3339 full-date string | `invoice_due_rfc3339_date: "2026-06-13"` |
 | `_rfc3339_time` | RFC 3339 partial-time string | `market_open_rfc3339_time: "09:30:00"` |
 
-`*_bcp47` names a field whose string value is a BCP-47 language tag, such as `language_bcp47: "zh-CN"` or `content_language_bcp47: "en-US"`. AFDATA validates the tag's *structure* — hyphen-separated ASCII-alphanumeric subtags with a 2–3 letter primary language subtag — which rejects the common POSIX-locale form `zh_CN` (underscore), an over-long primary like `chinese`, and other malformed tags. It does **not** check the IANA subtag registry, so a structurally well-formed but unregistered tag like `zz-ZZ` still passes; a tool needing that stronger guarantee validates further. The `is_valid_bcp47` helper and `afdata lint` apply exactly this structural check.
+`*_bcp47` names a field whose string value is a BCP-47 language tag, such as `language_bcp47: "zh-CN"` or `content_language_bcp47: "en-US"`. AFDATA validates the tag's *structure* — hyphen-separated ASCII-alphanumeric subtags with a 2–3 letter primary language subtag, or a case-insensitive `x` or `i` lead followed by at least one subtag — which rejects the common POSIX-locale form `zh_CN` (underscore), an over-long primary like `chinese`, and other malformed tags. It does **not** check the IANA subtag registry, so a structurally well-formed but unregistered tag like `zz-ZZ` still passes; a tool needing that stronger guarantee validates further. A private-use `x` marker must introduce at least one subtag. The `is_valid_bcp47` helper and `afdata lint` apply this structural check.
 
 `*_utc_offset` names a fixed offset from UTC. Canonical persisted and structured output values are `"UTC"` or `±HH:MM`, with `HH` in `00..23` and `MM` in `00..59`; zero offsets normalize to `"UTC"`. Examples: `timezone_utc_offset: "+08:00"`, `report_utc_offset: "-05:00"`. This is intentionally not an IANA timezone name: do not use `Asia/Shanghai`, `America/Los_Angeles`, DST rules, or timezone databases in this field.
 
@@ -298,7 +295,7 @@ the spans is copied through unchanged.
 
 **A hash route carries its parameters after a `?`.** A hash router reads `#/cb?token=x` as a route followed by parameters at the first `?`, while a form reader keeps that `?` inside a parameter value. Both readings are redacted: the whole fragment first gets the secret-parameter rule, so a secret value absorbs any `?` in it (`#token_secret=a?b` → `#token_secret=***`); then the text after the first `?` that survives gets the rule again (`#a=b?token_secret=x` → `#a=b?token_secret=***`).
 
-**A nested URL in a parameter value is redacted too.** A redirect target (`?next=https://b/cb?token_secret=x`) carries its own parameters. When a parameter value, form-decoded, is itself a single URL whose redaction changes it, the redacted URL replaces the value in place if the value was not encoded, and `***` replaces the whole value if it was, since its encoded bytes cannot be edited surgically. Inspection follows at most 16 URLs in a chain, counting the outer URL; any deeper URL value becomes `***` without further inspection so untrusted redirect chains cannot exhaust the call stack.
+**A nested URL in a parameter value is redacted too.** A redirect target (`?next=https://b/cb?token_secret=x`) carries its own parameters. When a parameter value, form-decoded, is itself a single URL whose redaction changes it, the redacted URL replaces the value in place if the value was not encoded, and `***` replaces the whole value if it was, since its encoded bytes cannot be edited surgically. The same rule applies to nested relative references containing `?` or `#` without whitespace, `@` or `://`. Inspection follows at most 16 URLs in a chain, counting the outer URL; any deeper URL value becomes `***` without further inspection so untrusted redirect chains cannot exhaust the call stack.
 
 **A password containing an unencoded delimiter.** Hand-written connection strings put `?`, `#` or `/` inside a password, which ends the authority early and leaves the rest of the password in the query, fragment or path. These rules keep it from leaking:
 - When a `:` precedes the first `?`/`#` and an `@` follows it before the first `/`, the userinfo runs to that `@` (how libpq reads the string): `postgres://u:p#x@h/db` → `postgres://u:***@h/db`.
@@ -325,8 +322,11 @@ sigil, or a `://` scheme separator — for example a schemeless connection strin
 `user:pass@host:5432/db`, which has no scheme anchor for the surgical span
 logic, or a URL behind a non-whitespace prefix such as a BOM, a zero-width
 space, or a label (`链接https://h/?token_secret=…`), whose secret the span logic
-cannot reach. A schemeless value free of `@`, `://`, and whitespace (e.g. a
-relative URL `/cb?page=2`) still passes through unchanged. The `secret_names` list applies
+cannot reach. A schemeless value free of `@`, `://`, and whitespace is a relative
+reference (`/cb?page=2`, `?page=2`, `cb#frag`): it has no authority to scrub,
+but its query and fragment are redacted by exactly the parameter rule an
+absolute URL gets, so `/cb?code_secret=x` becomes `/cb?code_secret=***` and a
+relative value with no secret-named parameter passes through byte-for-byte. The `secret_names` list applies
 to query-parameter names inside these values as well. (A field carrying both
 meanings, e.g. `token_url_secret`, ends in `_secret` and so its whole value is
 redacted to `***`.)
@@ -493,8 +493,13 @@ handwritten and shows fixed, required, optional, and output arguments, naming
 a closed value set inline (`--output <json|yaml|plain>`) and redacting secret
 values as placeholders. A fixed argument whose own default already satisfies
 it is shown bracketed, because the parser accepts the call without it.
-`notes` and `defaults` are keyed by the spelling `usage` uses. Subcommands
-sort deterministically; shapes keep their registration order.
+`notes` and `defaults` are keyed by the spelling `usage` uses. Defaults
+are public values for arguments the caller may omit. A default that applies
+only to certain shapes is qualified in those shapes' `about` descriptions.
+When a spelling takes different defaults across shapes, each value is
+described in its shape and the command-level map omits that spelling.
+Secret and URL argument defaults are never published. Subcommands sort
+deterministically; shapes keep their registration order.
 
 Help-v2 is an invocation contract, not a catalog of every domain outcome.
 Command-specific idempotency, runtime error codes, side effects, and recovery
@@ -509,18 +514,21 @@ arguments: stdout remains empty, stderr receives one strict JSON error event,
 and the process exits 2. The failure is named by `error.code` — one
 `cli_*` code per failure kind, beside the `document_*` codes and read the same
 way — with a safe argument spelling or the failure category in `message` and
-the next command to run in `hint`. Neither ever carries a raw value. A CLI not
-compiled from a registry
-reports the generic `cli_error`; see
+the next command to run in `hint`. Neither ever carries a raw value. A CLI
+without a registry can report the generic `cli_error`. The Bash argument kit
+uses that code for most usage errors and `cli_duplicate_argument` for
+repeated options and flags. See
 [`protocol-v1.schema.json`](protocol-v1.schema.json).
 
 **Version output.** The registry automatically adds version as a root-only
 lifecycle combination. It emits
 `{"kind":"result","result":{"code":"version","name":"<name>","version":"<semver>"},"trace":{}}`
-through `CliSpec.lifecycle_output`. Past the root the spelling is the
+through `CliSpec.lifecycle_output`. The payload also includes the human-facing
+`display_name` and opaque `build` when those values are configured and
+nonempty. Past the root the spelling is the
 application's: a subcommand that declares `--version` receives its own
 argument, and one that does not rejects the token as
-`unregistered_combination`.
+`cli_unregistered_combination`.
 
 ### Environment variables
 
@@ -671,11 +679,13 @@ CLI tools should support multiple output formats:
 
 Default is tool-defined. Human-facing interactive use commonly defaults to `plain` (human-formatted values); scripting/automation contexts use `json` or `yaml` (both structure-preserving).
 
+**`--log` filters.** A filter set is built from the flag's comma-split entries by one normalization, the same in every SDK: each entry is trimmed of ASCII whitespace (space, tab, LF, FF, CR), its ASCII letters are lowercased (every other character is left as written), duplicates are dropped keeping first-seen order, and empty entries are removed. The rule is ASCII-only on purpose: event names are identifiers, and Unicode case mapping and whitespace sets differ between runtimes, so a filter would otherwise select different events depending on which SDK parsed it. An empty set enables nothing (filtering is opt-in); the single word `all` enables every event; otherwise an event is enabled iff its ASCII-lowercased name starts with any filter. The set is immutable once built. `--output` and `--output-to` values are matched exactly (no trimming, no case folding) and a rejected value yields the value-safe messages `invalid --output format: expected json, yaml, or plain` and `unsupported --output-to: expected split, stdout, or stderr`. These rules, with the `cli_error` and version events, are pinned by [`spec/fixtures/cli_primitives.json`](fixtures/cli_primitives.json).
+
 JSON is the canonical format. YAML mirrors it exactly — same keys, same values, different syntax. Plain derives a lossy, human-formatted view from it.
 
 **All CLI output formats automatically redact `_secret` fields.** Matching recognizes `_secret` and `_SECRET` only. Any `_secret` value — scalar, object, or array — is replaced with `***`. Legacy field names can be protected by passing `OutputOptions.redaction.secret_names` at serialization time; this opt-in list is exact field-name equality. The `Raw` output style disables Plain's formatting suffix stripping while keeping the selected redaction policy; YAML is always structure-preserving regardless of `OutputStyle`.
 
-**One policy, three paths, and a scope that only exists on one of them.** The redaction policy governs structured values, argv, and standalone URLs alike. `Off` disables all three. `TraceOnly` narrows redaction to the `trace` subtree of a *structured value*, and narrows nothing else: a command line and a bare URL have no non-`trace` half to leave alone, so both are redacted in full, exactly as under the default. `TraceOnly` says *where* to redact inside a value, never *how much* to redact overall — reading it as "off" for argv and URLs would turn a scoping option into a silent opt-out on the two paths that exist to make diagnostics safe.
+**One policy, three paths, and a scope that only exists on one of them.** The redaction policy governs structured values, argv, and standalone URLs alike. `Off` disables all three. `TraceOnly` narrows redaction to the `trace` subtree of a *structured value*, including the `trace` field itself when it is explicitly secret, and narrows nothing else: a command line and a bare URL have no non-`trace` half to leave alone, so both are redacted in full, exactly as under the default. `TraceOnly` says *where* to redact inside a value, never *how much* to redact overall — reading it as "off" for argv and URLs would turn a scoping option into a silent opt-out on the two paths that exist to make diagnostics safe.
 
 **Stripping the `_secret` suffix is the companion of having redacted the value, never an unconditional rename.** Plain drops the suffix only from a field whose value is the `***` marker. Where redaction did not apply — `Off`, or a field outside `trace` under `TraceOnly` — the suffix stays, because removing it would emit the live secret *and* delete the only mark saying it is one, leaving nothing downstream to protect. So `Off` renders `api_key_secret=sk-live-xxx`, not `api_key=sk-live-xxx`. This makes the registry's `strip_key: true` for `_secret` a statement about the default policy, under which every such value is redacted.
 
@@ -684,9 +694,15 @@ JSON is the canonical format. YAML mirrors it exactly — same keys, same values
 - **YAML** — multi-line, original keys, raw values (same semantics as JSON), keys sorted, secrets redacted by default
 - **Plain** — single-line logfmt, human-readable, formatting suffixes stripped, values formatted, secrets redacted by default
 
+### Native values
+
+SDKs replace ill-formed Unicode in string values and object keys with U+FFFD before redaction and rendering. Finite integer, floating-point and decimal numbers (a decimal type such as Python's `Decimal` included) remain numbers. Non-finite native numbers use the string `<unsupported:number>`; the Rust SDK receives `serde_json::Value`, where serde has already turned a non-finite float into null before AFDATA sees it, so this rule applies to the SDKs that accept native values. Exceptions use their message. Time values with a known offset use UTC RFC 3339 with the available fractional precision. Byte sequences use standard padded Base64. Mappings with string or integer keys become objects, integer keys written in decimal; a mapping with any other key type is `<unsupported:TYPE>` as a whole. Sets become arrays. Set order follows the language's iteration contract where it guarantees an order. Other values without a supported JSON representation use `<unsupported:TYPE>`, where TYPE is a native type name.
+
 ### yaml
 
 Each JSON line becomes a YAML document, separated by `---`. Strings always quoted to avoid YAML pitfalls (`no` → `false`, `3.0` → float). YAML is **structure-preserving**, like JSON: it keeps every key and value as written — no suffix stripping, no value reformatting beyond the canonical number form under *Number rendering* below — regardless of `PlainStyle`. **Secrets automatically redacted.**
+
+In keys and values, `\\`, `"`, NUL (`\0`), backspace (`\b`), tab (`\t`), line feed (`\n`), vertical tab (`\v`), form feed (`\f`) and carriage return (`\r`) take their short escapes; every other character in U+0000–U+001F, U+007F–U+009F, U+2028, U+2029, U+FFFE and U+FFFF is written as `\uXXXX` with four lowercase hexadecimal digits.
 
 ```yaml
 ---
@@ -713,7 +729,7 @@ trace:
 Single-line [logfmt](https://brandur.org/logfmt) style. In the default readable style, **formatting suffixes are stripped from keys.** **Secrets automatically redacted.**
 
 - Nested keys use dot notation: `trace.duration=1.28s`
-- Values containing ASCII space, tab, newline, carriage return, form feed, vertical tab, NBSP, `=`, `"`, or `\` are quoted; `\`, `"`, newline, carriage return, tab, form feed, and vertical tab are escaped so each record stays one physical line
+- Quote keys and values containing ASCII space, NBSP, Unicode control characters (category Cc), U+2028, U+2029, equals, double quotes, or backslashes. Escape backslashes and double quotes with a backslash. Escape control characters, U+2028, and U+2029 as `\u{XXXX}` with four lowercase hexadecimal digits so records stay on one physical line.
 - Arrays are comma-joined: `fields=email,age`. An object or array inside an array is written as compact JSON with keys sorted as below and every number in the canonical form under *Number rendering*: `[{"b":1.0,"a":1e5}]` → `{"a":100000,"b":1}`
 - Null values are empty: `RUST_LOG=`
 
@@ -871,7 +887,13 @@ an emitter built from the resolved plan (`CliEmitter::from_plan`). Every write,
 raw bytes included, goes through that emitter, which records the first failed
 write; `CliEmitter::exit_code` then treats a closed reader as success and any
 other write failure as exit **4**, with `output_write_failed` as the standard
-error code. Every SDK's emitter applies the same rule.
+error code. Every SDK's emitter applies the same rule, including when the
+write is the last thing the process does and the reader (`prog | head -c 10`)
+closed the pipe long before: the write must fail inside the emitter's own call,
+not later and elsewhere, so a runtime that would kill the process with SIGPIPE
+(Go) ignores that signal for the process streams, and one whose stream writes
+report failure asynchronously (Node) writes synchronously to the descriptor.
+`tests/closed_reader_e2e.sh` pins this for every SDK.
 `cli_output_setup_failed_event` constructs an `output_setup_failed` diagnostic.
 Codes 0, 1, 2, and 4 are reserved and appear in generated CLI references.
 
@@ -1068,16 +1090,16 @@ Missing `trace` makes debugging harder. Agents can't analyze performance, cost, 
 The `validate_protocol_event(event, strict)` / `validate_protocol_stream(events, strict)` APIs enforce protocol compliance. With `strict=false`, only mandatory MUST rules are enforced: envelope shape, error payload requirements, and finite-stream lifecycle. With `strict=true` (the default in Python/TS), additional recommendations are required:
 
 - every event includes an object-valued `trace`
-- every error payload includes `retryable` as a boolean
+- every error payload includes `retryable`
 
 Passing the base validator proves mandatory conformance only. Use the strict validator when claiming conformance with these recommendations. Structured version metadata may intentionally use the base profile when no execution trace exists.
 
-The typed protocol reader accepts the base profile. An absent `error.retryable`
-is represented as an optional/nullable value, distinct from `false`; callers
-requiring strict recommendations validate explicitly before decoding. A
-present `retryable` that is not a boolean (`"false"`, `null`) fails base
-validation in every SDK rather than reading as absent. Every reader also
-refuses `NaN` and `Infinity`, which are not JSON numbers.
+Both profiles require a boolean for `error.retryable` whenever the field is
+present. The typed protocol reader accepts the base profile and represents
+an absent `error.retryable` as an optional or nullable value, distinct from
+`false`. Callers requiring strict recommendations validate explicitly before
+decoding. Every reader also refuses `NaN` and `Infinity`, which are not JSON
+numbers.
 
 Every reader decodes a line by the same rules, so a line one SDK accepts is
 accepted by all four and reads the same:
@@ -1085,11 +1107,11 @@ accepted by all four and reads the same:
 - A repeated object key is not an error; its last value wins, as with
   `JSON.parse`. That includes the envelope's own keys, so
   `{"kind":"error",…,"kind":"result"}` is a result event.
-- A `\u` escape that names half of a UTF-16 surrogate pair without its other
-  half (`"\ud800"`, `"\udc00"`, `"\ud800A"`) is invalid JSON. It encodes
-  no character, and readers would otherwise disagree on keeping it, replacing
-  it with U+FFFD, or rejecting it. An escaped pair (`"😀"`) is one
-  character.
+- Input must be valid Unicode, including values discarded by duplicate keys.
+  Readers that accept byte strings require valid UTF-8. Lone surrogate code
+  units are invalid both in native strings and in `\u` escapes such as
+  `"\ud800"`, `"\udc00"`, and `"\ud800A"`. An escaped pair
+  (`"\ud83d\ude00"`) encodes one character (`"😀"`).
 - Arrays and objects nest at most 127 deep, counting the envelope object;
   a deeper line is invalid. The bound keeps a hostile line from exhausting a
   recursive decoder's stack, and 127 is where `serde_json`, the Rust reader,
@@ -1217,7 +1239,7 @@ Field names encode semantics:
 
 **JSON** (raw, for machines):
 ```json
-{"kind":"log","log":{"message":"startup","level":"info","event":"startup","config":{"api_key_secret":"***","endpoint":"https://storage.example.com","timeout_s":30,"max_file_size_bytes":10737418240},"args":{"input_path":"/data/backup.tar.gz","compression_level":9}},"trace":{}}
+{"kind":"log","log":{"args":{"compression_level":9,"input_path":"/data/backup.tar.gz"},"config":{"api_key_secret":"***","endpoint":"https://storage.example.com","max_file_size_bytes":10737418240,"timeout_s":30},"event":"startup","level":"info","message":"startup","timestamp_epoch_ms":1710000000000},"trace":{}}
 ```
 
 **YAML** (structured, original keys/values — same semantics as JSON, machine-readable):
@@ -1236,12 +1258,13 @@ log:
   event: "startup"
   level: "info"
   message: "startup"
+  timestamp_epoch_ms: 1710000000000
 trace: {}
 ```
 
 **Plain** (single-line logfmt, formatting suffixes stripped, for compact scanning):
 ```
-kind=log log.args.compression_level=9 log.args.input_path=/data/backup.tar.gz log.config.api_key=*** log.config.endpoint=https://storage.example.com log.config.max_file_size=10.0GiB log.config.timeout=30s log.event=startup log.level=info log.message=startup
+kind=log log.args.compression_level=9 log.args.input_path=/data/backup.tar.gz log.config.api_key=*** log.config.endpoint=https://storage.example.com log.config.max_file_size=10.0GiB log.config.timeout=30s log.event=startup log.level=info log.message=startup log.timestamp=2024-03-09T16:00:00.000Z trace={}
 ```
 
 Note:

@@ -3,7 +3,7 @@ import json
 import sys
 
 import pytest
-from io import StringIO
+from io import BytesIO, StringIO
 from agent_first_data import (
     OutputFormat,
     OutputTo,
@@ -74,7 +74,7 @@ def test_parse_log_filters_preserves_order():
 # ── build_cli_error ───────────────────────────────────────────────────────────
 
 def test_build_cli_error_required_fields():
-    v = build_cli_error("missing --sql")
+    v = build_cli_error("missing --sql").to_dict()
     assert v["kind"] == "error"
     assert v["error"]["code"] == "cli_error"
     assert v["error"]["message"] == "missing --sql"
@@ -86,7 +86,7 @@ def test_build_cli_error_required_fields():
 
 def test_build_cli_error_is_valid_json():
     import json
-    v = build_cli_error("oops")
+    v = build_cli_error("oops").to_dict()
     s = render(v, OutputFormat.JSON)
     parsed = json.loads(s)
     assert parsed["kind"] == "error"
@@ -94,19 +94,19 @@ def test_build_cli_error_is_valid_json():
 
 
 def test_build_cli_error_with_hint():
-    v = build_cli_error("bad flag", hint="try --help")
+    v = build_cli_error("bad flag", hint="try --help").to_dict()
     assert v["error"]["hint"] == "try --help"
 
 
 def test_build_cli_error_without_hint_has_no_hint_key():
-    v = build_cli_error("oops")
+    v = build_cli_error("oops").to_dict()
     assert "hint" not in v["error"]
 
 
 def test_build_cli_error_never_raises_on_empty_message():
     # L1: build_cli_error must never raise. An empty message is substituted
     # with a placeholder so the internal json_error(...).build() cannot fail.
-    v = build_cli_error("")
+    v = build_cli_error("").to_dict()
     assert v["kind"] == "error"
     assert v["error"]["code"] == "cli_error"
     assert v["error"]["message"] == "unspecified error"
@@ -494,7 +494,7 @@ def test_finish_returns_1_on_lifecycle_violation():
 
 
 def test_build_cli_version_standard_shape():
-    v = build_cli_version("agent-cli", "Agent CLI Example", "1.2.3", "abc1234")
+    v = build_cli_version("agent-cli", "Agent CLI Example", "1.2.3", "abc1234").to_dict()
     assert v["kind"] == "result"
     assert v["result"]["code"] == "version"
     assert v["result"]["name"] == "agent-cli"
@@ -506,7 +506,7 @@ def test_build_cli_version_standard_shape():
 
 
 def test_build_cli_version_omits_absent_display_name_and_build():
-    v = build_cli_version("agent-cli", None, "1.2.3", None)
+    v = build_cli_version("agent-cli", None, "1.2.3", None).to_dict()
     result = v["result"]
     assert result["name"] == "agent-cli"
     assert result["version"] == "1.2.3"
@@ -578,3 +578,62 @@ def test_exit_code_reports_stream_mode_failure_once_on_stderr(capsys):
     assert emitter.exit_code(0) == 4
     lines = capsys.readouterr().err.splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["error"]["code"] == "output_write_failed"
+
+
+def test_custom_broken_pipe_descriptor_is_not_redirected(monkeypatch):
+    class CustomWriter(_BrokenPipeWriter):
+        def fileno(self):
+            return 42
+
+    def unexpected_dup(*_):
+        pytest.fail("a caller-owned descriptor was redirected")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("os.dup2", unexpected_dup)
+        emitter = CliEmitter.stream(CustomWriter(), OutputFormat.JSON)
+        with pytest.raises(BrokenPipeError):
+            emitter.emit_progress("working")
+        assert emitter.exit_code(1) == 0
+
+
+@pytest.mark.parametrize("method,args", [("emit_progress", ("",)), ("emit_log", ("info", ""))])
+@pytest.mark.parametrize("strict", [False, True])
+def test_empty_messages_follow_the_protocol_profile(method, args, strict):
+    sink = StringIO()
+    emitter = CliEmitter.stream(sink, OutputFormat.JSON)
+    if strict:
+        emitter = emitter.with_strict_protocol()
+    getattr(emitter, method)(*args)
+    assert json.loads(sink.getvalue())[method.removeprefix("emit_")]["message"] == ""
+
+
+def test_raw_output_completes_short_writes():
+    class ShortBytes(BytesIO):
+        def write(self, value):
+            return super().write(value[:1])
+
+    class ShortText(StringIO):
+        def write(self, value):
+            return super().write(value[:1])
+
+    for sink, payload in [(ShortBytes(), b"abc"), (ShortText(), "a世界")]:
+        assert CliEmitter.stream(sink, OutputFormat.JSON).finish_raw(payload) == 0
+        assert sink.getvalue() == payload
+
+
+def test_raw_output_rejects_zero_progress():
+    class StalledWriter:
+        def write(self, value):
+            return 0
+
+    assert CliEmitter.stream(StalledWriter(), OutputFormat.JSON).finish_raw(b"abc") == 4
+
+
+def test_cli_emitter_writes_native_surrogates_as_replacement_characters():
+    sink = BytesIO()
+    from io import TextIOWrapper
+
+    writer = TextIOWrapper(sink, encoding="utf-8", write_through=True)
+    emitter = CliEmitter.stream(writer, OutputFormat.JSON)
+    assert emitter.finish_result({"native\ud800": "a\udfffb"}) == 0
+    assert json.loads(sink.getvalue())["result"] == {"native\ufffd": "a\ufffdb"}

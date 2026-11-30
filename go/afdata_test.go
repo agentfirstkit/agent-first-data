@@ -2,6 +2,7 @@ package afdata
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func fixturesDir() string {
@@ -846,15 +848,15 @@ func TestOutputJsonStructWithUnsupportedFieldDoesNotLeakSecrets(t *testing.T) {
 	if err := json.Unmarshal([]byte(got), &parsed); err != nil {
 		t.Fatalf("failed to parse OutputJson: %v (%s)", err, got)
 	}
-	meta, ok := parsed["meta"].(string)
+	meta, ok := parsed["meta"].(map[string]any)
 	if !ok {
-		t.Fatalf("expected meta to be string, got %T (%v)", parsed["meta"], parsed["meta"])
+		t.Fatalf("expected meta to be object, got %T (%v)", parsed["meta"], parsed["meta"])
 	}
-	if !strings.HasPrefix(meta, "<unsupported:") {
-		t.Errorf("meta = %q, want prefix <unsupported:", meta)
+	if meta["fn"] != "<unsupported:func()>" {
+		t.Errorf("meta.fn = %v, want <unsupported:func()>", meta["fn"])
 	}
-	if _, ok := parsed["meta"]; !ok {
-		t.Fatal("expected meta key in output")
+	if meta["api_key_secret"] != "***" {
+		t.Errorf("meta.api_key_secret = %v, want ***", meta["api_key_secret"])
 	}
 }
 
@@ -1429,6 +1431,32 @@ func TestStructuralRouteRedaction(t *testing.T) {
 		}
 		if got := redactor.IsSecretPath(path); got != tc["secret"].(bool) {
 			t.Errorf("%v: got secret = %v, want %v", tc["path"], got, tc["secret"])
+		}
+	}
+}
+
+func TestNativeValuesNormalizeBeforeRendering(t *testing.T) {
+	value := map[string]any{
+		"key\xff": "a\xffb",
+		"error":   errors.New("failed"),
+		"time":    time.Date(2026, 1, 1, 8, 0, 0, 120000000, time.FixedZone("UTC+8", 8*3600)),
+		"bytes":   []byte{1, 2, 255},
+		"number":  math.Inf(1),
+	}
+	want := map[string]any{
+		"key\ufffd": "a\ufffdb",
+		"error":     "failed",
+		"time":      "2026-01-01T00:00:00.12Z",
+		"bytes":     "AQL/",
+		"number":    "<unsupported:number>",
+	}
+	if got := RedactedValue(value); !deepEqual(got, want) {
+		t.Errorf("got %#v, want %#v", got, want)
+	}
+	for _, format := range []OutputFormat{OutputFormatJson, OutputFormatYaml, OutputFormatPlain} {
+		got := Render(value, format, OutputOptions{})
+		if !strings.Contains(got, "a\ufffdb") || !strings.Contains(got, "key\ufffd") {
+			t.Errorf("%s: %q", format, got)
 		}
 	}
 }

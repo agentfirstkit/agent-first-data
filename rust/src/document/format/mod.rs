@@ -443,3 +443,15 @@ mod tests {
         assert_eq!(Format::detect(Path::new("README.markdown")), None);
     }
 }
+
+/// Edit a document body while retaining its leading UTF-8 byte-order mark.
+#[cfg(any(feature = "toml", feature = "ini"))]
+fn keep_bom(
+    content: &str,
+    edit: impl FnOnce(&str) -> DocumentResult<String>,
+) -> DocumentResult<String> {
+    match content.strip_prefix('\u{feff}') {
+        Some(body) => edit(body).map(|edited| format!("\u{feff}{edited}")),
+        None => edit(content),
+    }
+}
