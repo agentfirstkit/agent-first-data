@@ -2278,13 +2278,15 @@ mod tests {
 
     #[test]
     fn personal_folders_use_the_supplied_environment() -> Result<(), SkillError> {
-        let env = BTreeMap::from([("HOME".into(), "/h".into())]);
+        // An absolute path on every platform: `/h` is not absolute on Windows.
+        let home = std::env::temp_dir().join("h");
+        let env = BTreeMap::from([("HOME".into(), home.display().to_string())]);
         assert_eq!(
             personal_skills_dirs(&env)?,
             [
-                Path::new("/h/.agents/skills"),
-                Path::new("/h/.claude/skills"),
-                Path::new("/h/.gemini/config/skills"),
+                home.join(".agents/skills"),
+                home.join(".claude/skills"),
+                home.join(".gemini/config/skills"),
             ]
         );
         let env = BTreeMap::from([("HOME".into(), "relative".into())]);
