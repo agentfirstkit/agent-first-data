@@ -1,6 +1,6 @@
 ---
 name: agent-first-data
-description: Apply and review Agent-First Data (AFDATA) for structured field names, unit suffixes, secret and URL redaction, JSON/YAML/plain rendering, protocol events, logs, agent-facing CLI output, help, and value sources, safe dot-path edits to JSON/TOML/YAML/dotenv/INI or Markdown frontmatter, read-only Markdown structure and property lists (plist), and AFDATA-style Bash scripts. Use proactively for configs, logs, transport payloads, database or wire fields, public/persistent names, CLI design, and structured-data shell work.
+description: Use when writing or editing a Bash script or shell command that deletes a path built from a variable (rm -rf), reads JSON/TOML/YAML/dotenv/INI/plist, Markdown frontmatter, or Markdown heading structure (instead of jq, grep, sed, or python3 -c), edits such a file by key, parses script arguments, or emits logs and results. Also use when naming or reviewing fields, configs, logs, database columns, or wire/API payloads, where AFDATA puts units, formats, and secrecy into the field name (timeout_ms, api_key_secret), and when building agent-facing CLI output, protocol events, structured help, or value sources. Covers secret and URL redaction and JSON/YAML/plain rendering.
 ---
 
 <!-- Canonical source: skills/agent-first-data/SKILL.md. -->
@@ -8,7 +8,24 @@ description: Apply and review Agent-First Data (AFDATA) for structured field nam
 # Agent-First Data
 
 Apply AFDATA at structured-data boundaries. Field names carry units, formats,
-and sensitivity so an agent can interpret values without extra prose.
+and sensitivity so an agent can interpret values without extra prose; paths
+handed to a destructive command carry what they are supposed to be, and are
+checked before anything is removed.
+
+## The afdata CLI
+
+The shell rules and checks below run through the `afdata` CLI. If `afdata` is
+not on `PATH`, install it before falling back to anything else:
+
+```bash
+brew install agentfirstkit/tap/afdata   # macOS / Linux
+scoop bucket add agentfirstkit https://github.com/agentfirstkit/scoop-bucket && scoop install afdata   # Windows
+cargo install agent-first-data          # anywhere with a Rust toolchain
+```
+
+Prebuilt archives are at https://github.com/agentfirstkit/agent-first-data/releases.
+If none of these can run, say so instead of silently substituting `jq`,
+`python3 -c`, or a bare `rm -rf`.
 
 ## Start with the smallest source
 
@@ -59,6 +76,23 @@ protocol fields, or help fields.
 - Before renaming a public API, wire, database, or persistent field, explain
   the compatibility impact and obtain approval.
 
+## Shell decisions
+
+These apply to a one-off command as much as to a script.
+
+- Before deleting a path built from a variable, name what it must be and let
+  the guard check it: `afdata_remove TYPE VALUE` in a script that loads the
+  Bash kit; otherwise assign first and delete the checked path,
+  `target="$(afdata guard tmp_path "$dir")" && rm -rf -- "$target"`. Never put
+  `$(afdata guard ...)` inside the `rm` operand itself; its failure is lost.
+- Move a person's own files with `afdata_trash`; it refuses rather than deletes
+  when the move cannot be undone. Build output and scratch use `afdata_remove`.
+- Read structured files with `afdata value`, `get`, `keys`, or `values`, and
+  edit them with `afdata set`; never `jq`, `grep`, `sed`, or `python3 -c`.
+- When a script parses arguments, emits logs or results, or runs child
+  processes, use the Bash kit instead of hand-written option parsing or ad hoc
+  JSON.
+
 ## Implementation workflow
 
 1. Identify the serialization boundary and whether the output is a finite
@@ -84,7 +118,7 @@ https://agentfirstkit.com/agent-first-data/docs/ as `rust`, `go`, `python`, and
 
 ## CLI checks
 
-Use `afdata` when it is available:
+Validate with `afdata`:
 
 ```bash
 afdata lint payload.json

@@ -3408,22 +3408,13 @@ mod skill_tests {
     fn resolves_registered_skill_admin_combination() {
         let cli = afdata_cli_spec().unwrap();
         let parsed = cli
-            .resolve_from([
-                "afdata",
-                "skill",
-                "status",
-                "--agent",
-                "opencode",
-                "--scope",
-                "workspace",
-            ])
+            .resolve_from(["afdata", "skill", "status", "--scope", "workspace"])
             .unwrap();
         let agent_first_data::CliOutcome::Run(invocation) = parsed else {
             panic!("expected a resolved skill status");
         };
-        assert_eq!(invocation.combination_id(), "skill-status-agent");
+        assert_eq!(invocation.combination_id(), "skill-status-standard");
         assert_eq!(invocation.action_id(), "skill_status");
-        assert_eq!(invocation.text("agent").unwrap(), "opencode");
         assert_eq!(invocation.text("scope").unwrap(), "workspace");
     }
 

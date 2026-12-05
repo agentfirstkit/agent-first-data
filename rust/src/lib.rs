@@ -34,7 +34,7 @@
 //! - (feature `skill`): [`skill::validate_skill`] / [`skill::validate_skill_named`] — strict
 //!   Agent Skills `SKILL.md` front-matter validation
 //! - (feature `skill-admin`): [`skill::run_skill_admin`] — install/uninstall/status a spore's
-//!   embedded Agent Skill across Codex, Claude Code, opencode, and Hermes; returns a typed
+//!   embedded Agent Skill in the standard skill folders or one explicit directory; returns a typed
 //!   [`skill::SkillReport`]. With `cli`, [`skill::skill_cli_commands`] and [`skill::SkillCliRequest`] mount the
 //!   standard `skill status` / `install` / `uninstall` verbs on a program's own CLI
 //! - (feature `tracing`): [`afdata_tracing::AfdataLayer`] is a composable AFDATA

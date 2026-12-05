@@ -305,8 +305,7 @@ run_package() {
   # assert the installed tree covers the source skill tree — this guards against
   # the installer silently dropping bundled assets, and against a new reference
   # file drifting out of the CLI's declared asset list.
-  "$afdata_bin" skill install --agent claude-code --scope personal \
-    --skills-dir "$rust_smoke/skills" --force >/dev/null
+  "$afdata_bin" skill install --skills-dir "$rust_smoke/skills" --force >/dev/null
   while IFS= read -r src_file; do
     rel="${src_file#"$ROOTPATH/skills/agent-first-data/"}"
     if [ ! -f "$rust_smoke/skills/agent-first-data/$rel" ]; then

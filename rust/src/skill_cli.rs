@@ -6,8 +6,8 @@
 //! argument mixes are legal, translate the resolved values back into
 //! [`SkillOptions`], and turn the report or error into a protocol event. Those
 //! rules are the same for every program that ships a skill, and a program that
-//! writes its own copy drifts: a new agent missing from its enum, a fallback
-//! that silently maps an unknown value to `all`, a generic error code in place
+//! writes its own copy drifts: a scope missing from its enum, a fallback
+//! that silently maps an unknown value to a default, a generic error code in place
 //! of [`SkillErrorKind::code`], a lost `partial_report`. This module owns all
 //! of it, so the embedding program supplies only its [`SkillSpec`] and its
 //! output contract.
@@ -42,8 +42,8 @@
 //! ```
 
 use crate::skill::{
-    SkillAction, SkillAgentSelection, SkillError, SkillErrorKind, SkillOptions, SkillReport,
-    SkillScope, SkillSpec, run_skill_admin,
+    SkillAction, SkillError, SkillErrorKind, SkillLocation, SkillOptions, SkillReport, SkillScope,
+    SkillSpec, run_skill_admin,
 };
 use crate::{
     ArgSpec, CliEmitter, CliStop, Combination, CommandSpec, OutputSpec, ResolvedInvocation,
@@ -53,19 +53,6 @@ use crate::{
 /// The action ids [`skill_cli_commands`] registers, in verb order. Bind each
 /// to a handler that calls [`SkillCliRequest::from_invocation`].
 pub const SKILL_CLI_ACTIONS: [&str; 3] = ["skill_status", "skill_install", "skill_uninstall"];
-
-/// The fan-out `--agent` value, which is not an agent of its own.
-const EVERY_AGENT: &str = "all";
-
-/// Every named agent with its `--agent` spelling. The enum, the shape that
-/// accepts `--skills-dir`, and the translation back to a selection are all
-/// built from this one table, so a new agent is one line here.
-const AGENTS: [(&str, SkillAgentSelection); 4] = [
-    ("codex", SkillAgentSelection::Codex),
-    ("claude-code", SkillAgentSelection::ClaudeCode),
-    ("opencode", SkillAgentSelection::Opencode),
-    ("hermes", SkillAgentSelection::Hermes),
-];
 
 const SCOPES: [(&str, SkillScope); 2] = [
     ("personal", SkillScope::Personal),
@@ -100,14 +87,14 @@ const VERBS: [Verb; 3] = [
 /// The `skill` command group and its three verbs, for `spec`'s skill.
 ///
 /// Every combination uses `output`, so the verbs accept exactly the formats
-/// and routing the rest of the program does. Each verb has two shapes:
-/// `--agent all` (the default), and one named agent — the only shape that
-/// accepts `--skills-dir`, since an explicit directory belongs to one agent.
-/// The parser rejects the illegal mix, and `--help` shows both.
+/// and routing the rest of the program does. Each verb has two shapes: the
+/// standard folders at one `--scope` (the default), and one explicit
+/// `--skills-dir`. A scope says nothing about an explicit directory, so the
+/// parser rejects the mix, and `--help` shows both.
 #[must_use]
 pub fn skill_cli_commands(spec: &SkillSpec, output: &OutputSpec) -> Vec<CommandSpec> {
     let mut commands = vec![CommandSpec::new(["skill"]).about(format!(
-        "Manage the {} skill for Codex, Claude Code, opencode, and Hermes",
+        "Manage the {} skill. By default it uses the standard folders agents read skills from: the shared .agents/skills, .claude/skills, and, for personal scope, .gemini/config/skills. For an agent that reads only a folder of its own, pass that folder as --skills-dir",
         spec.title
     ))];
     commands.extend(VERBS.iter().map(|verb| verb_command(spec, *verb, output)));
@@ -136,51 +123,39 @@ fn verb_command(spec: &SkillSpec, verb: Verb, output: &OutputSpec) -> CommandSpe
     let mut command = CommandSpec::new(["skill", verb.command])
         .about(about)
         .arg(
-            ArgSpec::option_enum(
-                "--agent",
-                std::iter::once(EVERY_AGENT).chain(AGENTS.iter().map(|(name, _)| *name)),
-            )
-            .value_name("AGENT")
-            .default(EVERY_AGENT)
-            .about("Target agent"),
-        )
-        .arg(
             ArgSpec::option_enum("--scope", SCOPES.iter().map(|(name, _)| *name))
                 .value_name("SCOPE")
                 .default("personal")
-                .about("Skill scope"),
+                .about("Standard folders under the home directory (personal) or the current directory (workspace)"),
         )
         .arg(
             ArgSpec::option("--skills-dir", "PATH")
-                .about("Explicit skills directory; only valid with one named agent"),
+                .about("One skills directory to use instead of the standard folders"),
         );
-    let mut every_optional = vec!["scope"];
-    let mut named_optional = vec!["scope", "skills_dir"];
+    let mut standard_optional = vec!["scope"];
+    let mut directory_optional = Vec::new();
     if verb.takes_force {
         command = command.arg(ArgSpec::flag("--force").about(format!(
             "Overwrite or remove a skill at the target path that {} did not install",
             spec.marker_slug
         )));
-        every_optional.push("force");
-        named_optional.push("force");
+        standard_optional.push("force");
+        directory_optional.push("force");
     }
     command
         .combination(
-            Combination::new(format!("skill-{}-all", verb.command))
+            Combination::new(format!("skill-{}-standard", verb.command))
                 .action(action)
-                .about(format!("{shape_verb} every agent that supports the scope"))
-                .fixed("agent", EVERY_AGENT)
-                .optional(every_optional)
+                .about(format!("{shape_verb} the standard skill folders"))
+                .optional(standard_optional)
                 .output(output.clone()),
         )
         .combination(
-            Combination::new(format!("skill-{}-agent", verb.command))
+            Combination::new(format!("skill-{}-directory", verb.command))
                 .action(action)
-                .about(format!(
-                    "{shape_verb} one named agent; only this shape accepts --skills-dir"
-                ))
-                .fixed_one_of("agent", AGENTS.iter().map(|(name, _)| *name))
-                .optional(named_optional)
+                .about(format!("{shape_verb} one skills directory"))
+                .required(["skills_dir"])
+                .optional(directory_optional)
                 .output(output.clone()),
         )
 }
@@ -216,31 +191,18 @@ impl SkillCliRequest {
             .find(|verb| self::action_id(verb.action) == action_id)
             .ok_or_else(|| defect(&format!("action `{action_id}` is not a skill action")))?;
         let action = verb.action;
-        let agent_name = invocation.text("agent")?;
-        let agent = if agent_name == EVERY_AGENT {
-            SkillAgentSelection::All
+        let location = if invocation.declares("skills_dir") {
+            SkillLocation::Directory(invocation.text("skills_dir")?.to_string())
         } else {
-            lookup(&AGENTS, agent_name, "--agent").map_err(|detail| defect(&detail))?
-        };
-        let scope = lookup(&SCOPES, invocation.text("scope")?, "--scope")
-            .map_err(|detail| defect(&detail))?;
-        // Only the named-agent shape declares `--skills-dir`, and only verbs
-        // that can overwrite declare `--force`; the other shapes have nothing
-        // to read.
-        let skills_dir = if invocation.declares("skills_dir") {
-            invocation.optional_text("skills_dir")?.map(str::to_string)
-        } else {
-            None
+            SkillLocation::Standard(
+                lookup(&SCOPES, invocation.text("scope")?, "--scope")
+                    .map_err(|detail| defect(&detail))?,
+            )
         };
         let force = invocation.declares("force") && invocation.flag("force")?;
         Ok(Self {
             action,
-            options: SkillOptions {
-                agent,
-                scope,
-                skills_dir,
-                force,
-            },
+            options: SkillOptions { location, force },
         })
     }
 
@@ -406,13 +368,14 @@ mod tests {
     }
 
     #[test]
-    fn defaults_reach_every_personal_agent() {
+    fn defaults_reach_the_personal_standard_folders() {
         match resolve(&["skill", "status"]) {
             Ok((action, options)) => {
                 assert_eq!(action, SkillAction::Status);
-                assert_eq!(options.agent, SkillAgentSelection::All);
-                assert_eq!(options.scope, SkillScope::Personal);
-                assert_eq!(options.skills_dir, None);
+                assert_eq!(
+                    options.location,
+                    SkillLocation::Standard(SkillScope::Personal)
+                );
                 assert!(!options.force);
             }
             Err(error) => panic!("status must resolve: {error}"),
@@ -420,30 +383,21 @@ mod tests {
     }
 
     #[test]
-    fn every_registered_agent_translates() {
-        for (name, selection) in AGENTS {
-            match resolve(&["skill", "install", "--agent", name, "--force"]) {
+    fn every_registered_scope_translates() {
+        for (name, scope) in SCOPES {
+            match resolve(&["skill", "install", "--scope", name, "--force"]) {
                 Ok((action, options)) => {
                     assert_eq!(action, SkillAction::Install);
-                    assert_eq!(options.agent, selection);
+                    assert_eq!(options.location, SkillLocation::Standard(scope));
                     assert!(options.force);
                 }
-                Err(error) => panic!("--agent {name} must resolve: {error}"),
+                Err(error) => panic!("--scope {name} must resolve: {error}"),
             }
         }
     }
 
     #[test]
     fn serialized_names_are_the_cli_values() {
-        let every = serde_json::to_value(SkillAgentSelection::All).ok();
-        assert_eq!(
-            every.as_ref().and_then(|value| value.as_str()),
-            Some(EVERY_AGENT)
-        );
-        for (name, selection) in AGENTS {
-            let value = serde_json::to_value(selection).ok();
-            assert_eq!(value.as_ref().and_then(|value| value.as_str()), Some(name));
-        }
         for (name, scope) in SCOPES {
             let value = serde_json::to_value(scope).ok();
             assert_eq!(value.as_ref().and_then(|value| value.as_str()), Some(name));
@@ -458,25 +412,20 @@ mod tests {
     }
 
     #[test]
-    fn skills_dir_needs_one_named_agent() {
-        assert!(resolve(&["skill", "install", "--skills-dir", "/tmp/skills"]).is_err());
-        match resolve(&[
-            "skill",
-            "uninstall",
-            "--agent",
-            "codex",
-            "--scope",
-            "workspace",
-            "--skills-dir",
-            "/tmp/skills",
-        ]) {
-            Ok((action, options)) => {
-                assert_eq!(action, SkillAction::Uninstall);
-                assert_eq!(options.scope, SkillScope::Workspace);
-                assert_eq!(options.skills_dir.as_deref(), Some("/tmp/skills"));
-            }
-            Err(error) => panic!("one named agent accepts --skills-dir: {error}"),
+    fn skills_dir_is_its_own_shape_without_scope() {
+        for verb in VERBS {
+            let args = ["skill", verb.command, "--skills-dir", "/tmp/skills"];
+            let (action, options) = resolve(&args).expect("directory target resolves");
+            assert_eq!(action, verb.action);
+            assert_eq!(
+                options.location,
+                SkillLocation::Directory("/tmp/skills".to_string())
+            );
+            let mut with_scope = args.to_vec();
+            with_scope.extend(["--scope", "personal"]);
+            assert!(resolve(&with_scope).is_err());
         }
+        assert!(resolve(&["skill", "install", "--agent", "codex"]).is_err());
     }
 
     fn request(argv: &[&str]) -> SkillCliRequest {
@@ -498,18 +447,11 @@ mod tests {
     fn execute_reports_without_emitting() {
         let dir = std::env::temp_dir().join(format!("afdata_skill_cli_{}", std::process::id()));
         let dir_text = dir.to_string_lossy().to_string();
-        let install = request(&[
-            "skill",
-            "install",
-            "--agent",
-            "codex",
-            "--skills-dir",
-            &dir_text,
-        ]);
+        let install = request(&["skill", "install", "--skills-dir", &dir_text]);
         assert_eq!(install.action(), SkillAction::Install);
         assert_eq!(
-            install.options().skills_dir.as_deref(),
-            Some(dir_text.as_str())
+            install.options().location,
+            SkillLocation::Directory(dir_text.clone())
         );
         let installed = install.execute(&SPEC);
         assert!(matches!(

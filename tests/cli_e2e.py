@@ -940,7 +940,7 @@ def assert_afdata_reads_regular_files_under_the_byte_limit() -> None:
 
 def assert_afdata_skill_status_feature() -> None:
     with tempfile.TemporaryDirectory(prefix="afdata-skill-e2e-") as tmp:
-        proc = run_afdata_skill(("skill", "status", "--agent", "codex", "--skills-dir", tmp))
+        proc = run_afdata_skill(("skill", "status", "--skills-dir", tmp))
     assert proc.returncode == 0, f"afdata skill status failed: stderr={proc.stderr!r}, stdout={proc.stdout!r}"
     events = terminal_events(proc)
     assert len(events) == 1, f"afdata skill status emitted unexpected events: {events!r}"
@@ -950,6 +950,44 @@ def assert_afdata_skill_status_feature() -> None:
     assert result["skill"] == "agent-first-data", f"wrong skill name: {result!r}"
 
 
+def assert_afdata_skill_custom_directory_lifecycle() -> None:
+    with tempfile.TemporaryDirectory(prefix="afdata-skill-custom-") as tmp:
+        directory_args = ("--skills-dir", tmp)
+        skill_dir = Path(tmp) / "agent-first-data"
+        install = run_afdata_skill(("skill", "install", *directory_args))
+        assert install.returncode == 0, install
+        targets = terminal_events(install)[0]["result"]["targets"]
+        assert len(targets) == 1, targets
+        assert "agent" not in targets[0] and targets[0]["scope"] is None, targets
+        assert (skill_dir / "SKILL.md").is_file(), targets
+
+        status = run_afdata_skill(("skill", "status", *directory_args))
+        assert status.returncode == 0, status
+        targets = terminal_events(status)[0]["result"]["targets"]
+        assert len(targets) == 1, targets
+        target = targets[0]
+        assert target["scope"] is None, target
+        assert target["skills_dir"] == tmp, target
+        assert all(target[key] for key in ("installed", "managed", "valid", "current")), target
+
+        validate = run_afdata_skill(("skill", "validate", str(skill_dir)))
+        assert validate.returncode == 0, validate
+        uninstall = run_afdata_skill(("skill", "uninstall", *directory_args))
+        assert uninstall.returncode == 0, uninstall
+        targets = terminal_events(uninstall)[0]["result"]["targets"]
+        assert len(targets) == 1, targets
+        assert targets[0]["scope"] is None, targets
+        assert targets[0]["removed"], targets
+        assert not skill_dir.exists(), skill_dir
+
+    # A scope chooses among the standard folders; it has no meaning beside an
+    # explicit directory, so the mix is a usage error.
+    with tempfile.TemporaryDirectory(prefix="afdata-skill-custom-") as tmp:
+        mixed = run_afdata_skill(("skill", "install", "--scope", "personal", "--skills-dir", tmp))
+        assert mixed.returncode == 2, mixed
+        assert list(Path(tmp).iterdir()) == [], "a rejected invocation wrote files"
+
+
 def assert_afdata_skill_error_includes_partial_report() -> None:
     with tempfile.TemporaryDirectory(prefix="afdata-skill-error-e2e-") as tmp:
         skill_dir = Path(tmp) / "agent-first-data"
@@ -957,7 +995,7 @@ def assert_afdata_skill_error_includes_partial_report() -> None:
         (skill_dir / "SKILL.md").write_text(
             "---\nname: custom\ndescription: custom\n---\n", encoding="utf-8"
         )
-        proc = run_afdata_skill(("skill", "install", "--agent", "codex", "--skills-dir", tmp))
+        proc = run_afdata_skill(("skill", "install", "--skills-dir", tmp))
     # Refused after resolving targets, so a domain failure (exit 1), not a
     # usage error (exit 2).
     assert proc.returncode == 1, f"unmanaged skill refusal exit: {proc.returncode}, stderr={proc.stderr!r}"
@@ -973,15 +1011,15 @@ def assert_afdata_skill_error_includes_partial_report() -> None:
 
 
 def assert_afdata_skill_empty_home_is_a_usage_error() -> None:
-    # An empty HOME or CODEX_HOME used to resolve to the current directory, so
-    # a personal install landed in ./skills. Cargo and rustup keep their own
+    # An empty HOME used to resolve to the current directory, so a personal
+    # install landed under it. Cargo and rustup keep their own
     # resolved homes so the build itself still finds them.
     env = dict(os.environ)
     env["CARGO_HOME"] = env.get("CARGO_HOME") or str(Path.home() / ".cargo")
     env["RUSTUP_HOME"] = env.get("RUSTUP_HOME") or str(Path.home() / ".rustup")
-    env.update({"HOME": "", "USERPROFILE": "", "CODEX_HOME": ""})
+    env.update({"HOME": "", "USERPROFILE": ""})
     with tempfile.TemporaryDirectory(prefix="afdata-skill-home-e2e-") as tmp:
-        proc = run_afdata_skill(("skill", "install", "--agent", "codex"), cwd=Path(tmp), env=env)
+        proc = run_afdata_skill(("skill", "install"), cwd=Path(tmp), env=env)
         leaked = sorted(p.name for p in Path(tmp).iterdir())
     assert leaked == [], f"empty HOME installed into the current directory: {leaked!r}"
     assert proc.returncode == 2, f"empty HOME exit: {proc.returncode}, stderr={proc.stderr!r}"
@@ -1029,6 +1067,7 @@ def main() -> None:
         assert_afdata_reads_regular_files_under_the_byte_limit,
         assert_afdata_skill_validate_relative_paths,
         assert_afdata_skill_status_feature,
+        assert_afdata_skill_custom_directory_lifecycle,
         assert_afdata_skill_error_includes_partial_report,
         assert_afdata_skill_empty_home_is_a_usage_error,
         assert_afdata_skill_help_is_feature_gated,

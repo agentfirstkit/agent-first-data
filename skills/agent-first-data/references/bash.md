@@ -27,6 +27,10 @@ unset _AFDATA_BASH_SOURCE
 
 Pin `AFDATA_BIN` when reproducibility requires a specific binary.
 
+A script that loads the kit needs `afdata` on every machine that runs it, not
+only the one it was written on. When adding the first such script to a
+project, add `afdata` to the project's setup instructions and CI.
+
 ## Declare arguments
 
 Call `afdata_args_begin`, declare options in help order, then parse:
