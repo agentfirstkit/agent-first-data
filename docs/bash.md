@@ -255,6 +255,18 @@ afdata emit result --json '{"duration_ms":12,"count":3}'
 afdata emit error build_failed "Build failed" --hint "Inspect compiler output"
 ```
 
+## Portable path segments
+
+`afdata_slug_generate TEXT` writes the generated `_slug` segment as raw text
+on stdout. `afdata_slug_validate VALUE` checks a stored value and succeeds
+silently. Both report failures through the CLI's structured error stream.
+Use exclusive directory creation so a collision fails at the point of creation.
+
+```bash
+directory_slug="$(afdata_slug_generate 'Café Notes')"
+mkdir -- "$root/$directory_slug"
+```
+
 ## Destructive operands
 
 `afdata_remove [--quiet] TYPE VALUE [--under ROOT]` removes a path, but only after

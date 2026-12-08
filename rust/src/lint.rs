@@ -1,6 +1,7 @@
 //! In-process AFDATA naming and serialized-output checks.
 
 use crate::lint_input::{Visitor, join_pointer, parse_json_number_text, walk};
+use crate::slug_value::portable_slug_violation;
 use crate::suffix::{currency_code, has_registered_suffix, has_suffix_ci};
 use crate::{
     ProtocolViolation, is_valid_bcp47, is_valid_rfc3339, is_valid_rfc3339_date,
@@ -317,6 +318,7 @@ fn lint_schema_suffix_type(
     } else if [
         "_rfc3339",
         "_bcp47",
+        "_slug",
         "_rfc3339_date",
         "_rfc3339_time",
         "_utc_offset",
@@ -445,6 +447,16 @@ fn lint_suffix_scalar_message(key: &str, value: &Value) -> Option<String> {
             ))
         } else {
             Some(format!("{key:?} must be a string"))
+        }
+    } else if has("_slug") {
+        match value.as_str() {
+            Some(text) => portable_slug_violation(text).map(|rule| {
+                format!(
+                    "{key:?} must be a portable slug path segment ({})",
+                    rule.name()
+                )
+            }),
+            None => Some(format!("{key:?} must be a string")),
         }
     } else if has("_bcp47") {
         if value.as_str().is_some_and(is_valid_bcp47) {
@@ -1049,7 +1061,7 @@ mod tests {
     #[test]
     fn registry_suffixes_match_the_lint_table() {
         const REGISTRY: &str =
-            include_str!("../../skills/agent-first-data/references/registry.json");
+            include_str!("../../skills/agent-first-data/references/suffix-registry-v1.json");
         let registry: Value =
             serde_json::from_str(REGISTRY).unwrap_or_else(|error| panic!("{error}"));
         let suffixes = registry["suffixes"]

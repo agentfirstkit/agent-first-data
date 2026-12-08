@@ -82,6 +82,18 @@ pub fn split(source: &str, delim: Delimiter) -> DocumentResult<Parts<'_>> {
     split_at_closing_line(source, nl + 1, marker).ok_or_else(|| unterminated(delim))
 }
 
+/// Change the metadata while preserving both fences and the body verbatim.
+#[cfg(any(feature = "toml", feature = "yaml"))]
+pub(in crate::document) fn edit(
+    source: &str,
+    delimiter: Delimiter,
+    edit_metadata: impl FnOnce(&str) -> DocumentResult<String>,
+) -> DocumentResult<String> {
+    let parts = split(source, delimiter)?;
+    let metadata = edit_metadata(parts.frontmatter)?;
+    Ok(format!("{}{metadata}{}", parts.pre, parts.post))
+}
+
 /// Find leading frontmatter without allocating an error for ordinary Markdown.
 #[cfg(feature = "markdown")]
 pub(super) fn leading(source: &str) -> Option<(Delimiter, Parts<'_>)> {

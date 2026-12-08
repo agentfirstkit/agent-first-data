@@ -207,6 +207,27 @@ afdata_into() {
   return "$_afdata_internal_status"
 }
 
+# Return one checked portable segment as shell text, or propagate the CLI error.
+afdata_slug_generate() {
+  if [ "$#" -ne 1 ]; then
+    _afdata_function_error "afdata_slug_generate requires one text value" \
+      "usage: afdata_slug_generate TEXT"
+    return 2
+  fi
+  local _afdata_internal_event
+  _afdata_internal_event="$(afdata_cli slug generate --output json --output-to split -- "$1")" || return
+  afdata_cli value --input-format json - result.value_slug <<<"$_afdata_internal_event"
+}
+
+afdata_slug_validate() {
+  if [ "$#" -ne 1 ]; then
+    _afdata_function_error "afdata_slug_validate requires one path segment" \
+      "usage: afdata_slug_validate VALUE"
+    return 2
+  fi
+  afdata_cli slug validate --output json --output-to split -- "$1" >/dev/null
+}
+
 # Remove one path, but only after `guard` has approved it.
 #
 # Exists because the obvious spelling cannot be made to fail loudly:

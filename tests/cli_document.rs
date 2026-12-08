@@ -6260,3 +6260,75 @@ fn yaml_refusal_names_its_real_reason() {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
     }
 }
+
+#[test]
+fn validate_identifies_cli_spec_and_help_and_refuses_an_unknown_schema() {
+    let spec = agent_first_data::CliSpec::new("sample", "1.0.0")
+        .command(agent_first_data::CommandSpec::root());
+    let output = run_with_stdin(&["validate", "-"], &serde_json::to_vec(&spec).unwrap());
+    assert!(output.status.success(), "{output:?}");
+
+    let help = run(&["--help", "--output", "json"]);
+    assert!(help.status.success(), "{help:?}");
+    let output = run_with_stdin(&["validate", "-"], &help.stdout);
+    assert!(output.status.success(), "{output:?}");
+    let mut bad_help = json_stdout(&help);
+    bad_help["result"]["help"]["command_path"] = serde_json::Value::Null;
+    let output = run_with_stdin(&["validate", "-"], &serde_json::to_vec(&bad_help).unwrap());
+    assert_eq!(
+        json_stderr(&output)["error"]["findings"][0]["pointer"],
+        "/result/help/command_path"
+    );
+
+    let unknown = run_with_stdin(
+        &["validate", "-"],
+        br#"{"$schema":"https://example.com/unknown"}"#,
+    );
+    assert_eq!(json_stderr(&unknown)["error"]["code"], "schema_unknown");
+}
+
+#[test]
+fn validate_checks_a_local_schema_and_enforces_the_input_limit() {
+    let directory = TempDir::new().unwrap();
+    let schema = write_temp(
+        &directory,
+        "sample.schema.json",
+        r#"{"$id":"sample.schema.json","type":"object","required":["name"],"properties":{"name":{"type":"string"}}}"#,
+    );
+    let good = run_with_stdin(
+        &["validate", "-", "--schema", &schema],
+        br#"{"name":"sample"}"#,
+    );
+    assert!(good.status.success(), "{good:?}");
+    let invalid = run_with_stdin(
+        &["validate", "-", "--schema", &schema],
+        br#"{"name":["secret canary"]}"#,
+    );
+    let finding = &json_stderr(&invalid)["error"]["findings"][0];
+    assert_eq!(finding["pointer"], "/name");
+    assert!(!String::from_utf8_lossy(&invalid.stderr).contains("secret canary"));
+    let too_large = run_with_stdin(
+        &[
+            "validate",
+            "-",
+            "--schema",
+            &schema,
+            "--max-file-bytes",
+            "4",
+        ],
+        br#"{"name":"sample"}"#,
+    );
+    assert_eq!(too_large.status.code(), Some(1));
+}
+
+#[test]
+fn validate_keeps_protocol_stream_detection_independent_of_file_extension() {
+    let folder = TempDir::new().unwrap();
+    let stream = write_temp(
+        &folder,
+        "events.yaml",
+        "{\"kind\":\"log\",\"log\":{}}\n{\"kind\":\"result\",\"result\":{}}\n",
+    );
+    let output = run(&["validate", &stream]);
+    assert!(output.status.success(), "{output:?}");
+}

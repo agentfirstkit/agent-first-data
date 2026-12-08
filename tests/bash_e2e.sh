@@ -63,6 +63,15 @@ export AFDATA_OUTPUT_TO="split"
 # descendant. An inherited marker would demote afdata_result to an info log.
 # The afdata_call sections below re-establish it deliberately for the child.
 unset _AFDATA_BASH_CHILD
+
+actual="$(afdata_slug_generate 'Café Notes')"
+[ "$actual" = "café-notes" ] || fail "Bash slug helper generated a different segment"
+afdata_slug_validate "$actual"
+if afdata_slug_validate "nul.txt" 2>"$TEST_TMP/slug-error.json"; then
+  fail "Bash slug helper accepted a reserved segment"
+fi
+actual="$(afdata_cli value "$TEST_TMP/slug-error.json" error.code)"
+[ "$actual" = "invalid_portable_slug" ] || fail "Bash slug helper lost the structured error"
 [ "$AFDATA_BASH_API_VERSION" -eq 3 ] \
   || fail "unexpected Bash authoring API version"
 

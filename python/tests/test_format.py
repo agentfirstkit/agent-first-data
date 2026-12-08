@@ -924,3 +924,10 @@ def test_decimal_is_a_number_when_finite():
     assert render({"n": Decimal("1E+3")}, OutputFormat.PLAIN) == "n=1000"
     for text in ("NaN", "Infinity", "-Infinity"):
         assert json.loads(render({"n": Decimal(text)}, OutputFormat.JSON)) == {"n": "<unsupported:number>"}
+
+
+def test_shared_slug_fixtures():
+    from agent_first_data import is_valid_slug
+
+    for value, valid in _load("slug.json"):
+        assert is_valid_slug(value) == valid, repr(value)

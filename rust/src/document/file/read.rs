@@ -74,7 +74,7 @@ pub(super) fn open_read_handle(path: &Path, symlink_policy: SymlinkPolicy) -> Do
     Ok(file)
 }
 
-#[cfg(feature = "cli")]
+#[cfg(any(feature = "cli", feature = "schema-validate"))]
 pub(super) fn read_capped_source(
     file: File,
     path: &Path,
@@ -115,7 +115,7 @@ pub(super) fn inspect_capped_source(
     Ok(())
 }
 
-#[cfg(any(feature = "cli", all(test, unix)))]
+#[cfg(any(feature = "cli", feature = "schema-validate", all(test, unix)))]
 pub(super) fn read_capped_contents(
     file: File,
     path: &Path,

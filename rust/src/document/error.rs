@@ -171,6 +171,8 @@ pub enum DocumentError {
     IoError {
         detail: String,
     },
+    #[cfg(feature = "schema-validate")]
+    SchemaValidation(Vec<crate::SchemaViolation>),
     UnsupportedOperation {
         format: String,
         operation: String,
@@ -327,6 +329,12 @@ impl fmt::Display for DocumentError {
             DocumentError::IoError { detail } | DocumentError::CommitUncertain { detail } => {
                 write!(f, "io error: {detail}")
             }
+            #[cfg(feature = "schema-validate")]
+            DocumentError::SchemaValidation(findings) => write!(
+                f,
+                "document failed schema validation ({} findings)",
+                findings.len()
+            ),
             DocumentError::UnsupportedOperation {
                 format,
                 operation,
@@ -374,6 +382,8 @@ impl DocumentError {
             Self::SlugAlreadyExists { .. } => "document_slug_exists",
             Self::EmptyInput { .. } => "document_empty",
             Self::IoError { .. } | Self::CommitUncertain { .. } => "document_io_failed",
+            #[cfg(feature = "schema-validate")]
+            Self::SchemaValidation(_) => "document_schema_invalid",
             Self::UnsupportedOperation { .. } => "document_unsupported_operation",
             Self::EmptyPath | Self::EmptyValues | Self::InvalidArgument { .. } => {
                 "document_invalid_argument"

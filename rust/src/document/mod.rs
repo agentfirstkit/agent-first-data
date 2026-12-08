@@ -13,7 +13,6 @@
 //! - **dotenv**: Enable source-preserving dotenv format support
 //! - **ini**: Enable INI Core v1 format support
 //! - **markdown**: Enable the read-only CommonMark block reader
-//! - **schema**: Enable the `CliSchema` trait and documentation rendering
 //! - **libc**: Enable nonblocking and atomic no-follow document opens on unix
 //!
 //! This module never redacts values on decode/encode/save — it returns and
@@ -24,21 +23,19 @@ pub mod error;
 pub mod file;
 pub mod keyed;
 pub mod path;
+mod source;
 pub mod traverse;
 pub mod typed;
 pub mod value;
 
 pub mod format;
 
-#[cfg(feature = "schema")]
-pub mod schema;
-
 pub use coerce::{
     BareOverwrite, ScalarKind, ValueType, coerce_toward, coerce_values_toward,
     guard_bare_overwrite, scalar_kind, value_from_type, value_matches_type,
 };
 pub use error::{DocumentError, DocumentResult};
-#[cfg(feature = "cli")]
+#[cfg(any(feature = "cli", feature = "schema-validate"))]
 pub use file::read_capped_file;
 pub use file::{CreateMode, CreateOptions, Document, DocumentFile, SymlinkPolicy};
 pub use keyed::{
@@ -55,8 +52,3 @@ pub use value::Value;
 pub(crate) use value::non_finite_spelling;
 
 pub use format::Format;
-
-#[cfg(feature = "schema")]
-pub use schema::{
-    CliSchema, FieldDef, render_annotated_toml, render_annotated_yaml, render_doc_markdown,
-};

@@ -1,5 +1,5 @@
 {
-  "$schema": "https://agentfirstkit.org/schemas/agent-first-data/registry-v1.schema.json",
+  "$id": "https://agentfirstkit.com/spec/agent-first-data/suffix-registry-v1.json",
   "schema_version": 1,
   "name": "agent-first-data",
   "description": "Machine-readable registry for Agent-First Data suffix semantics.",
@@ -133,6 +133,15 @@
       "formatting": {"strip_key": false, "plain_yaml": "pass_through"},
       "redaction": {"mode": "none"},
       "constraints": {"bcp47": true}
+    },
+    {
+      "suffix": "_slug",
+      "category": "strict_string",
+      "json_types": ["string"],
+      "unit": "portable_path_segment",
+      "formatting": {"strip_key": false, "plain_yaml": "pass_through"},
+      "redaction": {"mode": "none"},
+      "constraints": {"slug": true}
     },
     {
       "suffix": "_utc_offset",

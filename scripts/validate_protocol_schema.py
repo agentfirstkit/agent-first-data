@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Hold `spec/protocol-v1.schema.json` to the verdicts the implementation reaches.
+"""Hold `spec/protocol-v1-event.schema.json` to the verdicts the implementation reaches.
 
-`protocol-v1.schema.json` is the machine-readable protocol contract: it is
+`protocol-v1-event.schema.json` is the machine-readable protocol contract: it is
 bundled into every language package and into the installed skill, and it is what
 an external consumer validates AFDATA events against. Nothing in this repository
 ever validated an event against it. It appeared in exactly two roles — a file
@@ -40,7 +40,7 @@ from validate_protocol_docs import (  # noqa: E402  (after the bytecode switch)
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-SCHEMA = ROOT / "spec" / "protocol-v1.schema.json"
+SCHEMA = ROOT / "spec" / "protocol-v1-event.schema.json"
 FIXTURES = ROOT / "spec" / "fixtures"
 
 KINDS = frozenset({"result", "error", "progress", "log"})
@@ -142,13 +142,13 @@ def main() -> int:
             if problems and verdict is None:
                 failures.append(
                     f"{where}: the {profile} profile accepts this event, "
-                    f"protocol-v1.schema.json rejects it\n    {body}\n"
+                    f"protocol-v1-event.schema.json rejects it\n    {body}\n"
                     + "\n".join(f"    {problem}" for problem in problems)
                 )
             elif not problems and verdict is not None:
                 failures.append(
                     f"{where}: the {profile} profile rejects this event "
-                    f"({verdict}), protocol-v1.schema.json accepts it\n    {body}"
+                    f"({verdict}), protocol-v1-event.schema.json accepts it\n    {body}"
                 )
 
     kinds = {event["kind"] for _, event in corpus}
@@ -167,7 +167,7 @@ def main() -> int:
         )
 
     if failures:
-        print("protocol-v1.schema.json disagrees with the implementation:\n", file=sys.stderr)
+        print("protocol-v1-event.schema.json disagrees with the implementation:\n", file=sys.stderr)
         print("\n\n".join(f"  - {failure}" for failure in failures), file=sys.stderr)
         return 1
 

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://agentfirstkit.org/schemas/agent-first-data/cli-help-v2.schema.json",
+  "$id": "https://agentfirstkit.com/spec/agent-first-data/cli-help-v2.schema.json",
   "title": "AFDATA CLI help v2 event",
   "description": "One command's complete invocation help, carried by an AFDATA result event. Domain outcomes, side effects, and runtime error catalogs remain in the owning tool's documentation.",
   "type": "object",

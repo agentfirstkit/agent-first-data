@@ -2,7 +2,7 @@
   "$schema": "https://cmn.dev/schemas/v1/spore-core.json",
   "id": "agent-first-data",
   "name": "Agent-First Data",
-  "version": "0.41.0",
+  "version": "0.42.0",
   "domain": "agentfirstkit.com",
   "key": "ed25519.BwbSzqdDYyMN1pPW5snRk3afrJAovHn8aueMvDpfNKVw",
   "synopsis": "Self-describing data and structured CLI contracts for AI agents — field-name suffixes for units and secrets, the afdata CLI for rendering, validation, path guards, and reading or editing structured documents (JSON, TOML, YAML, dotenv, INI, Markdown), plus libraries for Rust, Go, Python, TypeScript, and Bash.",
@@ -13,9 +13,11 @@
   ],
   "license": "MIT",
   "mutations": [
-    "Skill commands target the standard skill folders or one --skills-dir; --agent is removed",
-    "Installs remove reference files the bundle no longer ships",
-    "The skill triggers on the shell work it governs"
+    "Added the _slug suffix with one portable path-segment contract in all four libraries",
+    "Added afdata slug generate and validate, and Rust slug generation behind the slug feature",
+    "afdata validate now checks JSON, TOML and YAML documents against a local JSON Schema",
+    "Renamed the published spec schemas and moved their ids to agentfirstkit.com/spec",
+    "Replaced the Rust schema feature with the SchemaRegistry module and moved to jsonschema 0.65"
   ],
   "bonds": [],
   "tree": {

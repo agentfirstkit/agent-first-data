@@ -17,7 +17,10 @@
 //! - Output rendering: [`render`] — the single `value × format × options → String` entry point
 //!   for JSON, YAML, and plain (logfmt) output
 //! - Parse utilities: [`normalize_utc_offset`], [`is_valid_rfc3339_date`],
-//!   [`is_valid_rfc3339_time`], [`is_valid_rfc3339`], [`is_valid_bcp47`]
+//!   [`is_valid_rfc3339_time`], [`is_valid_rfc3339`], [`is_valid_bcp47`], [`is_valid_slug`]
+//! - (feature `slug`): [`slugify`] generates one path segment from text under an explicit
+//!   [`SlugConfig`], portable `_slug` by default; [`validate_slug`] checks an existing value
+//!   against a [`SlugValidationPolicy`]
 //! - Closed-world CLI compiler: [`CliSpec`], [`CommandSpec`], [`ArgSpec`],
 //!   [`Combination`], and [`OutputSpec`] generate parsing, typed
 //!   [`ResolvedInvocation`] values, output plans, and help-v2 from one registry;
@@ -52,23 +55,20 @@ pub mod afdata_tracing;
 #[cfg(feature = "stream-redirect")]
 pub mod stream_redirect;
 
-#[cfg(feature = "skill-admin")]
-#[path = "skill.rs"]
-mod skill_admin;
-
-// The standard `skill` verbs for a program built on the closed-world CLI.
-#[cfg(all(feature = "cli", feature = "skill-admin"))]
-#[path = "skill_cli.rs"]
-mod skill_cli;
-
 #[cfg(feature = "skill")]
-#[path = "skill_validation.rs"]
 pub mod skill;
 
 /// Format-independent document values (dot-path access, typed coercion, and
 /// pluggable JSON/TOML/YAML/dotenv/INI backends, plus a read-only Markdown
 /// block reader).
 pub mod document;
+
+#[cfg(feature = "schema-validate")]
+pub mod schema;
+#[cfg(feature = "schema-validate")]
+pub use schema::{Schema, SchemaRegistry, SchemaViolation};
+#[cfg(feature = "cli")]
+pub use schema::{run_validate_cli, validate_cli_command};
 
 /// Reading a value that named where it is — an environment variable, an
 /// address inside a config file, a stream, a terminal prompt — and the policy
@@ -104,7 +104,17 @@ mod lint_input;
 mod output;
 mod protocol;
 mod redaction;
+#[cfg(feature = "slug")]
+mod slug;
+mod slug_value;
+pub use slug_value::PortableSlugRule;
 mod suffix;
+#[cfg(feature = "slug")]
+pub use slug::{
+    AllowedCharacterSet, DelimiterConflict, DotHandlingPolicy, EmptyOutputPolicy, GeneratedSlug,
+    GeneratedSlugRule, SlugConfig, SlugError, SlugNormalization, SlugResult, SlugValidationPolicy,
+    SlugValue, TransliterationPolicy, slugify, validate_generated_slug, validate_slug,
+};
 mod validation;
 
 #[cfg(feature = "cli")]
@@ -147,7 +157,7 @@ pub use redaction::{
     redact_urls_in_text, redacted_value,
 };
 pub use validation::{
-    is_valid_bcp47, is_valid_rfc3339, is_valid_rfc3339_date, is_valid_rfc3339_time,
+    is_valid_bcp47, is_valid_rfc3339, is_valid_rfc3339_date, is_valid_rfc3339_time, is_valid_slug,
     normalize_utc_offset,
 };
 

@@ -243,14 +243,16 @@
     "name": "strict_string_suffixes_pass_through",
     "input": {
       "language_bcp47": "zh-CN",
+      "folder_slug": "Cargo.toml",
       "timezone_utc_offset": "+08:00"
     },
     "expected_json": {
       "language_bcp47": "zh-CN",
+      "folder_slug": "Cargo.toml",
       "timezone_utc_offset": "+08:00"
     },
-    "expected_yaml": "---\nlanguage_bcp47: \"zh-CN\"\ntimezone_utc_offset: \"+08:00\"",
-    "expected_plain": "language_bcp47=zh-CN timezone_utc_offset=+08:00"
+    "expected_yaml": "---\nfolder_slug: \"Cargo.toml\"\nlanguage_bcp47: \"zh-CN\"\ntimezone_utc_offset: \"+08:00\"",
+    "expected_plain": "folder_slug=Cargo.toml language_bcp47=zh-CN timezone_utc_offset=+08:00"
   },
   {
     "name": "rfc3339_date_time_are_strict_strings",

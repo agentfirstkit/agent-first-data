@@ -84,8 +84,8 @@ value. Every such error is `retryable: false` and exits 2.
 
 The machine-readable event schema is:
 
-- `spec/protocol-v1.schema.json`
-- `$id`: `https://agentfirstkit.org/schemas/agent-first-data/protocol-v1.schema.json`
+- `spec/protocol-v1-event.schema.json`
+- `$id`: `https://agentfirstkit.com/spec/agent-first-data/protocol-v1-event.schema.json`
 
 The shared fixtures proving constructor, validation, and lifecycle behavior are:
 

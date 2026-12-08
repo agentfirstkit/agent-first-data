@@ -147,6 +147,7 @@ check_doc_afdata_here_string_loops() {
 }
 
 run_static() {
+  (cd "$ROOTPATH" && python3 scripts/generate_slug_table.py --check)
   echo "[1/6] Rust (fmt + clippy)"
   (cd "$ROOTPATH" && cargo fmt --all --check)
   (cd "$ROOTPATH" && cargo clippy --all-targets --all-features -- -D warnings)
@@ -234,7 +235,7 @@ run_unit() {
   # Each document backend is a standalone downstream capability. Check only
   # its feature boundary rather than expanding the test matrix into combinations.
   local backend
-  for backend in yaml toml dotenv ini markdown schema; do
+  for backend in yaml toml dotenv ini markdown schema-validate schemars; do
     echo "[Rust backend] $backend"
     (cd "$ROOTPATH" && cargo check --no-default-features --features "$backend")
   done
@@ -265,8 +266,9 @@ run_package() {
   rust_package_list="$(cd "$ROOTPATH" && cargo package --allow-dirty --no-verify --list)"
   for asset in \
     bash/afdata.sh \
-    spec/registry.json \
-    spec/protocol-v1.schema.json \
+    spec/suffix-registry-v1.json \
+    spec/slug-character-table-v1.json \
+    spec/protocol-v1-event.schema.json \
     spec/cli-help-v2.schema.json \
     spec/cli-spec-v1.schema.json \
     skills/agent-first-data/SKILL.md \
@@ -274,8 +276,8 @@ run_package() {
     skills/agent-first-data/references/cli-protocol.md \
     skills/agent-first-data/references/documents.md \
     skills/agent-first-data/references/naming-output.md \
-    skills/agent-first-data/references/registry.json \
-    skills/agent-first-data/references/protocol-v1.schema.json \
+    skills/agent-first-data/references/suffix-registry-v1.json \
+    skills/agent-first-data/references/protocol-v1-event.schema.json \
     skills/agent-first-data/references/cli-help-v2.schema.json \
     skills/agent-first-data/references/cli-spec-v1.schema.json
   do
@@ -357,8 +359,9 @@ from pathlib import Path
 
 wheel = next(Path(sys.argv[1]).glob("*.whl"))
 required = {
-    "agent_first_data/assets/registry.json",
-    "agent_first_data/assets/protocol-v1.schema.json",
+    "agent_first_data/assets/suffix-registry-v1.json",
+    "agent_first_data/assets/slug-character-table-v1.json",
+    "agent_first_data/assets/protocol-v1-event.schema.json",
     "agent_first_data/assets/cli-help-v2.schema.json",
     "agent_first_data/assets/cli-spec-v1.schema.json",
 }
@@ -376,13 +379,14 @@ PY
   "$py_smoke_python" - <<'PY'
 from importlib.resources import files
 
-from agent_first_data import build_cli_error
+from agent_first_data import build_cli_error, is_valid_slug
 
 event = build_cli_error("smoke")
 assert event.to_dict()["kind"] == "error"
+assert is_valid_slug("Café") and not is_valid_slug("nul.txt")
 assets = files("agent_first_data") / "assets"
-assert (assets / "registry.json").is_file()
-assert (assets / "protocol-v1.schema.json").is_file()
+assert (assets / "suffix-registry-v1.json").is_file()
+assert (assets / "protocol-v1-event.schema.json").is_file()
 assert (assets / "cli-help-v2.schema.json").is_file()
 assert (assets / "cli-spec-v1.schema.json").is_file()
 PY
@@ -409,8 +413,9 @@ PY
 const pack = JSON.parse(process.argv[1])[0];
 const files = new Set(pack.files.map((file) => file.path));
 const required = [
-  "assets/registry.json",
-  "assets/protocol-v1.schema.json",
+  "assets/suffix-registry-v1.json",
+  "assets/slug-character-table-v1.json",
+  "assets/protocol-v1-event.schema.json",
   "assets/cli-help-v2.schema.json",
   "assets/cli-spec-v1.schema.json",
 ];
@@ -427,18 +432,20 @@ if (missing.length) {
   (
     cd "$ts_smoke"
     node --input-type=module - <<'JS'
-import { buildCliError } from "agent-first-data";
+import { buildCliError, isValidSlug } from "agent-first-data";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const event = buildCliError("smoke").toJSON();
 if (event.kind !== "error") throw new Error("buildCliError smoke failed");
+if (!isValidSlug("Café") || isValidSlug("nul.txt")) throw new Error("isValidSlug smoke failed");
 const distIndex = fileURLToPath(import.meta.resolve("agent-first-data"));
 const root = dirname(dirname(distIndex));
 for (const file of [
-  "assets/registry.json",
-  "assets/protocol-v1.schema.json",
+  "assets/suffix-registry-v1.json",
+  "assets/slug-character-table-v1.json",
+  "assets/protocol-v1-event.schema.json",
   "assets/cli-help-v2.schema.json",
   "assets/cli-spec-v1.schema.json",
 ]) {
@@ -465,14 +472,17 @@ import (
 
 func TestSmoke(t *testing.T) {
 	event := afdata.BuildCliError("smoke", "")
+	if !afdata.IsValidSlug("Café") || afdata.IsValidSlug("nul.txt") {
+		t.Fatal("IsValidSlug smoke failed")
+	}
 	if event.Value()["kind"] != "error" {
 		t.Fatalf("unexpected event: %#v", event.Value())
 	}
 }
 GO
   (cd "$go_smoke" && go test ./...)
-  test -f "$ROOTPATH/go/assets/registry.json"
-  test -f "$ROOTPATH/go/assets/protocol-v1.schema.json"
+  test -f "$ROOTPATH/go/assets/suffix-registry-v1.json"
+  test -f "$ROOTPATH/go/assets/protocol-v1-event.schema.json"
   test -f "$ROOTPATH/go/assets/cli-help-v2.schema.json"
   test -f "$ROOTPATH/go/assets/cli-spec-v1.schema.json"
   return 0

@@ -30,7 +30,8 @@ Useful names use Rust casing: `render` (the single
 `value × format × options → String` entry point), `OutputFormat`,
 `OutputOptions`, `Redactor`, `redacted_value`, `redact_url_secrets`,
 `redact_urls_in_text`, `redact_argv`, `normalize_utc_offset`, `is_valid_rfc3339_date`,
-`is_valid_rfc3339_time`, `is_valid_rfc3339`, `is_valid_bcp47`, `CliSpec`,
+`is_valid_rfc3339_time`, `is_valid_rfc3339`, `is_valid_bcp47`, `is_valid_slug`,
+`slugify`, `SlugConfig`, `validate_slug`, `CliSpec`,
 `CommandSpec`, `ArgSpec`, `Combination`, `OutputSpec`, `SourceSet`,
 `SourceScheme`, `ValueSource`, `ErrorSpec`, `lint_value`, `lint_field_value`,
 `build_afdata_cli`, and `decode_protocol_event`.
@@ -227,6 +228,93 @@ file, fsyncs it, and defaults to no-clobber mode with Unix permissions `0o600`.
 Choose `.unix_mode(...)` deliberately when different permissions are required,
 and `.replace()` only when replacing an existing target is intended. The raw
 atomic text writer is not public.
+
+## Path Segments
+
+`is_valid_slug` checks the `_slug` field contract and is always available.
+With the `slug` feature, `validate_slug` reports a failed portable check as
+`SlugError::InvalidPortableSlug(rule)`, or `SlugError::EmptyPathSegment` for
+an empty value. The CLI reports the portable failure as
+`invalid_portable_slug` with a `rule_id` and, when the rule names one, the
+`character` and its `character_code_point` (`U+200D`), since a rejected
+character is often invisible.
+
+Generation lives behind the `slug` feature (in `default`; for this alone,
+`cargo add agent-first-data --no-default-features --features slug`).
+
+```rust
+use agent_first_data::{
+    AllowedCharacterSet, DotHandlingPolicy, EmptyOutputPolicy, GeneratedSlug, SlugConfig,
+    SlugError, SlugValidationPolicy, slugify, validate_slug,
+};
+
+fn main() -> Result<(), SlugError> {
+    // The default is the portable configuration: NFC, lowercase, the frozen `_slug`
+    // character table, dots replaced, a 255-byte cap, and the result checked
+    // against the `_slug` contract.
+    let config = SlugConfig::default();
+    assert_eq!(slugify("Hello, 世界!", &config)?.slug.as_str(), "hello-世界");
+    assert_eq!(slugify("नमस्ते ไม่ใช่", &config)?.slug.as_str(), "नमस्ते-ไม่ใช่");
+
+    // Input with nothing to keep is an error unless a fallback names it.
+    assert_eq!(slugify("!!!", &config), Err(SlugError::EmptyPathSegment));
+    let named = SlugConfig {
+        empty_output_policy: EmptyOutputPolicy::UseFallbackSlug("untitled".to_string()),
+        ..SlugConfig::default()
+    };
+    assert_eq!(slugify("!!!", &named)?.slug.as_str(), "untitled");
+
+    // Each rule is one field. Narrowing the character set or keeping version dots
+    // still yields a `_slug` value, because the validation target is unchanged.
+    let versions = SlugConfig {
+        allowed_character_set: AllowedCharacterSet::AsciiAlphanumericCharacters,
+        dot_handling_policy: DotHandlingPolicy::PreserveDotsBetweenDecimalDigits,
+        ..SlugConfig::default()
+    };
+    let result = slugify("Release Notes v1.2", &versions)?;
+    assert!(matches!(result.slug, GeneratedSlug::Portable(_)));
+    assert_eq!(result.slug.as_str(), "release-notes-v1.2");
+
+    // A value that already exists is checked against a target without generating.
+    assert_eq!(validate_slug("Cargo.toml", SlugValidationPolicy::Portable), Ok(()));
+    assert_eq!(
+        validate_slug("a?b", SlugValidationPolicy::UrlPathSegment),
+        Err(SlugError::UrlPathSegmentReservedCharacter { character: '?' })
+    );
+    Ok(())
+}
+```
+
+- One call makes one segment. Never pass a whole filesystem path or URL.
+- The validation target decides the result's type. `Portable` returns
+  `GeneratedSlug::Portable(SlugValue)`, the only form that belongs in a
+  `_slug` field. `LocalPathSegment`, `UrlPathSegment`, and `None` are looser
+  structural checks and return `GeneratedSlug::Text`.
+- `LocalPathSegment` refuses an empty value, `.`, `..`, `/`, `\`, whitespace,
+  and control characters; `UrlPathSegment` adds `?`, `#`, and `%`. Neither
+  knows device names, trailing dots, or byte limits; `Portable` does.
+- The result is raw UTF-8, never percent-encoded. Put it into a URL through a
+  URL library's path-segment encoder.
+- `max_slug_bytes` and `max_slug_chars` never separate a base character from
+  the combining marks after it, and a delimiter or dot the cut exposes is
+  removed.
+- `replacement_delimiter` must be a character the configuration filters out.
+  One the character set keeps, a dot a dot policy preserves, or a character
+  lowercasing changes is `AmbiguousReplacementDelimiter` for every input.
+- `UseFallbackSlug` must be a value the configuration could have produced.
+  `UseVerbatimFallbackSlug` is for a value that must match something already
+  stored and is checked against the target only; under `Portable` it must
+  satisfy the generation grammar as well. Both are checked before any input is
+  read.
+- `TransliterationPolicy::StaticReplacementMap` applies a caller-owned map
+  before normalization; the longest pattern wins, and empty or repeated
+  patterns are refused for every input. Nothing guesses a language.
+- `validate_generated_slug` asks whether a stored value is one a given
+  configuration could have produced, not only whether it fits the target.
+- A slug is a readable name, not an identity. Different inputs can produce the
+  same slug; create the directory exclusively, or allocate an identifier and
+  keep the slug beside it. Changing any field changes the slugs it produces,
+  so compare old and new output over stored values before changing one.
 
 ## Reference
 

@@ -3,6 +3,204 @@
   "description": "Canonical cross-SDK API surface for the shared AFDATA contract (protocol builders/reader, output, redaction, CLI primitives, core types). The closed-world CliSpec compiler and help-v2 are the only lifecycle/help contract; the Rust reference ships first. Skill administration, tracing, stream redirection, and the whole `document` module are Rust-only and outside this manifest, so the checked count is the shared contract, not the crate's full public surface. A null entry means that language has no required top-level export for the group; the note records the idiomatic equivalent or the deliberate contract gap. Reverse export checks still reject undeclared public symbols. Validated by scripts/validate_api_surface.py, wired into scripts/test.sh's static phase.",
   "groups": [
     {
+      "id": "allowed_character_set",
+      "kind": "type",
+      "rust": "AllowedCharacterSet",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "delimiter_conflict",
+      "kind": "type",
+      "rust": "DelimiterConflict",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "dot_handling_policy",
+      "kind": "type",
+      "rust": "DotHandlingPolicy",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "empty_output_policy",
+      "kind": "type",
+      "rust": "EmptyOutputPolicy",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "generated_slug",
+      "kind": "type",
+      "rust": "GeneratedSlug",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "generated_slug_rule",
+      "kind": "type",
+      "rust": "GeneratedSlugRule",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "portable_slug_rule",
+      "kind": "type",
+      "rust": "PortableSlugRule",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust portable slug diagnostics."
+    },
+    {
+      "id": "slug_config",
+      "kind": "type",
+      "rust": "SlugConfig",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "slug_error",
+      "kind": "type",
+      "rust": "SlugError",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "slug_normalization",
+      "kind": "type",
+      "rust": "SlugNormalization",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "slug_result",
+      "kind": "type",
+      "rust": "SlugResult",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "slug_validation_policy",
+      "kind": "type",
+      "rust": "SlugValidationPolicy",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "slug_value",
+      "kind": "type",
+      "rust": "SlugValue",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "transliteration_policy",
+      "kind": "type",
+      "rust": "TransliterationPolicy",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "slugify",
+      "kind": "function",
+      "rust": "slugify",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "validate_generated_slug",
+      "kind": "function",
+      "rust": "validate_generated_slug",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "validate_slug",
+      "kind": "function",
+      "rust": "validate_slug",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust slug feature."
+    },
+    {
+      "id": "schema",
+      "kind": "type",
+      "rust": "Schema",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust offline JSON Schema validation."
+    },
+    {
+      "id": "schema_registry",
+      "kind": "type",
+      "rust": "SchemaRegistry",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust offline JSON Schema validation."
+    },
+    {
+      "id": "schema_violation",
+      "kind": "type",
+      "rust": "SchemaViolation",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust offline JSON Schema validation."
+    },
+    {
+      "id": "validate_cli_command",
+      "kind": "fn",
+      "rust": "validate_cli_command",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust offline JSON Schema validation."
+    },
+    {
+      "id": "run_validate_cli",
+      "kind": "fn",
+      "rust": "run_validate_cli",
+      "python": null,
+      "typescript": null,
+      "go": null,
+      "note": "Rust offline JSON Schema validation."
+    },
+    {
       "id": "json_result",
       "kind": "fn",
       "rust": "json_result",
@@ -548,6 +746,14 @@
       "python": "is_valid_rfc3339",
       "typescript": "isValidRfc3339",
       "go": "IsValidRFC3339"
+    },
+    {
+      "id": "is_valid_slug",
+      "kind": "function",
+      "rust": "is_valid_slug",
+      "python": "is_valid_slug",
+      "typescript": "isValidSlug",
+      "go": "IsValidSlug"
     },
     {
       "id": "is_valid_bcp47",

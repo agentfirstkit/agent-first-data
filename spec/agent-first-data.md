@@ -34,10 +34,10 @@ shared core is enumerated in `spec/api-surface.json`.
 | **Timestamps** | `_epoch_ns`, `_epoch_ms`, `_epoch_s`, `_rfc3339` | `created_at_epoch_ms: 1707868800000` → `created_at: 2024-02-14T...` |
 | **Size** | `_bytes` | `file_size_bytes: 5242880` → `file_size: 5.0MiB` |
 | **Currency** | `_msats`, `_sats`, `_usd_cents`, `_eur_cents`, `_jpy`, `_{code}_cents`, `_{code}_micro` | `price_usd_cents: 999` → `price: $9.99` |
-| **String formats** | `_bcp47`, `_utc_offset`, `_rfc3339_date`, `_rfc3339_time` | `language_bcp47: "zh-CN"`, `invoice_due_rfc3339_date: "2026-06-13"` |
+| **String formats** | `_slug`, `_bcp47`, `_utc_offset`, `_rfc3339_date`, `_rfc3339_time` | `language_bcp47: "zh-CN"`, `invoice_due_rfc3339_date: "2026-06-13"` |
 | **Other** | `_percent`, `_secret`, `_url` | `cpu_percent: 85` → `cpu: 85%` |
 
-**JSON and YAML are structure-preserving:** both keep original keys, scalar types, and numeric semantics after redaction — YAML is just JSON's data rendered as a multi-line document. **In default Plain only:** formatting suffixes are stripped from keys (value already encodes the unit) and values are formatted for readability. (`_url`, `_bcp47`, `_utc_offset`, `_rfc3339_date`, and `_rfc3339_time` are never stripped, even in Plain.)
+**JSON and YAML are structure-preserving:** both keep original keys, scalar types, and numeric semantics after redaction — YAML is just JSON's data rendered as a multi-line document. **In default Plain only:** formatting suffixes are stripped from keys (value already encodes the unit) and values are formatted for readability. (`_url`, `_slug`, `_bcp47`, `_utc_offset`, `_rfc3339_date`, and `_rfc3339_time` are never stripped, even in Plain.)
 
 **Secret protection:** All three formats automatically redact `_secret` fields and scrub secret components (userinfo password, secret-named query params) inside `_url` field values.
 
@@ -81,7 +81,7 @@ Library assertions check only deterministic contracts. Heuristics belong to the 
 
 The CLI's `formatted_quantity_string` advisory recognizes complete strings shaped like integers, grouped numbers (comma, period, space, nonbreaking space or narrow nonbreaking space), quantities with display units, compact or clock-style durations, and absence placeholders (`—`, `-`, `n/a` or `none`, with case ignored for words). Prose such as `3 tables · 1 view` passes. If the field carries a quantity, send a number or `null` and format it for display.
 
-Fields ending in the word `version`, `build`, `id`, `code`, `zip`, `postcode`, `phone`, `sku`, `label`, `name`, `title` or `sqlstate` are exempt. Word boundaries include underscores, hyphens and camel case. The same exemption applies to `_epoch_ns`, `_sats`, `_msats`, `_rfc3339`, `_rfc3339_date`, `_rfc3339_time`, `_bcp47`, `_utc_offset`, `_url` and `_secret`, and to untyped text scalars.
+Fields ending in the word `version`, `build`, `id`, `code`, `zip`, `postcode`, `phone`, `sku`, `label`, `name`, `title` or `sqlstate` are exempt. Word boundaries include underscores, hyphens and camel case. The same exemption applies to `_epoch_ns`, `_sats`, `_msats`, `_rfc3339`, `_rfc3339_date`, `_rfc3339_time`, `_bcp47`, `_slug`, `_utc_offset`, `_url` and `_secret`, and to untyped text scalars.
 
 The `missing_suffix` advisory suggests a unit, format or sensitivity marker when an unmarked field name and its scalar or array elements suggest a duration, monetary amount, timestamp or credential. The author decides whether that interpretation applies.
 
@@ -118,10 +118,58 @@ These suffixes identify strings with a strict external format. They are semantic
 
 | Suffix | Format | Example |
 |:-------|:-------|:--------|
+| `_slug` | Portable path segment string | `directory_slug: "Café"` |
 | `_bcp47` | BCP-47 language tag string | `language_bcp47: "zh-CN"` |
 | `_utc_offset` | fixed UTC offset string | `timezone_utc_offset: "+08:00"` |
 | `_rfc3339_date` | RFC 3339 full-date string | `invoice_due_rfc3339_date: "2026-06-13"` |
 | `_rfc3339_time` | RFC 3339 partial-time string | `market_open_rfc3339_time: "09:30:00"` |
+
+#### Portable path segments (`_slug`)
+
+A slug is a single nonempty UTF-8 path segment of at most 255 bytes. Letters
+(Unicode General Category `L*`), decimal digits (`Nd`), and ASCII
+`-`, `_`, `.`, and `@` are allowed. Combining marks (`Mn`, `Mc`, `Me`) must
+immediately follow a letter, digit, or another attached mark. Characters with
+`Default_Ignorable_Code_Point` are excluded, including variation selectors
+and Hangul fillers. The shared
+[character table](slug-character-table-v1.json) freezes those properties at
+Unicode 17.0.0. It applies equally in all SDKs. A table upgrade is an explicit
+spec change and keeps all previously admitted scalars in their existing roles.
+
+A slug cannot start with `-` or end in `.`. The part before the first dot
+cannot be `con`, `prn`, `aux`, `nul`, `com0` through `com9`, or `lpt0` through
+`lpt9`, ignoring ASCII case. Leading and embedded dots are valid, as in `.env`,
+`Cargo.toml`, and `v1.2`. A slug may also contain or start with `@`, as in
+`user@example.com`, `icon@2x.png`, and `@scope`.
+
+Validation preserves the exact spelling. Case folding, canonical equivalence,
+hidden names, extensions, existing directory entries, and shorter filesystem
+limits are application concerns. Use exclusive creation and let the filesystem
+decide collisions. An application using a slug as an identity key can impose
+additional restrictions in its schema. `afdata lint` reports valid non-NFC
+values as an advisory when the `slug` feature is enabled.
+
+The Rust `slug` feature and `afdata slug generate` default to the portable
+configuration. Generation normalizes to NFC, lowercases, replaces dots and runs
+of filtered characters (including `@`) with one delimiter, trims delimiters
+at the edges, truncates at the byte cap without splitting a base from its
+marks, and validates the result. Explicit options can change the casing, dots, limits,
+character set, normalization, delimiter, validation target, or empty-output
+behavior. The library also accepts a static transliteration map. A configured
+portable fallback must satisfy both the generation grammar and the portable
+contract. Filtering to an empty or reserved segment without a usable result
+returns an error. With portable defaults, every successful result validates,
+repeated generation with the same input and configuration produces identical
+bytes, and generating again from a result preserves those bytes. A custom
+transliteration map can intentionally rewrite its own output on a second call.
+
+`afdata slug validate` checks a stored value against the chosen target. On
+success, both actions report `validation` in a result event. Generation places
+portable results in `value_slug` and strings checked against other targets in
+`value`. Success exits 0, a rejected value exits 1, and invalid command arguments
+exit 2.
+
+#### Language tags and other string formats
 
 `*_bcp47` names a field whose string value is a BCP-47 language tag, such as `language_bcp47: "zh-CN"` or `content_language_bcp47: "en-US"`. AFDATA validates the tag's *structure* — hyphen-separated ASCII-alphanumeric subtags with a 2–3 letter primary language subtag, or a case-insensitive `x` or `i` lead followed by at least one subtag — which rejects the common POSIX-locale form `zh_CN` (underscore), an over-long primary like `chinese`, and other malformed tags. It does **not** check the IANA subtag registry, so a structurally well-formed but unregistered tag like `zz-ZZ` still passes; a tool needing that stronger guarantee validates further. A private-use `x` marker must introduce at least one subtag. The `is_valid_bcp47` helper and `afdata lint` apply this structural check.
 
@@ -518,7 +566,7 @@ the next command to run in `hint`. Neither ever carries a raw value. A CLI
 without a registry can report the generic `cli_error`. The Bash argument kit
 uses that code for most usage errors and `cli_duplicate_argument` for
 repeated options and flags. See
-[`protocol-v1.schema.json`](protocol-v1.schema.json).
+[`protocol-v1-event.schema.json`](protocol-v1-event.schema.json).
 
 **Version output.** The registry automatically adds version as a root-only
 lifecycle combination. It emits
@@ -752,7 +800,7 @@ YAML never strips or reformats any key or value — see the [yaml](#yaml) sectio
 4. `_msats`, `_sats`, `_bytes`, `_percent`, `_secret` (single-unit suffixes)
 5. `_jpy`, `_ns`, `_us`, `_ms`, `_s` (short suffixes, matched last to avoid false positives)
 
-Strict string suffixes (`_bcp47`, `_utc_offset`, `_rfc3339_date`, `_rfc3339_time`) are not key-stripping suffixes. They keep the field's format contract visible in readable output.
+Strict string suffixes (`_slug`, `_bcp47`, `_utc_offset`, `_rfc3339_date`, `_rfc3339_time`) are not key-stripping suffixes. They keep the field's format contract visible in readable output.
 
 **Collision:** if two keys in the same object produce the same stripped key (e.g., `response_ms` and `response_bytes` both → `response`), revert both to their original key AND raw value (no formatting). Redaction happens before this step, so collision fallback can never restore a secret value.
 
@@ -793,7 +841,7 @@ Strict string suffixes (`_bcp47`, `_utc_offset`, `_rfc3339_date`, `_rfc3339_time
 - `_jpy` → yen (`1500` → `¥1,500`, `-1500` → `-¥1,500`)
 - `_secret` → `***` (already applied by the redaction phase; the formatter does not perform a second, divergent redaction pass)
 
-Strict string fields such as `_bcp47`, `_utc_offset`, `_rfc3339_date`, and `_rfc3339_time` are not value-formatting suffixes; their string values pass through unchanged.
+Strict string fields such as `_slug`, `_bcp47`, `_utc_offset`, `_rfc3339_date`, and `_rfc3339_time` are not value-formatting suffixes; their string values pass through unchanged.
 
 A `_url` field value is preserved byte-for-byte in Plain output except for the redacted secret spans (userinfo password, `_secret`-suffixed/`secret_names` query parameters): the `_url` key is not stripped, and formatting suffixes that appear *inside* the URL — `?timeout_ms=5000`, `?size_bytes=1048576` — are **not** reformatted (`5s`, `1.0MiB`) or stripped, because the URL must round-trip to its server exactly. URL key-stripping/value-formatting applies to JSON object keys, never to query parameters inside a string value. YAML never strips or reformats any key/value in the first place, so a `_url` field renders there exactly like any other field. This is pinned by the `url_params_redacted_not_reformatted` case in [`spec/fixtures/output_formats.json`](fixtures/output_formats.json).
 

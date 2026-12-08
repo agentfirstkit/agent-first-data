@@ -911,3 +911,11 @@ it("admits string, integer number and bigint Map keys only", () => {
     });
   }
 });
+
+
+it("validates the shared portable slug fixtures", async () => {
+  const { isValidSlug } = await import("./index.js");
+  for (const [value, valid] of load("slug.json")) {
+    assert.equal(isValidSlug(value), valid, JSON.stringify(value));
+  }
+});

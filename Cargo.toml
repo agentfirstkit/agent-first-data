@@ -1,6 +1,6 @@
 [package]
 name = "agent-first-data"
-version = "0.41.0"
+version = "0.42.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Self-describing data and structured CLI contracts for AI agents — field-name suffixes for units and secrets, the afdata CLI for rendering, validation, path guards, and reading or editing structured documents (JSON, TOML, YAML, dotenv, INI, Markdown), plus libraries for Rust, Go, Python, TypeScript, and Bash."
@@ -39,6 +39,7 @@ path = "rust/examples/afdata_bench.rs"
 # `default-features = false`.
 default = [
     "cli",
+    "slug",
     "tracing",
     "skill-admin",
     "libc",
@@ -57,7 +58,8 @@ default = [
 # static` builds to prove the data surface stands alone. `OutputFormat` is the
 # deliberate exception: `render` takes it, so it lives in the feature-neutral
 # `output` module.
-cli = []
+cli = ["schema-validate"]
+slug = ["dep:unicode-general-category", "dep:unicode-normalization"]
 tracing = ["dep:tracing", "dep:tracing-subscriber"]
 skill = ["dep:noyalib", "libc"]
 skill-admin = ["skill"]
@@ -78,16 +80,19 @@ markdown = ["dep:pulldown-cmark"]
 # Read-only XML property lists (`.plist`, `ioreg -a` output). In `default` like
 # the other format backends; binary property lists are refused with a hint.
 plist = ["dep:plist"]
-schema = []
+schema-validate = ["dep:jsonschema"]
+schemars = ["schema-validate", "dep:schemars"]
 
 [dependencies]
+unicode-general-category = { version = "1.1", optional = true }
+unicode-normalization = { version = "0.1", optional = true }
 # Protocol readers/renderers and document edits both preserve numeric digits.
 # `serde_json::Value` is the public protocol payload, so removing this feature
 # would silently round large integers and precise decimals in that API too.
 # Cargo unifies dependency features; callers serializing Number through other
 # serializers should convert at that boundary. See spec/fixtures/number_fidelity.json.
 # Earlier scanners lose the sign of a bare -0 even with arbitrary precision.
-serde_json = { version = "1.0.154", features = ["arbitrary_precision"] }
+serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
 serde = { version = "1", features = ["derive"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
 url = "2"
@@ -105,6 +110,9 @@ toml_edit = { version = "0.25", optional = true }
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 # XML reader only; the serde bridge is not used.
 plist = { version = "1", default-features = false, optional = true }
+
+jsonschema = { version = "0.65", default-features = false, optional = true }
+schemars = { version = "1.2", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile = "3"

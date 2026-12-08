@@ -4,7 +4,7 @@
 
 Read this reference for field naming, suffix behavior, redaction, rendering,
 environment variables, configs, and database columns. For exact machine
-metadata, also inspect `registry.json`.
+metadata, also inspect `suffix-registry-v1.json`.
 
 ## Contents
 
@@ -24,7 +24,7 @@ raw JSON type does not make it unambiguous.
 |---|---|
 | Duration | `_ns`, `_us`, `_ms`, `_s`, `_minutes`, `_hours`, `_days` |
 | Instant | `_epoch_s`, `_epoch_ms`, `_epoch_ns`, `_rfc3339` |
-| Strict string | `_bcp47`, `_utc_offset`, `_rfc3339_date`, `_rfc3339_time` |
+| Strict string | `_slug`, `_bcp47`, `_utc_offset`, `_rfc3339_date`, `_rfc3339_time` |
 | Size | `_bytes` |
 | Percentage | `_percent` |
 | Bitcoin | `_sats`, `_msats` |
@@ -46,6 +46,9 @@ exception: use `_url` so embedded credentials can be scrubbed.
 - `_rfc3339_date` is `YYYY-MM-DD`; `_rfc3339_time` is
   `HH:MM:SS[.fraction]` with no timezone.
 - `_utc_offset` is `UTC` or `±HH:MM`, not an IANA timezone name.
+- `_id` is an opaque identifier with no prescribed contents. `_slug` is a
+  portable path segment with a frozen Unicode character set. Generate it with
+  `afdata slug generate` or check a stored value with `afdata slug validate`.
 - `_bcp47` uses hyphen-separated language subtags such as `zh-CN`, not
   `zh_CN`.
 - `_bytes` is a non-negative integer. Do not write unit-bearing strings such as

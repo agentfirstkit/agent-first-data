@@ -49,7 +49,10 @@ from agent_first_data.cli import (
     cli_render_version,
 )
 
+from .slug import is_valid_slug
+
 __all__ = [
+    "is_valid_slug",
     "LogLevel",
     "Event",
     "EventBuildError",

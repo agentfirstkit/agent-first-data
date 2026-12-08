@@ -64,13 +64,15 @@ kind=log log.args.api_key=*** log.args.timeout=30s log.db_url="postgres://user:*
 | Timestamps | `_epoch_ns`, `_epoch_ms`, `_epoch_s`, `_rfc3339` |
 | Size | `_bytes` (integer everywhere — config and output alike) |
 | Currency | `_msats`, `_sats`, `_usd_cents`, `_eur_cents`, `_jpy`, `_{code}_cents`, `_{code}_micro` (`code` is 3–4 ASCII letters) |
-| Strict strings | `_bcp47`, `_utc_offset`, `_rfc3339_date`, `_rfc3339_time` |
+| Strict strings | `_slug`, `_bcp47`, `_utc_offset`, `_rfc3339_date`, `_rfc3339_time` |
 | Other | `_percent`, `_secret`, `_url` |
 
 Fiat suffixes use signed integer units: negative values represent refunds,
 credits, reversals, or deltas and receive the same Plain currency formatting.
 
-JSON and YAML keep suffixes and raw values; Plain strips duration/size/currency/timestamp suffixes after formatting the value, and never strips `_url`/`_bcp47`/`_utc_offset`/`_rfc3339_date`/`_rfc3339_time`.
+JSON and YAML keep suffixes and raw values; Plain strips duration/size/currency/timestamp suffixes after formatting the value, and never strips `_url`/`_slug`/`_bcp47`/`_utc_offset`/`_rfc3339_date`/`_rfc3339_time`.
+
+`_slug` marks a value that becomes a directory name or URL path segment: letters and digits of any script plus `-`, `_`, `.`, and `@`, checked against one frozen Unicode table in every library, so the name on disk is exactly the value and hides nothing invisible. `afdata slug generate "Café Notes"` makes `café-notes` from a title; `afdata slug validate` checks a value that already exists. `_id` stays an opaque identifier with no prescribed contents.
 
 ## Redaction boundary
 
@@ -149,6 +151,26 @@ Flags and exit codes are in [`docs/cli.md`](docs/cli.md) and `afdata <command>
 library is `agent_first_data::document` (`Document` / `DocumentFile`); its
 API is described in [`rust/README.md`](rust/README.md).
 
+## Validate documents against JSON Schema
+
+`afdata validate FILE` recognizes CLI spec and machine help documents and
+continues to validate protocol-v1 events and streams. Select a local schema
+for your own documents with `afdata validate config.toml --schema config.schema.json`.
+Use `-` for stdin. The reader accepts JSON, TOML, and YAML within the
+`--max-file-bytes` limit. Schema references resolve offline.
+
+Rust callers can compose a `SchemaRegistry` from JSON Schema definitions and
+attach semantic checks. The registry identifies a document by its root
+`$schema`, scoped path, or top-level structure, in that order. A declared ID
+must be registered. Checked edits can use `DocumentFile::edit_and_validate_schema`
+with the schema selected by `registry.validator_for(uri)`.
+
+The `schema-validate` feature provides the registry and is included by `cli`
+and the default features. Enable `schemars` to register a derived Rust type
+with `Schema::of::<T>`. Enable `yaml` and `toml` when a minimal build needs
+those formats. Findings carry a code and an RFC 6901 pointer and omit the
+offending value.
+
 ## Help an agent can read in one call
 
 `afdata --help` is a structured result like any other, and it lists every legal
@@ -211,7 +233,7 @@ The shared core surface ships in Rust, Go, Python, and TypeScript (each in its o
 - **CLI primitives** `cli_parse_output`, `cli_parse_log_filters`, `build_cli_error`, `build_cli_version`, and the `CliEmitter`.
 
 Rust is the reference implementation and adds the CLI registry, typed value
-sources, error catalogs, contract linting, and a tracing layer; see the
+sources, error catalogs, contract linting, slug generation, and a tracing layer; see the
 [Rust API reference](rust/README.md). Go, Python, and TypeScript provide
 emitters and readers, and leave argv parsing to the application. The shared
 surface is enumerated in [`spec/api-surface.json`](spec/api-surface.json).
@@ -293,7 +315,7 @@ afdata skill validate skills/agent-first-data
 
 ## Docs
 
-- [Specification](spec/agent-first-data.md) — the full convention: every suffix, output formats, protocol, and logging; the [suffix registry](spec/registry.json) is its machine-readable form
+- [Specification](spec/agent-first-data.md) — the full convention: every suffix, output formats, protocol, and logging; the [suffix registry](spec/suffix-registry-v1.json) is its machine-readable form
 - [CLI reference](docs/cli.md) — discovery and registered-combination examples
 - [CLI spec v1](spec/cli-spec-v1.schema.json) and [help v2](spec/cli-help-v2.schema.json) — the closed invocation registry and token-efficient help contracts
 - [Protocol v1](docs/protocol-v1.md) and [transport mappings](docs/transport-mappings.md) — the event envelope across CLI, HTTP, MCP, and SSE

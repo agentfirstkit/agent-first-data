@@ -29,7 +29,13 @@ pub(crate) const REGISTERED_SUFFIXES: &[(&str, &[&str])] = &[
     ),
     (
         "strict_string",
-        &["_rfc3339_date", "_rfc3339_time", "_bcp47", "_utc_offset"],
+        &[
+            "_rfc3339_date",
+            "_rfc3339_time",
+            "_bcp47",
+            "_slug",
+            "_utc_offset",
+        ],
     ),
     ("size", &["_bytes"]),
     ("percentage", &["_percent"]),

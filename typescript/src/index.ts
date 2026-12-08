@@ -54,3 +54,4 @@ export {
   buildCliVersion,
   cliRenderVersion,
 } from "./cli.js";
+export { isValidSlug } from "./slug.js";

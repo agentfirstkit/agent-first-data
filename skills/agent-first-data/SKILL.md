@@ -1,6 +1,6 @@
 ---
 name: agent-first-data
-description: Use when writing or editing a Bash script or shell command that deletes a path built from a variable (rm -rf), reads JSON/TOML/YAML/dotenv/INI/plist, Markdown frontmatter, or Markdown heading structure (instead of jq, grep, sed, or python3 -c), edits such a file by key, parses script arguments, or emits logs and results. Also use when naming or reviewing fields, configs, logs, database columns, or wire/API payloads, where AFDATA puts units, formats, and secrecy into the field name (timeout_ms, api_key_secret), and when building agent-facing CLI output, protocol events, structured help, or value sources. Covers secret and URL redaction and JSON/YAML/plain rendering.
+description: Use when writing or editing a Bash script or shell command that deletes a path built from a variable (rm -rf), reads JSON/TOML/YAML/dotenv/INI/plist, Markdown frontmatter, or Markdown heading structure (instead of jq, grep, sed, or python3 -c), edits such a file by key, parses script arguments, or emits logs and results. Also use when turning a title or other text into a directory name, file name, or URL path segment, or validating one (slug); when naming or reviewing fields, configs, logs, database columns, or wire/API payloads, where AFDATA puts units, formats, and secrecy into the field name (timeout_ms, api_key_secret); and when building agent-facing CLI output, protocol events, structured help, or value sources. Covers secret and URL redaction and JSON/YAML/plain rendering.
 ---
 
 <!-- Canonical source: skills/agent-first-data/SKILL.md. -->
@@ -33,8 +33,8 @@ Read only the route needed for the task:
 
 | Task | Read |
 |---|---|
-| Name or review fields, configs, logs, database columns, wire/API data, redaction, or rendering | [naming-output.md](references/naming-output.md), then use [registry.json](references/registry.json) for exact suffix metadata |
-| Build or review protocol events, CLI output, logging, version/help behavior, value-source declarations, or stream routing | [cli-protocol.md](references/cli-protocol.md) and [protocol-v1.schema.json](references/protocol-v1.schema.json) |
+| Name or review fields, configs, logs, database columns, wire/API data, redaction, or rendering | [naming-output.md](references/naming-output.md), then use [suffix-registry-v1.json](references/suffix-registry-v1.json) for exact suffix metadata |
+| Build or review protocol events, CLI output, logging, version/help behavior, value-source declarations, or stream routing | [cli-protocol.md](references/cli-protocol.md) and [protocol-v1-event.schema.json](references/protocol-v1-event.schema.json) |
 | Build or validate a closed-world CLI or structured help | [cli-protocol.md](references/cli-protocol.md), [cli-spec-v1.schema.json](references/cli-spec-v1.schema.json), and [cli-help-v2.schema.json](references/cli-help-v2.schema.json) |
 | Read or safely mutate JSON/TOML/YAML/dotenv/INI or Markdown frontmatter, read a property list (plist), or read a Markdown file's heading sections | [documents.md](references/documents.md) |
 | Author an AFDATA-style Bash 3.2+ executable | [bash.md](references/bash.md) |
@@ -42,8 +42,8 @@ Read only the route needed for the task:
 The formal contract is `spec/agent-first-data.md` in a repository checkout,
 published at https://agentfirstkit.com/agent-first-data/docs/specification.
 Use it only when changing the contract or resolving an ambiguity. The JSON
-files above are byte-identical copies of `spec/registry.json`,
-`spec/protocol-v1.schema.json`, `spec/cli-spec-v1.schema.json`, and
+files above are byte-identical copies of `spec/suffix-registry-v1.json`,
+`spec/protocol-v1-event.schema.json`, `spec/cli-spec-v1.schema.json`, and
 `spec/cli-help-v2.schema.json`, so they are exact offline. The focused Markdown
 references are the offline equivalents of the prose. For a command's exact
 shapes, run `afdata <command> --help`.
@@ -75,6 +75,17 @@ protocol fields, or help fields.
   claiming AFDATA protocol compatibility.
 - Before renaming a public API, wire, database, or persistent field, explain
   the compatibility impact and obtain approval.
+- When a value becomes a directory name, file name, or URL path segment, name
+  the field `_slug` and generate or validate the value with `afdata slug`;
+  never filter characters by hand. One call makes one segment, never a whole
+  path or URL.
+- A slug is a readable name, not an identity: different titles can produce the
+  same one. Create directories exclusively and let the filesystem resolve
+  collisions, or allocate an `_id` and keep the slug beside it.
+- Put a slug into a URL through a URL library's path-segment encoder; the
+  value is raw UTF-8, never percent-encoded.
+- Changing how slugs are generated changes stored and public names. Report the
+  impact and compare old and new output over the stored values first.
 
 ## Shell decisions
 
@@ -133,6 +144,10 @@ afdata skill validate skills/example-skill
 - Run `lint` on serialized data and `lint --schema` on JSON Schema or API
   declarations. A completed report contains `violations` and `advisories`.
   Suggestions alone produce `ok: true` and exit 0. `--violations-only` skips suggestions.
+- Validate a CLI spec or a machine-help document with `afdata validate FILE`.
+  For a custom JSON Schema, run `afdata validate config.toml --schema config.schema.json`.
+  Use `-` for stdin. Validation runs offline and reports finding codes and
+  JSON Pointers.
 - Run `validate --per-event` for independent events and `validate` for a finite
   stream. Add `--strict` to either command to require the strict profile.
 - Use `render` to apply AFDATA redaction and formatting.

@@ -11,6 +11,7 @@ custom long-option parsing or ad hoc JSON.
 - [Load](#load)
 - [Declare arguments](#declare-arguments)
 - [Config and events](#config-and-events)
+- [Portable path segments](#portable-path-segments)
 - [Destructive operands](#destructive-operands)
 - [Child processes](#child-processes)
 - [Scripts that print a bare value](#scripts-that-print-a-bare-value)
@@ -75,6 +76,18 @@ diagnostic on stderr when `afdata_args_begin` runs.
 
 Keep secret values in `_secret`-named structured fields. Never interpolate a
 secret into a free-form message or child-command description.
+
+## Portable path segments
+
+Use `afdata_slug_generate TEXT` to write a checked `_slug` segment to stdout.
+Use `afdata_slug_validate VALUE` to check a stored segment by exit status.
+Both report failures with a structured error event. Create the directory
+exclusively so the filesystem handles collisions.
+
+```bash
+directory_slug="$(afdata_slug_generate 'Café Notes')"
+mkdir -- "$root/$directory_slug"
+```
 
 ## Destructive operands
 

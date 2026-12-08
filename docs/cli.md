@@ -48,8 +48,10 @@ A **shape** is one legal set of arguments that may appear together, under a stab
 - [`afdata skill status`](#afdata-skill-status) — Report whether the Agent-First Data skill is installed, valid, and current
 - [`afdata skill uninstall`](#afdata-skill-uninstall) — Remove the Agent-First Data skill that afdata installed
 - [`afdata skill validate`](#afdata-skill-validate) — Validate an Agent Skill
+- [`afdata slug generate`](#afdata-slug-generate) — Generate a slug from text, using portable slug defaults
+- [`afdata slug validate`](#afdata-slug-validate) — Validate an existing value as a path segment
 - [`afdata unset`](#afdata-unset) — Remove one document entry
-- [`afdata validate`](#afdata-validate) — Validate protocol-v1 events or a finite event stream
+- [`afdata validate`](#afdata-validate) — Validate protocol-v1 events, an event stream, or a schema document
 - [`afdata value`](#afdata-value) — Read one scalar as raw stdout bytes: exact bytes, no trailing newline; for one value per line use values
 - [`afdata values`](#afdata-values) — Read many scalars as raw lines, from one parse of the document
 
@@ -583,6 +585,82 @@ If omitted, `--max-file-bytes` = `16777216`.
 | `INPUT` | SKILL.md file, directory, or - for stdin |
 | `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
 
+### `afdata slug generate`
+
+Generate a slug from text, using portable slug defaults
+
+#### `slug-generate` — Generate a slug and check it against the selected target
+
+```
+afdata slug generate <TEXT> [--delimiter <CHAR>] [--no-lowercase] [--max-chars <N>] [--max-bytes <BYTES>] [--normalization <nfc|none>] [--charset <portable|unicode-alphanumeric|ascii-alphanumeric|unicode-letters-digits|unicode-letters-marks-digits>] [--dots <replace|preserve|preserve-between-digits>] [--validation <portable|none|local-path|url-path>]
+```
+
+#### `slug-generate-unbounded` — Generate a slug and check it against the selected target, with no byte limit during generation
+
+```
+afdata slug generate <TEXT> [--delimiter <CHAR>] [--no-lowercase] [--max-chars <N>] --no-byte-limit [--normalization <nfc|none>] [--charset <portable|unicode-alphanumeric|ascii-alphanumeric|unicode-letters-digits|unicode-letters-marks-digits>] [--dots <replace|preserve|preserve-between-digits>] [--validation <portable|none|local-path|url-path>]
+```
+
+#### `slug-generate-fallback` — Replace an empty slug with a fallback that satisfies the configuration
+
+```
+afdata slug generate <TEXT> [--delimiter <CHAR>] [--no-lowercase] [--max-chars <N>] [--max-bytes <BYTES>] [--normalization <nfc|none>] [--charset <portable|unicode-alphanumeric|ascii-alphanumeric|unicode-letters-digits|unicode-letters-marks-digits>] [--dots <replace|preserve|preserve-between-digits>] [--validation <portable|none|local-path|url-path>] --fallback <SLUG>
+```
+
+#### `slug-generate-fallback-unbounded` — Replace an empty slug with a fallback that satisfies the configuration, with no byte limit during generation
+
+```
+afdata slug generate <TEXT> [--delimiter <CHAR>] [--no-lowercase] [--max-chars <N>] --no-byte-limit [--normalization <nfc|none>] [--charset <portable|unicode-alphanumeric|ascii-alphanumeric|unicode-letters-digits|unicode-letters-marks-digits>] [--dots <replace|preserve|preserve-between-digits>] [--validation <portable|none|local-path|url-path>] --fallback <SLUG>
+```
+
+#### `slug-generate-fallback-verbatim` — Replace an empty slug with a stored value
+
+```
+afdata slug generate <TEXT> [--delimiter <CHAR>] [--no-lowercase] [--max-chars <N>] [--max-bytes <BYTES>] [--normalization <nfc|none>] [--charset <portable|unicode-alphanumeric|ascii-alphanumeric|unicode-letters-digits|unicode-letters-marks-digits>] [--dots <replace|preserve|preserve-between-digits>] [--validation <portable|none|local-path|url-path>] --fallback-verbatim <SLUG>
+```
+
+#### `slug-generate-fallback-verbatim-unbounded` — Replace an empty slug with a stored value, with no byte limit during generation
+
+```
+afdata slug generate <TEXT> [--delimiter <CHAR>] [--no-lowercase] [--max-chars <N>] --no-byte-limit [--normalization <nfc|none>] [--charset <portable|unicode-alphanumeric|ascii-alphanumeric|unicode-letters-digits|unicode-letters-marks-digits>] [--dots <replace|preserve|preserve-between-digits>] [--validation <portable|none|local-path|url-path>] --fallback-verbatim <SLUG>
+```
+
+#### Shared defaults
+
+If omitted, `--delimiter` = `-`, `--dots` = `replace`.
+
+Arguments across every shape above:
+
+| Argument | Meaning |
+|---|---|
+| `TEXT` | Text to slugify |
+| `--delimiter` | Delimiter inserted for each run of filtered characters |
+| `--no-lowercase` | Keep the original case instead of lowercasing the slug |
+| `--max-chars` | Cap the slug to at most N Unicode characters |
+| `--max-bytes` | Cap the slug to this UTF-8 byte length |
+| `--no-byte-limit` | Remove the generation byte limit; the validation policy still applies |
+| `--normalization` | Unicode normalization policy |
+| `--charset` | Character set kept from the input after filtering |
+| `--dots` | How input dots are handled before other characters become delimiters |
+| `--validation` | Validation applied to the generated slug |
+| `--fallback` | Slug substituted when the generated slug would otherwise be empty; must satisfy the same character set, delimiter, dot, case and length rules |
+| `--fallback-verbatim` | Same, inserted exactly as written for a value that must match something already stored; portable validation also requires the fallback to satisfy the generation grammar |
+
+### `afdata slug validate`
+
+Validate an existing value as a path segment
+
+```
+afdata slug validate <VALUE> [--policy <portable|local-path|url-path>]
+```
+
+If omitted, `--policy` = `portable`.
+
+| Argument | Meaning |
+|---|---|
+| `VALUE` | Value to validate as a path segment |
+| `--policy` | Path-segment kind to validate against |
+
 ### `afdata unset`
 
 Remove one document entry
@@ -603,13 +681,25 @@ If omitted, `--max-file-bytes` = `16777216`.
 
 ### `afdata validate`
 
-Validate protocol-v1 events or a finite event stream
+Validate protocol-v1 events, an event stream, or a schema document
+
+#### `validate` — Recognize a schema document or validate protocol-v1 events
 
 ```
 afdata validate <INPUT> [--strict] [--per-event] [--max-file-bytes <BYTES>]
 ```
 
+#### `validate-schema` — Select a local JSON Schema explicitly
+
+```
+afdata validate <INPUT> [--max-file-bytes <BYTES>] --schema <FILE>
+```
+
+#### Shared defaults
+
 If omitted, `--max-file-bytes` = `16777216`.
+
+Arguments across every shape above:
 
 | Argument | Meaning |
 |---|---|
@@ -617,6 +707,7 @@ If omitted, `--max-file-bytes` = `16777216`.
 | `--strict` | Enforce the strict protocol profile |
 | `--per-event` | Validate values independently without stream lifecycle rules |
 | `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
+| `--schema` | Validate using a local JSON Schema |
 
 ### `afdata value`
 

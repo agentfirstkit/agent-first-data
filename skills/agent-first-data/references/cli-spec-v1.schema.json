@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://agentfirstkit.org/schemas/agent-first-data/cli-spec-v1.schema.json",
+  "$id": "https://agentfirstkit.com/spec/agent-first-data/cli-spec-v1.schema.json",
   "title": "AFDATA closed-world CLI spec v1",
   "type": "object",
   "required": [

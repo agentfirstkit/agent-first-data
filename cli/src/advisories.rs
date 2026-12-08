@@ -58,6 +58,18 @@ impl Visitor for Suggestions {
     }
 
     fn string(&mut self, key: Option<&str>, text: &str, pointer: &str) {
+        #[cfg(feature = "slug")]
+        if let Some(key) = key
+            && has_suffix_ci(key, "_slug")
+            && agent_first_data::is_valid_slug(text)
+            && !unicode_normalization::is_nfc(text)
+        {
+            self.findings.push(Advisory {
+                rule_id: "slug_not_nfc",
+                pointer: pointer.to_string(),
+                message: "Normalize the slug to NFC before creating a new path".into(),
+            });
+        }
         if !self.untyped {
             lint_formatted_quantity(key, text, pointer, &mut self.findings);
         }
@@ -89,6 +101,7 @@ fn lint_formatted_quantity(
             "_rfc3339_date",
             "_rfc3339_time",
             "_bcp47",
+            "_slug",
             "_utc_offset",
             "_url",
             "_secret",

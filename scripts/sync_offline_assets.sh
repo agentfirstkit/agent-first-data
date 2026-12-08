@@ -43,8 +43,9 @@ afdata_args_parse "$@"
 
 # Canonical contract, relative to the root.
 CANONICAL_FILES=(
-  spec/registry.json
-  spec/protocol-v1.schema.json
+  spec/suffix-registry-v1.json
+  spec/slug-character-table-v1.json
+  spec/protocol-v1-event.schema.json
   spec/cli-help-v2.schema.json
   spec/cli-spec-v1.schema.json
 )
