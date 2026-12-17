@@ -183,10 +183,12 @@ run_static() {
   while IFS= read -r script; do
     "${OLDEST_BASH:-/bin/bash}" -n "$script"
   done < <(bash_sources)
+  # The ShellCheck installer is itself an AFDATA script, so this tree's afdata
+  # has to exist before it runs.
+  build_afdata
   run_shellcheck
   check_doc_afdata_substitutions
   check_doc_afdata_here_string_loops
-  build_afdata
   # The gate must finish even when its caller keeps stdin open, which is what a
   # terminal does. Scripts here declare `source=/dev/stdin` for the generated
   # Bash kit, and ShellCheck follows that under `-x`.

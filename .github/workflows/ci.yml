@@ -51,6 +51,17 @@ jobs:
           cache: npm
           cache-dependency-path: typescript/package-lock.json
 
+      # Every helper script is an AFDATA script and loads its Bash kit from
+      # afdata. In this repository that is the binary under test, so build it
+      # and put it on PATH before the first script runs.
+      - name: Build afdata from this checkout
+        shell: bash
+        run: |
+          cargo build --quiet --bin afdata
+          bin_dir="$PWD/target/debug"
+          if command -v cygpath >/dev/null; then bin_dir="$(cygpath -w "$bin_dir")"; fi
+          echo "$bin_dir" >> "$GITHUB_PATH"
+
       # The runner images ship whatever ShellCheck their distribution packages
       # — Ubuntu 24.04's is 0.9.0, two majors behind — and its rules differ
       # from the pinned one's on real code. Provision the pin so this leg
