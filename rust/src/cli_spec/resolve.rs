@@ -1,7 +1,7 @@
 use super::error::{
     InvocationReadError, InvocationReadProblem, duplicate_error, invalid_value, missing_value,
 };
-use super::help::{HelpCatalog, combination_usage};
+use super::help::{HelpCatalog, argument_key, combination_usage};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -80,6 +80,20 @@ impl BuiltCliSpec {
                         }
                     }
                     variants = expanded;
+                }
+                for group in combination.groups.iter().filter(|group| group.required) {
+                    for argument in group
+                        .key
+                        .iter()
+                        .chain(group.members.first())
+                        .filter_map(|id| {
+                            command.arguments.iter().find(|arg| arg.argument_id == *id)
+                        })
+                    {
+                        for argv in &mut variants {
+                            append_synthetic_argument(argv, argument, &synthetic_value(argument));
+                        }
+                    }
                 }
                 fixtures.extend(variants.into_iter().map(|argv| SyntheticInvocation {
                     command_path: command.command_path.clone(),
@@ -218,7 +232,19 @@ impl BuiltCliSpec {
             .filter(|combination| combination_matches(command, combination, &parsed))
             .collect();
         let Some(combination) = matching.first().copied() else {
-            return Err(CliError::unregistered(command_path));
+            // Arguments that fit a shape but break one of its groups deserve to
+            // be told which rule, not only that no shape matched.
+            let broken = command.combinations.iter().find_map(|combination| {
+                arguments_match(command, combination, &parsed)
+                    .then(|| group_violation(command, combination, &parsed))
+                    .flatten()
+            });
+            return Err(match broken {
+                Some(reason) => {
+                    CliError::new(CliErrorRule::UnregisteredCombination, command_path, reason)
+                }
+                None => CliError::unregistered(command_path),
+            });
         };
         if matching.len() != 1 {
             return Err(CliError::new(
@@ -234,8 +260,8 @@ impl BuiltCliSpec {
             action_id: combination.action_id.clone(),
             combination_id: combination.combination_id.clone(),
             values: projected.values,
-            sources: projected.sources,
             declared: projected.declared,
+            argument_order: parsed.argument_order,
             explicit_argument_ids: parsed.explicit_application_ids,
             output,
             strict_reads: false,
@@ -592,8 +618,8 @@ pub struct ResolvedInvocation {
     pub(super) action_id: String,
     pub(super) combination_id: String,
     pub(super) values: BTreeMap<String, InvocationValue>,
-    pub(super) sources: BTreeMap<String, Vec<ValueSource>>,
     pub(super) declared: BTreeMap<String, DeclaredArgument>,
+    argument_order: Vec<(String, usize)>,
     pub(super) explicit_argument_ids: BTreeSet<String>,
     pub(super) output: OutputPlan,
     /// Set only by [`BoundCliSpec::call_every_combination`]. A read the
@@ -602,12 +628,22 @@ pub struct ResolvedInvocation {
     pub(super) strict_reads: bool,
 }
 
+/// One argument as it appeared on the command line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Occurrence<'a> {
+    pub argument_id: &'a str,
+    /// The value of a string, path, enum, or JSON argument.
+    pub text: Option<&'a str>,
+    /// The value of an integer argument.
+    pub integer: Option<i64>,
+}
+
 /// What the matched combination declares about one argument id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DeclaredArgument {
     pub(super) value_type: ArgValueType,
     pub(super) repeatable: bool,
-    pub(super) sourced: bool,
+    pub(super) source: Option<SourceBinding>,
 }
 
 /// A parsed argument value, independent of registry default serialization.
@@ -737,6 +773,33 @@ impl ResolvedInvocation {
             .list(argument_id, TEXT_TYPES, "repeated text")?
             .iter()
             .filter_map(InvocationValue::as_str)
+            .collect())
+    }
+
+    /// Explicit occurrences of the named arguments, in command-line order.
+    ///
+    /// The one view that keeps the interleaving of alternative spellings of one
+    /// operand (see [`ArgGroup`](super::ArgGroup)). Defaults have no position
+    /// on the command line and are excluded.
+    pub fn occurrences(&self, ids: &[&str]) -> Result<Vec<Occurrence<'_>>, InvocationReadError> {
+        for &id in ids {
+            self.declaration(id, "occurrences")?;
+        }
+        Ok(self
+            .argument_order
+            .iter()
+            .filter(|(id, _)| ids.contains(&id.as_str()))
+            .map(|(id, index)| {
+                let value = match self.values.get(id) {
+                    Some(InvocationValue::List(values)) => values.get(*index),
+                    value => value,
+                };
+                Occurrence {
+                    argument_id: id,
+                    text: value.and_then(|value| value.as_str().or_else(|| value.as_json_str())),
+                    integer: value.and_then(InvocationValue::as_i64),
+                }
+            })
             .collect())
     }
 
@@ -876,30 +939,64 @@ impl ResolvedInvocation {
             .collect())
     }
 
-    /// Where a sourced argument's value is, as the parser classified it.
-    ///
-    /// Classification is syntax only: nothing has been read. Call
+    /// Where a sourced operand's value is. Nothing has been read: call
     /// [`ValueSource::read`](crate::value_source) or `read_secret` when the
-    /// value is actually needed, so a variable or file that does not exist is
-    /// a failure of the command that needed it, not of argv.
-    pub fn source(&self, argument_id: &str) -> Result<&ValueSource, InvocationReadError> {
-        let sources = self.sourced(argument_id, false, "source")?;
-        sources
-            .first()
-            .ok_or_else(|| self.refuse(argument_id, "source", InvocationReadProblem::Absent))
+    /// value is needed, so a variable or file that does not exist is a failure
+    /// of the command that needed it, not of argv.
+    ///
+    /// `operand` is the logical id of a [`SourcedArg`](super::SourcedArg).
+    pub fn source(&self, operand: &str) -> Result<ValueSource, InvocationReadError> {
+        self.optional_source(operand)?
+            .ok_or_else(|| self.refuse(operand, "source", InvocationReadProblem::Absent))
     }
 
-    /// A sourced argument the caller may omit.
+    /// A sourced operand the caller may omit.
     pub fn optional_source(
         &self,
-        argument_id: &str,
-    ) -> Result<Option<&ValueSource>, InvocationReadError> {
-        Ok(self.sourced(argument_id, false, "optional source")?.first())
+        operand: &str,
+    ) -> Result<Option<ValueSource>, InvocationReadError> {
+        let mut sources = self.sourced(operand)?;
+        if sources.len() > 1 {
+            return Err(self.refuse(operand, "optional source", InvocationReadProblem::WrongType));
+        }
+        Ok(sources.pop())
     }
 
-    /// Every source of a repeatable sourced argument, in argv order.
-    pub fn sources(&self, argument_id: &str) -> Result<&[ValueSource], InvocationReadError> {
-        self.sourced(argument_id, true, "repeated sources")
+    /// Every source of a repeatable operand, in command-line order.
+    pub fn sources(&self, operand: &str) -> Result<Vec<ValueSource>, InvocationReadError> {
+        self.sourced(operand)
+    }
+
+    fn sourced(&self, operand: &str) -> Result<Vec<ValueSource>, InvocationReadError> {
+        let channel_of = |id: &str| {
+            self.declared
+                .get(id)
+                .and_then(|declared| declared.source.as_ref())
+                .filter(|binding| binding.operand == operand)
+                .map(|binding| binding.channel)
+        };
+        if !self.declared.keys().any(|id| channel_of(id).is_some()) {
+            return Err(self.refuse(operand, "source", InvocationReadProblem::Undeclared));
+        }
+        self.argument_order
+            .iter()
+            .filter_map(|(id, index)| {
+                let channel = channel_of(id)?;
+                let value = match self.values.get(id) {
+                    Some(InvocationValue::List(values)) => values.get(*index),
+                    value => value,
+                };
+                let text = match value {
+                    Some(InvocationValue::I64(number)) => Some(number.to_string()),
+                    value => value.and_then(InvocationValue::as_str).map(str::to_owned),
+                };
+                Some(
+                    ValueSource::from_channel(channel, text.as_deref()).map_err(|_| {
+                        self.refuse(operand, "source", InvocationReadProblem::WrongType)
+                    }),
+                )
+            })
+            .collect()
     }
 
     fn declaration(
@@ -920,7 +1017,7 @@ impl ResolvedInvocation {
         expected: &str,
     ) -> Result<Option<&InvocationValue>, InvocationReadError> {
         let declared = self.declaration(argument_id, expected)?;
-        if declared.repeatable || declared.sourced || !types.contains(&declared.value_type) {
+        if declared.repeatable || !types.contains(&declared.value_type) {
             return Err(self.refuse(argument_id, expected, InvocationReadProblem::WrongType));
         }
         Ok(self.values.get(argument_id))
@@ -934,7 +1031,7 @@ impl ResolvedInvocation {
         expected: &str,
     ) -> Result<&[InvocationValue], InvocationReadError> {
         let declared = self.declaration(argument_id, expected)?;
-        if !declared.repeatable || declared.sourced || !types.contains(&declared.value_type) {
+        if !declared.repeatable || !types.contains(&declared.value_type) {
             return Err(self.refuse(argument_id, expected, InvocationReadProblem::WrongType));
         }
         Ok(self
@@ -942,19 +1039,6 @@ impl ResolvedInvocation {
             .get(argument_id)
             .and_then(InvocationValue::as_list)
             .unwrap_or(&[]))
-    }
-
-    fn sourced(
-        &self,
-        argument_id: &str,
-        repeatable: bool,
-        expected: &str,
-    ) -> Result<&[ValueSource], InvocationReadError> {
-        let declared = self.declaration(argument_id, expected)?;
-        if !declared.sourced || declared.repeatable != repeatable {
-            return Err(self.refuse(argument_id, expected, InvocationReadProblem::WrongType));
-        }
-        Ok(self.sources.get(argument_id).map_or(&[][..], Vec::as_slice))
     }
 
     fn required_value<'a>(
@@ -1051,10 +1135,8 @@ impl OutputPlan {
 
 #[derive(Default)]
 struct ParsedArgs {
+    argument_order: Vec<(String, usize)>,
     application_values: BTreeMap<String, Vec<InvocationValue>>,
-    /// The classified source of every value of a sourced argument, in argv
-    /// order, beside its raw text in `application_values`.
-    application_sources: BTreeMap<String, Vec<ValueSource>>,
     explicit_application_ids: BTreeSet<String>,
     output: ParsedOutput,
     help: bool,
@@ -1351,7 +1433,7 @@ fn names_registered_flag(longs: &BTreeMap<&str, &ArgSpec>, token: &str) -> bool 
 ///
 /// A free-form string takes a negative number too: flags are long-only, so
 /// `-5` can only ever be a value, and a config value or default is routinely
-/// one (`set n -5 --value-type number`, `--default -1`).
+/// one (`set n -5`, `--default -1`).
 fn accepts_hyphen_prefixed_value(argument: &ArgSpec, value: &str) -> bool {
     match argument.value_type {
         ArgValueType::I64 => value.parse::<i64>().is_ok(),
@@ -1420,17 +1502,15 @@ fn insert_application(
     if !argument.repeatable && !values.is_empty() {
         return Err(duplicate_error(command_path, &display));
     }
-    if let (Some(sources), InvocationValue::String(raw)) = (&argument.sources, &value) {
-        // Classify the source once without reading it.
-        let source = sources
-            .parse(raw)
+    if let Some(binding) = &argument.source {
+        // Judge the source's spelling once, from argv, without reading it.
+        let number = value.as_i64().map(|number| number.to_string());
+        ValueSource::from_channel(binding.channel, value.as_str().or(number.as_deref()))
             .map_err(|error| invalid_value(command_path, display.clone(), error.message()))?;
-        parsed
-            .application_sources
-            .entry(argument.argument_id.clone())
-            .or_default()
-            .push(source);
     }
+    parsed
+        .argument_order
+        .push((argument.argument_id.clone(), values.len()));
     values.push(value);
     parsed
         .explicit_application_ids
@@ -1531,6 +1611,76 @@ fn combination_matches(
     combination: &Combination,
     parsed: &ParsedArgs,
 ) -> bool {
+    arguments_match(command, combination, parsed)
+        && group_violation(command, combination, parsed).is_none()
+}
+
+/// The first group rule argv breaks, worded with the spellings the caller typed.
+fn group_violation(
+    command: &CommandSpec,
+    combination: &Combination,
+    parsed: &ParsedArgs,
+) -> Option<String> {
+    let spell = |id: &str| {
+        command
+            .arguments
+            .iter()
+            .find(|argument| argument.argument_id == id)
+            .map_or_else(|| id.to_string(), argument_key)
+    };
+    let order: Vec<&str> = parsed
+        .argument_order
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect();
+    for group in &combination.groups {
+        let member = |id: &str| group.members.iter().any(|member| member == id);
+        let alternatives = || {
+            group
+                .members
+                .iter()
+                .map(|id| spell(id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let items = order.iter().filter(|id| member(id)).count();
+        if let Some(key) = group.key.as_deref() {
+            let mut previous = None;
+            for id in &order {
+                if previous == Some(key) && !member(id) {
+                    break;
+                }
+                if member(id) && previous != Some(key) {
+                    return Some(format!(
+                        "each {} must follow {} immediately",
+                        spell(id),
+                        spell(key)
+                    ));
+                }
+                previous = Some(*id);
+            }
+            let dangling = order.iter().enumerate().any(|(position, id)| {
+                *id == key && !order.get(position + 1).is_some_and(|next| member(next))
+            });
+            if dangling {
+                return Some(format!(
+                    "each {} must be followed immediately by one of {}",
+                    spell(key),
+                    alternatives()
+                ));
+            }
+        }
+        if group.required && items == 0 {
+            return Some(format!("one of {} is required", alternatives()));
+        }
+        if !group.repeatable && items > 1 {
+            return Some(format!("give only one of {}", alternatives()));
+        }
+    }
+    None
+}
+
+fn arguments_match(command: &CommandSpec, combination: &Combination, parsed: &ParsedArgs) -> bool {
     let allowed: BTreeSet<&str> = combination
         .fixed
         .keys()
@@ -1571,7 +1721,6 @@ fn combination_matches(
 /// What the matched combination supplies, split by how a handler reads it.
 struct Projected {
     values: BTreeMap<String, InvocationValue>,
-    sources: BTreeMap<String, Vec<ValueSource>>,
     declared: BTreeMap<String, DeclaredArgument>,
 }
 
@@ -1589,7 +1738,6 @@ fn project_values(
         .collect();
     let mut projected = Projected {
         values: BTreeMap::new(),
-        sources: BTreeMap::new(),
         declared: BTreeMap::new(),
     };
     for argument in command
@@ -1603,18 +1751,9 @@ fn project_values(
             DeclaredArgument {
                 value_type: argument.value_type.clone(),
                 repeatable: argument.repeatable,
-                sourced: argument.sources.is_some(),
+                source: argument.source.clone(),
             },
         );
-        // The parser has already classified a sourced argument; hand that
-        // classification over instead of the raw text it came from, so no
-        // handler parses the same grammar a second time.
-        if argument.sources.is_some() {
-            if let Some(sources) = parsed.application_sources.get(&id) {
-                projected.sources.insert(id, sources.clone());
-            }
-            continue;
-        }
         let value = parsed
             .application_values
             .get(&id)

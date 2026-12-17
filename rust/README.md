@@ -32,8 +32,8 @@ Useful names use Rust casing: `render` (the single
 `redact_urls_in_text`, `redact_argv`, `normalize_utc_offset`, `is_valid_rfc3339_date`,
 `is_valid_rfc3339_time`, `is_valid_rfc3339`, `is_valid_bcp47`, `is_valid_slug`,
 `slugify`, `SlugConfig`, `validate_slug`, `CliSpec`,
-`CommandSpec`, `ArgSpec`, `Combination`, `OutputSpec`, `SourceSet`,
-`SourceScheme`, `ValueSource`, `ErrorSpec`, `lint_value`, `lint_field_value`,
+`CommandSpec`, `ArgSpec`, `ArgGroup`, `Combination`, `OutputSpec`, `SourcedArg`,
+`SourceChannel`, `ValueSource`, `ErrorSpec`, `lint_value`, `lint_field_value`,
 `build_afdata_cli`, and `decode_protocol_event`.
 
 Check contracts on the actual serialized data. The default input is typed runtime data.
@@ -99,18 +99,17 @@ the wrong type, or as an integer type the declared `range` does not fit is an
 `cli_invocation_invalid` at exit 1. Put every fixed bound in `ArgSpec::range`,
 so the caller gets a usage error at exit 2 instead.
 
-An `ArgSpec` can declare indirect values with
-`sources(SourceSet::config())` (`env:NAME`, `file:PATH[#DOT_PATH]`, or
-`file+FORMAT:PATH#DOT_PATH`) or `SourceSet::stream()` (also `stdin`, `fd:N`,
-and `prompt`). The parser classifies the value and the invocation hands over
-that `ValueSource` (`invocation.source(id)`); classification is syntax only,
-so nothing has been read. Call `ValueSource::read()` for an ordinary value or
-`read_secret()` for a credential when the value is actually needed. The latter returns
+An argument can be supplied through declared channels: `SourcedArg::new(long,
+[SourceChannel::...])` added with `CommandSpec::sourced` creates one option per
+channel (`--x`, `--x-env`, `--x-file`, `--x-fd`, `--x-prompt`), and
+`Combination::group` makes them exclusive. The invocation hands over a
+`ValueSource` (`invocation.source(id)`); nothing has been read yet. Call
+`ValueSource::read()` for an ordinary value or `read_secret()` for a credential
+when it is needed. The latter returns
 `agent_first_data::value_source::SecretString`; its `Debug` and `Display`
 render `***`, and only `expose_secret()` reveals it at the boundary that needs
-the credential. Host-only schemes are declared with `host_scheme` and read by
-the host. Empty strings remain values, reads are capped, and an `fd:N` read
-does not close the caller-owned descriptor.
+it. Files must be regular files. Ordinary reads are capped at 16 MiB and keep
+trailing whitespace; `read_secret()` and terminal prompts are capped at 1 MiB.
 
 Canonical flags are `--stdout-file` and `--stderr-file`. They redirect the corresponding stream to an append-only file; stdout keeps the selected AFDATA output format, and stderr keeps native diagnostics such as panics and backtraces.
 
@@ -164,24 +163,17 @@ Canonical flags are `--stdout-file` and `--stderr-file`. They redirect the corre
   `serde_json`'s private number marker.
 - `stream-redirect` enables `libc` and provides Unix fd-level redirection where supported. It is stream destination control, not a second AFDATA protocol stream, and it does not implement rotation.
 
-A file value source without `#DOT_PATH` reads the complete UTF-8 file verbatim,
-without document parsing or scalar conversion. An explicit `#` requires a
-non-empty document address. Whole files and stream sources (`stdin`, `fd:N`)
-read through `read()` are capped at 16 MiB and preserve trailing whitespace;
-credential streams through `read_secret()` and terminal prompts retain their
-1 MiB bound. File sources require regular files. Addressed file sources retain
-their typed scalar semantics.
 
 ## Document API
 
 Document reads and edits for Rust callers. The CLI behaviour they mirror is described in the document workflow reference of the bundled skill.
 
-In Rust, echo one value the same way: `Document::locate(path)` (or
-`document::locate` with keyed lists) returns the value with its structural
-route, `Redactor::value_at(&located.steps, &value)` renders it as the whole
-redacted document shows it, and `Redactor::is_secret_path(&located.steps)`
-gates a raw read. `document::expand_path_pattern` turns a `*` pattern into the
-concrete paths it names.
+In Rust, paths are JSON Pointers and arrays are addressed by index unless an
+`Addressing` declares the field that identifies their elements. Echo one value
+with `Document::locate(path)` (or `document::locate`), which returns it with its
+structural route: `Redactor::value_at(&located.steps, &value)` renders it as the
+whole redacted document shows it, and `Redactor::is_secret_path(&located.steps)`
+gates a raw read. `document::children` lists the elements of a container.
 
 For untrusted or secret-bearing paths in Rust, prefer
 `DocumentFile::open_capped`. It opens once, checks regular-file metadata on

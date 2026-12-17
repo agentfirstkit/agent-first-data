@@ -4,6 +4,7 @@ mod command;
 mod document;
 mod guard;
 mod input;
+mod item;
 mod lint;
 #[path = "../../rust/src/lint_input.rs"]
 mod lint_input;

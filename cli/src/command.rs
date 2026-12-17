@@ -1,5 +1,7 @@
 use crate::arguments::{nonempty_text, optional_string, repeated_strings};
+use crate::document::DocumentOptions;
 use crate::input::{read_input_format, read_max_bytes};
+use crate::item::{self, Channels, Input};
 use crate::output::{build_error_event, write_raw};
 #[cfg(feature = "skill")]
 use crate::skill;
@@ -22,55 +24,26 @@ pub(super) fn action_handlers() -> Vec<(&'static str, CliHandler<Command>)> {
         ("render", bind_render),
         ("emit_log", bind_emit_log),
         ("emit_result", bind_emit_result),
-        ("emit_result_json", bind_emit_result_json),
         ("emit_error", bind_emit_error),
         ("shell_bash", |_| Ok(Command::ShellBash)),
-        ("get", |invocation| {
-            document::read::bind_get(invocation).map(Command::Read)
-        }),
-        ("value", |invocation| {
-            document::read::bind_value(invocation).map(Command::Read)
-        }),
-        ("values", |invocation| {
-            document::read::bind_values(invocation).map(Command::Read)
-        }),
         ("guard", bind_guard),
-        ("json", |invocation| {
-            document::read::bind_json(invocation).map(Command::Read)
-        }),
-        ("has", |invocation| {
-            document::read::bind_has(invocation).map(Command::Read)
-        }),
-        ("count", |invocation| {
-            document::read::bind_count(invocation).map(Command::Read)
-        }),
         ("path", |invocation| {
             document::construct::bind_path(invocation).map(Command::Raw)
         }),
-        ("object", |invocation| {
-            document::construct::bind_object(invocation).map(Command::Raw)
-        }),
-        ("array", |invocation| {
-            document::construct::bind_array(invocation).map(Command::Raw)
-        }),
-        ("paths", |invocation| {
-            document::read::bind_enumerate(invocation).map(Command::Read)
-        }),
-        ("keys", |invocation| {
-            document::read::bind_enumerate(invocation).map(Command::Read)
-        }),
-        ("set", |invocation| {
-            document::edit::bind_set(invocation).map(Command::Edit)
-        }),
-        ("unset", |invocation| {
-            document::edit::bind_unset(invocation).map(Command::Edit)
-        }),
-        ("add", |invocation| {
-            document::edit::bind_add(invocation).map(Command::Edit)
-        }),
-        ("remove", |invocation| {
-            document::edit::bind_remove(invocation).map(Command::Edit)
-        }),
+        ("object", bind_construct),
+        ("array", bind_construct),
+        ("get", bind_read),
+        ("read", bind_read),
+        ("value", bind_read),
+        ("values", bind_read),
+        ("has", bind_read),
+        ("type", bind_read),
+        ("count", bind_read),
+        ("paths", bind_read),
+        ("keys", bind_read),
+        ("set", bind_edit),
+        ("add", bind_edit),
+        ("unset", bind_edit),
     ];
     #[cfg(feature = "skill")]
     handlers.push(("skill_validate", |invocation| {
@@ -114,13 +87,14 @@ pub(super) enum Command {
     Lint {
         input: PathBuf,
         input_format: Option<DocumentFormat>,
-        schema: bool,
+        schema_document: bool,
         violations_only: bool,
         max_bytes: u64,
     },
     Validate {
         input: PathBuf,
         schema: Option<PathBuf>,
+        contract: Option<String>,
         max_bytes: u64,
         strict: bool,
         per_event: bool,
@@ -134,6 +108,10 @@ pub(super) enum Command {
     Emit {
         event: Event,
         exit_code: u8,
+    },
+    EmitResult {
+        input: Input,
+        options: DocumentOptions,
     },
     ShellBash,
     #[cfg(feature = "skill")]
@@ -150,6 +128,7 @@ pub(super) enum Command {
         value: String,
         under: Option<String>,
     },
+    Construct(document::construct::Construct),
     Read(document::read::ReadCommand),
     Edit(document::edit::EditCommand),
 }
@@ -167,13 +146,13 @@ pub(super) fn execute(
         Command::Lint {
             input,
             input_format,
-            schema,
+            schema_document,
             violations_only,
             max_bytes,
         } => lint::run(
             &input,
             input_format,
-            schema,
+            schema_document,
             violations_only,
             max_bytes,
             emitter,
@@ -181,12 +160,14 @@ pub(super) fn execute(
         Command::Validate {
             input,
             schema,
+            contract,
             strict,
             per_event,
             max_bytes,
         } => validate::run(
             &input,
             schema.as_deref(),
+            contract.as_deref(),
             strict,
             per_event,
             max_bytes,
@@ -198,6 +179,8 @@ pub(super) fn execute(
             max_bytes,
         } => render::run(&input, &secret_names, max_bytes, emitter),
         Command::Emit { event, exit_code } => emitter.finish(event, exit_code),
+        Command::EmitResult { input, options } => emit_result(input, &options, emitter),
+        Command::Construct(command) => command.run(emitter),
         Command::ShellBash => {
             const BASH_SOURCE: &str = include_str!("../../bash/afdata.sh");
             write_raw(emitter, BASH_SOURCE.as_bytes())
@@ -226,16 +209,30 @@ fn bind_lint(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
     Ok(Command::Lint {
         input: PathBuf::from(invocation.text("input")?),
         input_format: read_input_format(invocation)?,
-        schema: invocation.flag("schema")?,
+        schema_document: invocation.flag("schema_document")?,
         violations_only: invocation.flag("violations_only")?,
         max_bytes: read_max_bytes(invocation)?,
     })
 }
 
 fn bind_validate(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    if invocation.declares("schema")
+        && invocation.optional_text("schema")? == Some("-")
+        && invocation.text("input")? == "-"
+    {
+        return Err(CliStop::invalid_argument(
+            "stdin may only be named once",
+            "pass INPUT or --schema as a file",
+        ));
+    }
     Ok(Command::Validate {
         schema: if invocation.declares("schema") {
             invocation.optional_text("schema")?.map(PathBuf::from)
+        } else {
+            None
+        },
+        contract: if invocation.declares("contract") {
+            optional_string(invocation, "contract")?
         } else {
             None
         },
@@ -272,29 +269,38 @@ fn bind_emit_log(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
 }
 
 fn bind_emit_result(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
-    let message = nonempty_text(
-        invocation,
-        "message",
-        "result MESSAGE must not be empty",
-        "pass a nonempty MESSAGE; `afdata emit result --help` shows the shape",
-    )?;
-    Ok(Command::Emit {
-        event: json_result(json!({"message": message})).build(),
-        exit_code: 0,
+    let input = item::bind(invocation, Channels::Open)?
+        .pop()
+        .map(|(_, input)| input)
+        .ok_or_else(|| document::usage_stop("one value is required"))?;
+    Ok(Command::EmitResult {
+        input,
+        options: DocumentOptions::from_invocation(invocation)?,
     })
 }
 
-fn bind_emit_result_json(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
-    let payload = serde_json::from_str::<Value>(invocation.json_text("json")?).map_err(|_| {
-        CliStop::invalid_argument(
-            "--json must contain valid JSON",
-            "run `afdata emit result --help`",
-        )
-    })?;
-    Ok(Command::Emit {
-        event: json_result(payload).build(),
-        exit_code: 0,
-    })
+/// The value is the result, whatever its type; redaction is the event's.
+fn emit_result(input: Input, options: &DocumentOptions, emitter: &mut ProcessEmitter) -> u8 {
+    emitter.set_options(options.output_options());
+    let result = input
+        .read(&mut options.budget())
+        .and_then(|value| Value::try_from(value).map_err(document::CommandError::from));
+    match result {
+        Ok(value) => emitter.finish(json_result(value).build(), 0),
+        Err(error) => error.finish(emitter),
+    }
+}
+
+fn bind_construct(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    document::construct::bind_construct(invocation).map(Command::Construct)
+}
+
+fn bind_read(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    document::read::bind(invocation).map(Command::Read)
+}
+
+fn bind_edit(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    document::edit::bind(invocation).map(Command::Edit)
 }
 
 fn bind_emit_error(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {

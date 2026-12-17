@@ -4,14 +4,14 @@
 use super::DocumentFile;
 #[cfg(any(feature = "toml", feature = "yaml"))]
 use super::format::frontmatter::{Delimiter, edit as edit_frontmatter};
-use super::{Addressing, DocumentError, DocumentResult, Format, KeyedList, Value};
+use super::{Addressing, ArrayIdentity, DocumentError, DocumentResult, Format, Value};
 
 /// A format-neutral in-memory document: the original source text, its parsed
 /// [`Value`], and the [`Format`] both came from. Has no file coupling —
 /// construct it from a string or any [`std::io::Read`] the caller supplies,
 /// edit it source-preservingly with [`set`](Document::set) /
-/// [`unset`](Document::unset) / [`add`](Document::add) /
-/// [`remove`](Document::remove), and read the result back with
+/// [`unset`](Document::unset) / [`add`](Document::add), and read the result
+/// back with
 /// [`source`](Document::source). [`DocumentFile`] is just this plus a path.
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -140,29 +140,29 @@ impl Document {
         self.format
     }
 
-    /// How a non-numeric path segment resolves against an array in this
-    /// document: whatever its format declares (see [`Format::array_rule`]),
-    /// with no caller-declared keyed lists.
+    /// How a path segment resolves against an array in this document: by index,
+    /// plus whatever rule its format has (see [`Format::heading_field`]), with
+    /// no caller-declared identities.
     ///
-    /// Use [`addressing_keyed`](Document::addressing_keyed) to add those.
+    /// Use [`addressing_identified`](Document::addressing_identified) to add those.
     #[must_use]
     pub fn addressing(&self) -> Addressing<'static> {
-        Addressing::INDEX_ONLY.with_array_rule(self.format.array_rule())
+        Addressing::INDEX_ONLY.with_heading_field(self.format.heading_field())
     }
 
-    /// [`addressing`](Document::addressing) plus the caller's keyed lists,
+    /// [`addressing`](Document::addressing) plus the caller's identities,
     /// which take precedence over the format rule for the arrays they name.
     #[must_use]
-    pub fn addressing_keyed<'a>(&self, keyed_lists: &'a [KeyedList<'a>]) -> Addressing<'a> {
-        Addressing::keyed(keyed_lists).with_array_rule(self.format.array_rule())
+    pub fn addressing_identified<'a>(&self, identities: &'a [ArrayIdentity<'a>]) -> Addressing<'a> {
+        Addressing::identified(identities).with_heading_field(self.format.heading_field())
     }
 
-    /// Resolve a dotted `path` against the parsed document and return the value
+    /// Resolve a JSON Pointer `path` against the parsed document and return the value
     /// at that address.
     ///
     /// A non-empty ASCII-decimal segment against an array is an index;
     /// anything else goes through the format's own rule, so a Markdown document answers
-    /// `h2.look` while a JSON one refuses `deps.foo`. See
+    /// `/h2/look` while a JSON one refuses `/deps/foo`. See
     /// [`addressing`](Document::addressing).
     pub fn value_at(&self, path: &str) -> DocumentResult<Value> {
         crate::document::get_path(&self.value, path, self.addressing())
@@ -170,9 +170,9 @@ impl Document {
 
     /// [`value_at`](Document::value_at) that also returns the structural route
     /// to the value, for showing it with
-    /// [`Redactor::value_at`](crate::Redactor::value_at). With keyed lists, call
+    /// [`Redactor::value_at`](crate::Redactor::value_at). With identities, call
     /// [`locate`](crate::document::locate) with
-    /// [`addressing_keyed`](Document::addressing_keyed).
+    /// [`addressing_identified`](Document::addressing_identified).
     pub fn locate(&self, path: &str) -> DocumentResult<crate::document::Located<'_>> {
         crate::document::locate(&self.value, path, self.addressing())
     }
@@ -263,12 +263,12 @@ impl Document {
     }
 
     /// [`set`](Document::set) with the caller's own addressing, so a path that
-    /// names an array element by its content — `identities.me.email` — can be
+    /// names an array element by its content — `/identities/me/email` — can be
     /// written and not merely read.
     ///
     /// The address is canonicalized to indices first (see
     /// [`crate::document::resolve_path`]); everything below this point, the
-    /// source-preserving backends included, sees only `identities.0.email`.
+    /// source-preserving backends included, sees only `/identities/0/email`.
     pub fn set_addressed(
         &mut self,
         key: &str,
@@ -277,9 +277,20 @@ impl Document {
     ) -> DocumentResult<()> {
         self.ensure_writable("set")?;
         let base = self.set_base();
-        let key = &crate::document::resolve_path(&base, key, addressing)?;
+        let requested = key;
+        let key = &crate::document::resolve_path(&base, requested, addressing)?;
         let mut new_doc = base;
         crate::document::set_path(&mut new_doc, key, &value, Addressing::INDEX_ONLY)?;
+        crate::document::check_identities(&new_doc, addressing)?;
+        if crate::document::resolve_path(&new_doc, requested, addressing)
+            .ok()
+            .as_ref()
+            != Some(key)
+        {
+            return Err(DocumentError::IdentityChanged {
+                path: requested.to_string(),
+            });
+        }
         let target = value;
         #[allow(unreachable_patterns)]
         let output = match self.format {
@@ -342,57 +353,59 @@ impl Document {
         }
     }
 
-    /// Canonicalize the address of a keyed list for `add`/`remove` through the
-    /// same walk `get` and `set` use ([`crate::document::resolve_path`]): an
-    /// array on the path is entered by index or by its `slug_field`, and an
-    /// index that names a different element's slug is ambiguous rather than
-    /// silently an index. Everything below sees only the index-only address.
-    fn resolve_keyed_parent(&self, key: &str, slug_field: &str) -> DocumentResult<String> {
-        let rule = crate::document::ArrayRule {
-            field: slug_field,
-            match_kind: crate::document::MatchKind::Exact,
-        };
-        let addressing = Addressing::INDEX_ONLY.with_array_rule(Some(rule));
-        crate::document::resolve_path(&self.value, key, addressing)
+    /// Append one complete value to the array that already exists at `path`.
+    /// The rest of the source document is preserved.
+    ///
+    /// Only JSON, YAML, and TOML have a source-preserving collection editor;
+    /// other formats return [`DocumentError::UnsupportedOperation`].
+    pub fn add(&mut self, path: &str, item: Value) -> DocumentResult<()> {
+        let addressing = self.addressing();
+        self.add_addressed(path, item, addressing)
     }
 
-    /// Add a new element to the keyed list at `key`, identified by
-    /// `slug`/`slug_field`, with the given `fields`. Preserves the rest of
-    /// the source document. An empty `key` targets the document root when the
-    /// root is itself the keyed array.
-    ///
-    /// Only JSON, YAML, and TOML backends implement a source-preserving
-    /// keyed-collection editor today; other formats return
-    /// [`DocumentError::UnsupportedOperation`].
-    pub fn add(
+    /// [`add`](Document::add) with the caller's own addressing. When an identity
+    /// is declared for the array, the new element must carry one no other
+    /// element has.
+    pub fn add_addressed(
         &mut self,
-        key: &str,
-        slug: &str,
-        slug_field: &str,
-        fields: &[(String, Value)],
+        path: &str,
+        item: Value,
+        addressing: Addressing<'_>,
     ) -> DocumentResult<()> {
         self.ensure_writable("add")?;
-        let key = &self.resolve_keyed_parent(key, slug_field)?;
-        let mut value = self.value.clone();
-        let keyed_lists = [KeyedList {
-            prefix: key,
-            slug_field,
-        }];
-        crate::document::add_keyed(&mut value, key, slug, &keyed_lists, None, fields)?;
-        let array = if key.is_empty() {
-            &value
-        } else {
-            crate::document::get_path_ref(&value, key, self.addressing_keyed(&keyed_lists))?
+        let segments = crate::document::parse_path(path)?;
+        let target = crate::document::get_path_ref(&self.value, path, addressing)?;
+        let Value::Array(items) = target else {
+            return Err(DocumentError::NotContainer {
+                path: path.to_string(),
+                got: target.kind_name().to_string(),
+            });
         };
-        let item = array
-            .as_array()
-            .and_then(|items| items.last())
-            .ok_or_else(|| DocumentError::UnsupportedOperation {
-                format: self.format.name().to_string(),
-                operation: "add".to_string(),
-                detail: "keyed list did not produce an array item".to_string(),
-            })?;
-        // The catch-all covers the formats with no source-preserving keyed
+        if let Some(identity) = addressing.identity_at(&segments) {
+            let identifiers = crate::document::identifiers(items, identity.field, path)?;
+            let Some(new) = item.get(identity.field).and_then(Value::as_str) else {
+                return Err(DocumentError::IdentityInvalid {
+                    at: path.to_string(),
+                    field: identity.field.to_string(),
+                    index: items.len(),
+                });
+            };
+            if identifiers.contains(&new) {
+                return Err(DocumentError::IdentityExists {
+                    at: path.to_string(),
+                    identifier: new.to_string(),
+                });
+            }
+        }
+        let key = &crate::document::resolve_path(&self.value, path, addressing)?;
+        let mut value = self.value.clone();
+        value
+            .get_path_mut(key)?
+            .as_array_mut()
+            .ok_or(DocumentError::EmptyPath)?
+            .push(item.clone());
+        crate::document::check_identities(&value, addressing)?;
+        // The catch-all covers the formats with no source-preserving collection
         // editor. A build with only JSON has none left to catch, which makes it
         // unreachable there and reachable everywhere else — the arm stays.
         #[allow(unreachable_patterns)]
@@ -400,38 +413,33 @@ impl Document {
             Format::Json => crate::document::format::json::append_array_item_preserving(
                 &self.source,
                 key,
-                item,
+                &item,
             )?,
             #[cfg(feature = "toml")]
             Format::Toml => crate::document::format::toml::append_array_item_preserving(
                 &self.source,
                 key,
-                item,
+                &item,
             )?,
             #[cfg(feature = "toml")]
             Format::TomlFrontmatter => edit_frontmatter(&self.source, Delimiter::Plus, |body| {
-                crate::document::format::toml::append_array_item_preserving(body, key, item)
+                crate::document::format::toml::append_array_item_preserving(body, key, &item)
             })?,
             #[cfg(feature = "yaml")]
             Format::Yaml => crate::document::format::yaml::append_array_item_preserving(
                 &self.source,
                 key,
-                item,
+                &item,
             )?,
-            // Same editor as `set` reaches through frontmatter: the delimited
-            // block is an ordinary YAML document, and the body is spliced back
-            // untouched. Without this arm a keyed list was editable in a `.yaml`
-            // file and refused in the frontmatter of a `.md` one.
             #[cfg(feature = "yaml")]
             Format::YamlFrontmatter => edit_frontmatter(&self.source, Delimiter::Dash, |body| {
-                crate::document::format::yaml::append_array_item_preserving(body, key, item)
+                crate::document::format::yaml::append_array_item_preserving(body, key, &item)
             })?,
             _ => {
                 return Err(DocumentError::UnsupportedOperation {
                     format: self.format.name().to_string(),
                     operation: "add".to_string(),
-                    detail: "keyed collection source editor is not implemented for this backend"
-                        .to_string(),
+                    detail: "this format has no source-preserving collection editor".to_string(),
                 });
             }
         };
@@ -440,159 +448,35 @@ impl Document {
         Ok(())
     }
 
-    /// Remove the element identified by `slug`/`slug_field` from the keyed
-    /// list at `key`. Preserves the rest of the source document. An empty
-    /// `key` targets the document root when the root is itself the keyed array.
-    ///
-    /// Only JSON, YAML, and TOML backends implement a source-preserving
-    /// keyed-collection editor today; other formats return
-    /// [`DocumentError::UnsupportedOperation`].
-    pub fn remove(&mut self, key: &str, slug: &str, slug_field: &str) -> DocumentResult<()> {
-        self.ensure_writable("remove")?;
-        let key = &self.resolve_keyed_parent(key, slug_field)?;
-        let mut value = self.value.clone();
-        let keyed_lists = [KeyedList {
-            prefix: key,
-            slug_field,
-        }];
-        let removed_index = crate::document::remove_keyed(&mut value, key, slug, &keyed_lists)?;
-        // The catch-all covers the formats with no source-preserving keyed
-        // editor. A build with only JSON has none left to catch, which makes it
-        // unreachable there and reachable everywhere else — the arm stays.
-        #[allow(unreachable_patterns)]
-        let output: String = match self.format {
-            Format::Json => crate::document::format::json::remove_array_item_preserving(
-                &self.source,
-                key,
-                removed_index,
-            )?,
-            #[cfg(feature = "toml")]
-            Format::Toml => crate::document::format::toml::remove_array_item_preserving(
-                &self.source,
-                key,
-                removed_index,
-            )?,
-            #[cfg(feature = "toml")]
-            Format::TomlFrontmatter => edit_frontmatter(&self.source, Delimiter::Plus, |body| {
-                crate::document::format::toml::remove_array_item_preserving(
-                    body,
-                    key,
-                    removed_index,
-                )
-            })?,
-            #[cfg(feature = "yaml")]
-            Format::Yaml => crate::document::format::yaml::remove_array_item_preserving(
-                &self.source,
-                key,
-                removed_index,
-            )?,
-            #[cfg(feature = "yaml")]
-            Format::YamlFrontmatter => edit_frontmatter(&self.source, Delimiter::Dash, |body| {
-                crate::document::format::yaml::remove_array_item_preserving(
-                    body,
-                    key,
-                    removed_index,
-                )
-            })?,
-            _ => {
-                return Err(DocumentError::UnsupportedOperation {
-                    format: self.format.name().to_string(),
-                    operation: "remove".to_string(),
-                    detail: "keyed collection source editor is not implemented for this backend"
-                        .to_string(),
-                });
-            }
-        };
-        self.source = output;
-        self.value = value;
-        Ok(())
-    }
-
-    /// Remove the entry at `key` entirely, preserving the rest of the source
-    /// document. The edit is staged in memory — call
-    /// [`DocumentFile::save`] to persist it.
+    /// Remove the entry at `path` — a key, an index, or an identified element —
+    /// preserving the rest of the source document. The edit is staged in memory;
+    /// call [`DocumentFile::save`] to persist it.
     ///
     /// Idempotent, like [`HashSet::remove`](std::collections::HashSet::remove):
-    /// returns `Ok(false)` when there was nothing at `key` to remove (nothing
-    /// is staged), and `Ok(true)` when it was removed.
-    ///
-    /// "Nothing there" does not depend on how deep the path is. A missing leaf
-    /// and a missing ancestor are the same fact — `a.b.c` is absent whether
-    /// `a.b` exists or not — so both answer `Ok(false)`. Only a path that is
-    /// *malformed* stays an error: bad syntax, an index into a non-array, or a
-    /// segment that tries to traverse through a scalar. Those describe a caller
-    /// asking something incoherent, not a document that already lacks the key.
-    ///
-    /// A read-only format is the one case that errors *before* the idempotent
-    /// answer: "nothing to remove" would report success for a document this
-    /// verb can never edit.
-    ///
-    /// A content-addressed segment that matches no element is also an error
-    /// ([`DocumentError::SlugNotFound`]), not `Ok(false)`. It is not the same
-    /// fact as an absent key: the caller named an element and the document has
-    /// none by that name, which is how a mistyped slug looks, and answering
-    /// "removed nothing, all good" would swallow it.
-    pub fn unset(&mut self, key: &str) -> DocumentResult<bool> {
+    /// returns `Ok(false)` when the address names nothing
+    /// ([`DocumentError::is_address_miss`]) and `Ok(true)` when it was removed.
+    /// Structural failures — a path through a scalar, a broken identity — stay
+    /// errors, and a read-only format is refused before either answer.
+    pub fn unset(&mut self, path: &str) -> DocumentResult<bool> {
         let addressing = self.addressing();
-        self.unset_addressed(key, addressing)
+        self.unset_addressed(path, addressing)
     }
 
-    /// [`unset`](Document::unset) with the caller's own addressing, so an
-    /// element named by its content can be removed and not merely read. See
-    /// [`set_addressed`](Document::set_addressed) for why the address is
-    /// canonicalized before anything below sees it.
+    /// [`unset`](Document::unset) with the caller's own addressing.
     pub fn unset_addressed(
         &mut self,
-        key: &str,
+        path: &str,
         addressing: Addressing<'_>,
     ) -> DocumentResult<bool> {
         self.ensure_writable("unset")?;
-        let key = &crate::document::resolve_path(&self.value, key, addressing)?;
-        let segments = crate::document::parse_path(key)?;
-        let (leaf, parents) = segments.split_last().ok_or(DocumentError::EmptyPath)?;
-        let parent = if parents.is_empty() {
-            &self.value
-        } else {
-            let parent_path = crate::document::join_path(parents);
-            match crate::document::get_path_ref(&self.value, &parent_path, Addressing::INDEX_ONLY) {
-                Ok(parent) => parent,
-                // The ancestor is absent, so the leaf below it is too.
-                Err(DocumentError::UnknownSegment { .. }) => return Ok(false),
-                Err(error) => return Err(error),
-            }
-        };
-        match parent {
-            Value::Object(object) => {
-                if !object.contains_key(leaf) {
-                    return Ok(false);
-                }
-            }
-            Value::Array(_) if leaf == "-" => {
-                return Err(crate::document::append_position_refused(parents, true));
-            }
-            Value::Array(array) => {
-                let index =
-                    leaf.parse::<usize>()
-                        .map_err(|_| DocumentError::UnregisteredArray {
-                            path: crate::document::join_path(parents),
-                        })?;
-                if index >= array.len() {
-                    return Err(DocumentError::IndexOutOfBounds {
-                        path: crate::document::join_path(parents),
-                        index,
-                        len: array.len(),
-                    });
-                }
-            }
-            value => {
-                return Err(DocumentError::NotTraversable {
-                    path: crate::document::join_path(parents),
-                    got: value.kind_name().to_string(),
-                });
-            }
-        }
         let mut value = self.value.clone();
-        crate::document::unset_path(&mut value, key)?;
+        match crate::document::unset_path(&mut value, path, addressing) {
+            Ok(()) => {}
+            Err(error) if error.is_address_miss() => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        crate::document::check_identities(&value, addressing)?;
+        let key = &crate::document::resolve_path(&self.value, path, addressing)?;
         #[allow(unreachable_patterns)]
         let output = match self.format {
             Format::Json => crate::document::format::json::unset_preserving(&self.source, key)?,
@@ -629,7 +513,7 @@ impl Document {
                 detail: error.redacted_message(),
             }
         })?;
-        if !values_semantically_equal(reparsed.value(), self.value()) {
+        if !reparsed.value().equivalent(self.value()) {
             return Err(DocumentError::WriteWouldCorrupt {
             format: format.name().into(),
             detail: "a value in the edited source reads back differently, for example a number the format cannot hold exactly".into(),
@@ -637,63 +521,6 @@ impl Document {
         }
         Ok(())
     }
-}
-
-fn values_semantically_equal(left: &Value, right: &Value) -> bool {
-    match (left, right) {
-        (Value::Array(left), Value::Array(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(a, b)| values_semantically_equal(a, b))
-        }
-        (Value::Object(left), Value::Object(right)) => {
-            left.len() == right.len()
-                && left.iter().all(|(key, value)| {
-                    right
-                        .get(key)
-                        .is_some_and(|other| values_semantically_equal(value, other))
-                })
-        }
-        (Value::Float(a), Value::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
-        (Value::Number(a), Value::Number(b)) if a == b => true,
-        // Compare round-trip decimal representations exactly, including exponents.
-        (a, b) if (a.is_integer() || a.is_float()) && (b.is_integer() || b.is_float()) => {
-            let decimal = |value: &Value| match value {
-                // Shortest round-trip form: the decimal a reader gets back for
-                // this f64, not its exact binary expansion.
-                Value::Float(n) => decimal_value(&format!("{n:e}")),
-                _ => decimal_value(&value.to_string()),
-            };
-            let left = decimal(a);
-            left.is_some() && left == decimal(b)
-        }
-        _ => left == right,
-    }
-}
-
-fn decimal_value(text: &str) -> Option<(bool, String, i128)> {
-    let negative = text.starts_with('-');
-    let text = text.strip_prefix(['-', '+']).unwrap_or(text);
-    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i128>().ok()?),
-        None => (text, 0),
-    };
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let digits = format!("{whole}{fraction}");
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let digits = digits.trim_start_matches('0');
-    if digits.is_empty() {
-        return Some((false, String::new(), 0));
-    }
-    let significant = digits.trim_end_matches('0');
-    let scale = exponent
-        .checked_add((digits.len() - significant.len()) as i128)?
-        .checked_sub(fraction.len() as i128)?;
-    Some((negative, significant.into(), scale))
 }
 
 #[cfg(test)]
@@ -704,35 +531,26 @@ mod tests {
     #[test]
     fn source_value_comparison_preserves_numeric_precision() {
         let number = |text: &str| Value::Number(text.into());
-        assert!(values_semantically_equal(&number("1"), &Value::Integer(1)));
-        assert!(values_semantically_equal(
-            &number("1.00e2"),
-            &Value::Unsigned(100)
-        ));
-        assert!(values_semantically_equal(
-            &number("0.1"),
-            &Value::Float(0.1)
-        ));
-        assert!(values_semantically_equal(
+        assert!(Value::equivalent(&number("1"), &Value::Integer(1)));
+        assert!(Value::equivalent(&number("1.00e2"), &Value::Unsigned(100)));
+        assert!(Value::equivalent(&number("0.1"), &Value::Float(0.1)));
+        assert!(Value::equivalent(
             &Value::Float(f64::NAN),
             &Value::Float(f64::NAN)
         ));
         for text in ["1e23", "1e300", "1.7976931348623157e308"] {
             let float = text.parse::<f64>().unwrap();
-            assert!(values_semantically_equal(
-                &number(text),
-                &Value::Float(float)
-            ));
+            assert!(Value::equivalent(&number(text), &Value::Float(float)));
         }
-        assert!(!values_semantically_equal(
+        assert!(!Value::equivalent(
             &Value::Float(9007199254740992.0),
             &Value::Unsigned(9007199254740993)
         ));
-        assert!(!values_semantically_equal(
+        assert!(!Value::equivalent(
             &number("0.10000000000000000001"),
             &Value::Float(0.1)
         ));
-        assert!(!values_semantically_equal(
+        assert!(!Value::equivalent(
             &number("1000000000000000000000000000000000000001"),
             &number("1000000000000000000000000000000000000002")
         ));

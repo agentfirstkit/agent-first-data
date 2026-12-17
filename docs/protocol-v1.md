@@ -1,5 +1,7 @@
 # AFDATA protocol v1 decision record
 
+The decisions behind the AFDATA event envelope, event kinds, and compatibility rules.
+
 Status: accepted.
 
 AFDATA protocol v1 uses one discriminator field, `kind`, and one payload field

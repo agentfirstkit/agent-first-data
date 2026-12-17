@@ -525,7 +525,7 @@ mod tests {
     fn unset_removes_a_whole_section_and_keeps_the_rest() {
         let source = "top = 1\n[a]\nk = 1\n\n[b]\nk = 2\n";
         let mut document = Document::parse(source, Format::Ini).unwrap();
-        assert!(document.unset("a").unwrap());
+        assert!(document.unset("/a").unwrap());
         assert_eq!(document.source(), "top = 1\n\n[b]\nk = 2\n");
         assert!(document.value().as_object().unwrap().get("a").is_none());
     }
@@ -548,7 +548,7 @@ mod tests {
     fn literal_delimiters_inside_values_still_round_trip() {
         let value = Value::String("new=literal # ; value".into());
         let source = "; keep\r\n[section]\r\nkey = old\r\n";
-        let edited = set_preserving(source, "section.key", &value).unwrap();
+        let edited = set_preserving(source, "/section/key", &value).unwrap();
         assert_eq!(
             edited,
             "; keep\r\n[section]\r\nkey = new=literal # ; value\r\n"

@@ -1066,8 +1066,7 @@ mod tests {
             serde_json::from_str(REGISTRY).unwrap_or_else(|error| panic!("{error}"));
         let suffixes = registry["suffixes"]
             .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+            .map_or(&[][..], Vec::as_slice);
         let mut from_registry: Vec<(String, String)> = suffixes
             .iter()
             .filter_map(|entry| {

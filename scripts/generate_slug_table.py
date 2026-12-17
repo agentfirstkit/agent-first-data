@@ -12,7 +12,11 @@ UCD_VERSION = "17.0.0"
 def generate():
     source = SPEC / "ucd" / f"DerivedGeneralCategory-{UCD_VERSION}.txt"
     ignored = set()
-    for line in (SPEC / "ucd" / f"DefaultIgnorable-{UCD_VERSION}.txt").read_text(encoding="utf-8").splitlines():
+    for line in (
+        (SPEC / "ucd" / f"DefaultIgnorable-{UCD_VERSION}.txt")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ):
         data = line.partition("#")[0].strip()
         if data:
             first, _, last = data.partition(";")[0].strip().partition("..")
@@ -26,7 +30,13 @@ def generate():
         if category[0] not in "LM" and category != "Nd":
             continue
         first, _, last = interval.partition("..")
-        kind = "letter" if category.startswith("L") else "digit" if category == "Nd" else "mark"
+        kind = (
+            "letter"
+            if category.startswith("L")
+            else "digit"
+            if category == "Nd"
+            else "mark"
+        )
         start = int(first, 16)
         end = int(last or first, 16)
         for scalar in sorted(ignored.intersection(range(start, end + 1))):
@@ -41,8 +51,16 @@ def generate():
             merged[-1] = (merged[-1][0], last, kind)
         else:
             merged.append((first, last, kind))
-    rows = ",\n".join("    " + json.dumps(dict(zip(("first", "last", "kind"), row))) for row in merged)
-    return '{\n  "ucd_version": "' + UCD_VERSION + '",\n  "ranges": [\n' + rows + '\n  ]\n}\n'
+    rows = ",\n".join(
+        "    " + json.dumps(dict(zip(("first", "last", "kind"), row))) for row in merged
+    )
+    return (
+        '{\n  "ucd_version": "'
+        + UCD_VERSION
+        + '",\n  "ranges": [\n'
+        + rows
+        + "\n  ]\n}\n"
+    )
 
 
 def main():

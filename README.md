@@ -118,34 +118,44 @@ guide.
 
 ## Reading and editing config documents
 
-Beyond emitting AFDATA, the library and `afdata` CLI read and safely edit structured documents — JSON, TOML, YAML, dotenv, and INI — by dot-path:
+Beyond emitting AFDATA, the library and `afdata` CLI read and safely edit structured documents — JSON, TOML, YAML, dotenv, and INI — by JSON Pointer:
 
+<!-- file: config.toml
+features = ["a", "b"]
+
+[server]
+host = "example.com"
+port = 80
+-->
 ```bash
-afdata get config.toml server.port                    # one value as an AFDATA record (secrets redacted)
-host=$(afdata value config.toml server.host)          # raw scalar, for shell substitution
-afdata set config.toml server.port 8080 --value-type number
-afdata set config.toml features.- c                   # append one element to an existing array
+afdata get config.toml /server/port                   # one value as an AFDATA record (secrets masked)
+host=$(afdata value config.toml /server/host)         # raw scalar, for shell substitution
+afdata read config.toml /server --to yaml             # a subtree as a new document
+afdata set config.toml /server/port --json 8080
+afdata add config.toml /features c                    # append one element to an existing array
 ```
 
 Use `get` when the next step must preserve JSON types and structure; `value`
 deliberately turns one scalar into raw shell bytes. `set` creates missing object
-parents along the requested dot-path, but refuses to traverse an existing
+parents along the requested path, but refuses to traverse an existing
 scalar or incompatible container.
 
 Edits are **source-preserving and atomic**: comments, key order, and the syntax
 of every untouched value survive, and a write that its own parser would reject
 fails instead of landing. Values are **never guessed** — a bare value is always
-a string, and an exact type is asked for, not inferred. A `_secret` node stays
-redacted however you address it. Errors carry stable codes and never quote the
+a string, and an exact type is asked for, not inferred. A `_secret` value is masked
+by `get` and refused by the raw reads unless you ask to reveal it. Errors carry stable codes and never quote the
 document, because an error event is the thing an agent logs.
 
 Markdown is read in an explicitly named mode, never a guessed one: its frontmatter can be edited with the body frozen, and its body is read-only structure with source line ranges that `sed`, `awk`, and `git diff` understand. An array element can be addressed by content instead of position, so an address survives an edit above it. The per-format rules, address grammar, and error recovery are in the [skill reference](skills/agent-first-data/references/documents.md).
 
+<!-- runs -->
 ```bash
-afdata value README.md h1.0.paragraph.0.text --input-format markdown  # the synopsis
+afdata value README.md /h1/0/paragraph/0/text --input-format markdown  # the synopsis
 ```
 
-Flags and exit codes are in [`docs/cli.md`](docs/cli.md) and `afdata <command>
+See [Document CLI](docs/document-cli.md) for output choices, missing values,
+format limits and typed construction. Flags and exit codes are in [`docs/cli.md`](docs/cli.md) and `afdata <command>
 --help`; the error codes and recovery rules are in the
 [skill reference](skills/agent-first-data/references/documents.md). The Rust
 library is `agent_first_data::document` (`Document` / `DocumentFile`); its
@@ -153,11 +163,11 @@ API is described in [`rust/README.md`](rust/README.md).
 
 ## Validate documents against JSON Schema
 
-`afdata validate FILE` recognizes CLI spec and machine help documents and
-continues to validate protocol-v1 events and streams. Select a local schema
-for your own documents with `afdata validate config.toml --schema config.schema.json`.
+`afdata validate FILE` validates protocol-v1 events and streams. `--contract
+cli-spec` or `--contract cli-help` checks those documents, and a local schema
+checks your own with `afdata validate config.toml --schema config.schema.json`.
 Use `-` for stdin. The reader accepts JSON, TOML, and YAML within the
-`--max-file-bytes` limit. Schema references resolve offline.
+`--max-input-bytes` limit. Schema references resolve offline.
 
 Rust callers can compose a `SchemaRegistry` from JSON Schema definitions and
 attach semantic checks. The registry identifies a document by its root
@@ -174,8 +184,8 @@ offending value.
 ## Help an agent can read in one call
 
 `afdata --help` is a structured result like any other, and it lists every legal
-shape of a command in full — `afdata set --help` shows the separate
-`set-value`, `set-null`, and `set-secret` shapes rather than a flag catalog
+shape of a command in full — `afdata validate --help` shows the separate
+stream, contract and schema shapes rather than a flag catalog
 the agent must solve. One registry generates argv parsing, validation, help,
 and the [CLI reference](docs/cli.md); the contracts are
 [`cli-spec-v1`](spec/cli-spec-v1.schema.json) and
@@ -241,7 +251,7 @@ surface is enumerated in [`spec/api-surface.json`](spec/api-surface.json).
 `afdata lint` reports contract violations and optional suggestions. For example,
 `{"rows":"1,200"}` passes with a representation advisory, while
 `{"total_bytes":"8 MB"}` fails its declared byte-count contract.
-Use `--schema` for schema declarations and `--violations-only` for a contract gate.
+Use `--schema-document` for schema declarations and `--violations-only` for a contract gate.
 
 ## Adopt it: hand the convention to your coding agent
 

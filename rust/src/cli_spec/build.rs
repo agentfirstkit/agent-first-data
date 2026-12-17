@@ -109,6 +109,7 @@ fn validate_command(
     combination_ids: &mut BTreeSet<String>,
 ) -> Result<(), CliSpecError> {
     let mut ids = BTreeSet::new();
+    let mut bindings = BTreeSet::new();
     let mut longs = BTreeSet::new();
     let mut positional_indices = BTreeSet::new();
     for argument in &command.arguments {
@@ -122,6 +123,17 @@ fn validate_command(
             return Err(CliSpecError::new(
                 "duplicate_argument_id",
                 format!("duplicate argument id `{}`", argument.argument_id),
+            ));
+        }
+        if let Some(binding) = &argument.source
+            && !bindings.insert((binding.operand.clone(), binding.channel))
+        {
+            return Err(CliSpecError::new(
+                "duplicate_source_binding",
+                format!(
+                    "operand `{}` declares one channel more than once",
+                    binding.operand
+                ),
             ));
         }
         match &argument.syntax {
@@ -248,8 +260,7 @@ fn validate_command(
             if combination
                 .about
                 .as_deref()
-                .map(str::trim)
-                .unwrap_or_default()
+                .map_or_default(str::trim)
                 .is_empty()
             {
                 return Err(CliSpecError::new(
@@ -293,41 +304,24 @@ fn validate_argument(argument: &ArgSpec) -> Result<(), CliSpecError> {
             ),
         ));
     }
-    if let Some(sources) = &argument.sources {
-        // A flag has no value, and an enum's whole point is that the legal
-        // values are known at build time; both would make a source unreadable
-        // in one case and meaningless in the other.
-        if !matches!(argument.value_type, ArgValueType::String) {
+    if let Some(binding) = &argument.source {
+        let expected = match binding.channel {
+            SourceChannel::Fd => ArgValueType::I64,
+            SourceChannel::Prompt => ArgValueType::Flag,
+            SourceChannel::Argv | SourceChannel::Env | SourceChannel::File => ArgValueType::String,
+        };
+        if argument.value_type != expected
+            || argument.default.is_some()
+            || !matches!(argument.syntax, ArgSyntax::Long { .. })
+        {
             return Err(CliSpecError::new(
-                "sources_value_type",
+                "invalid_source_binding",
                 format!(
-                    "argument `{}` accepts value sources, so its value type must be string",
+                    "source argument `{}` must be a long option without default, of its channel's type",
                     argument.argument_id
                 ),
             ));
         }
-        if sources.is_empty() {
-            return Err(CliSpecError::new(
-                "sources_empty",
-                format!(
-                    "argument `{}` declares an empty source set; drop the declaration instead",
-                    argument.argument_id
-                ),
-            ));
-        }
-        // A default is a value this argument takes when argv is silent. Spelled
-        // as a source it would be read — quietly, from the host's environment —
-        // which is not what a default means anywhere else in the registry.
-        if argument.default.is_some() {
-            return Err(CliSpecError::new(
-                "sources_default",
-                format!(
-                    "argument `{}` accepts value sources, so it cannot declare a default",
-                    argument.argument_id
-                ),
-            ));
-        }
-        validate_source_set(&argument.argument_id, sources)?;
     }
     if argument.value_type == ArgValueType::Json && argument.default.is_some() {
         return Err(CliSpecError::new(
@@ -382,78 +376,6 @@ fn validate_argument(argument: &ArgSpec) -> Result<(), CliSpecError> {
         })?;
     }
     Ok(())
-}
-
-fn validate_source_set(argument_id: &str, sources: &SourceSet) -> Result<(), CliSpecError> {
-    let mut built_in = BTreeSet::new();
-    for scheme in sources.schemes() {
-        if !built_in.insert(*scheme) {
-            return Err(CliSpecError::new(
-                "sources_duplicate_scheme",
-                format!(
-                    "argument `{argument_id}` declares the `{}` source more than once",
-                    scheme.name()
-                ),
-            ));
-        }
-    }
-
-    let mut host_names = BTreeSet::new();
-    for host in sources.host_schemes() {
-        if !valid_host_scheme_name(&host.name) {
-            return Err(CliSpecError::new(
-                "host_source_name_invalid",
-                format!(
-                    "argument `{argument_id}` has invalid host source name `{}`; use lowercase \
-                     ASCII letters, digits, and hyphens, starting with a letter",
-                    host.name
-                ),
-            ));
-        }
-        if matches!(
-            host.name.as_str(),
-            "env" | "file" | "stdin" | "fd" | "prompt" | "literal"
-        ) {
-            return Err(CliSpecError::new(
-                "host_source_name_reserved",
-                format!(
-                    "argument `{argument_id}` uses reserved host source name `{}`",
-                    host.name
-                ),
-            ));
-        }
-        if !host_names.insert(host.name.as_str()) {
-            return Err(CliSpecError::new(
-                "host_source_duplicate",
-                format!(
-                    "argument `{argument_id}` declares host source `{}` more than once",
-                    host.name
-                ),
-            ));
-        }
-        let prefix = format!("{}:", host.name);
-        if !host.syntax.starts_with(&prefix) || host.syntax.len() == prefix.len() {
-            return Err(CliSpecError::new(
-                "host_source_syntax_invalid",
-                format!(
-                    "argument `{argument_id}` host source `{}` must document syntax beginning \
-                     with `{prefix}` and a value placeholder",
-                    host.name
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn valid_host_scheme_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|character| character.is_ascii_lowercase())
-        && chars.all(|character| {
-            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
-        })
 }
 
 fn validate_combination(
@@ -523,7 +445,55 @@ fn validate_combination(
             ));
         }
     }
+    validate_groups(combination, &args, &optional)?;
     validate_combination_positionals(command, combination)
+}
+
+fn validate_groups(
+    combination: &Combination,
+    args: &BTreeMap<&str, &ArgSpec>,
+    optional: &BTreeSet<&str>,
+) -> Result<(), CliSpecError> {
+    let refuse = |reason: String| {
+        Err(CliSpecError::new(
+            "invalid_argument_group",
+            format!("combination `{}`: {reason}", combination.combination_id),
+        ))
+    };
+    let mut grouped = BTreeSet::new();
+    for group in &combination.groups {
+        if group.members.is_empty() {
+            return refuse("a group needs a member".into());
+        }
+        for id in group.members.iter().chain(group.key.iter()) {
+            if !optional.contains(id.as_str()) {
+                return refuse(format!("grouped argument `{id}` must be optional"));
+            }
+            if !grouped.insert(id.as_str()) {
+                return refuse(format!("argument `{id}` is grouped more than once"));
+            }
+            let Some(argument) = args.get(id.as_str()) else {
+                return refuse(format!("grouped argument `{id}` is unknown"));
+            };
+            if argument.default.is_some() {
+                return refuse(format!("grouped argument `{id}` cannot have a default"));
+            }
+            if group.repeatable && !argument.repeatable && argument.value_type != ArgValueType::Flag
+            {
+                return refuse(format!(
+                    "`{id}` belongs to a repeatable group, so it must be repeatable"
+                ));
+            }
+        }
+        if let Some(key) = &group.key
+            && args
+                .get(key.as_str())
+                .is_some_and(|argument| argument.value_type == ArgValueType::Flag)
+        {
+            return refuse(format!("group key `{key}` must take a value"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_combination_positionals(

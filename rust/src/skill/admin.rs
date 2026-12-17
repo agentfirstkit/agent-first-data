@@ -1038,9 +1038,7 @@ fn install_target_assets(spec: &SkillSpec, target: &SkillTarget) -> Result<(), S
 fn assets_current(spec: &SkillSpec, skill_dir: &Path) -> bool {
     spec.assets.iter().all(|asset| {
         let dest = asset_target_path(skill_dir, asset.path);
-        std::fs::read_to_string(&dest)
-            .map(|text| text == asset.contents)
-            .unwrap_or(false)
+        std::fs::read_to_string(&dest).is_ok_and(|text| text == asset.contents)
     })
 }
 

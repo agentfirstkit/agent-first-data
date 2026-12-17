@@ -6,7 +6,8 @@
     clippy::bool_assert_comparison
 )]
 //! CLI integration tests for afdata's document read/edit commands
-//! (`get`/`value`/`paths`/`keys`/`set`/`add`/`remove`/`unset`) and the
+//! (`get`/`read`/`value`/`paths`/`keys`/`set`/`add`/`unset`), the
+//! constructors (`object`/`array`/`path`), and the
 //! post-redesign protocol-tool surface (`lint`/`validate`/`render`/`skill`).
 //!
 //! Every test invoking `CARGO_BIN_EXE_afdata` lives in this file, gated on
@@ -111,7 +112,7 @@ fn assert_document_too_large(output: &std::process::Output, command: &str) {
     );
     // Mutations refuse `-`, so the hint offers only the flag.
     assert_eq!(
-        response["error"]["hint"], "raise the limit with --max-file-bytes BYTES",
+        response["error"]["hint"], "raise the limit with --max-input-bytes BYTES",
         "{command}: {response}"
     );
     assert!(
@@ -128,8 +129,12 @@ fn oversized_document_reads_are_rejected_without_echoing_contents() {
     let entries = directory_entries(&dir);
     for arguments in [
         vec!["get", config_path.as_str()],
-        vec!["value", config_path.as_str(), "plain_value"],
-        vec!["values", config_path.as_str(), "plain_value"],
+        vec!["read", config_path.as_str()],
+        vec!["value", config_path.as_str(), "/plain_value"],
+        vec!["values", config_path.as_str(), "/plain_value"],
+        vec!["has", config_path.as_str(), "/plain_value"],
+        vec!["type", config_path.as_str()],
+        vec!["count", config_path.as_str()],
         vec!["paths", config_path.as_str()],
         vec!["keys", config_path.as_str()],
     ] {
@@ -155,31 +160,9 @@ fn oversized_document_mutations_leave_the_file_and_directory_unchanged() {
     let original = std::fs::read(&config_path).unwrap();
     let entries = directory_entries(&dir);
     for arguments in [
-        vec![
-            "set",
-            config_path.as_str(),
-            "plain_value",
-            "2",
-            "--value-type",
-            "number",
-        ],
-        vec![
-            "add",
-            config_path.as_str(),
-            "items",
-            "new",
-            "--slug-field",
-            "id",
-        ],
-        vec![
-            "remove",
-            config_path.as_str(),
-            "items",
-            "existing",
-            "--slug-field",
-            "id",
-        ],
-        vec!["unset", config_path.as_str(), "api_key_secret"],
+        vec!["set", config_path.as_str(), "/plain_value", "--json", "2"],
+        vec!["add", config_path.as_str(), "/items", "new"],
+        vec!["unset", config_path.as_str(), "/api_key_secret"],
     ] {
         let command = arguments[0];
         let output = run(&arguments);
@@ -196,103 +179,21 @@ fn oversized_document_mutations_leave_the_file_and_directory_unchanged() {
     }
 }
 
-/// `--max-file-bytes` moves the budget in both directions, and the
-/// too-large error names it as the way out. One small document under a cap
-/// a few bytes either side of its size checks every command that reads a
-/// document FILE, so a command that forgets to pass the flag through fails here.
-#[test]
-fn max_file_bytes_sets_the_document_read_budget() {
-    let dir = TempDir::new().unwrap();
-    let config_path = write_temp(
-        &dir,
-        "budget.json",
-        r#"{"plain_value":1,"items":[{"id":"existing"}],"drop":true}"#,
-    );
-    let commands: Vec<Vec<&str>> = vec![
-        vec!["lint", config_path.as_str()],
-        vec!["get", config_path.as_str()],
-        vec!["value", config_path.as_str(), "plain_value"],
-        vec!["values", config_path.as_str(), "plain_value"],
-        vec!["paths", config_path.as_str()],
-        vec!["keys", config_path.as_str()],
-        vec![
-            "set",
-            config_path.as_str(),
-            "plain_value",
-            "2",
-            "--value-type",
-            "number",
-        ],
-        vec![
-            "add",
-            config_path.as_str(),
-            "items",
-            "new",
-            "--slug-field",
-            "id",
-        ],
-        vec![
-            "remove",
-            config_path.as_str(),
-            "items",
-            "new",
-            "--slug-field",
-            "id",
-        ],
-        vec!["unset", config_path.as_str(), "drop"],
-    ];
-    for arguments in &commands {
-        let command = arguments[0];
-        let original = std::fs::read(&config_path).unwrap();
-        // Edits grow and shrink the file, so each command gets a budget cut
-        // to the size it is about to read.
-        let size = original.len() as u64;
-        let short = (size - 1).to_string();
-        let exact = size.to_string();
-        let mut too_small = arguments.clone();
-        too_small.extend(["--max-file-bytes", short.as_str()]);
-        let output = run(&too_small);
-        assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
-        let response = json_stderr(&output);
-        assert_eq!(
-            response["error"]["code"], "document_too_large",
-            "{command}: {response}"
-        );
-        assert!(
-            response["error"]["hint"]
-                .as_str()
-                .unwrap()
-                .contains("--max-file-bytes"),
-            "{command}: {response}"
-        );
-        assert_eq!(
-            std::fs::read(&config_path).unwrap(),
-            original,
-            "{command} wrote over budget"
-        );
-
-        let mut enough = arguments.clone();
-        enough.extend(["--max-file-bytes", exact.as_str()]);
-        let output = run(&enough);
-        assert_eq!(output.status.code(), Some(0), "{command}: {output:?}");
-    }
-}
-
 #[test]
 fn max_file_bytes_must_be_a_positive_byte_count() {
     let dir = TempDir::new().unwrap();
     let config_path = write_temp(&dir, "budget.json", r#"{"plain_value":1}"#);
     for bad in ["0", "-1"] {
         for arguments in [
-            vec!["get", config_path.as_str(), "--max-file-bytes", bad],
+            vec!["get", config_path.as_str(), "--max-input-bytes", bad],
             vec![
                 "unset",
                 config_path.as_str(),
-                "plain_value",
-                "--max-file-bytes",
+                "/plain_value",
+                "--max-input-bytes",
                 bad,
             ],
-            vec!["lint", config_path.as_str(), "--max-file-bytes", bad],
+            vec!["lint", config_path.as_str(), "--max-input-bytes", bad],
         ] {
             let output = run(&arguments);
             assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
@@ -309,114 +210,6 @@ fn max_file_bytes_must_be_a_positive_byte_count() {
         std::fs::read_to_string(&config_path).unwrap(),
         r#"{"plain_value":1}"#
     );
-}
-
-/// `-` is the append position `set` writes to. Any other verb that reaches it
-/// gets an address error saying so, not a hint to register a naming rule.
-#[test]
-fn append_position_is_refused_outside_set() {
-    let dir = TempDir::new().unwrap();
-    for (name, contents) in [
-        ("list.json", "{\"a\":[1,2]}\n"),
-        ("list.toml", "a = [1, 2]\n"),
-    ] {
-        let path = write_temp(&dir, name, contents);
-        for arguments in [
-            vec!["unset", path.as_str(), "a.-"],
-            vec!["get", path.as_str(), "a.-"],
-        ] {
-            let output = run(&arguments);
-            assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
-            let response = json_stderr(&output);
-            assert_eq!(
-                response["error"]["code"], "document_invalid_path",
-                "{response}"
-            );
-            let message = response["error"]["message"].as_str().unwrap();
-            assert!(
-                message.contains("only valid as the last segment of a `set` path"),
-                "{message}"
-            );
-        }
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
-    }
-}
-
-/// A final `-` is the append position in every verb, even when an element's
-/// slug is literally `-`; were it a name for `get` and `unset`, `get a.-`
-/// would read an element that `set a.-` then appends beside.
-#[test]
-fn append_position_is_reserved_even_against_a_slug_named_dash() {
-    let dir = TempDir::new().unwrap();
-    let contents = "{\"a\":[{\"id\":\"-\",\"v\":1},{\"id\":\"z\",\"v\":2}]}\n";
-    let path = write_temp(&dir, "list.json", contents);
-    for arguments in [
-        vec!["get", path.as_str(), "a.-", "--slug-field", "id"],
-        vec!["value", path.as_str(), "a.-", "--slug-field", "id"],
-        vec!["unset", path.as_str(), "a.-", "--slug-field", "id"],
-    ] {
-        let output = run(&arguments);
-        assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
-        let response = json_stderr(&output);
-        assert_eq!(
-            response["error"]["code"], "document_invalid_path",
-            "{arguments:?}: {response}"
-        );
-        let message = response["error"]["message"].as_str().unwrap();
-        assert!(
-            message.contains("`-` names the append position")
-                && message.contains("only valid as the last segment of a `set` path"),
-            "{arguments:?}: {message}"
-        );
-    }
-    // Inside a path it is not an element name either.
-    for arguments in [
-        vec!["get", path.as_str(), "a.-.v", "--slug-field", "id"],
-        vec!["set", path.as_str(), "a.-.v", "3", "--slug-field", "id"],
-        vec!["unset", path.as_str(), "a.-.v", "--slug-field", "id"],
-    ] {
-        let output = run(&arguments);
-        assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
-        let response = json_stderr(&output);
-        assert_eq!(
-            response["error"]["code"], "document_invalid_path",
-            "{arguments:?}: {response}"
-        );
-        let message = response["error"]["message"].as_str().unwrap();
-        assert!(
-            message.contains("can only be the last segment of a path"),
-            "{arguments:?}: {message}"
-        );
-    }
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
-}
-
-/// `set` is the verb that writes `-`, so when `-` sits mid-path the refusal
-/// says where `-` may go, not which verb may use it.
-#[test]
-fn append_position_inside_a_set_path_names_the_segment_rule() {
-    let dir = TempDir::new().unwrap();
-    for (name, contents) in [
-        ("list.json", "{\"a\":[{\"b\":1}]}\n"),
-        ("list.toml", "a = [{ b = 1 }]\n"),
-        ("list.yaml", "a:\n  - b: 1\n"),
-    ] {
-        let path = write_temp(&dir, name, contents);
-        let output = run(&["set", path.as_str(), "a.-.b", "2"]);
-        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
-        let response = json_stderr(&output);
-        assert_eq!(
-            response["error"]["code"], "document_invalid_path",
-            "{response}"
-        );
-        let message = response["error"]["message"].as_str().unwrap();
-        assert!(
-            message.contains("can only be the last segment of a path")
-                && !message.contains("only `set`"),
-            "{name}: {message}"
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
-    }
 }
 
 /// Removing the first element of a commented TOML array keeps every comment
@@ -438,13 +231,13 @@ fn toml_edits_keep_comments_and_inline_spacing() {
         ("a = [ 1, 2 ]\n", "a = [ 2 ]\n"),
     ] {
         let path = write_temp(&dir, "array.toml", contents);
-        let output = run(&["unset", path.as_str(), "a.0"]);
+        let output = run(&["unset", path.as_str(), "/a/0"]);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
     }
 
     let path = write_temp(&dir, "inline.toml", "a = { b = 1 }\n");
-    let output = run(&["set", path.as_str(), "a.c.d", "2", "--value-type", "number"]);
+    let output = run(&["set", path.as_str(), "/a/c/d", "--json", "2"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
@@ -459,14 +252,7 @@ fn toml_edits_keep_comments_and_inline_spacing() {
 fn toml_append_to_an_array_of_tables_adds_a_table() {
     let dir = TempDir::new().unwrap();
     let path = write_temp(&dir, "tables.toml", "[[x]]\nk = 1\n");
-    let output = run(&[
-        "set",
-        path.as_str(),
-        "x.-",
-        "{\"k\":2}",
-        "--value-type",
-        "json",
-    ]);
+    let output = run(&["add", path.as_str(), "/x", "--json", "{\"k\":2}"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
@@ -474,8 +260,8 @@ fn toml_append_to_an_array_of_tables_adds_a_table() {
     );
     let contents = std::fs::read_to_string(&path).unwrap();
     for arguments in [
-        vec!["set", path.as_str(), "x.-", "3", "--value-type", "number"],
-        vec!["set", path.as_str(), "x", "[]", "--value-type", "json"],
+        vec!["add", path.as_str(), "/x", "--json", "3"],
+        vec!["set", path.as_str(), "/x", "--json", "[]"],
     ] {
         let output = run(&arguments);
         assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
@@ -497,14 +283,14 @@ fn toml_append_to_an_array_of_tables_adds_a_table() {
 #[test]
 fn yaml_append_to_an_empty_flow_sequence_escapes_what_yaml_forbids_raw() {
     let dir = TempDir::new().unwrap();
-    for (contents, append, element) in [
-        ("[]\n", "-", "0"),
-        ("- []\n", "0.-", "0.0"),
-        ("items: []\n", "items.-", "items.0"),
+    for (contents, array, element) in [
+        ("[]\n", "", "/0"),
+        ("- []\n", "/0", "/0/0"),
+        ("items: []\n", "/items", "/items/0"),
     ] {
         for text in ["a\u{7f}b", "c1\u{85}\u{9f}", "plain"] {
             let path = write_temp(&dir, "list.yaml", contents);
-            let output = run(&["set", path.as_str(), append, text]);
+            let output = run(&["add", path.as_str(), array, text]);
             assert_eq!(
                 output.status.code(),
                 Some(0),
@@ -524,9 +310,9 @@ fn yaml_creates_parents_inside_an_empty_flow_mapping_with_inner_space() {
     let dir = TempDir::new().unwrap();
     for contents in ["α: {}\n", "α: { }\n"] {
         let path = write_temp(&dir, "map.yaml", contents);
-        let output = run(&["set", path.as_str(), "α.γ.δ", "x"]);
+        let output = run(&["set", path.as_str(), "/α/γ/δ", "x"]);
         assert_eq!(output.status.code(), Some(0), "{contents:?}: {output:?}");
-        let read = run(&["value", path.as_str(), "α.γ.δ"]);
+        let read = run(&["value", path.as_str(), "/α/γ/δ"]);
         assert_eq!(read.stdout, b"x", "{contents:?}: {read:?}");
     }
 }
@@ -538,18 +324,15 @@ fn yaml_creates_parents_inside_an_empty_flow_mapping_with_inner_space() {
 fn yaml_edits_through_an_alias_name_the_alias() {
     let dir = TempDir::new().unwrap();
     for (contents, arguments) in [
-        ("a: &x {k: 1}\nb: *x\n", vec!["set", "b.n", "v"]),
+        ("a: &x {k: 1}\nb: *x\n", vec!["set", "/b/n", "v"]),
+        ("a: &x {k: 1}\nb: *x\n", vec!["set", "/b/k", "--json", "2"]),
+        ("a: &x {k: 1}\nb: *x\n", vec!["unset", "/b/k"]),
         (
             "a: &x {k: 1}\nb: *x\n",
-            vec!["set", "b.k", "2", "--value-type", "number"],
+            vec!["set", "/b", "--json", "[]", "--replace"],
         ),
-        ("a: &x {k: 1}\nb: *x\n", vec!["unset", "b.k"]),
-        (
-            "a: &x {k: 1}\nb: *x\n",
-            vec!["set", "b", "[]", "--value-type", "json"],
-        ),
-        ("- &x {k: 1}\n- *x\n", vec!["set", "1.n", "v"]),
-        ("l:\n  - &x [1]\n  - *x\n", vec!["set", "l.1.-", "2"]),
+        ("- &x {k: 1}\n- *x\n", vec!["set", "/1/n", "v"]),
+        ("l:\n  - &x [1]\n  - *x\n", vec!["add", "/l/1", "2"]),
     ] {
         let path = write_temp(&dir, "alias.yaml", contents);
         let mut full = vec![arguments[0], path.as_str()];
@@ -582,14 +365,7 @@ fn bare_relative_document_mutation_commits_and_reports_success() {
 
     let output = afdata()
         .current_dir(dir.path())
-        .args([
-            "set",
-            "config.json",
-            "port",
-            "1024",
-            "--value-type",
-            "number",
-        ])
+        .args(["set", "config.json", "/port", "--json", "1024"])
         .output()
         .expect("failed to run afdata");
 
@@ -641,7 +417,7 @@ fn test_emit_result_uses_stdout() {
     assert!(output.stderr.is_empty());
     let response = json_stdout(&output);
     assert_eq!(response["kind"], "result");
-    assert_eq!(response["result"]["message"], "build complete");
+    assert_eq!(response["result"], "build complete");
 }
 
 #[test]
@@ -765,22 +541,21 @@ fn test_file_extension_inference_and_explicit_override() {
             .is_some_and(|m| m.contains("cannot detect the format"))
     );
 
-    let overridden = run(&["get", "--input-format", "json", &config_path, "name"]);
+    let overridden = run(&["get", "--input-format", "json", &config_path, "/name"]);
     assert!(overridden.status.success(), "{overridden:?}");
     let response = json_stdout(&overridden);
     assert_eq!(response["result"]["value"], "explicit");
 
     // A real extension is still detected without an override.
     let json_path = write_temp(&temp_dir, "config.json", "{\"name\":\"by-extension\"}\n");
-    let detected = run(&["get", &json_path, "name"]);
+    let detected = run(&["get", &json_path, "/name"]);
     assert!(detected.status.success());
     assert_eq!(json_stdout(&detected)["result"]["value"], "by-extension");
 }
 
 #[test]
 fn test_mutation_rejects_dash_as_usage_error() {
-    let output = run(&["set", "-", "a", "2"]);
-    assert!(!output.status.success());
+    let output = run(&["set", "-", "/a", "2"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     let response = json_stderr(&output);
@@ -788,7 +563,7 @@ fn test_mutation_rejects_dash_as_usage_error() {
     assert!(
         response["error"]["message"]
             .as_str()
-            .is_some_and(|m| m.contains("never read stdin"))
+            .is_some_and(|m| m.contains("`-` is not a valid FILE for an edit"))
     );
 }
 
@@ -802,15 +577,19 @@ fn test_get_whole_document_and_targeted_share_document_code() {
     assert!(whole.status.success());
     let response = json_stdout(&whole);
     assert_eq!(response["result"]["code"], "document");
-    assert!(response["result"].get("key").is_none());
+    assert!(response["result"].get("path").is_none());
     assert_eq!(response["result"]["value"]["a"], 1);
 
-    let targeted = run_with_stdin(&["get", "-", "a"], br#"{"a":1}"#);
+    let targeted = run_with_stdin(&["get", "-", "/a"], br#"{"a":1}"#);
     assert!(targeted.status.success());
     let response = json_stdout(&targeted);
     assert_eq!(response["result"]["code"], "document");
-    assert_eq!(response["result"]["key"], "a");
+    assert_eq!(response["result"]["path"], "/a");
     assert_eq!(response["result"]["value"], 1);
+
+    // The empty path is the root, stated.
+    let root = run_with_stdin(&["get", "-", ""], br#"{"a":1}"#);
+    assert_eq!(json_stdout(&root)["result"]["path"], "");
 }
 
 // ═══════════════════════════════════════════
@@ -827,7 +606,7 @@ fn test_value_failure_stdout_is_always_empty() {
     );
 
     // Path not found.
-    let missing = run(&["value", &config_path, "nope"]);
+    let missing = run(&["value", &config_path, "/nope"]);
     assert_eq!(missing.status.code(), Some(1));
     assert!(missing.stdout.is_empty(), "{:?}", missing.stdout);
     assert_eq!(
@@ -836,7 +615,7 @@ fn test_value_failure_stdout_is_always_empty() {
     );
 
     // Secret gate.
-    let secret = run(&["value", &config_path, "a_secret"]);
+    let secret = run(&["value", &config_path, "/a_secret"]);
     assert_eq!(secret.status.code(), Some(1));
     assert!(secret.stdout.is_empty());
     assert_eq!(
@@ -845,7 +624,7 @@ fn test_value_failure_stdout_is_always_empty() {
     );
 
     // Non-scalar.
-    let non_scalar = run(&["value", &config_path, "items"]);
+    let non_scalar = run(&["value", &config_path, "/items"]);
     assert_eq!(non_scalar.status.code(), Some(1));
     assert!(non_scalar.stdout.is_empty());
     assert_eq!(
@@ -863,16 +642,16 @@ fn test_value_scalar_bytes_on_stdout_no_envelope() {
         "{\"name\":\"hello\",\"empty\":\"\",\"enabled\":true}\n",
     );
 
-    let output = run(&["value", &config_path, "name"]);
+    let output = run(&["value", &config_path, "/name"]);
     assert!(output.status.success());
     assert_eq!(output.stdout, b"hello");
     assert!(output.stderr.is_empty());
 
-    let output = run(&["value", &config_path, "enabled"]);
+    let output = run(&["value", &config_path, "/enabled"]);
     assert!(output.status.success());
     assert_eq!(output.stdout, b"true");
 
-    let output = run(&["value", &config_path, "empty"]);
+    let output = run(&["value", &config_path, "/empty"]);
     assert!(output.status.success());
     assert_eq!(output.stdout, b"");
 }
@@ -880,36 +659,25 @@ fn test_value_scalar_bytes_on_stdout_no_envelope() {
 #[test]
 fn test_paths_never_emits_an_address_it_cannot_read() {
     let temp_dir = TempDir::new().unwrap();
-
-    // npm keys a package-lock's root package by the empty string. Nested, that
-    // is addressable — `outer.` — and must round-trip.
-    let nested = write_temp(
+    // Every key has one spelling, the empty key included, at any depth.
+    let file = write_temp(
         &temp_dir,
-        "nested.json",
-        "{\"outer\":{\"\":{\"version\":\"1.2.3\"}}}\n",
+        "keys.json",
+        "{\"\":1,\"o\":{\"\":2},\"a.b\":3,\"c/d\":4,\"e~f\":5,\"*\":6,\"-\":7}\n",
     );
-    let output = run(&["paths", &nested, "outer"]);
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"outer.\n");
-    // The emitted address reads back.
-    let output = run(&["value", &nested, "outer..version"]);
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"1.2.3");
-
-    // At the root there is no spelling: the address would be the empty string,
-    // which names no path. Refuse rather than print a blank line the caller
-    // will feed back and be refused on.
-    let rooted = write_temp(&temp_dir, "rooted.json", "{\"\":1,\"a\":2}\n");
-    let output = run(&["paths", &rooted]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("document_unaddressable_key"), "{stderr}");
-
-    // `keys` makes no addressing claim, so it still lists the key.
-    let output = run(&["keys", &rooted]);
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"\na\n");
+    for parent in ["", "/o"] {
+        let output = run(&["paths", &file, parent]);
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.is_empty());
+        for path in text.lines() {
+            let read = run(&["has", &file, path]);
+            assert_eq!(read.stdout, b"true", "{path:?}");
+        }
+    }
+    assert_eq!(run(&["value", &file, "/"]).stdout, b"1");
+    assert_eq!(run(&["value", &file, "/c~1d"]).stdout, b"4");
+    assert_eq!(run(&["value", &file, "/e~0f"]).stdout, b"5");
 }
 
 #[test]
@@ -923,81 +691,15 @@ fn test_values_reads_many_paths_from_one_parse() {
 
     // One line per requested path, in the order asked for — so a caller can
     // pair its own list against the output positionally.
-    let output = run(&["values", &config_path, "name", "port", "enabled"]);
+    let output = run(&["values", &config_path, "/name", "/port", "/enabled"]);
     assert!(output.status.success());
     assert_eq!(output.stdout, b"hello\n8080\ntrue\n");
     assert!(output.stderr.is_empty());
 
     // A single path is still a line, not `value`'s bare scalar: the framing is
     // the point of the command.
-    let output = run(&["values", &config_path, "name"]);
+    let output = run(&["values", &config_path, "/name"]);
     assert_eq!(output.stdout, b"hello\n");
-}
-
-#[test]
-fn test_values_expands_a_wildcard_across_a_collection() {
-    let temp_dir = TempDir::new().unwrap();
-    let config_path = write_temp(
-        &temp_dir,
-        "config.json",
-        "{\"pkgs\":[{\"name\":\"a\"},{\"name\":\"b\"},{\"name\":\"c\"}]}\n",
-    );
-
-    // Reading one field across a collection used to be: enumerate the children,
-    // append the field to each address with `sed`, then read them back.
-    let output = run(&["values", &config_path, "pkgs.*.name"]);
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"a\nb\nc\n");
-
-    // Objects fan out by key, in document order.
-    let object_path = write_temp(
-        &temp_dir,
-        "object.json",
-        "{\"svc\":{\"one\":{\"port\":1},\"two\":{\"port\":2}}}\n",
-    );
-    let output = run(&["values", &object_path, "svc.*.port"]);
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"1\n2\n");
-
-    // A wildcard needs a container under it.
-    let output = run(&["values", &config_path, "pkgs.0.name.*"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("document_not_container"),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn test_a_star_key_is_still_reachable_beside_the_wildcard() {
-    let temp_dir = TempDir::new().unwrap();
-    // `*` is a legal key; reserving the bare form must not strand it.
-    let config_path = write_temp(
-        &temp_dir,
-        "config.json",
-        "{\"a\":{\"*\":1},\"b\":{\"*\":2}}\n",
-    );
-
-    // Escaped, it is a key — even alongside a wildcard in the same path.
-    let output = run(&["values", &config_path, r"*.\*"]);
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"1\n2\n");
-
-    // `paths` emits the escaped spelling, and that spelling reads back.
-    let output = run(&["paths", &config_path, "a"]);
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"a.\\*\n");
-    let output = run(&["value", &config_path, r"a.\*"]);
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"1");
-
-    // A bare `*` where nothing can expand it is refused, not read as a key.
-    let output = run(&["value", &config_path, "a.*"]);
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("document_invalid_path"), "{stderr}");
-    assert!(stderr.contains("`values`"), "{stderr}");
 }
 
 #[test]
@@ -1011,14 +713,14 @@ fn test_values_refuses_a_value_it_cannot_frame() {
 
     // Emitting this would put two lines where the caller expects one, and
     // every later value would be paired with the wrong path. Refuse instead.
-    let output = run(&["values", &config_path, "one", "two"]);
+    let output = run(&["values", &config_path, "/one", "/two"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("document_multiline_value"), "{stderr}");
 
     // The same value is readable one at a time, where there is no framing.
-    let output = run(&["value", &config_path, "one"]);
+    let output = run(&["value", &config_path, "/one"]);
     assert!(output.status.success());
     assert_eq!(output.stdout, b"a\nb");
 }
@@ -1033,7 +735,7 @@ fn test_values_keeps_the_guarantees_value_makes() {
     );
 
     // A secret-named leaf is gated exactly as `value` gates it.
-    let output = run(&["values", &config_path, "api_key_secret", "name"]);
+    let output = run(&["values", &config_path, "/api_key_secret", "/name"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(!String::from_utf8_lossy(&output.stderr).contains("sk-live"));
@@ -1041,23 +743,33 @@ fn test_values_keeps_the_guarantees_value_makes() {
     let output = run(&[
         "values",
         &config_path,
-        "api_key_secret",
-        "name",
+        "/api_key_secret",
+        "/name",
         "--reveal-secret",
     ]);
     assert!(output.status.success());
     assert_eq!(output.stdout, b"sk-live\nhello\n");
 
-    // `--default` covers a missing path, per path.
-    let output = run(&["values", &config_path, "name", "absent", "--default", "-"]);
-    assert!(output.status.success());
+    // `--default-text` covers a missing path, per path.
+    let output = run(&[
+        "values",
+        &config_path,
+        "/name",
+        "/absent",
+        "--default-text",
+        "-",
+    ]);
+    assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"hello\n-\n");
 }
 
 #[cfg(feature = "yaml")]
 #[test]
 fn test_value_non_finite_float_errors() {
-    let output = run_with_stdin(&["value", "--input-format", "yaml", "-", "f"], b"f: .inf\n");
+    let output = run_with_stdin(
+        &["value", "--input-format", "yaml", "-", "/f"],
+        b"f: .inf\n",
+    );
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(
@@ -1069,7 +781,7 @@ fn test_value_non_finite_float_errors() {
 
 #[test]
 fn test_value_secret_gate_requires_reveal_flag() {
-    let output = run_with_stdin(&["value", "-", "a.b_secret"], br#"{"a":{"b_secret":"x"}}"#);
+    let output = run_with_stdin(&["value", "-", "/a/b_secret"], br#"{"a":{"b_secret":"x"}}"#);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let response = json_stderr(&output);
@@ -1081,7 +793,7 @@ fn test_value_secret_gate_requires_reveal_flag() {
     );
 
     let output = run_with_stdin(
-        &["value", "-", "a.b_secret", "--reveal-secret"],
+        &["value", "-", "/a/b_secret", "--reveal-secret"],
         br#"{"a":{"b_secret":"x"}}"#,
     );
     assert!(output.status.success(), "{output:?}");
@@ -1095,11 +807,11 @@ fn test_secret_marks_the_whole_subtree_not_just_the_leaf() {
     // every test here had only ever put `_secret` on a leaf.
     const DOC: &[u8] = br#"{"credentials_secret":{"password":"hunter2"}}"#;
 
-    let output = run_with_stdin(&["get", "-", "credentials_secret.password"], DOC);
+    let output = run_with_stdin(&["get", "-", "/credentials_secret/password"], DOC);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(json_stdout(&output)["result"]["value"], "***");
 
-    let output = run_with_stdin(&["value", "-", "credentials_secret.password"], DOC);
+    let output = run_with_stdin(&["value", "-", "/credentials_secret/password"], DOC);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert_eq!(
@@ -1112,7 +824,7 @@ fn test_secret_marks_the_whole_subtree_not_just_the_leaf() {
         &[
             "value",
             "-",
-            "credentials_secret.password",
+            "/credentials_secret/password",
             "--reveal-secret",
         ],
         DOC,
@@ -1126,7 +838,7 @@ fn test_document_errors_never_echo_document_content() {
     // An error event is what an agent routinely writes to a log, so a message
     // that quotes the document is a leak on the most-travelled path.
     let output = run_with_stdin(
-        &["get", "-", "next"],
+        &["get", "-", "/next"],
         b"api_key_secret = \"sk-live-SUPERSECRET\nnext = 1\n",
     );
     assert_eq!(output.status.code(), Some(1));
@@ -1138,22 +850,19 @@ fn test_document_errors_never_echo_document_content() {
     // The location survives — it is what makes the error actionable.
     assert!(message.contains("line 1"), "{message}");
 
+    // Beneath a secret, even the kind of thing that is there stays unsaid.
     let output = run_with_stdin(
-        &["get", "-", "token_secret.inner"],
+        &["get", "-", "/token_secret/inner"],
         br#"{"token_secret":"sk-live-LEAKME"}"#,
     );
-    assert_eq!(output.status.code(), Some(1));
-    let response = json_stderr(&output);
-    assert_eq!(response["error"]["code"], "document_type_mismatch");
-    let message = response["error"]["message"].as_str().expect("message");
-    assert!(!message.contains("sk-live-LEAKME"), "{message}");
-    assert!(message.contains("string"), "{message}");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(json_stdout(&output)["result"]["value"], "***");
 }
 
 #[test]
 fn test_value_secret_name_gate_and_reveal() {
     let output = run_with_stdin(
-        &["value", "-", "PASSWORD", "--secret-name", "PASSWORD"],
+        &["value", "-", "/PASSWORD", "--secret-name", "PASSWORD"],
         br#"{"PASSWORD":"hunter2"}"#,
     );
     assert_eq!(output.status.code(), Some(1));
@@ -1162,7 +871,7 @@ fn test_value_secret_name_gate_and_reveal() {
         &[
             "value",
             "-",
-            "PASSWORD",
+            "/PASSWORD",
             "--secret-name",
             "PASSWORD",
             "--reveal-secret",
@@ -1174,20 +883,20 @@ fn test_value_secret_name_gate_and_reveal() {
 }
 
 // ═══════════════════════════════════════════
-// §2: `value --default`
+// §2: `value --default-text`
 // ═══════════════════════════════════════════
 
 #[test]
 fn test_value_default_covers_path_absent_and_null_not_empty_string() {
     let output = run_with_stdin(
-        &["value", "-", "missing", "--default", "fallback"],
+        &["value", "-", "/missing", "--default-text", "fallback"],
         br#"{"present":null,"empty":""}"#,
     );
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"fallback");
 
     let output = run_with_stdin(
-        &["value", "-", "present", "--default", "fallback"],
+        &["value", "-", "/present", "--default-text", "fallback"],
         br#"{"present":null,"empty":""}"#,
     );
     assert!(output.status.success());
@@ -1195,14 +904,17 @@ fn test_value_default_covers_path_absent_and_null_not_empty_string() {
 
     // Empty string is a real value; it does not trigger the default.
     let output = run_with_stdin(
-        &["value", "-", "empty", "--default", "fallback"],
+        &["value", "-", "/empty", "--default-text", "fallback"],
         br#"{"present":null,"empty":""}"#,
     );
     assert!(output.status.success());
     assert_eq!(output.stdout, b"");
 
     // A real parse error still errors even with --default.
-    let output = run_with_stdin(&["value", "-", "k", "--default", "fallback"], b"not-json");
+    let output = run_with_stdin(
+        &["value", "-", "/k", "--default-text", "fallback"],
+        b"not-json",
+    );
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
 }
@@ -1213,65 +925,49 @@ fn test_value_default_covers_path_absent_and_null_not_empty_string() {
 
 #[test]
 fn test_paths_and_keys_object_array_and_top_level() {
-    let stdin = br#"{"extra":{"tools":[{"slug":"a"},{"slug":"b"}]},"deps":{"foo.bar":"1"}}"#;
+    let stdin = br#"{"extra":{"tools":[{"slug":"a"},{"slug":"b"}]},"deps":{"foo/bar":"1"}}"#;
 
-    let paths = run_with_stdin(&["paths", "-", "extra.tools"], stdin);
+    let paths = run_with_stdin(&["paths", "-", "/extra/tools"], stdin);
     assert!(paths.status.success(), "{paths:?}");
     assert_eq!(
         String::from_utf8_lossy(&paths.stdout),
-        "extra.tools.0\nextra.tools.1\n"
+        "/extra/tools/0\n/extra/tools/1\n"
     );
 
-    let keys = run_with_stdin(&["keys", "-", "extra.tools"], stdin);
+    let keys = run_with_stdin(&["keys", "-", "/extra/tools"], stdin);
     assert!(keys.status.success());
     assert_eq!(String::from_utf8_lossy(&keys.stdout), "0\n1\n");
 
-    // Escaped dotted key: `paths` re-escapes, `keys` emits the raw name.
-    let paths_dotted = run_with_stdin(&["paths", "-", "deps"], stdin);
-    assert!(paths_dotted.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&paths_dotted.stdout),
-        "deps.foo\\.bar\n"
-    );
-    let keys_dotted = run_with_stdin(&["keys", "-", "deps"], stdin);
-    assert!(keys_dotted.status.success());
-    assert_eq!(String::from_utf8_lossy(&keys_dotted.stdout), "foo.bar\n");
+    // `paths` escapes, `keys` emits the literal name.
+    let escaped = run_with_stdin(&["paths", "-", "/deps"], stdin);
+    assert_eq!(String::from_utf8_lossy(&escaped.stdout), "/deps/foo~1bar\n");
+    let literal = run_with_stdin(&["keys", "-", "/deps"], stdin);
+    assert_eq!(String::from_utf8_lossy(&literal.stdout), "foo/bar\n");
 
-    // Top-level (KEY omitted).
+    // Top-level (PATH omitted).
     let top = run_with_stdin(&["keys", "-"], stdin);
     assert!(top.status.success());
     assert_eq!(String::from_utf8_lossy(&top.stdout), "deps\nextra\n");
 
-    // A key holding a space needs no escaping — only `.` and `\` do — and each
-    // line stays one whole address, so `while IFS= read -r` reads it back
-    // unsplit. Asserted because the line format is what shell callers parse.
+    // Each line is one whole address, spaces and dots included.
     let spaced = br#"{"deps":{"two words":1,"a.b":2}}"#;
-    let paths_spaced = run_with_stdin(&["paths", "-", "deps"], spaced);
-    assert!(paths_spaced.status.success());
+    let paths_spaced = run_with_stdin(&["paths", "-", "/deps"], spaced);
     assert_eq!(
         String::from_utf8_lossy(&paths_spaced.stdout),
-        "deps.a\\.b\ndeps.two words\n"
+        "/deps/a.b\n/deps/two words\n"
     );
-    let keys_spaced = run_with_stdin(&["keys", "-", "deps"], spaced);
-    assert!(keys_spaced.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&keys_spaced.stdout),
-        "a.b\ntwo words\n"
-    );
-
-    // And the address `paths` printed round-trips back through a read.
-    let read_back = run_with_stdin(&["value", "-", "deps.two words"], spaced);
+    let read_back = run_with_stdin(&["value", "-", "/deps/two words"], spaced);
     assert!(read_back.status.success(), "{read_back:?}");
     assert_eq!(String::from_utf8_lossy(&read_back.stdout), "1");
 }
 
 #[test]
 fn test_paths_and_keys_empty_container_and_scalar_error() {
-    let empty = run_with_stdin(&["paths", "-", "empty"], br#"{"empty":{}}"#);
+    let empty = run_with_stdin(&["paths", "-", "/empty"], br#"{"empty":{}}"#);
     assert!(empty.status.success());
     assert!(empty.stdout.is_empty());
 
-    let scalar = run_with_stdin(&["paths", "-", "name"], br#"{"name":"x"}"#);
+    let scalar = run_with_stdin(&["paths", "-", "/name"], br#"{"name":"x"}"#);
     assert_eq!(scalar.status.code(), Some(1));
     assert!(scalar.stdout.is_empty());
     assert_eq!(
@@ -1284,35 +980,31 @@ fn test_paths_and_keys_empty_container_and_scalar_error() {
 fn test_paths_and_keys_missing_ok_and_null_separator() {
     let stdin = br#"{"a":1}"#;
 
-    let missing = run_with_stdin(&["keys", "-", "nope"], stdin);
+    let missing = run_with_stdin(&["keys", "-", "/nope"], stdin);
     assert_eq!(missing.status.code(), Some(1));
 
-    let missing_ok = run_with_stdin(&["keys", "-", "nope", "--missing-ok"], stdin);
+    let missing_ok = run_with_stdin(&["keys", "-", "/nope", "--missing-ok"], stdin);
     assert!(missing_ok.status.success());
     assert!(missing_ok.stdout.is_empty());
 
     // --missing-ok does not swallow a real parse error.
-    let parse_error = run_with_stdin(&["keys", "-", "nope", "--missing-ok"], b"not-json");
+    let parse_error = run_with_stdin(&["keys", "-", "/nope", "--missing-ok"], b"not-json");
     assert!(!parse_error.status.success());
 
     let null_sep = run_with_stdin(&["paths", "-", "--null"], br#"{"a":1,"b":2}"#);
     assert!(null_sep.status.success(), "{null_sep:?}");
-    assert_eq!(null_sep.stdout, b"a\0b\0");
+    assert_eq!(null_sep.stdout, b"/a\0/b\0");
 
-    // A key containing a newline needs NUL framing; the default refuses it.
+    // A key containing a newline needs NUL framing.
     let newline_key = run_with_stdin(&["paths", "-", "--null"], br#"{"a":1,"b\nc":2}"#);
     assert!(newline_key.status.success(), "{newline_key:?}");
-    assert_eq!(newline_key.stdout, b"a\0b\nc\0");
+    assert_eq!(newline_key.stdout, b"/a\0/b\nc\0");
 
-    // `-0` is not an alias: AFDATA spells its flags out in full, so a
-    // number-shaped token is a value — here the key `-0`, which is absent.
+    // A number-shaped token is a value, here a path that is not a pointer.
     let short_form = run_with_stdin(&["paths", "-", "-0"], br#"{"a":1}"#);
     assert_eq!(short_form.status.code(), Some(1));
     assert!(short_form.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&short_form)["error"]["code"],
-        "document_path_not_found"
-    );
+    assert_eq!(error_code(&short_form), "document_invalid_path");
 }
 
 #[test]
@@ -1325,7 +1017,7 @@ fn test_paths_and_keys_reject_explicit_output_json() {
 }
 
 // ═══════════════════════════════════════════
-// §3: bare VALUE is always string; --value-type; heterogeneous guard
+// §3: bare TEXT is always a string; --json carries types; overwrite guard
 // ═══════════════════════════════════════════
 
 #[test]
@@ -1333,9 +1025,9 @@ fn test_bare_value_is_zero_coercion_string() {
     let temp_dir = TempDir::new().unwrap();
     let config_path = write_temp(&temp_dir, "config.json", "{}\n");
 
-    let output = run(&["set", &config_path, "code", "007"]);
+    let output = run(&["set", &config_path, "/code", "007"]);
     assert!(output.status.success(), "{output:?}");
-    let value = run(&["value", &config_path, "code"]);
+    let value = run(&["value", &config_path, "/code"]);
     assert_eq!(value.stdout, b"007");
 }
 
@@ -1344,194 +1036,59 @@ fn test_bare_value_overwriting_existing_scalar_of_different_type_is_guarded() {
     let temp_dir = TempDir::new().unwrap();
     let config_path = write_temp(&temp_dir, "config.json", r#"{"port":8080}"#);
 
-    let guarded = run(&["set", &config_path, "port", "9090"]);
+    let guarded = run(&["set", &config_path, "/port", "9090"]);
     assert_eq!(guarded.status.code(), Some(2));
     assert!(guarded.stdout.is_empty());
     let response = json_stderr(&guarded);
     assert_eq!(response["error"]["code"], "document_usage_error");
-    assert!(response["error"]["message"]
-        .as_str()
-        .is_some_and(|m| m.contains("--value-type number") && m.contains("--value-type string")));
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("--text") && m.contains("--json")),
+        "{response}"
+    );
     // The file is untouched.
     assert_eq!(
         std::fs::read_to_string(&config_path).unwrap(),
         r#"{"port":8080}"#
     );
 
-    // Escape hatch 1: keep the type.
-    let kept = run(&[
-        "set",
-        &config_path,
-        "port",
-        "9090",
-        "--value-type",
-        "number",
-    ]);
+    // Keep the type.
+    let kept = run(&["set", &config_path, "/port", "--json", "9090"]);
     assert!(kept.status.success(), "{kept:?}");
-    let value = run(&["value", &config_path, "port"]);
-    assert_eq!(value.stdout, b"9090");
+    assert_eq!(run(&["value", &config_path, "/port"]).stdout, b"9090");
 
-    // Escape hatch 2: explicit string conversion.
-    let converted = run(&[
-        "set",
-        &config_path,
-        "port",
-        "9090",
-        "--value-type",
-        "string",
-    ]);
+    // Explicit string conversion.
+    let converted = run(&["set", &config_path, "/port", "--text", "9090"]);
     assert!(converted.status.success());
+    assert_eq!(run(&["type", &config_path, "/port"]).stdout, b"string");
 
-    // A brand-new key never needs --value-type.
-    let new_key = run(&["set", &config_path, "brand_new", "hello"]);
+    // A brand-new key takes bare TEXT.
+    let new_key = run(&["set", &config_path, "/brand_new", "hello"]);
     assert!(new_key.status.success(), "{new_key:?}");
-}
-
-#[test]
-fn test_value_type_null_bool_number_and_json() {
-    let temp_dir = TempDir::new().unwrap();
-    let config_path = write_temp(&temp_dir, "config.json", "{}\n");
-
-    let null = run(&["set", &config_path, "a", "--value-type", "null"]);
-    assert!(null.status.success(), "{null:?}");
-    let value = run(&["value", &config_path, "a"]);
-    assert_eq!(value.status.code(), Some(1));
-    assert!(value.stdout.is_empty());
-    assert_eq!(json_stderr(&value)["error"]["code"], "document_null_value");
-    let defaulted = run(&["value", &config_path, "a", "--default", "fallback"]);
-    assert!(defaulted.status.success(), "{defaulted:?}");
-    assert_eq!(defaulted.stdout, b"fallback");
-
-    // A bare string over null gets an actionable null-specific hint.
-    let guarded = run(&["set", &config_path, "a", "replacement"]);
-    assert_eq!(guarded.status.code(), Some(2));
-    assert!(
-        json_stderr(&guarded)["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("--value-type null without VALUE"))
-    );
-
-    // --value-type null rejects an accompanying VALUE.
-    let extra = run(&["set", &config_path, "a", "x", "--value-type", "null"]);
-    assert!(!extra.status.success());
-
-    let rejected = run(&["set", &config_path, "b", "yes", "--value-type", "bool"]);
-    assert!(!rejected.status.success());
-    let boolean = run(&["set", &config_path, "b", "true", "--value-type", "bool"]);
-    assert!(boolean.status.success());
-    assert_eq!(run(&["value", &config_path, "b"]).stdout, b"true");
-
-    let array = run(&["set", &config_path, "c", "[1,2,3]", "--value-type", "json"]);
-    assert!(array.status.success(), "{array:?}");
-    let response = json_stdout(&run(&["get", &config_path, "c"]));
-    assert_eq!(response["result"]["value"], serde_json::json!([1, 2, 3]));
-
-    // --value-type json is the only entry point for an exact-type scalar:
-    // the string "8080", not the number.
-    let exact_string = run(&["set", &config_path, "d", "\"8080\"", "--value-type", "json"]);
-    assert!(exact_string.status.success());
-    assert_eq!(run(&["value", &config_path, "d"]).stdout, b"8080");
-    let response = json_stdout(&run(&["get", &config_path, "d"]));
-    assert!(response["result"]["value"].is_string());
 }
 
 #[test]
 fn test_add_field_value_is_always_string() {
     let temp_dir = TempDir::new().unwrap();
     let config_path = write_temp(&temp_dir, "config.json", "{\"items\":[]}\n");
-    let added = run(&[
-        "add",
-        &config_path,
-        "items",
-        "a",
-        "--slug-field",
-        "id",
-        "count=007",
-    ]);
-    assert!(added.status.success(), "{added:?}");
-    let response = json_stdout(&run(&[
-        "get",
-        &config_path,
-        "items.a.count",
-        "--slug-field",
-        "id",
-    ]));
-    assert_eq!(response["result"]["value"], "007");
-}
-
-/// FIELD=VALUE is a registry key-value type, so a malformed one is refused by
-/// the parser like any other argument value, before the file is opened.
-#[test]
-fn test_malformed_field_value_is_usage_error() {
-    let temp_dir = TempDir::new().unwrap();
-    let config_path = write_temp(&temp_dir, "config.json", "{\"items\":[]}\n");
-    let output = run(&[
-        "add",
-        &config_path,
-        "items",
-        "a",
-        "--slug-field",
-        "id",
-        "not-a-pair",
-    ]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&output)["error"]["code"],
-        "cli_invalid_argument_value"
+    // Bare TEXT is a string whatever it looks like.
+    assert!(
+        run(&["set", &config_path, "/count", "007"])
+            .status
+            .success()
     );
-}
-
-#[test]
-fn add_rejects_unaddressable_slugs_and_an_empty_slug_field() {
-    let temp_dir = TempDir::new().unwrap();
-    let source = "{\"items\":[]}\n";
-    let config_path = write_temp(&temp_dir, "config.json", source);
-    for slug in ["", "7", "-"] {
-        let output = run(&[
-            "add",
-            &config_path,
-            "items",
-            "--slug-field",
-            "id",
-            "--",
-            slug,
-        ]);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        assert_eq!(
-            json_stderr(&output)["error"]["code"],
-            "document_unaddressable_key"
-        );
-        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
-    }
-    let output = run(&["add", &config_path, "items", "b", "--slug-field", ""]);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert_eq!(
-        json_stderr(&output)["error"]["message"],
-        "--slug-field must not be empty"
+    assert!(
+        run(&["add", &config_path, "/items", "007"])
+            .status
+            .success()
     );
-    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
-}
-
-#[test]
-fn numeric_slug_collision_refuses_paths_but_remove_still_selects_by_slug() {
-    let dir = TempDir::new().unwrap();
-    let source = r#"{"srv":[{"id":"1","v":"first"},{"id":"0","v":"second"}]}"#;
-    let file = write_temp(&dir, "config.json", source);
-    for args in [
-        vec!["get", &file, "srv.1.v", "--slug-field", "id"],
-        vec!["set", &file, "srv.0.v", "X", "--slug-field", "id"],
-    ] {
-        let output = run(&args);
-        assert_eq!(
-            json_stderr(&output)["error"]["code"],
-            "document_ambiguous_match"
-        );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
-    }
-    let output = run(&["remove", &file, "srv", "1", "--slug-field", "id"]);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(run(&["value", &file, "srv.0.v"]).stdout, b"second");
+    assert!(run(&["add", &config_path, "/items", "-7"]).status.success());
+    let output = run(&["read", &config_path]);
+    assert_eq!(
+        output.stdout,
+        b"{\"count\":\"007\",\"items\":[\"007\",\"-7\"]}\n"
+    );
 }
 
 // ═══════════════════════════════════════════
@@ -1549,19 +1106,19 @@ fn test_number_fidelity_oversized_integer_and_high_precision_float() {
         &format!("{{\"huge\":{huge},\"precise\":{precise},\"max_u64\":18446744073709551615}}\n"),
     );
 
-    let value_huge = run(&["value", &config_path, "huge"]);
+    let value_huge = run(&["value", &config_path, "/huge"]);
     assert!(value_huge.status.success(), "{value_huge:?}");
     assert_eq!(value_huge.stdout, huge.as_bytes());
 
-    let value_precise = run(&["value", &config_path, "precise"]);
+    let value_precise = run(&["value", &config_path, "/precise"]);
     assert!(value_precise.status.success());
     assert_eq!(value_precise.stdout, precise.as_bytes());
 
     // Regression: u64::MAX was already faithful before this fix.
-    let value_max = run(&["value", &config_path, "max_u64"]);
+    let value_max = run(&["value", &config_path, "/max_u64"]);
     assert_eq!(value_max.stdout, b"18446744073709551615");
 
-    let get_huge = json_stdout(&run(&["get", &config_path, "huge"]));
+    let get_huge = json_stdout(&run(&["get", &config_path, "/huge"]));
     assert_eq!(get_huge["result"]["value"].to_string(), huge);
 }
 
@@ -1570,9 +1127,9 @@ fn test_number_fidelity_set_value_type_number_preserves_literal() {
     let temp_dir = TempDir::new().unwrap();
     let config_path = write_temp(&temp_dir, "config.json", "{}\n");
     let huge = "123456789012345678901234567890";
-    let set = run(&["set", &config_path, "n", huge, "--value-type", "number"]);
+    let set = run(&["set", &config_path, "/n", "--json", huge]);
     assert!(set.status.success(), "{set:?}");
-    let value = run(&["value", &config_path, "n"]);
+    let value = run(&["value", &config_path, "/n"]);
     assert_eq!(value.stdout, huge.as_bytes());
     // On-disk bytes preserve the literal too.
     let on_disk = std::fs::read_to_string(&config_path).unwrap();
@@ -1587,74 +1144,42 @@ fn test_number_fidelity_set_value_type_number_preserves_literal() {
 fn test_mutation_results_carry_path() {
     let temp_dir = TempDir::new().unwrap();
     let config_path = write_temp(&temp_dir, "config.json", "{\"a\":1,\"items\":[]}\n");
-
-    // A brand-new key needs no --value-type (the heterogeneous-overwrite
-    // guard only applies to an *existing* differently-kinded scalar).
-    let set = json_stdout(&run(&["set", &config_path, "brand_new", "2"]));
-    assert_eq!(set["result"]["path"], config_path);
-
-    let added = json_stdout(&run(&[
-        "add",
-        &config_path,
-        "items",
-        "x",
-        "--slug-field",
-        "id",
-    ]));
-    assert_eq!(added["result"]["path"], config_path);
-
-    let removed = json_stdout(&run(&[
-        "remove",
-        &config_path,
-        "items",
-        "x",
-        "--slug-field",
-        "id",
-    ]));
-    assert_eq!(removed["result"]["path"], config_path);
-
-    let unset = json_stdout(&run(&["unset", &config_path, "a"]));
-    assert_eq!(unset["result"]["path"], config_path);
+    for (arguments, code, path) in [
+        (
+            vec!["set", &config_path, "/brand_new", "2"],
+            "document_set",
+            "/brand_new",
+        ),
+        (
+            vec!["add", &config_path, "/items", "x"],
+            "document_added",
+            "/items",
+        ),
+        (
+            vec!["unset", &config_path, "/items/0"],
+            "document_unset",
+            "/items/0",
+        ),
+        (vec!["unset", &config_path, "/a"], "document_unset", "/a"),
+    ] {
+        let result = json_stdout(&run(&arguments))["result"].clone();
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "code": code,
+                "format": "json",
+                "file": config_path,
+                "path": path,
+                "changed": true,
+            }),
+            "{arguments:?}"
+        );
+    }
 }
 
 // ═══════════════════════════════════════════
 // R4: mutation idempotency stays error-by-default
 // ═══════════════════════════════════════════
-
-#[test]
-fn test_idempotency_add_existing_remove_absent_unset_absent_are_errors() {
-    let temp_dir = TempDir::new().unwrap();
-    let config_path = write_temp(&temp_dir, "config.json", "{\"items\":[{\"id\":\"a\"}]}\n");
-
-    let duplicate = run(&["add", &config_path, "items", "a", "--slug-field", "id"]);
-    assert_eq!(duplicate.status.code(), Some(1));
-    assert!(duplicate.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&duplicate)["error"]["code"],
-        "document_slug_exists"
-    );
-
-    let missing_remove = run(&[
-        "remove",
-        &config_path,
-        "items",
-        "nope",
-        "--slug-field",
-        "id",
-    ]);
-    assert_eq!(missing_remove.status.code(), Some(1));
-    assert_eq!(
-        json_stderr(&missing_remove)["error"]["code"],
-        "document_slug_not_found"
-    );
-
-    let missing_unset = run(&["unset", &config_path, "nope"]);
-    assert_eq!(missing_unset.status.code(), Some(1));
-    assert_eq!(
-        json_stderr(&missing_unset)["error"]["code"],
-        "document_path_not_found"
-    );
-}
 
 // ═══════════════════════════════════════════
 // R2: error code taxonomy and exit codes
@@ -1676,7 +1201,7 @@ fn test_type_mismatch_and_path_not_found_codes() {
     let temp_dir = TempDir::new().unwrap();
     let config_path = write_temp(&temp_dir, "config.json", "{\"a\":{\"b\":1}}\n");
 
-    let not_found = run(&["get", &config_path, "a.nope"]);
+    let not_found = run(&["get", &config_path, "/a/nope"]);
     assert_eq!(not_found.status.code(), Some(1));
     assert!(not_found.stdout.is_empty());
     assert_eq!(
@@ -1684,7 +1209,7 @@ fn test_type_mismatch_and_path_not_found_codes() {
         "document_path_not_found"
     );
 
-    let type_mismatch = run(&["get", &config_path, "a.b.c"]);
+    let type_mismatch = run(&["get", &config_path, "/a/b/c"]);
     assert_eq!(type_mismatch.status.code(), Some(1));
     assert!(type_mismatch.stdout.is_empty());
     assert_eq!(
@@ -1701,7 +1226,7 @@ fn test_type_mismatch_and_path_not_found_codes() {
 fn test_split_default_sends_error_to_stderr_stdout_empty() {
     // The default (split) routes `kind:"result"` to stdout and `kind:"error"`
     // to stderr, so a failed `get` writes nothing to stdout.
-    let output = run_with_stdin(&["get", "-", "nope"], br#"{"a":1}"#);
+    let output = run_with_stdin(&["get", "-", "/nope"], br#"{"a":1}"#);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty(), "{:?}", output.stdout);
     assert_eq!(
@@ -1715,7 +1240,7 @@ fn test_output_to_stdout_unifies_error_onto_stdout() {
     // Unified stdout mode: even the error envelope lands on stdout, and stderr
     // stays empty.
     let output = run_with_stdin(
-        &["get", "-", "nope", "--output-to", "stdout"],
+        &["get", "-", "/nope", "--output-to", "stdout"],
         br#"{"a":1}"#,
     );
     assert!(!output.status.success());
@@ -1728,7 +1253,14 @@ fn test_output_to_stdout_unifies_error_onto_stdout() {
     // Same for a mutation usage error.
     let temp_dir = TempDir::new().unwrap();
     let config_path = write_temp(&temp_dir, "config.json", r#"{"port":8080}"#);
-    let set = run(&["set", &config_path, "port", "9090", "--output-to", "stdout"]);
+    let set = run(&[
+        "set",
+        &config_path,
+        "/port",
+        "9090",
+        "--output-to",
+        "stdout",
+    ]);
     assert_eq!(set.status.code(), Some(2));
     assert!(set.stderr.is_empty(), "{:?}", set.stderr);
     assert_eq!(json_stdout(&set)["error"]["code"], "document_usage_error");
@@ -1738,7 +1270,7 @@ fn test_output_to_stdout_unifies_error_onto_stdout() {
 fn test_output_to_stderr_unifies_result_onto_stderr() {
     // Unified stderr mode: a successful result envelope goes to stderr; stdout
     // stays empty.
-    let output = run_with_stdin(&["get", "-", "a", "--output-to", "stderr"], br#"{"a":1}"#);
+    let output = run_with_stdin(&["get", "-", "/a", "--output-to", "stderr"], br#"{"a":1}"#);
     assert!(output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty(), "{:?}", output.stdout);
     let response = json_stderr(&output);
@@ -1753,7 +1285,7 @@ fn test_set_error_survives_stdout_redirected_to_null() {
     let temp_dir = TempDir::new().unwrap();
     let config_path = write_temp(&temp_dir, "config.json", r#"{"port":8080}"#);
     let output = afdata()
-        .args(["set", &config_path, "port", "9090"])
+        .args(["set", &config_path, "/port", "9090"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
@@ -1772,23 +1304,20 @@ fn test_set_error_survives_stdout_redirected_to_null() {
 
 #[test]
 fn test_raw_scalar_commands_reject_non_default_output_to() {
-    // value/paths/keys print a raw scalar, not an event stream, so a non-default
-    // --output-to is a usage error (exit 2) whose message names the trio.
+    // value/paths/keys print raw bytes, not an event stream, so --output-to
+    // does not exist for them.
     for command in ["value", "paths", "keys"] {
         for mode in ["stdout", "stderr"] {
-            let output = run_with_stdin(&[command, "--output-to", mode, "-", "a"], br#"{"a":1}"#);
+            let output = run_with_stdin(&[command, "--output-to", mode, "-", "/a"], br#"{"a":1}"#);
             assert_eq!(
                 output.status.code(),
                 Some(2),
                 "{command} --output-to {mode}"
             );
             assert!(output.stdout.is_empty());
-            let response = json_stderr(&output);
             assert!(
-                response["error"]["code"]
-                    .as_str()
-                    .is_some_and(|code| code.starts_with("cli_")),
-                "{command} --output-to {mode}: {response}"
+                error_code(&output).starts_with("cli_"),
+                "{command} --output-to {mode}"
             );
         }
     }
@@ -1796,7 +1325,7 @@ fn test_raw_scalar_commands_reject_non_default_output_to() {
 
 #[test]
 fn test_output_to_unknown_value_is_usage_error() {
-    let output = run_with_stdin(&["get", "-", "a", "--output-to", "bogus"], br#"{"a":1}"#);
+    let output = run_with_stdin(&["get", "-", "/a", "--output-to", "bogus"], br#"{"a":1}"#);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     assert!(
@@ -1920,14 +1449,7 @@ fn test_set_preserves_toml_formatting() {
 
     // `port` already exists as a number; keep its type explicitly (§3
     // heterogeneous-overwrite guard).
-    let output = run(&[
-        "set",
-        &config_path,
-        "port",
-        "1024",
-        "--value-type",
-        "number",
-    ]);
+    let output = run(&["set", &config_path, "/port", "--json", "1024"]);
     assert!(output.status.success(), "{output:?}");
     let response = json_stdout(&output);
     assert_eq!(response["result"]["code"], "document_set");
@@ -1948,17 +1470,7 @@ fn test_set_missing_key_toml_and_yaml_preserve_comments() {
         "c.toml",
         "a = 1\n\n[srv]\nhost = \"x\"  # keep\n",
     );
-    // `srv.port` is a brand-new key, so no guard fires; --value-type number
-    // is passed anyway to keep this test's original intent (a numeric
-    // value), not because it is required.
-    let out = run(&[
-        "set",
-        &toml_path,
-        "srv.port",
-        "8080",
-        "--value-type",
-        "number",
-    ]);
+    let out = run(&["set", &toml_path, "/srv/port", "--json", "8080"]);
     assert!(out.status.success(), "{out:?}");
     let after = std::fs::read_to_string(&toml_path).unwrap();
     assert!(after.contains("# keep"), "comment preserved: {after}");
@@ -1967,14 +1479,7 @@ fn test_set_missing_key_toml_and_yaml_preserve_comments() {
     #[cfg(feature = "yaml")]
     {
         let yaml_path = write_temp(&temp_dir, "c.yaml", "a: 1\nsrv:\n  host: x\n");
-        let out = run(&[
-            "set",
-            &yaml_path,
-            "srv.port",
-            "8080",
-            "--value-type",
-            "number",
-        ]);
+        let out = run(&["set", &yaml_path, "/srv/port", "--json", "8080"]);
         assert!(out.status.success(), "{out:?}");
         let after = std::fs::read_to_string(&yaml_path).unwrap();
         assert_eq!(after, "a: 1\nsrv:\n  host: x\n  port: 8080\n");
@@ -1991,34 +1496,32 @@ fn test_json_keyed_collection_edits_preserve_document() {
     let added = run(&[
         "add",
         &config_path,
-        "items",
-        "b",
-        "--slug-field",
+        "/items",
+        "--json",
+        r#"{"id":"b","name":"B"}"#,
+        "--id-at",
+        "/items",
+        "--id-field",
         "id",
-        "name=B",
     ]);
     assert!(added.status.success(), "{added:?}");
     let after_add = std::fs::read_to_string(&config_path).unwrap();
     assert!(after_add.contains("1e+3"));
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&after_add).unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(run(&["count", &config_path, "/items"]).stdout, b"2");
 
-    let removed = run(&["remove", &config_path, "items", "b", "--slug-field", "id"]);
+    let removed = run(&[
+        "unset",
+        &config_path,
+        "/items/b",
+        "--id-at",
+        "/items",
+        "--id-field",
+        "id",
+    ]);
     assert!(removed.status.success(), "{removed:?}");
     let after_remove = std::fs::read_to_string(&config_path).unwrap();
     assert!(after_remove.contains("1e+3"));
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&after_remove).unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(run(&["count", &config_path, "/items"]).stdout, b"1");
 }
 
 #[test]
@@ -2026,15 +1529,41 @@ fn test_json_root_keyed_collection_edits() {
     let temp_dir = TempDir::new().unwrap();
     let config_path = write_temp(&temp_dir, "root.json", "[]\n");
 
-    let added = run(&["add", &config_path, "", "b", "--slug-field", "id", "name=B"]);
+    let added = run(&[
+        "add",
+        &config_path,
+        "",
+        "--json",
+        r#"{"id":"b","name":"B"}"#,
+        "--id-at",
+        "",
+        "--id-field",
+        "id",
+    ]);
     assert!(added.status.success(), "{added:?}");
-    let after_add: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-    assert_eq!(after_add.as_array().unwrap().len(), 1);
-    assert_eq!(after_add[0]["id"], "b");
-    assert_eq!(after_add[0]["name"], "B");
+    assert_eq!(
+        run(&[
+            "value",
+            &config_path,
+            "/b/name",
+            "--id-at",
+            "",
+            "--id-field",
+            "id"
+        ])
+        .stdout,
+        b"B"
+    );
 
-    let removed = run(&["remove", &config_path, "", "b", "--slug-field", "id"]);
+    let removed = run(&[
+        "unset",
+        &config_path,
+        "/b",
+        "--id-at",
+        "",
+        "--id-field",
+        "id",
+    ]);
     assert!(removed.status.success(), "{removed:?}");
     assert_eq!(std::fs::read_to_string(config_path).unwrap(), "[]\n");
 }
@@ -2046,7 +1575,17 @@ fn test_yaml_root_keyed_collection_edits() {
     let source = "# keep\n- id: a\n  name: 'A'\n";
     let config_path = write_temp(&temp_dir, "root.yaml", source);
 
-    let added = run(&["add", &config_path, "", "b", "--slug-field", "id", "name=B"]);
+    let added = run(&[
+        "add",
+        &config_path,
+        "",
+        "--json",
+        r#"{"id":"b","name":"B"}"#,
+        "--id-at",
+        "",
+        "--id-field",
+        "id",
+    ]);
     assert!(added.status.success(), "{added:?}");
     let after_add = std::fs::read_to_string(&config_path).unwrap();
     let parsed = Format::Yaml.load(&after_add).unwrap();
@@ -2054,149 +1593,17 @@ fn test_yaml_root_keyed_collection_edits() {
     assert!(after_add.contains("# keep"));
     assert!(after_add.contains("name: 'A'"));
 
-    let removed = run(&["remove", &config_path, "", "b", "--slug-field", "id"]);
-    assert!(removed.status.success(), "{removed:?}");
-    assert_eq!(std::fs::read_to_string(config_path).unwrap(), source);
-}
-
-#[test]
-fn test_keyed_slug_with_a_dot_uses_the_normal_path_escape() {
-    let temp_dir = TempDir::new().unwrap();
-    let config_path = write_temp(&temp_dir, "dotted-slug.json", "{\"items\":[]}\n");
-
-    let added = run(&[
-        "add",
-        &config_path,
-        "items",
-        "case.add",
-        "--slug-field",
-        "id",
-        "name=value",
-    ]);
-    assert!(added.status.success(), "{added:?}");
-
-    let read = run(&[
-        "value",
-        &config_path,
-        r"items.case\.add.name",
-        "--slug-field",
-        "id",
-    ]);
-    assert!(read.status.success(), "{read:?}");
-    assert_eq!(read.stdout, b"value");
-
     let removed = run(&[
-        "remove",
+        "unset",
         &config_path,
-        "items",
-        "case.add",
-        "--slug-field",
+        "/b",
+        "--id-at",
+        "",
+        "--id-field",
         "id",
     ]);
     assert!(removed.status.success(), "{removed:?}");
-    assert_eq!(
-        std::fs::read_to_string(config_path).unwrap(),
-        "{\"items\":[]}\n"
-    );
-}
-
-#[test]
-fn test_remove_refuses_duplicate_slug_without_changing_source() {
-    let temp_dir = TempDir::new().unwrap();
-    let cases = [
-        (
-            "duplicates.json",
-            "{\n  \"items\": [\n    {\"id\": \"same\", \"secret\": \"first\"},\n    {\"id\": \"same\", \"secret\": \"second\"}\n  ]\n}\n",
-        ),
-        #[cfg(feature = "yaml")]
-        (
-            "duplicates.yaml",
-            "items:\n  - id: same\n    secret: first\n  - id: same\n    secret: second\n",
-        ),
-    ];
-
-    for (name, source) in cases {
-        let config_path = write_temp(&temp_dir, name, source);
-        let removed = run(&[
-            "remove",
-            &config_path,
-            "items",
-            "same",
-            "--slug-field",
-            "id",
-        ]);
-
-        assert_eq!(removed.status.code(), Some(1), "{name}: {removed:?}");
-        let event = json_stderr(&removed);
-        assert_eq!(event["error"]["code"], "document_ambiguous_match");
-        assert_eq!(
-            event["error"]["message"],
-            "segment `same` matches 2 elements of `items` at indices 0, 1"
-        );
-        assert!(!String::from_utf8_lossy(&removed.stderr).contains("first"));
-        assert!(!String::from_utf8_lossy(&removed.stderr).contains("second"));
-        assert_eq!(std::fs::read_to_string(config_path).unwrap(), source);
-    }
-}
-
-#[test]
-fn test_keyed_remove_reports_a_non_array_as_a_type_error() {
-    let temp_dir = TempDir::new().unwrap();
-    let source = "{\"items\":\"not an array\"}\n";
-    let config_path = write_temp(&temp_dir, "scalar-items.json", source);
-
-    let removed = run(&[
-        "remove",
-        &config_path,
-        "items",
-        "same",
-        "--slug-field",
-        "id",
-    ]);
-
-    assert_eq!(removed.status.code(), Some(1), "{removed:?}");
-    assert_eq!(
-        json_stderr(&removed)["error"]["code"],
-        "document_type_mismatch"
-    );
     assert_eq!(std::fs::read_to_string(config_path).unwrap(), source);
-}
-
-#[test]
-fn test_keyed_edits_on_nested_dotted_prefix() {
-    let temp_dir = TempDir::new().unwrap();
-    let source = "{\n  \"cfg\": {\n    \"users\": [\n      {\"uid\": \"a\", \"role\": \"admin\"}\n    ]\n  }\n}\n";
-    let config_path = write_temp(&temp_dir, "config.json", source);
-
-    let added = run(&[
-        "add",
-        &config_path,
-        "cfg.users",
-        "bob",
-        "--slug-field",
-        "uid",
-        "role=dev",
-    ]);
-    assert!(added.status.success(), "{added:?}");
-    let parsed: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-    assert_eq!(parsed["cfg"]["users"].as_array().unwrap().len(), 2);
-    assert_eq!(parsed["cfg"]["users"][1]["uid"], "bob");
-    assert_eq!(parsed["cfg"]["users"][1]["role"], "dev");
-
-    let removed = run(&[
-        "remove",
-        &config_path,
-        "cfg.users",
-        "a",
-        "--slug-field",
-        "uid",
-    ]);
-    assert!(removed.status.success(), "{removed:?}");
-    let parsed: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-    assert_eq!(parsed["cfg"]["users"].as_array().unwrap().len(), 1);
-    assert_eq!(parsed["cfg"]["users"][0]["uid"], "bob");
 }
 
 #[cfg(feature = "toml")]
@@ -2205,42 +1612,34 @@ fn test_atomic_failure_keeps_original_file() {
     let temp_dir = TempDir::new().unwrap();
     let original = "value = 1\nkeep = 2\n";
     let config_path = write_temp(&temp_dir, "config.toml", original);
-    let output = run(&["set", &config_path, "value", "--value-type", "null"]);
-    assert_eq!(output.status.code(), Some(1));
+    // TOML has no null.
+    let output = run(&["set", &config_path, "/value", "--json", "null"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
 }
 
 #[cfg(feature = "dotenv")]
 #[test]
 fn test_dotenv_mutations_preserve_source_and_reject_structural_ops() {
-    let cases: &[&[&str]] = &[
-        &["add", "items", "new", "--slug-field", "id", "name=value"],
-        &["remove", "items", "old", "--slug-field", "id"],
-    ];
-    for arguments in cases {
-        let temp_dir = TempDir::new().unwrap();
-        let original = "KEY=value\n";
-        let config_path = write_temp(&temp_dir, ".env", original);
-
-        let mut full: Vec<&str> = vec![arguments[0], &config_path];
-        full.extend_from_slice(&arguments[1..]);
-        let output = run(&full);
-        assert_eq!(output.status.code(), Some(1));
+    let temp_dir = TempDir::new().unwrap();
+    let original = "KEY=value\n";
+    let config_path = write_temp(&temp_dir, ".env", original);
+    for arguments in [
+        vec!["add", &config_path, "/KEY", "x"],
+        vec!["add", &config_path, "", "x"],
+        vec!["set", &config_path, "/KEY/sub", "x"],
+        vec!["set", &config_path, "/KEY", "--json", "1"],
+    ] {
+        let output = run(&arguments);
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
         assert!(output.stdout.is_empty());
-        let response = json_stderr(&output);
-        assert!(
-            response["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("does not support") || m.contains("not found"))
-        );
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
     }
 
-    let temp_dir = TempDir::new().unwrap();
     let original = "# keep\nexport KEY=value # comment\nOTHER=unchanged\n";
     let config_path = write_temp(&temp_dir, ".env", original);
-    let output = run(&["set", &config_path, "KEY", "changed"]);
-    assert!(output.status.success());
+    let output = run(&["set", &config_path, "/KEY", "changed"]);
+    assert!(output.status.success(), "{output:?}");
     assert_eq!(
         std::fs::read_to_string(&config_path).unwrap(),
         "# keep\nexport KEY=changed # comment\nOTHER=unchanged\n"
@@ -2253,7 +1652,7 @@ fn test_dotenv_get_and_whole_document() {
     let temp_dir = TempDir::new().unwrap();
     let config_path = write_temp(&temp_dir, ".env", "KEY=value\nEMPTY=\n");
 
-    let get = run(&["get", &config_path, "KEY"]);
+    let get = run(&["get", &config_path, "/KEY"]);
     assert!(get.status.success());
     assert_eq!(json_stdout(&get)["result"]["value"], "value");
 
@@ -2266,7 +1665,7 @@ fn test_dotenv_get_and_whole_document() {
     std::fs::write(&config_path, "REFERENCE=${AFDATA_TEST_PROCESS_VALUE}\n").unwrap();
     let literal = Command::new(env!("CARGO_BIN_EXE_afdata"))
         .env("AFDATA_TEST_PROCESS_VALUE", "must-not-be-read")
-        .args(["get", &config_path, "REFERENCE"])
+        .args(["get", &config_path, "/REFERENCE"])
         .output()
         .unwrap();
     assert!(literal.status.success());
@@ -2277,7 +1676,7 @@ fn test_dotenv_get_and_whole_document() {
 }
 
 // ═══════════════════════════════════════════
-// D4: --secret-from stdin|fd:<N>|env:<VAR>, exact round-trip,
+// D4: secret sources (--text-file, --text-fd, --text-env): exact round-trip,
 // oversized/invalid-utf8 rejection, preflight-before-read ordering
 // ═══════════════════════════════════════════
 
@@ -2290,18 +1689,12 @@ fn test_secret_from_stdin_and_env_round_trip_exactly() {
         "{\"password_secret\":\"old\",\"nested\":{\"API_KEY\":\"key\"}}\n",
     );
     let output = run_with_stdin(
-        &[
-            "set",
-            &config_path,
-            "password_secret",
-            "--secret-from",
-            "stdin",
-        ],
+        &["set", &config_path, "/password_secret", "--text-file", "-"],
         b"piped\n",
     );
     assert!(output.status.success(), "{output:?}");
     assert!(!String::from_utf8_lossy(&output.stdout).contains("piped"));
-    let value = run(&["value", &config_path, "password_secret", "--reveal-secret"]);
+    let value = run(&["value", &config_path, "/password_secret", "--reveal-secret"]);
     assert_eq!(value.stdout, b"piped\n");
 
     let show = run(&["get", &config_path, "--secret-name", "API_KEY"]);
@@ -2310,60 +1703,58 @@ fn test_secret_from_stdin_and_env_round_trip_exactly() {
     assert_eq!(response["result"]["value"]["password_secret"], "***");
     assert_eq!(response["result"]["value"]["nested"]["API_KEY"], "***");
 
-    // env: source.
+    // Environment source.
     let config_path2 = write_temp(&temp_dir, "secrets2.json", "{\"api_key_secret\":\"old\"}\n");
-    let set = Command::new(env!("CARGO_BIN_EXE_afdata"))
+    let set = afdata()
         .env("AFDATA_TEST_SECRET", "s3kr3t-Ünïcode-#=")
         .args([
             "set",
             &config_path2,
-            "api_key_secret",
-            "--secret-from",
-            "env:AFDATA_TEST_SECRET",
+            "/api_key_secret",
+            "--text-env",
+            "AFDATA_TEST_SECRET",
         ])
         .output()
         .unwrap();
     assert!(set.status.success(), "{set:?}");
-    let got = run(&["value", &config_path2, "api_key_secret", "--reveal-secret"]);
+    let got = run(&["value", &config_path2, "/api_key_secret", "--reveal-secret"]);
     assert_eq!(String::from_utf8_lossy(&got.stdout), "s3kr3t-Ünïcode-#=");
 }
 
 #[test]
 fn test_secret_from_env_unset_is_runtime_not_usage_error() {
     let temp_dir = TempDir::new().unwrap();
-    let config_path = write_temp(&temp_dir, "secrets.json", "{\"password_secret\":\"old\"}\n");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_afdata"));
-    cmd.env_remove("AFDATA_TEST_SECRET_UNSET");
-    let output = cmd
+    let source = "{\"password_secret\":\"old\"}\n";
+    let config_path = write_temp(&temp_dir, "secrets.json", source);
+    let output = afdata()
+        .env_remove("AFDATA_TEST_SECRET_UNSET")
         .args([
             "set",
             &config_path,
-            "password_secret",
-            "--secret-from",
-            "env:AFDATA_TEST_SECRET_UNSET",
+            "/password_secret",
+            "--text-env",
+            "AFDATA_TEST_SECRET_UNSET",
         ])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&output)["error"]["code"],
-        "document_secret_source_failed"
-    );
+    assert_eq!(error_code(&output), "value_source_unreadable");
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
 }
 
 #[test]
 fn test_secret_from_env_preserves_an_explicit_empty_value() {
     let temp_dir = TempDir::new().unwrap();
     let config_path = write_temp(&temp_dir, "secrets.json", "{\"password_secret\":\"old\"}\n");
-    let output = Command::new(env!("CARGO_BIN_EXE_afdata"))
+    let output = afdata()
         .env("AFDATA_TEST_EMPTY_SECRET", "")
         .args([
             "set",
             &config_path,
-            "password_secret",
-            "--secret-from",
-            "env:AFDATA_TEST_EMPTY_SECRET",
+            "/password_secret",
+            "--text-env",
+            "AFDATA_TEST_EMPTY_SECRET",
         ])
         .output()
         .unwrap();
@@ -2376,16 +1767,19 @@ fn test_secret_from_env_preserves_an_explicit_empty_value() {
 #[test]
 fn test_secret_from_stdin_oversized_and_invalid_utf8() {
     let temp_dir = TempDir::new().unwrap();
-    let config_path = write_temp(&temp_dir, "secrets.json", "{\"password_secret\":\"old\"}\n");
+    let source = "{\"password_secret\":\"old\"}\n";
+    let config_path = write_temp(&temp_dir, "secrets.json", source);
 
-    let oversized = vec![b'x'; 1024 * 1024 + 1];
+    let oversized = vec![b'x'; 2048];
     let output = run_with_stdin(
         &[
             "set",
             &config_path,
-            "password_secret",
-            "--secret-from",
-            "stdin",
+            "/password_secret",
+            "--text-file",
+            "-",
+            "--max-input-bytes",
+            "1024",
         ],
         &oversized,
     );
@@ -2394,18 +1788,13 @@ fn test_secret_from_stdin_oversized_and_invalid_utf8() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("exceeds"));
 
     let output = run_with_stdin(
-        &[
-            "set",
-            &config_path,
-            "password_secret",
-            "--secret-from",
-            "stdin",
-        ],
+        &["set", &config_path, "/password_secret", "--text-file", "-"],
         &[0xff, b'\n'],
     );
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("UTF-8"));
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
 }
 
 #[cfg(unix)]
@@ -2416,15 +1805,16 @@ fn test_secret_preflight_rejects_hardlink_before_reading_stdin() {
     let linked = temp_dir.path().join("linked.json");
     std::fs::write(&original, "{\"token_secret\":\"old\"}\n").unwrap();
     std::fs::hard_link(&original, &linked).unwrap();
+    // Invalid UTF-8 would be the error if stdin were consumed first.
     let output = run_with_stdin(
         &[
             "set",
             linked.to_str().unwrap(),
-            "token_secret",
-            "--secret-from",
-            "stdin",
+            "/token_secret",
+            "--text-file",
+            "-",
         ],
-        b"must-not-be-read\n",
+        &[0xff],
     );
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
@@ -2433,7 +1823,8 @@ fn test_secret_preflight_rejects_hardlink_before_reading_stdin() {
         response["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("hardlinked")
+            .contains("hardlinked"),
+        "{response}"
     );
     assert_eq!(
         std::fs::read_to_string(&original).unwrap(),
@@ -2446,51 +1837,17 @@ fn test_secret_preflight_rejects_hardlink_before_reading_stdin() {
 fn test_secret_from_fd_rejects_low_and_non_numeric_descriptors() {
     let temp_dir = TempDir::new().unwrap();
     let config_path = write_temp(&temp_dir, "secrets.json", "{\"password_secret\":\"old\"}\n");
-
-    let error = run(&[
-        "set",
-        &config_path,
-        "password_secret",
-        "--secret-from",
-        "fd:2",
-    ]);
-    assert_eq!(error.status.code(), Some(2));
-    assert!(error.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&error.stderr).contains("descriptor >= 3"));
-
-    let error = run(&[
-        "set",
-        &config_path,
-        "password_secret",
-        "--secret-from",
-        "fd:nope",
-    ]);
-    assert_eq!(error.status.code(), Some(2));
-    assert!(error.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&error.stderr).contains("numeric descriptor"));
-}
-
-/// The flag exists so a secret never sits on argv; its error must not point
-/// at `literal:`, the one form it refuses.
-#[test]
-fn test_secret_from_errors_never_suggest_a_literal() {
-    let temp_dir = TempDir::new().unwrap();
-    let config_path = write_temp(&temp_dir, "secrets.json", "{}\n");
-    for source in ["file:/etc/hosts", "bogus", "literal:x"] {
+    for descriptor in ["2", "0", "nope"] {
         let error = run(&[
             "set",
             &config_path,
-            "password_secret",
-            "--secret-from",
-            source,
+            "/password_secret",
+            "--text-fd",
+            descriptor,
         ]);
-        assert_eq!(error.status.code(), Some(2), "{source}");
-        let message = json_stderr(&error)["error"]["message"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(message.contains("env:<VAR>"), "{source}: {message}");
-        assert!(!message.contains("literal"), "{source}: {message}");
+        assert_eq!(error.status.code(), Some(2), "{descriptor}");
+        assert!(error.stdout.is_empty());
+        assert_eq!(error_code(&error), "cli_invalid_argument_value");
     }
 }
 
@@ -2498,35 +1855,19 @@ fn test_secret_from_errors_never_suggest_a_literal() {
 fn test_invalid_secret_source_is_rejected_before_target_io_without_echoing_it() {
     let temp_dir = TempDir::new().unwrap();
     let missing = temp_dir.path().join("missing.json");
-    let canary = "AFDATA_SECRET_SOURCE_CANARY";
+    let canary = "AFDATA=SECRET_SOURCE_CANARY";
     let output = run(&[
         "set",
         missing.to_str().unwrap(),
-        "password_secret",
-        "--secret-from",
+        "/password_secret",
+        "--text-env",
         canary,
     ]);
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains(canary), "{stderr}");
-    assert_eq!(
-        json_stderr(&output)["error"]["code"],
-        "document_usage_error"
-    );
-
-    let invalid_fd = run(&[
-        "set",
-        missing.to_str().unwrap(),
-        "password_secret",
-        "--secret-from",
-        "fd:nope",
-    ]);
-    assert_eq!(invalid_fd.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&invalid_fd.stderr).contains("numeric descriptor"),
-        "{invalid_fd:?}"
-    );
+    assert_eq!(error_code(&output), "cli_invalid_argument_value");
 }
 
 // ═══════════════════════════════════════════
@@ -2542,7 +1883,7 @@ fn test_set_preserves_file_mode() {
     let config_path = write_temp(&temp_dir, "m.json", "{\"a\":1}\n");
     std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o640)).unwrap();
 
-    let out = run(&["set", &config_path, "a", "2", "--value-type", "number"]);
+    let out = run(&["set", &config_path, "/a", "--json", "2"]);
     assert!(out.status.success(), "{out:?}");
     let mode = std::fs::metadata(&config_path)
         .unwrap()
@@ -2561,20 +1902,13 @@ fn test_output_formats_and_conflicting_secret_source() {
     let config_path = write_temp(&temp_dir, "config.json", "{\"name\":\"demo\"}\n");
 
     for output_format in ["yaml", "plain"] {
-        let output = run(&["get", &config_path, "name", "--output", output_format]);
+        let output = run(&["get", &config_path, "/name", "--output", output_format]);
         assert!(output.status.success());
         assert!(!output.stdout.is_empty());
         assert!(output.stderr.is_empty());
     }
 
-    let error = run(&[
-        "set",
-        &config_path,
-        "name",
-        "ordinary",
-        "--secret-from",
-        "stdin",
-    ]);
+    let error = run(&["set", &config_path, "/name", "ordinary", "--text-file", "-"]);
     assert_eq!(error.status.code(), Some(2));
     let response = json_stderr(&error);
     assert!(response["error"].is_object());
@@ -2601,7 +1935,7 @@ fn test_frontmatter_toml_read_and_body_frozen_on_set() {
     let got = run(&[
         "value",
         &page,
-        "title",
+        "/title",
         "--input-format",
         "toml-frontmatter",
     ]);
@@ -2612,7 +1946,7 @@ fn test_frontmatter_toml_read_and_body_frozen_on_set() {
     let set = run(&[
         "set",
         &page,
-        "title",
+        "/title",
         "New",
         "--input-format",
         "toml-frontmatter",
@@ -2643,7 +1977,7 @@ fn test_frontmatter_toml_insert_and_unset_keep_body() {
     let ins = run(&[
         "set",
         &page,
-        "extra.ask_prompt",
+        "/extra/ask_prompt",
         "Ask me",
         "--input-format",
         "toml-frontmatter",
@@ -2660,7 +1994,7 @@ fn test_frontmatter_toml_insert_and_unset_keep_body() {
     let del = run(&[
         "unset",
         &page,
-        "extra.ask_prompt",
+        "/extra/ask_prompt",
         "--input-format",
         "toml-frontmatter",
     ]);
@@ -2687,7 +2021,7 @@ fn test_frontmatter_yaml_read_and_edit() {
     let got = run(&[
         "value",
         &page,
-        "title",
+        "/title",
         "--input-format",
         "yaml-frontmatter",
     ]);
@@ -2697,7 +2031,7 @@ fn test_frontmatter_yaml_read_and_edit() {
     let set = run(&[
         "set",
         &page,
-        "title",
+        "/title",
         "New",
         "--input-format",
         "yaml-frontmatter",
@@ -2743,7 +2077,7 @@ fn test_frontmatter_secret_field_still_redacts_on_get() {
     let got = run(&[
         "get",
         &page,
-        "api_key_secret",
+        "/api_key_secret",
         "--input-format",
         "toml-frontmatter",
     ]);
@@ -2795,14 +2129,14 @@ fn test_markdown_reads_a_readme_as_sections() {
     let preamble = run(&[
         "get",
         &readme,
-        "preamble.blocks.0",
+        "/preamble/blocks/0",
         "--input-format",
         "markdown",
     ]);
     assert!(preamble.status.success(), "{preamble:?}");
     assert_eq!(json_stdout(&preamble)["result"]["value"]["text"], "CI");
 
-    let title = run(&["value", &readme, "h1.0.text", "--input-format", "markdown"]);
+    let title = run(&["value", &readme, "/h1/0/text", "--input-format", "markdown"]);
     assert!(title.status.success(), "{title:?}");
     assert_eq!(String::from_utf8_lossy(&title.stdout), "Agent First Data");
 
@@ -2811,7 +2145,7 @@ fn test_markdown_reads_a_readme_as_sections() {
     let lead = run(&[
         "value",
         &readme,
-        "h1.0.paragraph.0.text",
+        "/h1/0/paragraph/0/text",
         "--input-format",
         "markdown",
     ]);
@@ -2824,7 +2158,7 @@ fn test_markdown_reads_a_readme_as_sections() {
     let prompt = run(&[
         "value",
         &readme,
-        "h1.0.blockquote.Ask your agent.text",
+        "/h1/0/blockquote/Ask your agent/text",
         "--input-format",
         "markdown",
     ]);
@@ -2838,13 +2172,13 @@ fn test_markdown_reads_a_readme_as_sections() {
     let section = run(&[
         "value",
         &readme,
-        "h1.0.h2.quick.paragraph.0.text",
+        "/h1/0/h2/quick/paragraph/0/text",
         "--input-format",
         "markdown",
     ]);
     assert_eq!(String::from_utf8_lossy(&section.stdout), "Inside.");
 
-    let got = run(&["get", &readme, "h1.0.h2.0", "--input-format", "markdown"]);
+    let got = run(&["get", &readme, "/h1/0/h2/0", "--input-format", "markdown"]);
     assert_eq!(json_stdout(&got)["result"]["format"], "markdown");
     assert_eq!(json_stdout(&got)["result"]["value"]["text"], "A quick look");
     assert_eq!(
@@ -2856,7 +2190,7 @@ fn test_markdown_reads_a_readme_as_sections() {
     let lead_end = run(&[
         "value",
         &readme,
-        "h1.0.paragraph.0.source_end_line",
+        "/h1/0/paragraph/0/source_end_line",
         "--input-format",
         "markdown",
     ]);
@@ -2876,7 +2210,7 @@ fn test_markdown_reports_inline_structure_and_nested_code() {
     let code = run(&[
         "value",
         &readme,
-        "h1.0.inlines.1.type",
+        "/h1/0/inlines/1/type",
         "--input-format",
         "markdown",
     ]);
@@ -2887,7 +2221,7 @@ fn test_markdown_reports_inline_structure_and_nested_code() {
     let link = run(&[
         "get",
         &readme,
-        "h1.0.paragraph.0.inlines.docs",
+        "/h1/0/paragraph/0/inlines/docs",
         "--input-format",
         "markdown",
     ]);
@@ -2901,7 +2235,7 @@ fn test_markdown_reports_inline_structure_and_nested_code() {
     let nested = run(&[
         "get",
         &readme,
-        "h1.0.blocks.1.blocks.0.blocks.1",
+        "/h1/0/blocks/1/blocks/0/blocks/1",
         "--input-format",
         "markdown",
     ]);
@@ -2925,7 +2259,7 @@ fn test_markdown_content_addressing_refuses_to_guess() {
     let ambiguous = run(&[
         "value",
         &readme,
-        "h1.0.h2.look.text",
+        "/h1/0/h2/look/text",
         "--input-format",
         "markdown",
     ]);
@@ -2947,20 +2281,20 @@ fn test_markdown_content_addressing_refuses_to_guess() {
     let missing = run(&[
         "value",
         &readme,
-        "h1.0.h2.nowhere.text",
+        "/h1/0/h2/nowhere/text",
         "--input-format",
         "markdown",
     ]);
     assert_eq!(
         json_stderr(&missing)["error"]["code"],
-        "document_slug_not_found"
+        "document_identity_not_found"
     );
 
     // A word that separates them resolves.
     let resolved = run(&[
         "value",
         &readme,
-        "h1.0.h2.Another.text",
+        "/h1/0/h2/Another/text",
         "--input-format",
         "markdown",
     ]);
@@ -2973,13 +2307,13 @@ fn test_content_addressing_is_markdown_only() {
     // field of a `deps` element `serde` is meant to match, so the segment stays
     // an error rather than becoming a scan.
     let output = run_with_stdin(
-        &["value", "-", "deps.serde", "--input-format", "json"],
+        &["value", "-", "/deps/serde", "--input-format", "json"],
         br#"{"deps":[{"name":"serde"}]}"#,
     );
     assert!(!output.status.success(), "{output:?}");
     assert_eq!(
         json_stderr(&output)["error"]["code"],
-        "document_path_not_found"
+        "document_invalid_path"
     );
 }
 
@@ -2991,7 +2325,7 @@ fn test_markdown_is_read_only_and_never_sniffed() {
 
     // Never auto-detected: `.md` has valid readings as both blocks and
     // frontmatter, and the caller picks one.
-    let sniffed = run(&["value", &readme, "h1.0.text"]);
+    let sniffed = run(&["value", &readme, "/h1/0/text"]);
     assert!(!sniffed.status.success(), "{sniffed:?}");
     assert_eq!(
         json_stderr(&sniffed)["error"]["code"],
@@ -3000,22 +2334,26 @@ fn test_markdown_is_read_only_and_never_sniffed() {
 
     // Every write verb is refused, and the file is untouched.
     for args in [
-        vec!["set", &readme, "h1.0.text", "New"],
-        vec!["unset", &readme, "h1.0"],
+        vec!["set", &readme, "/h1/0/text", "New"],
+        vec!["unset", &readme, "/h1/0"],
         vec![
             "add",
             &readme,
-            "preamble.blocks",
-            "x",
-            "--slug-field",
+            "/preamble/blocks",
+            "--json",
+            r#"{"type":"x"}"#,
+            "--id-at",
+            "/preamble/blocks",
+            "--id-field",
             "type",
         ],
         vec![
-            "remove",
+            "unset",
             &readme,
-            "preamble.blocks",
-            "x",
-            "--slug-field",
+            "/preamble/blocks/x",
+            "--id-at",
+            "/preamble/blocks",
+            "--id-field",
             "type",
         ],
     ] {
@@ -3041,9 +2379,9 @@ fn test_markdown_is_read_only_and_never_sniffed() {
     let secret_refused = run(&[
         "set",
         &readme,
-        "h1.0.text",
-        "--secret-from",
-        "env:AFDATA_TEST_MARKDOWN_READ_ONLY_MISSING_7F32A5",
+        "/h1/0/text",
+        "--text-env",
+        "AFDATA_TEST_MARKDOWN_READ_ONLY_MISSING_7F32A5",
         "--input-format",
         "markdown",
     ]);
@@ -3069,160 +2407,11 @@ fn test_markdown_is_read_only_and_never_sniffed() {
     );
 }
 
-/// Every address `paths` emits must be one the write verbs accept.
-///
-/// `paths` gained content-addressed output before `set`/`unset` could consume
-/// it, so listing an element's paths and then editing one — the obvious use for
-/// the feature — failed on afdata's own output. Reading and writing must agree
-/// on what an address means, and only a round trip proves they do; each verb
-/// tested alone passed throughout.
-#[test]
-fn test_content_addressed_paths_round_trip_through_the_write_verbs() {
-    let temp_dir = TempDir::new().unwrap();
-    let file = write_temp(
-        &temp_dir,
-        "identities.json",
-        r#"{"identities":[{"identity":"me","email":"a@b.c"},{"identity":"you","email":"d@e.f"}]}"#,
-    );
-
-    let listed = run(&["paths", &file, "identities.me", "--slug-field", "identity"]);
-    assert!(listed.status.success(), "{listed:?}");
-    let emitted: Vec<String> = String::from_utf8(listed.stdout)
-        .unwrap()
-        .lines()
-        .map(str::to_string)
-        .collect();
-    assert!(
-        emitted.contains(&"identities.me.email".to_string()),
-        "{emitted:?}"
-    );
-
-    // Each emitted address, fed straight back exactly as printed. A fresh copy
-    // per address because one of them is the slug field itself: writing it
-    // renames the element, which would move every sibling address mid-loop and
-    // test the wrong thing.
-    for (index, path) in emitted.iter().enumerate() {
-        let scratch = write_temp(
-            &temp_dir,
-            &format!("copy{index}.json"),
-            &std::fs::read_to_string(&file).unwrap(),
-        );
-        let written = run(&["set", &scratch, path, "z", "--slug-field", "identity"]);
-        assert!(written.status.success(), "set {path}: {written:?}");
-        let read_back = run(&["value", &scratch, path, "--slug-field", "identity"]);
-        // Reading `identities.me.identity` back after setting it to `z` is
-        // expected to miss — the address named the old slug. Only the addresses
-        // the write did not move must still resolve.
-        if !path.ends_with(".identity") {
-            assert_eq!(read_back.stdout, b"z", "{path}");
-        }
-    }
-
-    let written = run(&[
-        "set",
-        &file,
-        "identities.me.email",
-        "z",
-        "--slug-field",
-        "identity",
-    ]);
-    assert!(written.status.success(), "{written:?}");
-    // The sibling is untouched: a content address resolves to one element.
-    assert_eq!(
-        run(&[
-            "value",
-            &file,
-            "identities.you.email",
-            "--slug-field",
-            "identity"
-        ])
-        .stdout,
-        b"d@e.f"
-    );
-
-    let removed = run(&[
-        "unset",
-        &file,
-        "identities.me.email",
-        "--slug-field",
-        "identity",
-    ]);
-    assert!(removed.status.success(), "{removed:?}");
-    assert_eq!(
-        std::fs::read_to_string(&file).unwrap(),
-        r#"{"identities":[{"identity":"me"},{"identity":"you","email":"d@e.f"}]}"#
-    );
-}
-
-/// A content address that names several elements, or none, is refused by the
-/// write verbs on the same terms as the read verbs — never resolved to the
-/// first hit, which would edit a different element than the caller named.
-#[test]
-fn test_write_verbs_refuse_ambiguous_and_missing_content_addresses() {
-    let temp_dir = TempDir::new().unwrap();
-    let file = write_temp(
-        &temp_dir,
-        "dupes.json",
-        r#"{"xs":[{"id":"me","v":1},{"id":"me","v":2}]}"#,
-    );
-    let before = std::fs::read_to_string(&file).unwrap();
-
-    for verb in [
-        vec!["set", &file, "xs.me.v", "9", "--slug-field", "id"],
-        vec!["unset", &file, "xs.me.v", "--slug-field", "id"],
-    ] {
-        let refused = run(&verb);
-        assert!(!refused.status.success(), "{verb:?}: {refused:?}");
-        assert_eq!(
-            json_stderr(&refused)["error"]["code"],
-            "document_ambiguous_match",
-            "{verb:?}"
-        );
-    }
-
-    let missing = run(&["unset", &file, "xs.nobody.v", "--slug-field", "id"]);
-    assert!(!missing.status.success(), "{missing:?}");
-    assert_eq!(
-        json_stderr(&missing)["error"]["code"],
-        "document_slug_not_found"
-    );
-
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
-}
-
-/// The same round trip through a format whose writer preserves source, to prove
-/// the address is resolved before the backend sees it rather than by it.
-#[test]
-fn test_content_addressed_write_preserves_yaml_source() {
-    let temp_dir = TempDir::new().unwrap();
-    let file = write_temp(
-        &temp_dir,
-        "hosts.yaml",
-        "# fleet\nhosts:\n  - name: alpha   # first\n    port: 1\n  - name: beta\n    port: 2\n",
-    );
-
-    let written = run(&[
-        "set",
-        &file,
-        "hosts.beta.port",
-        "9",
-        "--value-type",
-        "number",
-        "--slug-field",
-        "name",
-    ]);
-    assert!(written.status.success(), "{written:?}");
-    assert_eq!(
-        std::fs::read_to_string(&file).unwrap(),
-        "# fleet\nhosts:\n  - name: alpha   # first\n    port: 1\n  - name: beta\n    port: 9\n"
-    );
-}
-
 #[cfg(feature = "markdown")]
 #[test]
 fn test_markdown_reads_stdin() {
     let output = run_with_stdin(
-        &["value", "-", "h1.0.text", "--input-format", "markdown"],
+        &["value", "-", "/h1/0/text", "--input-format", "markdown"],
         b"Setext title\n============\n",
     );
     assert!(output.status.success(), "{output:?}");
@@ -3287,201 +2476,12 @@ fn lint_jsonl_reports_one_event_with_record_relative_pointers() {
 }
 
 #[test]
-fn test_bare_value_overwriting_a_container_is_guarded() {
-    // The guard used to cover scalar→scalar only, so it caught `8080 → "hello"`
-    // (one value changes type) while letting `["a","b","c"] → "hello"` through
-    // at exit 0 — the larger loss, with nothing left to notice it by.
-    let temp_dir = TempDir::new().unwrap();
-    let config_path = write_temp(
-        &temp_dir,
-        "config.json",
-        r#"{"deps":["a","b","c"],"cfg":{"x":1}}"#,
-    );
-
-    for (key, kind) in [("deps", "array"), ("cfg", "object")] {
-        let guarded = run(&["set", &config_path, key, "hello"]);
-        assert_eq!(guarded.status.code(), Some(2), "{guarded:?}");
-        assert!(guarded.stdout.is_empty());
-        let response = json_stderr(&guarded);
-        assert_eq!(response["error"]["code"], "document_usage_error");
-        let message = response["error"]["message"].as_str().expect("message");
-        assert!(message.contains(kind), "{message}");
-        // Keeping a container means writing it back as JSON, not as a scalar type.
-        assert!(message.contains("--value-type json"), "{message}");
-    }
-
-    // Untouched.
-    assert_eq!(
-        std::fs::read_to_string(&config_path).unwrap(),
-        r#"{"deps":["a","b","c"],"cfg":{"x":1}}"#
-    );
-
-    // Escape hatch: replace it deliberately.
-    let replaced = run(&[
-        "set",
-        &config_path,
-        "deps",
-        r#"["x"]"#,
-        "--value-type",
-        "json",
-    ]);
-    assert!(replaced.status.success(), "{replaced:?}");
-}
-
-#[test]
-fn test_read_commands_can_address_a_keyed_list_by_slug() {
-    // Registering a keyed list used to reach only `add`/`remove`: the read
-    // commands passed no registration at all, so `identities.me.email` was
-    // unreachable however the caller asked for it. `--slug-field` is how a
-    // read states what a non-numeric segment means.
-    let document =
-        br#"{"identities":[{"identity":"me","email":"a@x"},{"identity":"you","email":"b@x"}]}"#;
-
-    let refused = run_with_stdin(&["value", "-", "identities.me.email"], document);
-    assert!(!refused.status.success(), "{refused:?}");
-    assert_eq!(
-        json_stderr(&refused)["error"]["code"],
-        "document_path_not_found"
-    );
-
-    let resolved = run_with_stdin(
-        &[
-            "value",
-            "-",
-            "identities.me.email",
-            "--slug-field",
-            "identity",
-        ],
-        document,
-    );
-    assert!(resolved.status.success(), "{resolved:?}");
-    assert_eq!(String::from_utf8_lossy(&resolved.stdout), "a@x");
-
-    // Same declaration works for the other read commands.
-    let keys = run_with_stdin(
-        &["keys", "-", "identities.you", "--slug-field", "identity"],
-        document,
-    );
-    assert!(keys.status.success(), "{keys:?}");
-    assert_eq!(String::from_utf8_lossy(&keys.stdout), "email\nidentity\n");
-
-    let got = run_with_stdin(
-        &[
-            "get",
-            "-",
-            "identities.you.email",
-            "--slug-field",
-            "identity",
-        ],
-        document,
-    );
-    assert_eq!(json_stdout(&got)["result"]["value"], "b@x");
-
-    // An unknown slug is still a miss, not a scan for something close.
-    let missing = run_with_stdin(
-        &[
-            "value",
-            "-",
-            "identities.nobody.email",
-            "--slug-field",
-            "identity",
-        ],
-        document,
-    );
-    assert_eq!(
-        json_stderr(&missing)["error"]["code"],
-        "document_slug_not_found"
-    );
-
-    // External documents are not guaranteed to obey keyed-edit uniqueness.
-    // A duplicate exact identity is ambiguous, never "take the first".
-    let duplicates =
-        br#"{"identities":[{"identity":"me","email":"first"},{"identity":"me","email":"second"}]}"#;
-    let ambiguous = run_with_stdin(
-        &[
-            "value",
-            "-",
-            "identities.me.email",
-            "--slug-field",
-            "identity",
-        ],
-        duplicates,
-    );
-    assert!(!ambiguous.status.success(), "{ambiguous:?}");
-    let event = json_stderr(&ambiguous);
-    assert_eq!(event["error"]["code"], "document_ambiguous_match");
-    assert_eq!(
-        event["error"]["message"],
-        "segment `me` matches 2 elements of `identities` at indices 0, 1"
-    );
-    assert!(!String::from_utf8_lossy(&ambiguous.stderr).contains("first"));
-    assert!(!String::from_utf8_lossy(&ambiguous.stderr).contains("second"));
-}
-
-#[test]
 fn test_root_reads_reject_address_only_flags() {
     let document = br#"{"items":[{"id":"one"}]}"#;
-    let cases: &[&[&str]] = &[
-        &["get", "-", "--slug-field", "id"],
-        &["paths", "-", "--slug-field", "id"],
-        &["keys", "-", "--missing-ok"],
-    ];
-
-    for args in cases {
-        let output = run_with_stdin(args, document);
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
-        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
-        assert_eq!(
-            json_stderr(&output)["error"]["code"],
-            "cli_unregistered_combination",
-            "{args:?}"
-        );
-    }
-}
-
-#[cfg(feature = "markdown")]
-#[test]
-fn test_explicit_slug_field_overrides_the_format_rule() {
-    let temp_dir = TempDir::new().unwrap();
-    let readme = write_temp(&temp_dir, "README.md", "# T\n\n## A Quick Look\n\nx.\n");
-
-    // Markdown's own rule is substring: a word finds the section.
-    let builtin = run(&[
-        "value",
-        &readme,
-        "h1.0.h2.look.text",
-        "--input-format",
-        "markdown",
-    ]);
-    assert_eq!(String::from_utf8_lossy(&builtin.stdout), "A Quick Look");
-
-    // Naming a field explicitly is the more specific statement, and it means
-    // exact match — so the same substring no longer resolves.
-    let exact = run(&[
-        "value",
-        &readme,
-        "h1.0.h2.look.text",
-        "--input-format",
-        "markdown",
-        "--slug-field",
-        "text",
-    ]);
-    assert!(!exact.status.success(), "{exact:?}");
-    assert_eq!(
-        json_stderr(&exact)["error"]["code"],
-        "document_slug_not_found"
-    );
-
-    let full = run(&[
-        "value",
-        &readme,
-        "h1.0.h2.A Quick Look.text",
-        "--input-format",
-        "markdown",
-        "--slug-field",
-        "text",
-    ]);
-    assert_eq!(String::from_utf8_lossy(&full.stdout), "A Quick Look");
+    let output = run_with_stdin(&["count", "-", "--missing-ok"], document);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(error_code(&output), "cli_unregistered_combination");
 }
 
 #[cfg(feature = "markdown")]
@@ -3489,17 +2489,17 @@ fn test_explicit_slug_field_overrides_the_format_rule() {
 fn test_default_absorbs_a_content_miss_but_not_an_ambiguity() {
     let temp_dir = TempDir::new().unwrap();
 
-    // "Nothing matched" is a miss like any other, so `--default` covers it.
+    // "Nothing matched" is a miss like any other, so `--default-text` covers it.
     // Without this a script reading an optional section by name — a README
     // that simply has no such heading — dies instead of taking its fallback.
     let plain = write_temp(&temp_dir, "plain.md", "# T\n\n> a quote\n");
     let missed = run(&[
         "value",
         &plain,
-        "h1.0.blocks.nothing like this.text",
+        "/h1/0/blocks/nothing like this/text",
         "--input-format",
         "markdown",
-        "--default",
+        "--default-text",
         "(none)",
     ]);
     assert!(missed.status.success(), "{missed:?}");
@@ -3511,10 +2511,10 @@ fn test_default_absorbs_a_content_miss_but_not_an_ambiguity() {
     let ambiguous = run(&[
         "value",
         &twice,
-        "h1.0.blocks.look.text",
+        "/h1/0/blocks/look/text",
         "--input-format",
         "markdown",
-        "--default",
+        "--default-text",
         "(none)",
     ]);
     assert!(!ambiguous.status.success(), "{ambiguous:?}");
@@ -3528,7 +2528,7 @@ fn test_default_absorbs_a_content_miss_but_not_an_ambiguity() {
     let keys = run(&[
         "keys",
         &plain,
-        "h1.0.blocks.nothing like this",
+        "/h1/0/blocks/nothing like this",
         "--input-format",
         "markdown",
         "--missing-ok",
@@ -3543,14 +2543,14 @@ fn dotenv_set_preserves_crlf_keys_and_new_lines() {
     let temp = TempDir::new().unwrap();
     let file = write_temp(&temp, "crlf.env", "KEY=old\r\nexport OTHER=x\r\n");
     for (key, value) in [("KEY", "new"), ("OTHER", "y"), ("NEW", "z")] {
-        let output = run(&["set", &file, key, value]);
+        let output = run(&["set", &file, &format!("/{key}"), value]);
         assert!(output.status.success(), "{output:?}");
     }
     assert_eq!(
         std::fs::read(&file).unwrap(),
         b"KEY=new\r\nexport OTHER=y\r\nNEW=z\r\n"
     );
-    assert_eq!(run(&["value", &file, "KEY"]).stdout, b"new");
+    assert_eq!(run(&["value", &file, "/KEY"]).stdout, b"new");
 }
 
 #[cfg(feature = "dotenv")]
@@ -3560,13 +2560,13 @@ fn dotenv_set_preserves_crlf_around_comments_indentation_and_a_missing_final_new
 
     // An inline comment sits between the value and the line ending; both stay.
     let commented = write_temp(&temp, "commented.env", "KEY=old # c\r\nOTHER=x\r\n");
-    let output = run(&["set", &commented, "KEY", "new"]);
+    let output = run(&["set", &commented, "/KEY", "new"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         std::fs::read(&commented).unwrap(),
         b"KEY=new # c\r\nOTHER=x\r\n"
     );
-    assert_eq!(run(&["value", &commented, "KEY"]).stdout, b"new");
+    assert_eq!(run(&["value", &commented, "/KEY"]).stdout, b"new");
 
     // Leading indentation, with and without `export`, is not the editor's to drop.
     let indented = write_temp(
@@ -3575,28 +2575,28 @@ fn dotenv_set_preserves_crlf_around_comments_indentation_and_a_missing_final_new
         "  KEY=old\r\n\texport OTHER=x # c\r\n",
     );
     for (key, value) in [("KEY", "new"), ("OTHER", "y")] {
-        let output = run(&["set", &indented, key, value]);
+        let output = run(&["set", &indented, &format!("/{key}"), value]);
         assert!(output.status.success(), "{output:?}");
     }
     assert_eq!(
         std::fs::read(&indented).unwrap(),
         b"  KEY=new\r\n\texport OTHER=y # c\r\n"
     );
-    assert_eq!(run(&["value", &indented, "OTHER"]).stdout, b"y");
+    assert_eq!(run(&["value", &indented, "/OTHER"]).stdout, b"y");
 
     // A final line with no terminator gets one in the file's own style before
     // the appended key; editing that final line in place adds nothing.
     let unterminated = write_temp(&temp, "unterminated.env", "A=1\r\nB=2");
-    let output = run(&["set", &unterminated, "B", "3"]);
+    let output = run(&["set", &unterminated, "/B", "3"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(std::fs::read(&unterminated).unwrap(), b"A=1\r\nB=3");
-    let output = run(&["set", &unterminated, "NEW", "z"]);
+    let output = run(&["set", &unterminated, "/NEW", "z"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         std::fs::read(&unterminated).unwrap(),
         b"A=1\r\nB=3\r\nNEW=z\r\n"
     );
-    assert_eq!(run(&["value", &unterminated, "NEW"]).stdout, b"z");
+    assert_eq!(run(&["value", &unterminated, "/NEW"]).stdout, b"z");
 }
 
 #[cfg(feature = "toml")]
@@ -3608,13 +2608,13 @@ fn toml_mutations_preserve_crlf() {
         "crlf.toml",
         "a = 1\r\n# note\r\n[s]\r\nk = \"v\"\r\n",
     );
-    let output = run(&["set", &file, "s.k", "w"]);
+    let output = run(&["set", &file, "/s/k", "w"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         std::fs::read(&file).unwrap(),
         b"a = 1\r\n# note\r\n[s]\r\nk = \"w\"\r\n"
     );
-    let output = run(&["unset", &file, "s.k"]);
+    let output = run(&["unset", &file, "/s/k"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(std::fs::read(&file).unwrap(), b"a = 1\r\n# note\r\n[s]\r\n");
 }
@@ -3627,19 +2627,19 @@ fn toml_crlf_file_stores_a_multiline_value_byte_for_byte() {
 
     // Replacing an existing key: the value's own `\n` is not a line ending of
     // the document, so CRLF preservation must leave it alone.
-    let output = run(&["set", &file, "k", "x\ny"]);
+    let output = run(&["set", &file, "/k", "x\ny"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(std::fs::read(&file).unwrap(), b"a = 1\r\nk = \"x\\ny\"\r\n");
-    assert_eq!(run(&["value", &file, "k"]).stdout, b"x\ny");
+    assert_eq!(run(&["value", &file, "/k"]).stdout, b"x\ny");
 
     // Appending a new key takes the same route.
-    let output = run(&["set", &file, "n", "p\n\"q\"\\\tr\n"]);
+    let output = run(&["set", &file, "/n", "p\n\"q\"\\\tr\n"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         std::fs::read(&file).unwrap(),
         b"a = 1\r\nk = \"x\\ny\"\r\nn = \"p\\n\\\"q\\\"\\\\\\tr\\n\"\r\n"
     );
-    assert_eq!(run(&["value", &file, "n"]).stdout, b"p\n\"q\"\\\tr\n");
+    assert_eq!(run(&["value", &file, "/n"]).stdout, b"p\n\"q\"\\\tr\n");
 }
 
 #[cfg(feature = "toml")]
@@ -3651,17 +2651,17 @@ fn toml_crlf_file_keeps_an_existing_multiline_string_when_another_key_changes() 
         "crlf.toml",
         "a = 1\r\nm = \"\"\"\r\nl1\r\nl2\"\"\"\r\nk = \"v\"\r\n",
     );
-    let before = run(&["value", &file, "m"]);
+    let before = run(&["value", &file, "/m"]);
     assert!(before.status.success(), "{before:?}");
     assert_eq!(before.stdout, b"l1\r\nl2");
 
-    let output = run(&["set", &file, "k", "w"]);
+    let output = run(&["set", &file, "/k", "w"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         std::fs::read(&file).unwrap(),
         b"a = 1\r\nm = \"\"\"\r\nl1\r\nl2\"\"\"\r\nk = \"w\"\r\n"
     );
-    assert_eq!(run(&["value", &file, "m"]).stdout, before.stdout);
+    assert_eq!(run(&["value", &file, "/m"]).stdout, before.stdout);
 }
 
 #[cfg(unix)]
@@ -3674,7 +2674,7 @@ fn value_succeeds_when_stdout_reader_has_closed() {
     let (reader, writer) = UnixStream::pair().unwrap();
     drop(reader);
     let output = afdata()
-        .args(["value", &file, "a"])
+        .args(["value", &file, "/a"])
         .stdout(Stdio::from(OwnedFd::from(writer)))
         .output()
         .unwrap();
@@ -3693,7 +2693,7 @@ fn raw_output_that_cannot_be_written_exits_4_with_a_diagnostic() {
     for args in [
         vec!["paths", file.as_str()],
         vec!["keys", file.as_str()],
-        vec!["value", file.as_str(), "s"],
+        vec!["value", file.as_str(), "/s"],
     ] {
         // A zero file-size limit makes the first stdout write fail with EFBIG.
         let output = Command::new("sh")
@@ -3837,14 +2837,14 @@ fn targeted_get_retains_url_redaction_context_and_absent_secrets() {
     let whole = json_stdout(&whole);
     for (key, expected) in [
         (
-            "connection_url",
+            "/connection_url",
             whole["result"]["value"]["connection_url"].clone(),
         ),
         (
-            "pool_url.0.endpoint",
+            "/pool_url/0/endpoint",
             whole["result"]["value"]["pool_url"][0]["endpoint"].clone(),
         ),
-        ("token_secret", serde_json::Value::Null),
+        ("/token_secret", serde_json::Value::Null),
     ] {
         let output = run_with_stdin(&["get", "-", key], source);
         assert!(output.status.success(), "{key}: {output:?}");
@@ -3869,43 +2869,47 @@ fn a_selected_node_reads_as_it_does_in_the_whole_document() {
     let whole = json_stdout(&run_with_stdin(&whole_args, source))["result"]["value"].clone();
     assert!(!whole.to_string().contains("canary"), "{whole}");
 
-    let by_name = ["--slug-field", "name"];
+    let by_name = ["--id-at", "/servers", "--id-field", "name"];
     for (key, addressing, expected) in [
         // A plain field.
-        ("name", &[][..], whole["name"].clone()),
+        ("/name", &[][..], whole["name"].clone()),
         // URL credentials scrubbed, readable parts kept.
-        ("endpoint_url", &[][..], whole["endpoint_url"].clone()),
+        ("/endpoint_url", &[][..], whole["endpoint_url"].clone()),
         // One element of a URL collection.
-        ("mirror_url.0", &[][..], whole["mirror_url"][0].clone()),
-        ("mirror_url.1", &[][..], whole["mirror_url"][1].clone()),
+        ("/mirror_url/0", &[][..], whole["mirror_url"][0].clone()),
+        ("/mirror_url/1", &[][..], whole["mirror_url"][1].clone()),
         // A child beneath a secret ancestor is hidden with it.
         (
-            "vault_secret.inner.leaf",
+            "/vault_secret/inner/leaf",
             &[][..],
             whole["vault_secret"].clone(),
         ),
-        ("vault_secret.inner", &[][..], whole["vault_secret"].clone()),
+        (
+            "/vault_secret/inner",
+            &[][..],
+            whole["vault_secret"].clone(),
+        ),
         // A secret field that is null stays null.
-        ("absent_secret", &[][..], whole["absent_secret"].clone()),
+        ("/absent_secret", &[][..], whole["absent_secret"].clone()),
         // An exactly configured secret name.
-        ("api_token", &[][..], whole["api_token"].clone()),
+        ("/api_token", &[][..], whole["api_token"].clone()),
         // An element selected by an identifier that looks like a secret name.
         (
-            "servers.api_secret",
+            "/servers/api_secret",
             &by_name[..],
             whole["servers"][0].clone(),
         ),
         (
-            "servers.api_secret.port",
+            "/servers/api_secret/port",
             &by_name[..],
             whole["servers"][0]["port"].clone(),
         ),
         (
-            "servers.api_secret.password_secret",
+            "/servers/api_secret/password_secret",
             &by_name[..],
             whole["servers"][0]["password_secret"].clone(),
         ),
-        ("servers.0", &[][..], whole["servers"][0].clone()),
+        ("/servers/0", &[][..], whole["servers"][0].clone()),
     ] {
         let mut args = vec!["get", "-", key];
         args.extend(configured);
@@ -3918,20 +2922,25 @@ fn a_selected_node_reads_as_it_does_in_the_whole_document() {
             "get {key}"
         );
 
-        let mut args = vec!["json", "-", key];
+        // `read` hands out exactly the data or nothing.
+        let mut args = vec!["read", "-", key];
         args.extend(configured);
         args.extend(addressing);
         let output = run_with_stdin(&args, source);
-        assert!(output.status.success(), "{key}: {output:?}");
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
-            expected,
-            "json {key}"
-        );
         assert!(
             !String::from_utf8_lossy(&output.stdout).contains("canary"),
             "{key}"
         );
+        if output.status.success() {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+                expected,
+                "read {key}"
+            );
+        } else {
+            assert!(output.stdout.is_empty(), "{key}");
+            assert_eq!(error_code(&output), "document_secret_redacted", "{key}");
+        }
     }
     assert_eq!(whole["vault_secret"], "***");
     assert_eq!(whole["absent_secret"], serde_json::Value::Null);
@@ -3942,8 +2951,10 @@ fn a_selected_node_reads_as_it_does_in_the_whole_document() {
         &[
             "value",
             "-",
-            "servers.api_secret.port",
-            "--slug-field",
+            "/servers/api_secret/port",
+            "--id-at",
+            "/servers",
+            "--id-field",
             "name",
         ],
         source,
@@ -3951,7 +2962,15 @@ fn a_selected_node_reads_as_it_does_in_the_whole_document() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"1");
     let output = run_with_stdin(
-        &["keys", "-", "servers.api_secret", "--slug-field", "name"],
+        &[
+            "keys",
+            "-",
+            "/servers/api_secret",
+            "--id-at",
+            "/servers",
+            "--id-field",
+            "name",
+        ],
         source,
     );
     assert!(output.status.success(), "{output:?}");
@@ -3960,13 +2979,15 @@ fn a_selected_node_reads_as_it_does_in_the_whole_document() {
         vec![
             "value",
             "-",
-            "servers.api_secret.password_secret",
-            "--slug-field",
+            "/servers/api_secret/password_secret",
+            "--id-at",
+            "/servers",
+            "--id-field",
             "name",
         ],
-        vec!["value", "-", "api_token", "--secret-name", "api_token"],
-        vec!["value", "-", "vault_secret.inner.leaf"],
-        vec!["values", "-", "mirror_url.*"],
+        vec!["value", "-", "/api_token", "--secret-name", "api_token"],
+        vec!["value", "-", "/vault_secret/inner/leaf"],
+        vec!["values", "-", "", "--each", "/mirror_url"],
     ] {
         let output = run_with_stdin(&args, source);
         assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
@@ -3980,7 +3001,7 @@ fn a_selected_node_reads_as_it_does_in_the_whole_document() {
     }
 }
 
-/// `--max-file-bytes` carries its range in the registry: a value outside it is
+/// `--max-input-bytes` carries its range in the registry: a value outside it is
 /// refused at argv, before any redirect file is created. A value inside it
 /// passes argv and reaches the sinks: on Unix they open, elsewhere stream
 /// redirection reports that it is unsupported.
@@ -4000,7 +3021,7 @@ fn an_out_of_range_byte_budget_is_refused_before_any_sink_opens() {
         let output = run(&[
             "get",
             &file,
-            "--max-file-bytes",
+            "--max-input-bytes",
             bytes,
             "--output",
             "yaml",
@@ -4042,7 +3063,7 @@ fn an_out_of_range_byte_budget_is_refused_before_any_sink_opens() {
 fn raw_url_credentials_require_explicit_reveal() {
     let source = br#"{"connection_url":"https://u:raw_url_canary@h/?token_secret=raw_query_canary","public_url":"https://h/","pool_url":["https://u:nested_url_canary@h/"]}"#;
     for command in ["value", "values"] {
-        for key in ["connection_url", "pool_url.0"] {
+        for key in ["/connection_url", "/pool_url/0"] {
             let output = run_with_stdin(&[command, "-", key], source);
             assert_eq!(output.status.code(), Some(1), "{command} {key}: {output:?}");
             assert!(output.stdout.is_empty());
@@ -4052,28 +3073,28 @@ fn raw_url_credentials_require_explicit_reveal() {
             );
             assert!(!String::from_utf8_lossy(&output.stderr).contains("canary"));
         }
-        let public = run_with_stdin(&[command, "-", "public_url"], source);
+        let public = run_with_stdin(&[command, "-", "/public_url"], source);
         assert!(public.status.success(), "{public:?}");
+        // A literal fallback is the caller's own argv, delivered as written.
         let fallback = run_with_stdin(
             &[
                 command,
                 "-",
-                "missing_url",
-                "--default",
-                "https://u:fallback_url_canary@h/",
+                "/missing_url",
+                "--default-text",
+                "https://u:fallback_url_literal@h/",
             ],
             source,
         );
-        assert_eq!(fallback.status.code(), Some(1), "{fallback:?}");
-        assert!(fallback.stdout.is_empty());
-        assert_eq!(
-            json_stderr(&fallback)["error"]["code"],
-            "document_secret_redacted"
+        assert!(fallback.status.success(), "{fallback:?}");
+        assert!(
+            String::from_utf8_lossy(&fallback.stdout)
+                .starts_with("https://u:fallback_url_literal@h/")
         );
-        let message = json_stderr(&fallback)["error"]["message"].to_string();
-        assert!(message.contains("--default for `missing_url`"), "{message}");
-        assert!(!message.contains("canary"), "{message}");
-        let revealed = run_with_stdin(&[command, "-", "connection_url", "--reveal-secret"], source);
+        let revealed = run_with_stdin(
+            &[command, "-", "/connection_url", "--reveal-secret"],
+            source,
+        );
         assert!(revealed.status.success(), "{revealed:?}");
         assert!(String::from_utf8_lossy(&revealed.stdout).contains("raw_url_canary"));
     }
@@ -4095,8 +3116,8 @@ fn raw_url_without_credentials_is_returned_even_when_get_redacts_it() {
 
     for command in ["value", "values"] {
         for (key, expected) in [
-            ("contact_url", "mailto:x@y.z"),
-            ("page_url", "https://h/a b"),
+            ("/contact_url", "mailto:x@y.z"),
+            ("/page_url", "https://h/a b"),
         ] {
             let output = run_with_stdin(&[command, "-", key], source);
             assert!(output.status.success(), "{command} {key}: {output:?}");
@@ -4107,11 +3128,11 @@ fn raw_url_without_credentials_is_returned_even_when_get_redacts_it() {
             );
         }
         for key in [
-            "dsn_url",
-            "spaced_url",
-            "query_url",
-            "redirect_url",
-            "email_url",
+            "/dsn_url",
+            "/spaced_url",
+            "/query_url",
+            "/redirect_url",
+            "/email_url",
         ] {
             let output = run_with_stdin(&[command, "-", key], source);
             assert_eq!(output.status.code(), Some(1), "{command} {key}: {output:?}");
@@ -4133,14 +3154,8 @@ fn rejected_numeric_edits_do_not_echo_the_value_in_diagnostics() {
     let source = "amount_secret = 1\n";
     let file = write_temp(&temp, "config.toml", source);
     let canary = "987654321098765432109876543210";
-    let output = run(&[
-        "set",
-        &file,
-        "amount_secret",
-        canary,
-        "--value-type",
-        "number",
-    ]);
+    let number = write_temp(&temp, "number.json", canary);
+    let output = run(&["set", &file, "/amount_secret", "--json-file", &number]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(
         json_stderr(&output)["error"]["code"],
@@ -4180,17 +3195,20 @@ fn enumeration_rejects_names_that_would_split_or_truncate_output_records() {
 #[test]
 fn enumeration_cannot_expose_keys_inside_a_secret_subtree() {
     let source = br#"{"vault_secret":{"credential_key_canary":{"nested_key_canary":1}}}"#;
-    for command in ["keys", "paths"] {
-        for key in ["vault_secret", "vault_secret.credential_key_canary"] {
-            let output = run_with_stdin(&[command, "-", key, "--missing-ok"], source);
-            assert_eq!(output.status.code(), Some(1), "{output:?}");
+    for command in ["keys", "paths", "has", "type", "count"] {
+        // A present name and an absent one are refused alike.
+        let mut messages = Vec::new();
+        for name in ["credential_key_canary", "absent"] {
+            let path = format!("/vault_secret/{name}");
+            let output = run_with_stdin(&[command, "-", &path], source);
+            assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
             assert!(output.stdout.is_empty());
-            assert_eq!(
-                json_stderr(&output)["error"]["code"],
-                "document_secret_redacted"
-            );
-            assert!(!String::from_utf8_lossy(&output.stderr).contains("canary"));
+            assert_eq!(error_code(&output), "document_secret_redacted");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!stderr.contains("nested_key_canary"), "{stderr}");
+            messages.push(stderr.replace(name, "NAME"));
         }
+        assert_eq!(messages[0], messages[1], "{command}");
     }
 }
 
@@ -4215,7 +3233,7 @@ fn a_flag_left_without_its_value_is_not_told_to_use_the_equals_spelling() {
 
 #[test]
 fn get_keeps_the_sign_of_a_json_negative_zero() {
-    let output = run_with_stdin(&["get", "-", "a"], br#"{"a":-0}"#);
+    let output = run_with_stdin(&["get", "-", "/a"], br#"{"a":-0}"#);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(
         String::from_utf8_lossy(&output.stdout).contains("-0"),
@@ -4228,49 +3246,20 @@ fn traversal_errors_name_the_scalar_that_blocked_them() {
     let dir = TempDir::new().unwrap();
     let path = write_temp(&dir, "k.json", r#"{"x":{"n":1},"s":1}"#);
     for arguments in [
-        vec!["get", path.as_str(), "x.n.z.w"],
-        vec!["value", path.as_str(), "x.n.z.w"],
-        vec!["keys", path.as_str(), "x.n.z.w"],
+        vec!["get", path.as_str(), "/x/n/z/w"],
+        vec!["value", path.as_str(), "/x/n/z/w"],
+        vec!["keys", path.as_str(), "/x/n/z/w"],
+        vec!["set", path.as_str(), "/x/n/z/w", "v"],
+        vec!["unset", path.as_str(), "/x/n/z/w"],
     ] {
         let output = run(&arguments);
         assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
         let response = json_stderr(&output);
         assert_eq!(
-            response["error"]["message"], "path `x.n` is integer, cannot traverse further",
+            response["error"]["message"], "path `/x/n` is integer, cannot traverse further",
             "{arguments:?}: {response}"
         );
     }
-    let output = run(&["add", path.as_str(), "s.y", "z", "--slug-field", "id"]);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let response = json_stderr(&output);
-    assert_eq!(
-        response["error"]["message"], "path `s` is integer, cannot traverse further",
-        "{response}"
-    );
-}
-
-#[test]
-fn add_rejects_a_repeated_field() {
-    let dir = TempDir::new().unwrap();
-    let original = "{\"items\":[]}";
-    let path = write_temp(&dir, "k.json", original);
-    let output = run(&[
-        "add",
-        path.as_str(),
-        "items",
-        "a",
-        "email=1",
-        "email=2",
-        "--slug-field",
-        "id",
-    ]);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    let response = json_stderr(&output);
-    assert_eq!(
-        response["error"]["code"], "cli_invalid_argument_value",
-        "{response}"
-    );
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 }
 
 #[test]
@@ -4290,209 +3279,18 @@ fn an_unknown_format_names_the_flag_to_pass() {
     );
 }
 
-#[cfg(feature = "yaml")]
-#[test]
-fn a_secret_never_replaces_a_collection_or_a_non_string() {
-    let dir = TempDir::new().unwrap();
-    for (name, original) in [("s.yaml", "db:\n  host: h\n"), ("n.yaml", "db: 1\n")] {
-        let path = write_temp(&dir, name, original);
-        let output = afdata()
-            .args([
-                "set",
-                path.as_str(),
-                "db",
-                "--secret-from",
-                "env:AFDATA_TEST_SECRET",
-            ])
-            .env("AFDATA_TEST_SECRET", "x")
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2), "{name}: {output:?}");
-        let response = json_stderr(&output);
-        assert_eq!(
-            response["error"]["code"], "document_usage_error",
-            "{response}"
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), original, "{name}");
-    }
-}
-
-#[test]
-fn test_keys_and_paths_list_slugs_with_explicit_slug_field() {
-    let temp_dir = TempDir::new().unwrap();
-    let path = write_temp(
-        &temp_dir,
-        "runtimes.json",
-        "{\"runtimes\":[{\"name\":\"alpha 2.0\",\"ok\":true},{\"name\":\"beta\",\"ok\":false}]}\n",
-    );
-
-    // Slugs listed with the flag.
-    let keys = run(&["keys", &path, "runtimes", "--slug-field", "name", "--slugs"]);
-    assert!(keys.status.success());
-    assert_eq!(keys.stdout, b"alpha 2.0\nbeta\n");
-
-    // Escaped paths round-trip into `value`.
-    let paths = run(&[
-        "paths",
-        &path,
-        "runtimes",
-        "--slug-field",
-        "name",
-        "--slugs",
-    ]);
-    assert!(paths.status.success());
-    let text = String::from_utf8(paths.stdout).unwrap();
-    assert_eq!(text, "runtimes.alpha 2\\.0\nruntimes.beta\n");
-    let first = text.lines().next().unwrap();
-    let got = run(&[
-        "value",
-        &path,
-        &format!("{first}.ok"),
-        "--slug-field",
-        "name",
-    ]);
-    assert!(got.status.success(), "{:?}", got.stderr);
-    assert_eq!(got.stdout, b"true");
-
-    // Without the flag the output is unchanged.
-    let plain = run(&["keys", &path, "runtimes"]);
-    assert_eq!(plain.stdout, b"0\n1\n");
-}
-
-/// `--slug-field` alone only addresses: listing a nested array still prints
-/// indices even when its elements are not keyed by that field, and `--slugs`
-/// is the separate switch that lists slugs.
-#[test]
-fn test_slug_field_addresses_without_changing_listing_unless_slugs_is_given() {
-    let temp_dir = TempDir::new().unwrap();
-    let ports = write_temp(
-        &temp_dir,
-        "ports.json",
-        "{\"servers\":[{\"name\":\"web\",\"ports\":[80,443]},{\"name\":\"db\",\"ports\":[5432]}]}\n",
-    );
-    let keys = run(&["keys", &ports, "servers.web.ports", "--slug-field", "name"]);
-    assert_eq!(keys.status.code(), Some(0), "{keys:?}");
-    assert_eq!(keys.stdout, b"0\n1\n");
-    let count = run(&["count", &ports, "servers.web.ports", "--slug-field", "name"]);
-    assert_eq!(count.status.code(), Some(0), "{count:?}");
-    assert_eq!(count.stdout, b"2");
-
-    let mounts = write_temp(
-        &temp_dir,
-        "mounts.json",
-        "{\"servers\":[{\"name\":\"web\",\"mounts\":[{\"path\":\"/a\"},{\"path\":\"/b\"}]}]}\n",
-    );
-    let paths = run(&[
-        "paths",
-        &mounts,
-        "servers.web.mounts",
-        "--slug-field",
-        "name",
-    ]);
-    assert_eq!(paths.status.code(), Some(0), "{paths:?}");
-    assert_eq!(
-        paths.stdout,
-        b"servers.web.mounts.0\nservers.web.mounts.1\n"
-    );
-
-    let slugs = run(&["keys", &ports, "servers", "--slug-field", "name", "--slugs"]);
-    assert_eq!(slugs.status.code(), Some(0), "{slugs:?}");
-    assert_eq!(slugs.stdout, b"web\ndb\n");
-
-    // The slug listing is all-or-nothing on the array it lists.
-    let refused = run(&[
-        "keys",
-        &ports,
-        "servers.web.ports",
-        "--slug-field",
-        "name",
-        "--slugs",
-    ]);
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    assert!(refused.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&refused)["error"]["code"],
-        "document_type_mismatch"
-    );
-}
-
-#[test]
-fn test_slugs_requires_slug_field() {
-    let document = br#"{"items":[{"id":"one"}]}"#;
-    for args in [
-        &["keys", "-", "items", "--slugs"][..],
-        &["paths", "-", "items", "--slugs"][..],
-        &["keys", "-", "--slugs"][..],
-    ] {
-        let output = run_with_stdin(args, document);
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
-        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
-        assert_eq!(
-            json_stderr(&output)["error"]["code"],
-            "cli_unregistered_combination",
-            "{args:?}"
-        );
-    }
-}
-
-#[test]
-fn test_keys_slug_field_errors_leave_stdout_empty() {
-    let temp_dir = TempDir::new().unwrap();
-    let missing = write_temp(
-        &temp_dir,
-        "missing.json",
-        "{\"a\":[{\"name\":\"x\"},{\"other\":1}]}\n",
-    );
-    let out = run(&["keys", &missing, "a", "--slug-field", "name", "--slugs"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty());
-    let err = json_stderr(&out);
-    assert_eq!(err["error"]["code"], "document_type_mismatch");
-    assert!(
-        err["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("element 1")
-    );
-
-    let non_string = write_temp(&temp_dir, "num.json", "{\"a\":[{\"name\":3}]}\n");
-    let out = run(&["paths", &non_string, "a", "--slug-field", "name", "--slugs"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty());
-    let err = json_stderr(&out);
-    assert_eq!(err["error"]["code"], "document_type_mismatch");
-    assert!(
-        err["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("element 0")
-    );
-
-    let dup = write_temp(
-        &temp_dir,
-        "dup.json",
-        "{\"a\":[{\"name\":\"x\"},{\"name\":\"y\"},{\"name\":\"x\"}]}\n",
-    );
-    let out = run(&["keys", &dup, "a", "--slug-field", "name", "--slugs"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty());
-    let err = json_stderr(&out);
-    assert_eq!(err["error"]["code"], "document_ambiguous_match");
-    assert!(err["error"]["message"].as_str().unwrap().contains("0, 2"));
-}
-
 #[test]
 fn test_not_scalar_and_not_container_messages_name_next_step() {
     let temp_dir = TempDir::new().unwrap();
     let path = write_temp(&temp_dir, "c.json", "{\"items\":[1],\"k\":\"v\"}\n");
-    let out = run(&["value", &path, "items"]);
+    let out = run(&["value", &path, "/items"]);
     let msg = json_stderr(&out)["error"]["message"]
         .as_str()
         .unwrap()
         .to_string();
     assert!(msg.contains("list its children with `keys`"), "{msg}");
-    assert!(msg.contains("`get`"), "{msg}");
-    let out = run(&["keys", &path, "k"]);
+    assert!(msg.contains("`read`"), "{msg}");
+    let out = run(&["keys", &path, "/k"]);
     let err = json_stderr(&out);
     assert_eq!(err["error"]["code"], "document_not_container");
     assert!(
@@ -4545,7 +3343,7 @@ fn test_plist_get_maps_all_eight_value_types() {
         "sample"
     );
 
-    let output = run(&["get", INFO_PLIST, "CFBundleURLTypes.0.CFBundleURLName"]);
+    let output = run(&["get", INFO_PLIST, "/CFBundleURLTypes/0/CFBundleURLName"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         json_stdout(&output)["result"]["value"],
@@ -4556,18 +3354,18 @@ fn test_plist_get_maps_all_eight_value_types() {
 #[cfg(feature = "plist")]
 #[test]
 fn test_plist_value_values_keys_and_paths() {
-    let output = run(&["value", INFO_PLIST, "CFBundleShortVersionString"]);
+    let output = run(&["value", INFO_PLIST, "/CFBundleShortVersionString"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"1.4.0");
 
     let output = run(&[
         "values",
         INFO_PLIST,
-        "CFBundleVersion",
-        "MinimumOSVersion",
-        "LSRequiresIPhoneOS",
-        "BuildDate",
-        "Fingerprint",
+        "/CFBundleVersion",
+        "/MinimumOSVersion",
+        "/LSRequiresIPhoneOS",
+        "/BuildDate",
+        "/Fingerprint",
     ]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
@@ -4575,7 +3373,7 @@ fn test_plist_value_values_keys_and_paths() {
         "42\n17.5\ntrue\n2026-11-08T03:00:00Z\naGVsbG8=\n"
     );
 
-    let output = run(&["keys", REGISTRY_PLIST, "0"]);
+    let output = run(&["keys", REGISTRY_PLIST, "/0"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
@@ -4583,23 +3381,23 @@ fn test_plist_value_values_keys_and_paths() {
          IORegistryEntryID\nIORegistryEntryName\n"
     );
 
-    let output = run(&["paths", REGISTRY_PLIST, "0.IORegistryEntryChildren.0"]);
+    let output = run(&["paths", REGISTRY_PLIST, "/0/IORegistryEntryChildren/0"]);
     assert!(output.status.success(), "{output:?}");
     let paths = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
-        paths.contains("0.IORegistryEntryChildren.0.IORegistryEntryName"),
+        paths.contains("/0/IORegistryEntryChildren/0/IORegistryEntryName"),
         "{paths}"
     );
     // An emitted address reads back.
     let output = run(&[
         "value",
         REGISTRY_PLIST,
-        "0.IORegistryEntryChildren.0.IORegistryEntryChildren.0.IORegistryEntryName",
+        "/0/IORegistryEntryChildren/0/IORegistryEntryChildren/0/IORegistryEntryName",
     ]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"Port0");
 
-    let output = run(&["value", REGISTRY_PLIST, "0.IORegistryEntryID"]);
+    let output = run(&["value", REGISTRY_PLIST, "/0/IORegistryEntryID"]);
     assert_eq!(output.stdout, b"4294967296");
 }
 
@@ -4611,7 +3409,7 @@ fn test_plist_reads_stdin_with_input_format() {
         &[
             "value",
             "-",
-            "CFBundleIdentifier",
+            "/CFBundleIdentifier",
             "--input-format",
             "plist",
         ],
@@ -4632,10 +3430,20 @@ fn test_plist_is_read_only_at_argv() {
     );
     let original = std::fs::read(&copy).unwrap();
     for args in [
-        vec!["set", &copy, "CFBundleVersion", "43"],
-        vec!["unset", &copy, "CFBundleVersion"],
-        vec!["add", &copy, "k", "x", "--slug-field", "n"],
-        vec!["remove", &copy, "k", "x", "--slug-field", "n"],
+        vec!["set", &copy, "/CFBundleVersion", "43"],
+        vec!["unset", &copy, "/CFBundleVersion"],
+        vec![
+            "add",
+            &copy,
+            "/k",
+            "--json",
+            r#"{"n":"x"}"#,
+            "--id-at",
+            "/k",
+            "--id-field",
+            "n",
+        ],
+        vec!["unset", &copy, "/k/x", "--id-at", "/k", "--id-field", "n"],
     ] {
         let mut argv = args.clone();
         argv.extend(["--input-format", "plist"]);
@@ -4675,8 +3483,8 @@ fn test_write_verbs_refuse_a_plist_found_by_extension_at_runtime() {
     );
     let original = std::fs::read(&copy).unwrap();
     for args in [
-        vec!["set", &copy, "CFBundleVersion", "43"],
-        vec!["unset", &copy, "CFBundleVersion"],
+        vec!["set", &copy, "/CFBundleVersion", "43"],
+        vec!["unset", &copy, "/CFBundleVersion"],
     ] {
         let refused = run(&args);
         assert_eq!(refused.status.code(), Some(1), "{args:?}: {refused:?}");
@@ -4708,8 +3516,12 @@ fn test_binary_plist_reads_byte_identically_to_xml() {
     let info_binary = binary_plist_from(&dir, INFO_PLIST, "Info.binary.plist");
     let registry_binary = binary_plist_from(&dir, REGISTRY_PLIST, "registry.binary.plist");
     let cases: [(&str, &str, &[&str]); 2] = [
-        (INFO_PLIST, &info_binary, &["CFBundleVersion", "BuildDate"]),
-        (REGISTRY_PLIST, &registry_binary, &["0.IORegistryEntryID"]),
+        (
+            INFO_PLIST,
+            &info_binary,
+            &["/CFBundleVersion", "/BuildDate"],
+        ),
+        (REGISTRY_PLIST, &registry_binary, &["/0/IORegistryEntryID"]),
     ];
     for (xml, binary, keys) in cases {
         let both = |args: &[&str]| {
@@ -4733,7 +3545,7 @@ fn test_binary_plist_reads_byte_identically_to_xml() {
     }
     // `get` names the file in its envelope only through the path, so also pin
     // the value subtree.
-    let output = run(&["get", &info_binary, "CFBundleIdentifier"]);
+    let output = run(&["get", &info_binary, "/CFBundleIdentifier"]);
     assert!(
         String::from_utf8_lossy(&output.stdout).contains("org.example.sample"),
         "{output:?}"
@@ -4751,7 +3563,7 @@ fn test_binary_plist_reads_stdin_with_input_format() {
         &[
             "value",
             "-",
-            "CFBundleIdentifier",
+            "/CFBundleIdentifier",
             "--input-format",
             "plist",
         ],
@@ -4803,34 +3615,52 @@ fn assert_usage_rejected(output: &std::process::Output) {
 
 #[test]
 fn object_escapes_values_and_round_trips_through_value() {
-    let output = run(&["object", &format!("note={AWKWARD}"), "path.like=x"]);
-    assert!(output.status.success());
+    let output = run(&[
+        "object",
+        "--field",
+        "note",
+        AWKWARD,
+        "--field",
+        "path/like",
+        "x",
+    ]);
+    assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty());
     assert!(output.stdout.ends_with(b"\n"));
     assert_eq!(output.stdout.iter().filter(|b| **b == b'\n').count(), 1);
 
-    let read = run_with_stdin(&["value", "-", "note"], &output.stdout);
+    let read = run_with_stdin(&["value", "-", "/note"], &output.stdout);
     assert_eq!(read.stdout, AWKWARD.as_bytes());
-    // A dotted FIELD is one literal key, not a path.
+    // A field name is one literal key, not a path.
     let read = run_with_stdin(&["keys", "-"], &output.stdout);
-    assert_eq!(String::from_utf8(read.stdout).unwrap(), "note\npath.like\n");
+    assert_eq!(String::from_utf8(read.stdout).unwrap(), "note\npath/like\n");
 }
 
 #[test]
 fn object_embeds_json_and_keeps_number_literals() {
     let output = run(&[
         "object",
-        "name=a=b",
+        "--field",
+        "name",
+        "a=b",
+        "--field",
+        "n",
         "--json",
-        "n=1.50",
+        "1.50",
+        "--field",
+        "flag",
         "--json",
-        "flag=true",
+        "true",
+        "--field",
+        "nothing",
         "--json",
-        "nothing=null",
+        "null",
+        "--field",
+        "nested",
         "--json",
-        r#"nested={"k":[1,2]}"#,
+        r#"{"k":[1,2]}"#,
     ]);
-    assert!(output.status.success());
+    assert!(output.status.success(), "{output:?}");
     let parsed = json_stdout(&output);
     assert_eq!(parsed["name"], "a=b");
     assert_eq!(parsed["flag"], true);
@@ -4850,44 +3680,31 @@ fn object_and_array_empty_forms() {
 }
 
 #[test]
-fn object_rejects_bad_json_duplicates_and_malformed_fields() {
-    let output = run(&["object", "--json", "a={nope"]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&output)["error"]["code"],
-        "cli_invalid_argument_value"
-    );
-
-    assert_usage_rejected(&run(&["object", "a=1", "a=2"]));
-    assert_usage_rejected(&run(&["object", "a=1", "--json", "a=2"]));
-    assert_usage_rejected(&run(&["object", "no-equals"]));
-    assert_usage_rejected(&run(&["object", "=v"]));
-}
-
-#[test]
-fn object_accepts_secret_named_keys_like_set_does() {
-    // `set` takes a bare VALUE for a `_secret` key without complaint; object
-    // does the same and does not redact its own argv.
-    let output = run(&["object", "api_key_secret=sk-argv"]);
-    assert!(output.status.success());
-    assert_eq!(json_stdout(&output)["api_key_secret"], "sk-argv");
-}
-
-#[test]
 fn array_strings_and_json_modes() {
-    let output = run(&["array", "a", AWKWARD, "1"]);
-    assert!(output.status.success());
+    let output = run(&[
+        "array",
+        "a",
+        AWKWARD,
+        "1",
+        "--text=--",
+        "--text=--foo",
+        "-1",
+        "",
+    ]);
+    assert!(output.status.success(), "{output:?}");
     assert!(output.stdout.ends_with(b"\n"));
-    let parsed = json_stdout(&output);
-    assert_eq!(parsed[1], AWKWARD);
-    assert_eq!(parsed[2], "1");
+    assert_eq!(
+        json_stdout(&output),
+        serde_json::json!(["a", AWKWARD, "1", "--", "--foo", "-1", ""])
+    );
 
-    let output = run(&["array", "--json", "1", "\"x\"", "null", "[true]"]);
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"[1,\"x\",null,[true]]\n");
+    let output = run(&[
+        "array", "--json", "1", "x", "--json", "null", "--json", "[true]", "--json", "-2",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"[1,\"x\",null,[true],-2]\n");
 
-    let output = run(&["array", "--json", "1", "{bad"]);
+    let output = run(&["array", "1", "--json", "{bad"]);
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
         json_stderr(&output)["error"]["code"],
@@ -4896,70 +3713,18 @@ fn array_strings_and_json_modes() {
     assert!(output.stdout.is_empty());
 }
 
-#[test]
-fn construction_and_json_verbs_reject_output_options() {
-    for args in [
-        &["object", "--output", "yaml"][..],
-        &["object", "--output-to", "stdout"][..],
-        &["array", "--output", "yaml"][..],
-        &["array", "--output-to", "stderr"][..],
-        &["json", "-", "--output", "yaml"][..],
-        &["json", "-", "--output-to", "stdout"][..],
-        &["has", "-", "a", "--output", "yaml"][..],
-        &["has", "-", "a", "--output-to", "stdout"][..],
-        &["count", "-", "a", "--output", "yaml"][..],
-        &["count", "-", "a", "--output-to", "stdout"][..],
-    ] {
-        assert_usage_rejected(&run_with_stdin(args, b"{\"a\":1}"));
-    }
-}
-
-#[test]
-fn json_prints_bare_subtrees_and_round_trips() {
-    let temp_dir = TempDir::new().unwrap();
-    let path = write_temp(
-        &temp_dir,
-        "doc.json",
-        r#"{"obj":{"k":[1,2.50],"s":"v"},"arr":[1,"two"],"str":"hi","n":3}"#,
-    );
-    for (key, expected) in [
-        ("obj", r#"{"k":[1,2.50],"s":"v"}"#),
-        ("arr", r#"[1,"two"]"#),
-        ("str", r#""hi""#),
-        ("n", "3"),
-        ("obj.k.1", "2.50"),
-    ] {
-        let output = run(&["json", &path, key]);
-        assert!(output.status.success(), "{key}");
-        assert_eq!(output.stdout, format!("{expected}\n").as_bytes(), "{key}");
-        let again = run_with_stdin(&["json", "-"], &output.stdout);
-        assert_eq!(again.stdout, output.stdout, "{key}");
-    }
-    let whole = run(&["json", &path]);
-    assert!(whole.status.success());
-    let again = run_with_stdin(&["json", "-"], &whole.stdout);
-    assert_eq!(again.stdout, whole.stdout);
-
-    let missing = run(&["json", &path, "nope"]);
-    assert_eq!(missing.status.code(), Some(1));
-    assert!(missing.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&missing)["error"]["code"],
-        "document_path_not_found"
-    );
-}
-
+#[cfg(all(feature = "toml", feature = "yaml"))]
 #[test]
 fn json_reads_toml_and_yaml_subtrees() {
     let toml = run_with_stdin(
-        &["json", "-", "package", "--input-format", "toml"],
+        &["read", "-", "/package", "--input-format", "toml"],
         b"[package]\nname = \"demo\"\ncount = 3\n",
     );
     assert!(toml.status.success());
     assert_eq!(toml.stdout, b"{\"count\":3,\"name\":\"demo\"}\n");
 
     let yaml = run_with_stdin(
-        &["json", "-", "svc", "--input-format", "yaml"],
+        &["read", "-", "/svc", "--input-format", "yaml"],
         b"svc:\n  port: 80\n  tags: [a, b]\n",
     );
     assert!(yaml.status.success());
@@ -4967,50 +3732,31 @@ fn json_reads_toml_and_yaml_subtrees() {
 }
 
 #[test]
-fn json_redacts_like_get_and_reveals_on_request() {
-    const DOC: &[u8] = br#"{"db":{"host":"h","pass_secret":"hunter2"},"top_secret":"t"}"#;
-    let whole = run_with_stdin(&["json", "-"], DOC);
-    assert_eq!(
-        whole.stdout,
-        b"{\"db\":{\"host\":\"h\",\"pass_secret\":\"***\"},\"top_secret\":\"***\"}\n"
-    );
-    let leaf = run_with_stdin(&["json", "-", "db.pass_secret"], DOC);
-    assert_eq!(leaf.stdout, b"\"***\"\n");
-    let subtree = run_with_stdin(&["json", "-", "db"], DOC);
-    assert_eq!(
-        subtree.stdout,
-        b"{\"host\":\"h\",\"pass_secret\":\"***\"}\n"
-    );
-
-    let revealed = run_with_stdin(&["json", "-", "db", "--reveal-secret"], DOC);
-    assert_eq!(
-        revealed.stdout,
-        b"{\"host\":\"h\",\"pass_secret\":\"hunter2\"}\n"
-    );
-    let revealed = run_with_stdin(&["json", "-", "db.pass_secret", "--reveal-secret"], DOC);
-    assert_eq!(revealed.stdout, b"\"hunter2\"\n");
-}
-
-#[test]
 fn has_answers_in_stdout_with_exit_zero() {
     const DOC: &[u8] = br#"{"s":"v","o":{"k":1},"e":{},"z":null,"a":[10]}"#;
     for (key, expected) in [
-        ("s", "true"),
-        ("o", "true"),
-        ("o.k", "true"),
-        ("e", "true"),
-        ("z", "true"),
-        ("a.0", "true"),
-        ("missing", "false"),
-        ("missing.child", "false"),
-        ("s.child", "false"),
-        ("z.child", "false"),
-        ("a.5", "false"),
+        ("", "true"),
+        ("/s", "true"),
+        ("/o", "true"),
+        ("/o/k", "true"),
+        ("/e", "true"),
+        ("/z", "true"),
+        ("/a/0", "true"),
+        ("/missing", "false"),
+        ("/missing/child", "false"),
+        ("/a/5", "false"),
     ] {
         let output = run_with_stdin(&["has", "-", key], DOC);
-        assert_eq!(output.status.code(), Some(0), "{key}");
+        assert_eq!(output.status.code(), Some(0), "{key}: {output:?}");
         assert_eq!(output.stdout, expected.as_bytes(), "{key}");
         assert!(output.stderr.is_empty(), "{key}");
+    }
+    // Passing through null or a scalar is structural, not an absence.
+    for key in ["/s/child", "/z/child"] {
+        let output = run_with_stdin(&["has", "-", key], DOC);
+        assert_eq!(output.status.code(), Some(1), "{key}: {output:?}");
+        assert!(output.stdout.is_empty(), "{key}");
+        assert_eq!(error_code(&output), "document_type_mismatch", "{key}");
     }
 }
 
@@ -5018,11 +3764,11 @@ fn has_answers_in_stdout_with_exit_zero() {
 fn has_errors_only_when_the_document_is_unreadable() {
     let temp_dir = TempDir::new().unwrap();
     let absent = temp_dir.path().join("absent.json");
-    let output = run(&["has", absent.to_str().unwrap(), "a"]);
+    let output = run(&["has", absent.to_str().unwrap(), "/a"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
 
-    let output = run_with_stdin(&["has", "-", "a"], b"{broken");
+    let output = run_with_stdin(&["has", "-", "/a"], b"{broken");
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert_eq!(
@@ -5032,155 +3778,61 @@ fn has_errors_only_when_the_document_is_unreadable() {
 }
 
 #[test]
-fn json_default_replaces_a_missing_or_null_key_with_compact_json() {
-    const DOC: &[u8] = br#"{"o":{"k":1},"z":null,"list":[{"id":"x","v":1}]}"#;
-    // The default is parsed and re-serialized, not echoed byte for byte.
-    for (key, expected) in [
-        ("missing", "[ 1 , 2 ]"),
-        ("o.missing.deeper", "[ 1 , 2 ]"),
-        ("z", "[ 1 , 2 ]"),
-    ] {
-        let output = run_with_stdin(&["json", "-", key, "--default", expected], DOC);
-        assert_eq!(output.status.code(), Some(0), "{key}");
-        assert_eq!(output.stdout, b"[1,2]\n", "{key}");
-        assert!(output.stderr.is_empty(), "{key}");
-    }
-    let named = run_with_stdin(
-        &[
-            "json",
-            "-",
-            "list.nope",
-            "--slug-field",
-            "id",
-            "--default",
-            "{}",
-        ],
-        DOC,
-    );
-    assert_eq!(named.status.code(), Some(0));
-    assert_eq!(named.stdout, b"{}\n");
-
-    // A present value ignores the default.
-    let present = run_with_stdin(&["json", "-", "o", "--default", "[]"], DOC);
-    assert_eq!(present.stdout, b"{\"k\":1}\n");
-    let present = run_with_stdin(&["json", "-", "list.0.v", "--default", "[]"], DOC);
-    assert_eq!(present.stdout, b"1\n");
-}
-
-#[test]
-fn json_default_does_not_hide_ambiguity_bad_defaults_or_unreadable_documents() {
-    const DOC: &[u8] = br#"{"list":[{"id":"x"},{"id":"x"}],"s":"v"}"#;
-    let ambiguous = run_with_stdin(
-        &[
-            "json",
-            "-",
-            "list.x",
-            "--slug-field",
-            "id",
-            "--default",
-            "[]",
-        ],
-        DOC,
-    );
-    assert_eq!(ambiguous.status.code(), Some(1));
-    assert!(ambiguous.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&ambiguous)["error"]["code"],
-        "document_ambiguous_match"
-    );
-
-    // An invalid default is refused even when the key exists.
-    for key in ["s", "missing"] {
-        let bad = run_with_stdin(&["json", "-", key, "--default", "{bad"], DOC);
-        assert_eq!(bad.status.code(), Some(2), "{key}");
-        assert!(bad.stdout.is_empty(), "{key}");
-        assert_eq!(
-            json_stderr(&bad)["error"]["code"],
-            "cli_invalid_argument_value",
-            "{key}"
-        );
-    }
-
-    let temp_dir = TempDir::new().unwrap();
-    let absent = temp_dir.path().join("absent.json");
-    let unreadable = run(&["json", absent.to_str().unwrap(), "a", "--default", "[]"]);
-    assert_eq!(unreadable.status.code(), Some(1));
-    assert!(unreadable.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&unreadable)["error"]["code"],
-        "document_io_failed"
-    );
-
-    let parse = run_with_stdin(&["json", "-", "a", "--default", "[]"], b"{broken");
-    assert_eq!(parse.status.code(), Some(1));
-    assert!(parse.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&parse)["error"]["code"],
-        "document_parse_failed"
-    );
-
-    // Without --default a miss is still an error.
-    let plain = run_with_stdin(&["json", "-", "missing"], DOC);
-    assert_eq!(
-        json_stderr(&plain)["error"]["code"],
-        "document_path_not_found"
-    );
-}
-
-#[test]
 fn count_prints_direct_children_without_a_trailing_newline() {
     const DOC: &[u8] = br#"{"arr":[1,[2,3],{"k":1}],"obj":{"a":{"x":1,"y":2},"b":1},"ea":[],"eo":{},"s":"v","z":null,"list":[{"id":"p"},{"id":"q"}]}"#;
     for (key, expected) in [
-        ("arr", "3"),
-        ("obj", "2"),
-        ("ea", "0"),
-        ("eo", "0"),
-        ("obj.a", "2"),
-        ("arr.1", "2"),
+        ("/arr", "3"),
+        ("/obj", "2"),
+        ("/ea", "0"),
+        ("/eo", "0"),
+        ("/obj/a", "2"),
+        ("/arr/1", "2"),
     ] {
         let output = run_with_stdin(&["count", "-", key], DOC);
-        assert_eq!(output.status.code(), Some(0), "{key}");
+        assert_eq!(output.status.code(), Some(0), "{key}: {output:?}");
         assert_eq!(output.stdout, expected.as_bytes(), "{key}");
         assert!(output.stderr.is_empty(), "{key}");
     }
-    // --slug-field only changes how KEY addresses an element.
-    let by_slug = run_with_stdin(&["count", "-", "list", "--slug-field", "id"], DOC);
-    assert_eq!(by_slug.stdout, b"2");
-    let toml = run_with_stdin(
-        &["count", "-", "pkg", "--input-format", "toml"],
-        b"[pkg]\na = 1\nb = 2\nc = 3\n",
+    let by_identity = run_with_stdin(
+        &[
+            "count",
+            "-",
+            "/list",
+            "--id-at",
+            "/list",
+            "--id-field",
+            "id",
+        ],
+        DOC,
     );
-    assert_eq!(toml.stdout, b"3");
+    assert_eq!(by_identity.stdout, b"2");
+    #[cfg(feature = "toml")]
+    {
+        let toml = run_with_stdin(
+            &["count", "-", "/pkg", "--input-format", "toml"],
+            b"[pkg]\na = 1\nb = 2\nc = 3\n",
+        );
+        assert_eq!(toml.stdout, b"3");
+    }
 }
 
 #[test]
 fn count_refuses_scalars_and_reports_misses_unless_missing_ok() {
     const DOC: &[u8] = br#"{"s":"v","n":1,"z":null,"o":{"k":1}}"#;
-    for key in ["s", "n"] {
+    for key in ["/s", "/n"] {
         let output = run_with_stdin(&["count", "-", key], DOC);
         assert_eq!(output.status.code(), Some(1), "{key}");
         assert!(output.stdout.is_empty(), "{key}");
-        assert_eq!(
-            json_stderr(&output)["error"]["code"],
-            "document_not_container",
-            "{key}"
-        );
+        assert_eq!(error_code(&output), "document_not_container", "{key}");
         // --missing-ok only forgives absence, never a scalar.
         let output = run_with_stdin(&["count", "-", key, "--missing-ok"], DOC);
-        assert_eq!(
-            json_stderr(&output)["error"]["code"],
-            "document_not_container",
-            "{key}"
-        );
+        assert_eq!(error_code(&output), "document_not_container", "{key}");
     }
-    let missing = run_with_stdin(&["count", "-", "nope"], DOC);
+    let missing = run_with_stdin(&["count", "-", "/nope"], DOC);
     assert_eq!(missing.status.code(), Some(1));
     assert!(missing.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&missing)["error"]["code"],
-        "document_path_not_found"
-    );
-    for key in ["nope", "o.nope.deeper"] {
+    assert_eq!(error_code(&missing), "document_path_not_found");
+    for key in ["/nope", "/o/nope/deeper"] {
         let forgiven = run_with_stdin(&["count", "-", key, "--missing-ok"], DOC);
         assert_eq!(forgiven.status.code(), Some(0), "{key}");
         assert_eq!(forgiven.stdout, b"0", "{key}");
@@ -5189,132 +3841,81 @@ fn count_refuses_scalars_and_reports_misses_unless_missing_ok() {
     let temp_dir = TempDir::new().unwrap();
     let absent = temp_dir.path().join("absent.json");
     for extra in [&[][..], &["--missing-ok"][..]] {
-        let mut args = vec!["count", absent.to_str().unwrap(), "a"];
+        let mut args = vec!["count", absent.to_str().unwrap(), "/a"];
         args.extend_from_slice(extra);
         let output = run(&args);
         assert_eq!(output.status.code(), Some(1), "{extra:?}");
         assert!(output.stdout.is_empty(), "{extra:?}");
-        assert_eq!(json_stderr(&output)["error"]["code"], "document_io_failed");
+        assert_eq!(error_code(&output), "document_io_failed");
     }
-    let parse = run_with_stdin(&["count", "-", "a"], b"{broken");
+    let parse = run_with_stdin(&["count", "-", "/a"], b"{broken");
     assert_eq!(parse.status.code(), Some(1));
-    assert_eq!(
-        json_stderr(&parse)["error"]["code"],
-        "document_parse_failed"
-    );
-}
-
-#[test]
-fn values_missing_ok_forgives_a_missing_wildcard_container_only() {
-    const DOC: &[u8] = br#"{"a":{"e":[],"l":["x","y"],"o":[{"n":"p"},{"m":1}]},"s":"v"}"#;
-    let plain = run_with_stdin(&["values", "-", "a.nope.*"], DOC);
-    assert_eq!(plain.status.code(), Some(1));
-    assert!(plain.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&plain)["error"]["code"],
-        "document_path_not_found"
-    );
-
-    // The wildcard's container, or any segment before it, may be absent.
-    for key in ["a.nope.*", "nope.deeper.*", "nope.*"] {
-        let output = run_with_stdin(&["values", "-", key, "--missing-ok"], DOC);
-        assert_eq!(output.status.code(), Some(0), "{key}");
-        assert!(output.stdout.is_empty(), "{key}");
-        assert!(output.stderr.is_empty(), "{key}");
-    }
-    let empty = run_with_stdin(&["values", "-", "a.e.*", "--missing-ok"], DOC);
-    assert_eq!(empty.status.code(), Some(0));
-    assert!(empty.stdout.is_empty());
-
-    // Only the missing KEY contributes nothing.
-    let mixed = run_with_stdin(
-        &["values", "-", "a.l.*", "a.nope.*", "s", "--missing-ok"],
-        DOC,
-    );
-    assert_eq!(mixed.stdout, b"x\ny\nv\n");
-
-    // A scalar where a container is needed is still an error.
-    let scalar = run_with_stdin(&["values", "-", "s.*", "--missing-ok"], DOC);
-    assert_eq!(scalar.status.code(), Some(1));
-    assert_eq!(
-        json_stderr(&scalar)["error"]["code"],
-        "document_not_container"
-    );
-
-    // Leaf misses stay with --default, with or without --missing-ok.
-    let leaf = run_with_stdin(&["values", "-", "a.o.*.n", "--missing-ok"], DOC);
-    assert_eq!(leaf.status.code(), Some(1));
-    assert!(leaf.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&leaf)["error"]["code"],
-        "document_path_not_found"
-    );
-    let leaf = run_with_stdin(&["values", "-", "a.nope"], DOC);
-    assert_eq!(
-        json_stderr(&leaf)["error"]["code"],
-        "document_path_not_found"
-    );
-    let leaf = run_with_stdin(&["values", "-", "a.nope", "--missing-ok"], DOC);
-    assert_eq!(
-        json_stderr(&leaf)["error"]["code"],
-        "document_path_not_found"
-    );
-    let both = run_with_stdin(
-        &[
-            "values",
-            "-",
-            "a.o.*.n",
-            "a.nope.*",
-            "--missing-ok",
-            "--default",
-            "",
-        ],
-        DOC,
-    );
-    assert_eq!(both.stdout, b"p\n\n");
+    assert_eq!(error_code(&parse), "document_parse_failed");
 }
 
 #[test]
 fn values_null_frames_records_with_nul_like_paths() {
     const DOC: &[u8] = br#"{"l":["a","b\nc",""],"o":[{"n":"p"},{"m":1}]}"#;
-    let output = run_with_stdin(&["values", "-", "l.*", "--null"], DOC);
-    assert_eq!(output.status.code(), Some(0));
+    let each = ["values", "-", "", "--each", "/l"];
+    let mut args = each.to_vec();
+    args.push("--null");
+    let output = run_with_stdin(&args, DOC);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(output.stdout, b"a\0b\nc\0\0");
 
     // The same document the default framing refuses.
-    let lines = run_with_stdin(&["values", "-", "l.*"], DOC);
+    let lines = run_with_stdin(&each, DOC);
     assert_eq!(lines.status.code(), Some(1));
     assert!(lines.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&lines)["error"]["code"],
-        "document_multiline_value"
-    );
+    assert_eq!(error_code(&lines), "document_multiline_value");
 
-    // An empty element from --default is one empty record.
-    let defaulted = run_with_stdin(&["values", "-", "o.*.n", "--default", "", "--null"], DOC);
-    assert_eq!(defaulted.stdout, b"p\0\0");
+    // An empty element from --default-text is one empty record.
+    let defaulted = run_with_stdin(
+        &[
+            "values",
+            "-",
+            "/n",
+            "--each",
+            "/o",
+            "--default-text",
+            "",
+            "--null",
+        ],
+        DOC,
+    );
+    assert_eq!(defaulted.stdout, b"p\0\0", "{defaulted:?}");
 
     // No records, no bytes.
-    let none = run_with_stdin(&["values", "-", "nope.*", "--missing-ok", "--null"], DOC);
+    let none = run_with_stdin(
+        &[
+            "values",
+            "-",
+            "",
+            "--each",
+            "/nope",
+            "--missing-ok",
+            "--null",
+        ],
+        DOC,
+    );
     assert_eq!(none.status.code(), Some(0));
     assert!(none.stdout.is_empty());
 
     // A NUL cannot be framed by NUL.
-    let nul = run_with_stdin(&["values", "-", "l.*", "--null"], br#"{"l":["a\u0000b"]}"#);
+    let nul = run_with_stdin(&args, br#"{"l":["a\u0000b"]}"#);
     assert_eq!(nul.status.code(), Some(1));
     assert!(nul.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&nul)["error"]["code"],
-        "document_unframeable_value"
-    );
+    assert_eq!(error_code(&nul), "document_unframeable_value");
 }
 
 #[test]
 fn path_output_reads_back_the_original_node() {
-    for key in ["a.b", "a\\b", "a*b", "*", "a b", "a\nb", "x\\.*"] {
+    for key in [
+        "a.b", "a\\b", "a/b", "a~b", "~1", "*", "a b", "a\nb", "-", "",
+    ] {
         let doc = serde_json::json!({ "outer": { key: "found" } }).to_string();
         let joined = run(&["path", "outer", key]);
-        assert_eq!(joined.status.code(), Some(0), "{key:?}");
+        assert_eq!(joined.status.code(), Some(0), "{key:?}: {joined:?}");
         assert!(joined.stderr.is_empty(), "{key:?}");
         assert!(
             !joined.stdout.ends_with(b"\n") || key.ends_with('\n'),
@@ -5327,125 +3928,11 @@ fn path_output_reads_back_the_original_node() {
     }
 }
 
-#[test]
-fn path_accepts_empty_segments_with_a_nonempty_joined_path() {
-    // No segment at all is a usage error, caught before the command runs.
-    let output = run(&["path"]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&output)["error"]["code"],
-        "cli_unregistered_combination"
-    );
-    let output = run(&["path", "packages", "", "version"]);
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(output.stdout, b"packages..version");
-    for args in [&["path", ""][..], &["path", "a", "--stdout-file", ""][..]] {
-        let output = run(args);
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(output.stdout.is_empty(), "{args:?}");
-        assert_eq!(
-            json_stderr(&output)["error"]["code"],
-            "cli_invalid_argument_value",
-            "{args:?}"
-        );
-    }
-    for args in [
-        &["path", "a", "--output", "yaml"][..],
-        &["path", "a", "--output-to", "stdout"][..],
-    ] {
-        let output = run(args);
-        assert!(!output.status.success(), "{args:?}");
-        assert!(output.stdout.is_empty(), "{args:?}");
-    }
-}
-
 // ═══════════════════════════════════════════
 // A path through a scalar leads to no value, like a missing key
 // ═══════════════════════════════════════════
 
-const SCALAR_MIDDLE_DOC: &[u8] = br#"{"b":1,"c":{"version":"2"},"s":"text","list":[1,2]}"#;
-
-#[test]
-fn test_value_default_covers_a_path_through_a_scalar() {
-    let output = run_with_stdin(
-        &["value", "-", "b.version", "--default", "bare"],
-        SCALAR_MIDDLE_DOC,
-    );
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"bare");
-
-    // Without a fallback the fault stays loud, and stays a type mismatch.
-    let output = run_with_stdin(&["value", "-", "b.version"], SCALAR_MIDDLE_DOC);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&output)["error"]["code"],
-        "document_type_mismatch"
-    );
-
-    // The reachable shape still reads normally.
-    let output = run_with_stdin(
-        &["value", "-", "c.version", "--default", "bare"],
-        SCALAR_MIDDLE_DOC,
-    );
-    assert_eq!(output.stdout, b"2");
-
-    // A collection leaf is still an error, not a fallback.
-    let output = run_with_stdin(
-        &["value", "-", "list", "--default", "bare"],
-        SCALAR_MIDDLE_DOC,
-    );
-    assert_eq!(json_stderr(&output)["error"]["code"], "document_not_scalar");
-}
-
-#[test]
-fn test_values_default_and_missing_ok_cover_a_path_through_a_scalar() {
-    let output = run_with_stdin(
-        &["values", "-", "b.version", "c.version", "--default", ""],
-        SCALAR_MIDDLE_DOC,
-    );
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"\n2\n");
-
-    let output = run_with_stdin(
-        &["values", "-", "b.x.*.name", "--missing-ok"],
-        SCALAR_MIDDLE_DOC,
-    );
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
-
-    let output = run_with_stdin(&["values", "-", "b.version"], SCALAR_MIDDLE_DOC);
-    assert_eq!(
-        json_stderr(&output)["error"]["code"],
-        "document_type_mismatch"
-    );
-}
-
-#[test]
-fn test_json_default_covers_a_path_through_a_scalar() {
-    let output = run_with_stdin(
-        &["json", "-", "s.version", "--default", "[]"],
-        SCALAR_MIDDLE_DOC,
-    );
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "[]");
-
-    let output = run_with_stdin(&["json", "-", "s.version"], SCALAR_MIDDLE_DOC);
-    assert_eq!(
-        json_stderr(&output)["error"]["code"],
-        "document_type_mismatch"
-    );
-}
-
-#[test]
-fn test_has_is_false_for_a_path_through_a_scalar() {
-    let output = run_with_stdin(&["has", "-", "b.version"], SCALAR_MIDDLE_DOC);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "false");
-    let output = run_with_stdin(&["has", "-", "c.version"], SCALAR_MIDDLE_DOC);
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "true");
-}
+const SCALAR_MIDDLE_DOC: &[u8] = br#"{"b":1,"c":{"version":"2"},"s":"text","z":null}"#;
 
 // ═══════════════════════════════════════════
 // Empty input and non-regular files name the way out
@@ -5453,7 +3940,7 @@ fn test_has_is_false_for_a_path_through_a_scalar() {
 
 #[test]
 fn test_empty_stdin_is_document_empty_naming_stdin() {
-    let output = run_with_stdin(&["value", "-", "x", "--input-format", "json"], b"");
+    let output = run_with_stdin(&["value", "-", "/x", "--input-format", "json"], b"");
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let error = json_stderr(&output)["error"].clone();
@@ -5471,7 +3958,7 @@ fn test_empty_stdin_is_document_empty_naming_stdin() {
 fn test_empty_file_is_document_empty_naming_the_path() {
     let temp_dir = TempDir::new().unwrap();
     let path = write_temp(&temp_dir, "empty.json", "");
-    let output = run(&["value", &path, "x"]);
+    let output = run(&["value", &path, "/x"]);
     let error = json_stderr(&output)["error"].clone();
     assert_eq!(error["code"], "document_empty");
     assert!(
@@ -5483,7 +3970,7 @@ fn test_empty_file_is_document_empty_naming_the_path() {
 #[cfg(unix)]
 #[test]
 fn test_non_regular_file_hints_at_stdin_dash() {
-    let output = run(&["value", "/dev/null", "x", "--input-format", "json"]);
+    let output = run(&["value", "/dev/null", "/x", "--input-format", "json"]);
     assert_eq!(output.status.code(), Some(1));
     let error = json_stderr(&output)["error"].clone();
     assert_eq!(error["code"], "document_io_failed");
@@ -5501,15 +3988,14 @@ fn null_at_a_container_position_follows_missing_ok() {
     let yaml = write_temp(&dir, "nulls.yaml", "items:\nlabel: x\n");
     for file in [&json, &yaml] {
         for args in [
-            vec!["count", file.as_str(), "items"],
-            vec!["keys", file.as_str(), "items"],
-            vec!["paths", file.as_str(), "items"],
-            vec!["values", file.as_str(), "items.*.name"],
+            vec!["count", file.as_str(), "/items"],
+            vec!["keys", file.as_str(), "/items"],
+            vec!["paths", file.as_str(), "/items"],
+            vec!["values", file.as_str(), "/name", "--each", "/items"],
         ] {
             let output = run(&args);
             assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
-            let error = json_stderr(&output)["error"].clone();
-            assert_eq!(error["code"], "document_null_value", "{args:?}");
+            assert_eq!(error_code(&output), "document_null_value", "{args:?}");
             assert!(output.stdout.is_empty(), "{args:?}");
 
             let mut tolerant = args.clone();
@@ -5519,13 +4005,10 @@ fn null_at_a_container_position_follows_missing_ok() {
             let expected: &[u8] = if args[0] == "count" { b"0" } else { b"" };
             assert_eq!(output.stdout, expected, "{tolerant:?}");
         }
-        let output = run(&["count", file, "label", "--missing-ok"]);
+        let output = run(&["count", file, "/label", "--missing-ok"]);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
-        assert_eq!(
-            json_stderr(&output)["error"]["code"],
-            "document_not_container"
-        );
-        let output = run(&["has", file, "items"]);
+        assert_eq!(error_code(&output), "document_not_container");
+        let output = run(&["has", file, "/items"]);
         assert_eq!(output.stdout, b"true");
     }
 }
@@ -5552,22 +4035,6 @@ fn count_without_a_key_counts_the_document_root() {
     );
 }
 
-#[test]
-fn json_default_needs_a_key() {
-    let dir = TempDir::new().unwrap();
-    let file = write_temp(&dir, "doc.json", r#"{"a":1}"#);
-    let output = run(&["json", &file]);
-    assert_eq!(output.stdout, b"{\"a\":1}\n");
-    let output = run(&["json", &file, "missing", "--default", "[]"]);
-    assert_eq!(output.stdout, b"[]\n");
-    let output = run(&["json", &file, "--default", "[]"]);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert_eq!(
-        json_stderr(&output)["error"]["code"],
-        "cli_unregistered_combination"
-    );
-}
-
 #[cfg(feature = "plist")]
 #[test]
 fn xml_plist_on_stdin_names_the_flag() {
@@ -5577,7 +4044,7 @@ fn xml_plist_on_stdin_names_the_flag() {
         b"  <plist version=\"1.0\"><dict/></plist>",
         b"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"x\"><plist/>",
     ] {
-        let output = run_with_stdin(&["value", "-", "Name"], input);
+        let output = run_with_stdin(&["value", "-", "/Name"], input);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let error = json_stderr(&output)["error"].clone();
         assert_eq!(error["code"], "document_parse_failed");
@@ -5590,48 +4057,6 @@ fn error_code(output: &std::process::Output) -> String {
         .as_str()
         .unwrap()
         .to_string()
-}
-
-/// `-` appends to an array that exists. Under a path that does not exist, it is
-/// refused in every format rather than written as a literal `-` key that a
-/// second append would overwrite.
-#[test]
-fn append_position_under_a_missing_parent_is_refused_in_every_format() {
-    let dir = TempDir::new().unwrap();
-    let mut cases = vec![("doc.json", "{\"a\":1}\n")];
-    #[cfg(feature = "toml")]
-    cases.push(("doc.toml", "a = 1\n"));
-    #[cfg(feature = "yaml")]
-    cases.push(("doc.yaml", "a: 1\n"));
-    for (name, contents) in cases {
-        let path = write_temp(&dir, name, contents);
-        for key in ["newarr.-", "deep.newarr.-"] {
-            let output = run(&["set", path.as_str(), key, "v"]);
-            assert_eq!(output.status.code(), Some(1), "{name} {key}: {output:?}");
-            assert_eq!(error_code(&output), "document_invalid_path", "{name} {key}");
-            let response = json_stderr(&output);
-            let message = response["error"]["message"].as_str().unwrap();
-            assert!(message.contains("create it first"), "{message}");
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
-        }
-    }
-}
-
-/// Once the array exists the same path appends, and again, without overwriting.
-#[test]
-fn append_position_extends_an_array_created_first() {
-    let dir = TempDir::new().unwrap();
-    let path = write_temp(&dir, "doc.json", "{\"a\":1}\n");
-    assert!(
-        run(&["set", &path, "list", "[]", "--value-type", "json"])
-            .status
-            .success()
-    );
-    for item in ["one", "two"] {
-        assert!(run(&["set", &path, "list.-", item]).status.success());
-    }
-    let output = run(&["json", &path, "list"]);
-    assert_eq!(output.stdout, b"[\"one\",\"two\"]\n");
 }
 
 #[cfg(feature = "toml")]
@@ -5647,42 +4072,23 @@ fn toml_array_of_tables_is_edited_by_index_and_by_identity() {
         let output = run(arguments);
         assert!(output.status.success(), "{arguments:?}: {output:?}");
     };
-    ok(&["set", &path, "items.1.name", "second"]);
-    assert_eq!(run(&["value", &path, "items.1.name"]).stdout, b"second");
-    ok(&[
-        "set",
-        &path,
-        "items.one.name",
-        "first",
-        "--slug-field",
-        "name",
-    ]);
-    assert_eq!(run(&["value", &path, "items.0.name"]).stdout, b"first");
-    ok(&["add", &path, "items", "three", "--slug-field", "name"]);
-    assert_eq!(run(&["value", &path, "items.2.name"]).stdout, b"three");
-    ok(&["remove", &path, "items", "first", "--slug-field", "name"]);
-    ok(&["unset", &path, "items.0"]);
+    let declared = ["--id-at", "/items", "--id-field", "name"];
+    ok(&["set", &path, "/items/1/name", "second"]);
+    assert_eq!(run(&["value", &path, "/items/1/name"]).stdout, b"second");
+    // Renaming through the identity would leave the address naming nothing.
+    let mut args = vec!["set", path.as_str(), "/items/one/name", "first"];
+    args.extend(declared);
+    assert_eq!(error_code(&run(&args)), "document_identity_changed");
+    ok(&["set", &path, "/items/0/name", "first"]);
+    assert_eq!(run(&["value", &path, "/items/0/name"]).stdout, b"first");
+    ok(&["add", &path, "/items", "--json", r#"{"name":"three"}"#]);
+    assert_eq!(run(&["value", &path, "/items/2/name"]).stdout, b"three");
+    let mut args = vec!["unset", path.as_str(), "/items/first"];
+    args.extend(declared);
+    ok(&args);
+    ok(&["unset", &path, "/items/0"]);
     let rest = std::fs::read_to_string(&path).unwrap();
     assert_eq!(rest, "\n[[items]]\nname = \"three\"\n");
-}
-
-#[cfg(feature = "toml")]
-#[test]
-fn toml_inline_array_of_tables_takes_add_and_remove() {
-    let dir = TempDir::new().unwrap();
-    let path = write_temp(&dir, "inline.toml", "deps = [{ name = \"a\" }]\n");
-    let output = run(&["add", &path, "deps", "b", "--slug-field", "name"]);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        run(&["json", &path, "deps"]).stdout,
-        b"[{\"name\":\"a\"},{\"name\":\"b\"}]\n"
-    );
-    let output = run(&["remove", &path, "deps", "a", "--slug-field", "name"]);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        run(&["json", &path, "deps"]).stdout,
-        b"[{\"name\":\"b\"}]\n"
-    );
 }
 
 /// A node that aliases share cannot be edited without changing every alias, so
@@ -5695,10 +4101,9 @@ fn yaml_shared_nodes_are_refused_by_afdata_and_merged_keys_are_overridden() {
     let source = "base: &b\n  k: 1\nm:\n  <<: *b\nref: *b\n";
     let path = write_temp(&dir, "shared.yaml", source);
     for arguments in [
-        vec!["set", &path, "base.k", "z", "--value-type", "string"],
-        vec!["unset", &path, "base.k"],
-        vec!["set", &path, "ref.k", "z", "--value-type", "string"],
-        vec!["unset", &path, "m.k"],
+        vec!["set", &path, "/base/k", "--text", "z"],
+        vec!["unset", &path, "/base/k"],
+        vec!["set", &path, "/ref/k", "--text", "z"],
     ] {
         let output = run(&arguments);
         assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
@@ -5711,19 +4116,19 @@ fn yaml_shared_nodes_are_refused_by_afdata_and_merged_keys_are_overridden() {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     }
     // Replacing the alias site itself is the documented way out.
-    let output = run(&["set", &path, "ref", "own", "--value-type", "string"]);
+    let output = run(&["set", &path, "/ref", "--text", "own", "--replace"]);
     assert!(output.status.success(), "{output:?}");
     // A key the mapping only inherits is written as an entry of its own.
-    let output = run(&["set", &path, "m.k", "z", "--value-type", "string"]);
+    let output = run(&["set", &path, "/m/k", "--text", "z"]);
     assert!(output.status.success(), "{output:?}");
-    let output = run(&["set", &path, "m.fresh", "x"]);
+    let output = run(&["set", &path, "/m/fresh", "x"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "base: &b\n  k: 1\nm:\n  <<: *b\n  k: z\n  fresh: x\nref: own\n"
     );
-    assert_eq!(run(&["value", &path, "base.k"]).stdout, b"1");
-    assert_eq!(run(&["value", &path, "m.k"]).stdout, b"z");
+    assert_eq!(run(&["value", &path, "/base/k"]).stdout, b"1");
+    assert_eq!(run(&["value", &path, "/m/k"]).stdout, b"z");
 }
 
 /// New members follow the file's own line endings and indentation unit.
@@ -5735,7 +4140,7 @@ fn json_inserts_follow_the_files_line_endings_and_indentation() {
         "crlf.json",
         "{\r\n  \"c\": {\r\n    \"d\": 1\r\n  }\r\n}\r\n",
     );
-    let output = run(&["set", &crlf, "c.e", "{\"f\":[1]}", "--value-type", "json"]);
+    let output = run(&["set", &crlf, "/c/e", "--json", "{\"f\":[1]}"]);
     assert!(output.status.success(), "{output:?}");
     let text = std::fs::read(&crlf).unwrap();
     let bare_newlines = text
@@ -5746,7 +4151,7 @@ fn json_inserts_follow_the_files_line_endings_and_indentation() {
     assert_eq!(bare_newlines, 0, "{:?}", String::from_utf8_lossy(&text));
 
     let tabs = write_temp(&dir, "tabs.json", "{\n\t\"c\": {\n\t\t\"d\": 1\n\t}\n}\n");
-    let output = run(&["set", &tabs, "c.e", "{\"f\":[1]}", "--value-type", "json"]);
+    let output = run(&["set", &tabs, "/c/e", "--json", "{\"f\":[1]}"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         std::fs::read_to_string(&tabs).unwrap(),
@@ -5754,47 +4159,17 @@ fn json_inserts_follow_the_files_line_endings_and_indentation() {
     );
 }
 
-/// A malformed typed VALUE is an argument error: exit 2, and decided before the
-/// target is opened, so a missing file does not change the answer.
-#[test]
-fn malformed_typed_value_is_an_argument_error_before_any_io() {
-    let dir = TempDir::new().unwrap();
-    let existing = write_temp(&dir, "doc.yaml", "a: 1\n");
-    let missing = dir.path().join("missing.yaml");
-    let missing = missing.to_str().unwrap();
-    for target in [existing.as_str(), missing] {
-        for (value, value_type) in [("abc", "number"), ("maybe", "bool"), ("{bad", "json")] {
-            let output = run(&["set", target, "a", value, "--value-type", value_type]);
-            assert_eq!(
-                output.status.code(),
-                Some(2),
-                "{target} {value_type}: {output:?}"
-            );
-            assert_eq!(
-                error_code(&output),
-                "cli_invalid_argument_value",
-                "{value_type}"
-            );
-            let message = json_stderr(&output)["error"]["message"]
-                .as_str()
-                .unwrap()
-                .to_string();
-            assert!(!message.contains(value), "{message}");
-        }
-    }
-    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "a: 1\n");
-}
-
-/// JSON text handed on the command line (`--default`, `array --json`,
-/// `object --json`) that does not parse is an argument error too.
+/// JSON text handed on the command line (`--default`, `--json`) that does not
+/// parse is an argument error too.
 #[test]
 fn malformed_embedded_json_is_an_argument_error() {
     let dir = TempDir::new().unwrap();
     let file = write_temp(&dir, "doc.json", "{\"a\":1}");
     for arguments in [
-        vec!["json", file.as_str(), "missing", "--default", "{bad"],
-        vec!["array", "{bad", "--json"],
-        vec!["object", "--json", "a={bad"],
+        vec!["read", file.as_str(), "/missing", "--default", "{bad"],
+        vec!["array", "--json", "{bad"],
+        vec!["object", "--field", "a", "--json", "{bad"],
+        vec!["emit", "result", "--json", "{bad"],
     ] {
         let output = run(&arguments);
         assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
@@ -5806,29 +4181,30 @@ fn malformed_embedded_json_is_an_argument_error() {
     }
 }
 
-/// `--max-file-bytes` bounds a document read from stdin exactly as it bounds
+/// `--max-input-bytes` bounds a document read from stdin exactly as it bounds
 /// one read from a file.
 #[test]
 fn max_file_bytes_caps_stdin() {
     let document = b"{\"a\":1,\"pad\":\"xxxxxxxxxxxxxxxxxxxx\"}";
     for arguments in [
-        vec!["value", "-", "a", "--max-file-bytes", "8"],
-        vec!["lint", "-", "--max-file-bytes", "8"],
-        vec!["validate", "-", "--max-file-bytes", "8"],
-        vec!["render", "-", "--max-file-bytes", "8"],
+        vec!["value", "-", "/a", "--max-input-bytes", "8"],
+        vec!["lint", "-", "--max-input-bytes", "8"],
+        vec!["validate", "-", "--max-input-bytes", "8"],
+        vec!["render", "-", "--max-input-bytes", "8"],
         #[cfg(feature = "skill")]
-        vec!["skill", "validate", "-", "--max-file-bytes", "8"],
+        vec!["skill", "validate", "-", "--max-input-bytes", "8"],
     ] {
         let output = run_with_stdin(&arguments, document);
         assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
         assert_eq!(error_code(&output), "document_too_large", "{arguments:?}");
     }
-    let output = run_with_stdin(&["value", "-", "a", "--max-file-bytes", "4096"], document);
+    let output = run_with_stdin(&["value", "-", "/a", "--max-input-bytes", "4096"], document);
     assert_eq!(output.stdout, b"1");
 }
 
 /// With every protocol event routed to stderr nothing is written to stdout, so
 /// a stdout file sink is a contradiction: refused, and no empty file is left.
+#[cfg(feature = "stream-redirect")]
 #[test]
 fn stdout_file_with_output_to_stderr_is_refused_without_creating_it() {
     let dir = TempDir::new().unwrap();
@@ -5837,7 +4213,7 @@ fn stdout_file_with_output_to_stderr_is_refused_without_creating_it() {
     let output = run(&[
         "get",
         &file,
-        "a",
+        "/a",
         "--output-to",
         "stderr",
         "--stdout-file",
@@ -5855,14 +4231,7 @@ fn stdout_file_with_output_to_stderr_is_refused_without_creating_it() {
 fn toml_cli_saves_only_round_trippable_values() {
     let dir = TempDir::new().unwrap();
     let path = write_temp(&dir, "sample.toml", "n = 0\n");
-    let output = run(&[
-        "set",
-        &path,
-        "n",
-        "9007199254740993.0",
-        "--value-type",
-        "number",
-    ]);
+    let output = run(&["set", &path, "/n", "--json", "9007199254740993.0"]);
     assert!(!output.status.success(), "{output:?}");
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("document_write_would_corrupt"),
@@ -5871,44 +4240,11 @@ fn toml_cli_saves_only_round_trippable_values() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "n = 0\n");
 
     std::fs::write(&path, "[a.b]\nleaf = 1\n").unwrap();
-    let output = run(&["unset", &path, "a.b"]);
+    let output = run(&["unset", &path, "/a/b"]);
     assert!(output.status.success(), "{output:?}");
-    let output = run(&["json", &path]);
+    let output = run(&["read", &path]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"{\"a\":{}}\n");
-}
-
-#[test]
-fn paths_refuses_append_marker_slugs_but_keys_can_list_them() {
-    let dir = TempDir::new().unwrap();
-    let path = write_temp(&dir, "sample.json", "{\"items\":[{\"id\":\"-\"}],\"-\":7}");
-    let list = |verb| run(&[verb, &path, "items", "--slug-field", "id", "--slugs"]);
-    let output = list("paths");
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("document_unaddressable_key"));
-    assert_eq!(list("keys").stdout, b"-\n");
-    assert_eq!(run(&["value", &path, "items.0.id"]).stdout, b"-");
-    assert_eq!(run(&["value", &path, "-"]).stdout, b"7");
-    assert!(
-        run(&["set", &path, "-", "8", "--value-type", "number"])
-            .status
-            .success()
-    );
-    assert_eq!(run(&["value", &path, "-"]).stdout, b"8");
-    assert!(
-        run(&[
-            "set",
-            &path,
-            "items.-",
-            "{\"id\":\"second\"}",
-            "--value-type",
-            "json"
-        ])
-        .status
-        .success()
-    );
-    assert_eq!(run(&["value", &path, "items.1.id"]).stdout, b"second");
 }
 
 #[cfg(unix)]
@@ -5933,7 +4269,7 @@ fn set_preserves_unix_owner_group_and_mode() {
     file.set_permissions(std::fs::Permissions::from_mode(0o640))
         .unwrap();
     let expected = file.metadata().unwrap();
-    let output = run(&["set", &path, "b", "2", "--value-type", "number"]);
+    let output = run(&["set", &path, "/b", "--json", "2"]);
     assert!(output.status.success(), "{output:?}");
     let actual = std::fs::metadata(&path).unwrap();
     assert_eq!(actual.uid(), expected.uid());
@@ -5946,9 +4282,9 @@ fn set_preserves_unix_owner_group_and_mode() {
 fn ini_preserves_bom_and_keeps_section_comments_attached() {
     let dir = TempDir::new().unwrap();
     let path = write_temp(&dir, "port.ini", "\u{feff}port=8080\r\n");
-    let output = run(&["value", &path, "port", "--default", "80"]);
+    let output = run(&["value", &path, "/port", "--default-text", "80"]);
     assert_eq!(output.stdout, b"8080");
-    assert!(run(&["set", &path, "port", "9090"]).status.success());
+    assert!(run(&["set", &path, "/port", "9090"]).status.success());
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "\u{feff}port=9090\r\n"
@@ -5959,12 +4295,12 @@ fn ini_preserves_bom_and_keeps_section_comments_attached() {
         "sections.ini",
         "\u{feff}[a]\nx=1\n\n; about b\n[b]\ny=2\n",
     );
-    assert!(run(&["set", &path, "a.new", "v"]).status.success());
+    assert!(run(&["set", &path, "/a/new", "v"]).status.success());
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "\u{feff}[a]\nx=1\nnew=v\n\n; about b\n[b]\ny=2\n"
     );
-    assert!(run(&["unset", &path, "a"]).status.success());
+    assert!(run(&["unset", &path, "/a"]).status.success());
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "\u{feff}\n; about b\n[b]\ny=2\n"
@@ -6009,7 +4345,7 @@ fn unset_preserves_toml_header_before_a_key_or_table() {
         ),
     ] {
         let path = write_temp(&dir, file, source);
-        let output = run(&["unset", &path, "a"]);
+        let output = run(&["unset", &path, "/a"]);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -6028,15 +4364,14 @@ fn yaml_writes_quote_legacy_scalar_spellings() {
     ] {
         let path = write_temp(&dir, "legacy.yaml", source);
         for args in [
-            vec!["set", &path, "existing", "no"],
-            vec!["set", &path, "yes", "on"],
+            vec!["set", &path, "/existing", "no"],
+            vec!["set", &path, "/yes", "on"],
             vec![
                 "set",
                 &path,
-                "nested",
+                "/nested",
+                "--json",
                 r#"{"off":"y","n":"2024-01-01","value":"1_000"}"#,
-                "--value-type",
-                "json",
             ],
         ] {
             let output = run(&args);
@@ -6057,20 +4392,20 @@ fn yaml_writes_quote_legacy_scalar_spellings() {
 #[test]
 fn get_renders_non_finite_yaml_numbers_or_reports_the_document_path() {
     let input = b"config:\n  offsets: [.inf, -.inf, .nan, '.inf']\n  offset_secret: .nan\n";
-    let output = run_with_stdin(&["get", "-", "config", "--input-format", "yaml"], input);
+    let output = run_with_stdin(&["get", "-", "/config", "--input-format", "yaml"], input);
     let error = json_stderr(&output)["error"].clone();
     assert_eq!(error["code"], "document_non_finite_number");
     assert!(
         error["message"]
             .as_str()
             .unwrap()
-            .contains("config.offsets.0")
+            .contains("/config/offsets/0")
     );
     let output = run_with_stdin(
         &[
             "get",
             "-",
-            "config",
+            "/config",
             "--input-format",
             "yaml",
             "--output",
@@ -6092,7 +4427,7 @@ fn get_renders_non_finite_yaml_numbers_or_reports_the_document_path() {
         &[
             "get",
             "-",
-            "config.offsets.0",
+            "/config/offsets/0",
             "--input-format",
             "yaml",
             "--output",
@@ -6128,9 +4463,19 @@ fn json_removal_and_append_keep_local_spacing() {
         "{\"z\": 0, \"a\": [1, 2, 3], \"items\":[{\"id\":\"a\"}]}\n",
     );
     for args in [
-        vec!["unset", &path, "z"],
-        vec!["unset", &path, "a.1"],
-        vec!["add", &path, "items", "b", "--slug-field", "id"],
+        vec!["unset", &path, "/z"],
+        vec!["unset", &path, "/a/1"],
+        vec![
+            "add",
+            &path,
+            "/items",
+            "--json",
+            r#"{"id":"b"}"#,
+            "--id-at",
+            "/items",
+            "--id-field",
+            "id",
+        ],
     ] {
         let output = run(&args);
         assert!(output.status.success(), "{output:?}");
@@ -6141,60 +4486,60 @@ fn json_removal_and_append_keep_local_spacing() {
     );
 }
 
-/// `add` and `remove` resolve the address of the list through the walk `get`
-/// uses, so an index that names another element's slug is ambiguous for them
-/// too, and a slug-addressed parent is accepted.
+/// `add` and `unset` reach the list through the same walk `get` uses, so a
+/// parent named by its identity is accepted and an ambiguous one is refused.
 #[test]
-fn keyed_add_and_remove_share_the_read_addressing_of_their_parent() {
+fn keyed_add_and_unset_share_the_read_addressing_of_their_parent() {
     let dir = TempDir::new().unwrap();
-    let ambiguous = "{\"a\":[{\"id\":\"1\",\"items\":[]},{\"id\":\"0\",\"items\":[]}]}\n";
+    let declared = [
+        "--id-at",
+        "/a",
+        "--id-field",
+        "id",
+        "--id-at",
+        "/a/y/items",
+        "--id-field",
+        "id",
+    ];
+    let call = |arguments: &[&str]| {
+        let mut arguments = arguments.to_vec();
+        arguments.extend(declared);
+        run(&arguments)
+    };
+    let ambiguous = "{\"a\":[{\"id\":\"y\",\"items\":[]},{\"id\":\"y\",\"items\":[]}]}\n";
     let path = write_temp(&dir, "ambiguous.json", ambiguous);
     for arguments in [
-        vec!["get", path.as_str(), "a.1.items", "--slug-field", "id"],
-        vec!["add", path.as_str(), "a.1.items", "z", "--slug-field", "id"],
+        vec!["get", path.as_str(), "/a/y/items"],
         vec![
-            "remove",
+            "add",
             path.as_str(),
-            "a.1.items",
-            "z",
-            "--slug-field",
-            "id",
+            "/a/y/items",
+            "--json",
+            r#"{"id":"z"}"#,
         ],
+        vec!["unset", path.as_str(), "/a/y/items/z"],
     ] {
-        let output = run(&arguments);
+        let output = call(&arguments);
         assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
         assert_eq!(
-            json_stderr(&output)["error"]["code"],
+            error_code(&output),
             "document_ambiguous_match",
             "{arguments:?}"
         );
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), ambiguous);
 
-    let path = write_temp(
-        &dir,
-        "named.json",
-        "{\"a\":[{\"id\":\"x\",\"items\":[]},{\"id\":\"y\",\"items\":[]}]}\n",
-    );
-    let output = run(&["add", path.as_str(), "a.y.items", "z", "--slug-field", "id"]);
+    let empty = "{\"a\":[{\"id\":\"x\",\"items\":[]},{\"id\":\"y\",\"items\":[]}]}\n";
+    let path = write_temp(&dir, "named.json", empty);
+    let output = call(&["add", &path, "/a/y/items", "--json", r#"{"id":"z"}"#]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "{\"a\":[{\"id\":\"x\",\"items\":[]},{\"id\":\"y\",\"items\":[{\"id\":\"z\"}]}]}\n"
     );
-    let output = run(&[
-        "remove",
-        path.as_str(),
-        "a.y.items",
-        "z",
-        "--slug-field",
-        "id",
-    ]);
+    let output = call(&["unset", &path, "/a/y/items/z"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        "{\"a\":[{\"id\":\"x\",\"items\":[]},{\"id\":\"y\",\"items\":[]}]}\n"
-    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), empty);
 }
 
 /// A whole-number float that reads back as the same f64 is not a corrupted
@@ -6204,23 +4549,22 @@ fn keyed_add_and_remove_share_the_read_addressing_of_their_parent() {
 fn toml_large_whole_number_floats_are_written_and_inexact_decimals_refused() {
     let dir = TempDir::new().unwrap();
     let path = write_temp(&dir, "w.toml", "x = 1\n");
-    for (key, value, kind) in [
-        ("b", "1e23", "number"),
-        ("c", "1e300", "number"),
-        ("d", "1.7976931348623157e308", "number"),
-        ("e", "{\"x\":1e23}", "json"),
+    for (path_in, value) in [
+        ("/b", "1e23"),
+        ("/c", "1e300"),
+        ("/d", "1.7976931348623157e308"),
+        ("/e", "{\"x\":1e23}"),
     ] {
-        let output = run(&["set", path.as_str(), key, value, "--value-type", kind]);
-        assert_eq!(output.status.code(), Some(0), "{key}: {output:?}");
+        let output = run(&["set", path.as_str(), path_in, "--json", value]);
+        assert_eq!(output.status.code(), Some(0), "{path_in}: {output:?}");
     }
     let before = std::fs::read_to_string(&path).unwrap();
     let output = run(&[
         "set",
         path.as_str(),
-        "f",
+        "/f",
+        "--json",
         "0.10000000000000000001",
-        "--value-type",
-        "number",
     ]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let response = json_stderr(&output);
@@ -6244,10 +4588,14 @@ fn yaml_refusal_names_its_real_reason() {
     for (contents, key, reason) in [
         (
             "a: {\n  k: 1,\n  # c\n  j: 2\n}\n",
-            "a.n",
+            "/a/n",
             "the flow collection at `a` spans more than one line",
         ),
-        ("a: !!set {x, y}\n", "a.z", "`a` does not address a mapping"),
+        (
+            "a: !!set {x, y}\n",
+            "/a/z",
+            "`a` does not address a mapping",
+        ),
     ] {
         let path = write_temp(&dir, "refused.yaml", contents);
         let output = run(&["set", path.as_str(), key, "x"]);
@@ -6259,32 +4607,6 @@ fn yaml_refusal_names_its_real_reason() {
         assert!(!message.contains("merge"), "{message}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
     }
-}
-
-#[test]
-fn validate_identifies_cli_spec_and_help_and_refuses_an_unknown_schema() {
-    let spec = agent_first_data::CliSpec::new("sample", "1.0.0")
-        .command(agent_first_data::CommandSpec::root());
-    let output = run_with_stdin(&["validate", "-"], &serde_json::to_vec(&spec).unwrap());
-    assert!(output.status.success(), "{output:?}");
-
-    let help = run(&["--help", "--output", "json"]);
-    assert!(help.status.success(), "{help:?}");
-    let output = run_with_stdin(&["validate", "-"], &help.stdout);
-    assert!(output.status.success(), "{output:?}");
-    let mut bad_help = json_stdout(&help);
-    bad_help["result"]["help"]["command_path"] = serde_json::Value::Null;
-    let output = run_with_stdin(&["validate", "-"], &serde_json::to_vec(&bad_help).unwrap());
-    assert_eq!(
-        json_stderr(&output)["error"]["findings"][0]["pointer"],
-        "/result/help/command_path"
-    );
-
-    let unknown = run_with_stdin(
-        &["validate", "-"],
-        br#"{"$schema":"https://example.com/unknown"}"#,
-    );
-    assert_eq!(json_stderr(&unknown)["error"]["code"], "schema_unknown");
 }
 
 #[test]
@@ -6313,7 +4635,7 @@ fn validate_checks_a_local_schema_and_enforces_the_input_limit() {
             "-",
             "--schema",
             &schema,
-            "--max-file-bytes",
+            "--max-input-bytes",
             "4",
         ],
         br#"{"name":"sample"}"#,
@@ -6331,4 +4653,1809 @@ fn validate_keeps_protocol_stream_detection_independent_of_file_extension() {
     );
     let output = run(&["validate", &stream]);
     assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn type_reports_json_shapes_without_disclosing_values() {
+    for (source, expected) in [
+        (b"{}".as_slice(), "object"),
+        (b"[]", "array"),
+        (b"\"secret\"", "string"),
+        (b"1.25", "number"),
+        (b"true", "boolean"),
+        (b"null", "null"),
+    ] {
+        let output = run_with_stdin(&["type", "-"], source);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
+    let output = run_with_stdin(
+        &["type", "-", "/nested"],
+        br#"{"nested":[],"password_secret":"hidden"}"#,
+    );
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"array");
+    let missing = run_with_stdin(&["type", "-", "/absent"], b"{}");
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert_eq!(error_code(&missing), "document_path_not_found");
+}
+
+#[cfg(unix)]
+#[test]
+fn object_combines_stdin_and_inherited_descriptor() {
+    let output = Command::new("bash")
+        .args([
+            "-c",
+            r#"exec "$1" object --field base --json-file - --field record --json-fd 3 <<<'true' 3<<<'{"a":1}'"#,
+            "test",
+            env!("CARGO_BIN_EXE_afdata"),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        json_stdout(&output),
+        serde_json::json!({"base": true, "record": {"a": 1}})
+    );
+}
+
+/// Everything argv can judge is judged before a source is read: the missing
+/// file would be a different error.
+#[test]
+fn constructors_validate_before_reading() {
+    for args in [
+        &["array", "--json-file", "/nonexistent/a", "--json", "{"][..],
+        &[
+            "object",
+            "--field",
+            "a",
+            "--json-file",
+            "/nonexistent/a",
+            "--field",
+            "b",
+            "--json",
+            "{",
+        ],
+        &[
+            "object",
+            "--field",
+            "a",
+            "--json-file",
+            "/nonexistent/a",
+            "--field",
+            "a",
+            "x",
+        ],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(error_code(&output), "cli_invalid_argument_value");
+    }
+}
+
+/// `--max-input-bytes` moves the budget in both directions, and the
+/// too-large error names it as the way out. One small document under a cap
+/// a few bytes either side of its size checks every command that reads a
+/// document FILE, so a command that forgets to pass the flag through fails here.
+#[test]
+fn max_input_bytes_sets_the_document_read_budget() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_temp(
+        &dir,
+        "budget.json",
+        r#"{"plain_value":1,"items":[{"id":"existing"}],"drop":true}"#,
+    );
+    let commands: Vec<Vec<&str>> = vec![
+        vec!["lint", config_path.as_str()],
+        vec!["get", config_path.as_str()],
+        vec!["read", config_path.as_str()],
+        vec!["value", config_path.as_str(), "/plain_value"],
+        vec!["values", config_path.as_str(), "/plain_value"],
+        vec!["has", config_path.as_str(), "/plain_value"],
+        vec!["type", config_path.as_str()],
+        vec!["count", config_path.as_str()],
+        vec!["paths", config_path.as_str()],
+        vec!["keys", config_path.as_str()],
+        vec!["set", config_path.as_str(), "/plain_value", "--json", "2"],
+        vec!["add", config_path.as_str(), "/items", "new"],
+        vec!["unset", config_path.as_str(), "/drop"],
+    ];
+    for arguments in &commands {
+        let command = arguments[0];
+        let original = std::fs::read(&config_path).unwrap();
+        // Edits grow and shrink the file, so each command gets a budget cut
+        // to the size it is about to read.
+        let size = original.len() as u64;
+        let short = (size - 1).to_string();
+        let exact = size.to_string();
+        let mut too_small = arguments.clone();
+        too_small.extend(["--max-input-bytes", short.as_str()]);
+        let output = run(&too_small);
+        assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
+        let response = json_stderr(&output);
+        assert_eq!(
+            response["error"]["code"], "document_too_large",
+            "{command}: {response}"
+        );
+        assert!(
+            response["error"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("--max-input-bytes"),
+            "{command}: {response}"
+        );
+        assert_eq!(
+            std::fs::read(&config_path).unwrap(),
+            original,
+            "{command} wrote over budget"
+        );
+
+        let mut enough = arguments.clone();
+        enough.extend(["--max-input-bytes", exact.as_str()]);
+        let output = run(&enough);
+        assert_eq!(output.status.code(), Some(0), "{command}: {output:?}");
+    }
+}
+
+/// The budget is one total for the call: the document and every value source
+/// draw on it together.
+#[test]
+fn max_input_bytes_is_cumulative_across_the_document_and_its_sources() {
+    let dir = TempDir::new().unwrap();
+    let document = "{\"a\":0}\n";
+    let target = write_temp(&dir, "doc.json", document);
+    let source = write_temp(&dir, "value.txt", "12345");
+    let exact = (document.len() + 5).to_string();
+    let short = (document.len() + 4).to_string();
+    let refused = run(&[
+        "set",
+        &target,
+        "/b",
+        "--text-file",
+        &source,
+        "--max-input-bytes",
+        &short,
+    ]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(refused.stdout.is_empty());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), document);
+    let accepted = run(&[
+        "set",
+        &target,
+        "/b",
+        "--text-file",
+        &source,
+        "--max-input-bytes",
+        &exact,
+    ]);
+    assert_eq!(accepted.status.code(), Some(0), "{accepted:?}");
+
+    // Two small sources that together pass the limit.
+    let over = run(&[
+        "array",
+        "--text-file",
+        &source,
+        "--text-file",
+        &source,
+        "--max-input-bytes",
+        "9",
+    ]);
+    assert_eq!(over.status.code(), Some(1), "{over:?}");
+    assert!(over.stdout.is_empty());
+    let fits = run(&[
+        "array",
+        "--text-file",
+        &source,
+        "--text-file",
+        &source,
+        "--max-input-bytes",
+        "10",
+    ]);
+    assert_eq!(fits.stdout, b"[\"12345\",\"12345\"]\n", "{fits:?}");
+}
+
+/// `-` is not an append position: it cannot address an array, is an ordinary
+/// key in an object, and `add` is how an array grows.
+#[test]
+fn dash_is_not_an_append_position() {
+    let dir = TempDir::new().unwrap();
+    let cases = [
+        ("list.json", "{\"a\":[1,2]}\n"),
+        #[cfg(feature = "toml")]
+        ("list.toml", "a = [1, 2]\n"),
+    ];
+    for (name, contents) in cases {
+        let path = write_temp(&dir, name, contents);
+        for arguments in [
+            vec!["unset", path.as_str(), "/a/-"],
+            vec!["get", path.as_str(), "/a/-"],
+            vec!["set", path.as_str(), "/a/-", "3"],
+        ] {
+            let output = run(&arguments);
+            assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
+            assert_eq!(
+                error_code(&output),
+                "document_invalid_path",
+                "{arguments:?}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+    }
+    let path = write_temp(&dir, "object.json", "{\"o\":{}}\n");
+    assert!(run(&["set", &path, "/o/-", "v"]).status.success());
+    assert_eq!(run(&["value", &path, "/o/-"]).stdout, b"v");
+}
+
+/// An identity that is literally `-` is selected like any other once the array
+/// declares it.
+#[test]
+fn an_identity_spelled_like_an_index_or_dash_is_exact() {
+    let dir = TempDir::new().unwrap();
+    let path = write_temp(
+        &dir,
+        "list.json",
+        r#"{"a":[{"id":"z","v":1},{"id":"-","v":2},{"id":"0","v":3},{"id":"01","v":4}]}"#,
+    );
+    for (key, expected) in [("-", "2"), ("0", "3"), ("01", "4")] {
+        let address = format!("/a/{key}/v");
+        let output = run(&[
+            "value",
+            &path,
+            &address,
+            "--id-at",
+            "/a",
+            "--id-field",
+            "id",
+        ]);
+        assert_eq!(output.stdout, expected.as_bytes(), "{key}: {output:?}");
+    }
+    // Undeclared, the same segment is an index.
+    assert_eq!(run(&["value", &path, "/a/0/v"]).stdout, b"1");
+}
+
+#[test]
+fn identity_declarations_come_in_unambiguous_pairs() {
+    let dir = TempDir::new().unwrap();
+    let path = write_temp(&dir, "list.json", r#"{"a":[],"b":[]}"#);
+    for extra in [
+        &["--id-at", "/a"][..],
+        &["--id-field", "id"][..],
+        &["--id-field", "id", "--id-at", "/a"][..],
+        &["--id-at", "/a", "--id-at", "/b", "--id-field", "id"][..],
+        &[
+            "--id-at",
+            "/a",
+            "--id-field",
+            "id",
+            "--id-at",
+            "/a",
+            "--id-field",
+            "n",
+        ][..],
+    ] {
+        let mut arguments = vec!["get", path.as_str()];
+        arguments.extend(extra);
+        let output = run(&arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+    }
+    let both = run(&[
+        "get",
+        &path,
+        "--id-at",
+        "/a",
+        "--id-field",
+        "id",
+        "--id-at",
+        "/b",
+        "--id-field",
+        "n",
+    ]);
+    assert!(both.status.success(), "{both:?}");
+    // An empty declared array keeps its declaration: a miss, never an index.
+    let miss = run(&["value", &path, "/a/0", "--id-at", "/a", "--id-field", "id"]);
+    assert_eq!(miss.status.code(), Some(1), "{miss:?}");
+    assert_eq!(error_code(&miss), "document_identity_not_found");
+}
+
+/// Removed spellings are refused while parsing argv, leaving the file alone.
+#[test]
+fn removed_spellings_are_refused() {
+    let dir = TempDir::new().unwrap();
+    let source = "{\"items\":[]}\n";
+    let path = write_temp(&dir, "doc.json", source);
+    for arguments in [
+        vec!["json", path.as_str()],
+        vec!["remove", path.as_str(), "/items", "a"],
+        vec!["set", path.as_str(), "/a", "1", "--value-type", "number"],
+        vec!["set", path.as_str(), "/a", "--secret-from", "stdin"],
+        vec!["add", path.as_str(), "/items", "a", "--slug-field", "id"],
+        vec!["keys", path.as_str(), "/items", "--slugs"],
+        vec!["get", path.as_str(), "--max-file-bytes", "9"],
+        vec!["value", path.as_str(), "/a", "--default", "x"],
+        vec!["object", "--json-from", "a=stdin"],
+        vec!["object", "--merge-from", "file"],
+        vec!["object", "a=b"],
+        vec!["array", "--json-from", "stdin"],
+        vec!["lint", path.as_str(), "--schema"],
+    ] {
+        let output = run(&arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+}
+
+/// The value is the result itself, whatever its JSON type, and redaction
+/// follows its own field names.
+#[test]
+fn emit_result_carries_the_value_itself() {
+    for (json, expected) in [
+        ("null", serde_json::Value::Null),
+        ("false", serde_json::json!(false)),
+        ("-3", serde_json::json!(-3)),
+        ("[1,\"a\"]", serde_json::json!([1, "a"])),
+        (
+            r#"{"message":"m","a_secret":"x"}"#,
+            serde_json::json!({"message":"m","a_secret":"***"}),
+        ),
+    ] {
+        let output = run(&["emit", "result", "--json", json]);
+        assert!(output.status.success(), "{json}: {output:?}");
+        let response = json_stdout(&output);
+        assert_eq!(response["result"], expected, "{json}");
+        assert!(response.as_object().unwrap().contains_key("result"));
+    }
+    let piped = run_with_stdin(&["emit", "result", "--json-file", "-"], b"[2]");
+    assert_eq!(json_stdout(&piped)["result"], serde_json::json!([2]));
+    for arguments in [
+        vec!["emit", "result"],
+        vec!["emit", "result", "a", "--json", "1"],
+        vec!["emit", "result", "--text", "a", "--text", "b"],
+    ] {
+        let output = run(&arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+    }
+}
+
+/// A path is empty or starts with `/`; a dotted spelling is not a path.
+#[test]
+fn a_path_that_is_not_a_json_pointer_is_a_usage_free_address_error() {
+    for path in ["a", "a.b", "/a~2", "/a~"] {
+        let output = run_with_stdin(&["value", "-", path], br#"{"a":{"b":1}}"#);
+        assert_ne!(output.status.code(), Some(0), "{path}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(error_code(&output), "document_invalid_path", "{path}");
+    }
+}
+
+/// `--each` reads every PATH under each child of one container, grouped by
+/// PATH and then in child order.
+#[test]
+fn test_values_expands_each_child_of_a_collection() {
+    let temp_dir = TempDir::new().unwrap();
+    let config_path = write_temp(
+        &temp_dir,
+        "config.json",
+        "{\"pkgs\":[{\"name\":\"a\",\"v\":1},{\"name\":\"b\"},{\"name\":\"c\",\"v\":3}]}\n",
+    );
+    let output = run(&["values", &config_path, "/name", "--each", "/pkgs"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"a\nb\nc\n");
+    let output = run(&[
+        "values",
+        &config_path,
+        "/name",
+        "/v",
+        "--each",
+        "/pkgs",
+        "--default-text",
+        "-",
+    ]);
+    assert_eq!(output.stdout, b"a\nb\nc\n1\n-\n3\n", "{output:?}");
+
+    // The empty relative path reads the children themselves, and objects fan
+    // out by key.
+    let object_path = write_temp(
+        &temp_dir,
+        "object.json",
+        "{\"svc\":{\"one\":{\"port\":1},\"a/b\":{\"port\":2}},\"l\":[7,8]}\n",
+    );
+    let output = run(&["values", &object_path, "/port", "--each", "/svc"]);
+    assert_eq!(output.stdout, b"2\n1\n", "{output:?}");
+    let output = run(&["values", &object_path, "", "--each", "/l"]);
+    assert_eq!(output.stdout, b"7\n8\n", "{output:?}");
+
+    // Declared identities name the children.
+    let output = run(&[
+        "values",
+        &config_path,
+        "/name",
+        "--each",
+        "/pkgs",
+        "--id-at",
+        "/pkgs",
+        "--id-field",
+        "name",
+    ]);
+    assert_eq!(output.stdout, b"a\nb\nc\n", "{output:?}");
+
+    // Each needs a container under it.
+    let output = run(&["values", &config_path, "", "--each", "/pkgs/0/name"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(error_code(&output), "document_not_container");
+}
+
+#[test]
+fn a_star_is_an_ordinary_key() {
+    let temp_dir = TempDir::new().unwrap();
+    let config_path = write_temp(
+        &temp_dir,
+        "config.json",
+        "{\"a\":{\"*\":1},\"b\":{\"*\":2}}\n",
+    );
+    let output = run(&["values", &config_path, "/*", "--each", ""]);
+    assert_eq!(output.stdout, b"1\n2\n", "{output:?}");
+    assert_eq!(run(&["paths", &config_path, "/a"]).stdout, b"/a/*\n");
+    assert_eq!(run(&["value", &config_path, "/a/*"]).stdout, b"1");
+    let output = run(&["values", &config_path, "/*/*"]);
+    assert_eq!(error_code(&output), "document_path_not_found");
+}
+
+#[test]
+fn test_typed_values_set_their_own_type() {
+    let temp_dir = TempDir::new().unwrap();
+    let config_path = write_temp(&temp_dir, "config.json", "{}\n");
+
+    let null = run(&["set", &config_path, "/a", "--json", "null"]);
+    assert!(null.status.success(), "{null:?}");
+    let value = run(&["value", &config_path, "/a"]);
+    assert_eq!(value.status.code(), Some(1));
+    assert!(value.stdout.is_empty());
+    assert_eq!(json_stderr(&value)["error"]["code"], "document_null_value");
+    let defaulted = run(&["value", &config_path, "/a", "--default-text", "fallback"]);
+    assert!(defaulted.status.success(), "{defaulted:?}");
+    assert_eq!(defaulted.stdout, b"fallback");
+
+    // Bare TEXT does not overwrite null.
+    let guarded = run(&["set", &config_path, "/a", "replacement"]);
+    assert_eq!(guarded.status.code(), Some(2), "{guarded:?}");
+
+    for (path, json, kind) in [
+        ("/b", "true", "boolean"),
+        ("/c", "[1,2,3]", "array"),
+        ("/d", "\"8080\"", "string"),
+        ("/e", "-5", "number"),
+    ] {
+        let output = run(&["set", &config_path, path, "--json", json]);
+        assert!(output.status.success(), "{path}: {output:?}");
+        assert_eq!(
+            run(&["type", &config_path, path]).stdout,
+            kind.as_bytes(),
+            "{path}"
+        );
+    }
+    assert_eq!(run(&["value", &config_path, "/d"]).stdout, b"8080");
+}
+
+/// A container keeps its kind unless `--replace` says otherwise.
+#[test]
+fn test_overwriting_a_container_needs_replace() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = r#"{"deps":["a","b","c"],"cfg":{"x":1}}"#;
+    let config_path = write_temp(&temp_dir, "config.json", source);
+
+    for (key, kind) in [("/deps", "array"), ("/cfg", "object")] {
+        for value in [
+            &["hello"][..],
+            &["--text", "hello"][..],
+            &["--json", "1"][..],
+            &["--json", "null"][..],
+        ] {
+            let mut arguments = vec!["set", config_path.as_str(), key];
+            arguments.extend(value);
+            let guarded = run(&arguments);
+            assert_eq!(guarded.status.code(), Some(2), "{arguments:?}: {guarded:?}");
+            assert!(guarded.stdout.is_empty());
+            let response = json_stderr(&guarded);
+            assert_eq!(response["error"]["code"], "document_usage_error");
+            let message = response["error"]["message"].as_str().expect("message");
+            assert!(message.contains(kind), "{message}");
+            assert!(message.contains("--replace"), "{message}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
+
+    // The same kind needs no flag; another kind takes it.
+    let same = run(&["set", &config_path, "/deps", "--json", r#"["x"]"#]);
+    assert!(same.status.success(), "{same:?}");
+    let replaced = run(&["set", &config_path, "/cfg", "--text", "off", "--replace"]);
+    assert!(replaced.status.success(), "{replaced:?}");
+    assert_eq!(run(&["value", &config_path, "/cfg"]).stdout, b"off");
+}
+
+/// Writing the value a path already holds changes nothing, and so does
+/// removing what is not there.
+#[test]
+fn unchanged_edits_report_changed_false_and_leave_the_bytes() {
+    let dir = TempDir::new().unwrap();
+    let source = "{ \"a\" : 1.50 , \"s\":\"x\", \"l\":[] }\n";
+    let path = write_temp(&dir, "doc.json", source);
+    for (arguments, code) in [
+        (
+            vec!["set", path.as_str(), "/a", "--json", "1.50"],
+            "document_set",
+        ),
+        (vec!["set", path.as_str(), "/s", "x"], "document_set"),
+        (vec!["unset", path.as_str(), "/nope"], "document_unset"),
+        (
+            vec!["unset", path.as_str(), "/nope/deeper"],
+            "document_unset",
+        ),
+        (vec!["unset", path.as_str(), "/l/3"], "document_unset"),
+    ] {
+        let output = run(&arguments);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        let result = json_stdout(&output)["result"].clone();
+        assert_eq!(result["code"], code, "{arguments:?}");
+        assert_eq!(result["changed"], false, "{arguments:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    }
+}
+
+#[test]
+fn add_appends_one_value_to_an_existing_array_only() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = "{\"items\":[],\"s\":1,\"o\":{}}\n";
+    let config_path = write_temp(&temp_dir, "config.json", source);
+    for (path, code) in [
+        ("/nope", "document_path_not_found"),
+        ("/s", "document_not_container"),
+        ("/o", "document_not_container"),
+        ("", "document_not_container"),
+    ] {
+        let output = run(&["add", &config_path, path, "x"]);
+        assert_eq!(output.status.code(), Some(1), "{path}: {output:?}");
+        assert_eq!(error_code(&output), code, "{path}");
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
+    }
+    // A plain array takes the same value twice.
+    for _ in 0..2 {
+        assert!(run(&["add", &config_path, "/items", "x"]).status.success());
+    }
+    assert_eq!(run(&["count", &config_path, "/items"]).stdout, b"2");
+}
+
+/// An identity is opaque: nothing about its spelling is judged, only that it
+/// is a string and unique.
+#[test]
+fn add_takes_any_string_identity_and_refuses_a_broken_one() {
+    let temp_dir = TempDir::new().unwrap();
+    let config_path = write_temp(&temp_dir, "config.json", "{\"items\":[]}\n");
+    let add = |json: &str| {
+        run(&[
+            "add",
+            &config_path,
+            "/items",
+            "--json",
+            json,
+            "--id-at",
+            "/items",
+            "--id-field",
+            "id",
+        ])
+    };
+    for identifier in ["", "7", "-", "01", "a.b", "a/b", "é 日"] {
+        let output = add(&serde_json::json!({"id": identifier}).to_string());
+        assert!(output.status.success(), "{identifier:?}: {output:?}");
+    }
+    let accepted = std::fs::read_to_string(&config_path).unwrap();
+    for (json, code) in [
+        (r#"{"id":"7"}"#, "document_identity_exists"),
+        (r#"{"id":7}"#, "document_identity_invalid"),
+        (r#"{"other":"x"}"#, "document_identity_invalid"),
+        (r#""bare""#, "document_identity_invalid"),
+    ] {
+        let output = add(json);
+        assert_eq!(output.status.code(), Some(1), "{json}: {output:?}");
+        assert_eq!(error_code(&output), code, "{json}");
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), accepted);
+    }
+}
+
+#[test]
+fn numeric_identities_are_exact_where_declared_and_indices_elsewhere() {
+    let dir = TempDir::new().unwrap();
+    let source = r#"{"srv":[{"id":"1","v":"first"},{"id":"0","v":"second"}]}"#;
+    let file = write_temp(&dir, "config.json", source);
+    assert_eq!(run(&["value", &file, "/srv/1/v"]).stdout, b"second");
+    let declared = ["--id-at", "/srv", "--id-field", "id"];
+    let mut args = vec!["value", file.as_str(), "/srv/1/v"];
+    args.extend(declared);
+    assert_eq!(run(&args).stdout, b"first");
+    let mut args = vec!["unset", file.as_str(), "/srv/1"];
+    args.extend(declared);
+    let output = run(&args);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(run(&["value", &file, "/srv/0/v"]).stdout, b"second");
+}
+
+/// Adding an identity twice is an error; removing what is absent is not.
+#[test]
+fn test_idempotency_add_existing_is_an_error_and_absent_unset_is_unchanged() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = "{\"items\":[{\"id\":\"a\"}]}\n";
+    let config_path = write_temp(&temp_dir, "config.json", source);
+
+    let duplicate = run(&[
+        "add",
+        &config_path,
+        "/items",
+        "--json",
+        r#"{"id":"a"}"#,
+        "--id-at",
+        "/items",
+        "--id-field",
+        "id",
+    ]);
+    assert_eq!(duplicate.status.code(), Some(1));
+    assert!(duplicate.stdout.is_empty());
+    assert_eq!(error_code(&duplicate), "document_identity_exists");
+
+    for arguments in [
+        vec![
+            "unset",
+            &config_path,
+            "/items/nope",
+            "--id-at",
+            "/items",
+            "--id-field",
+            "id",
+        ],
+        vec!["unset", &config_path, "/nope"],
+    ] {
+        let output = run(&arguments);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        assert_eq!(json_stdout(&output)["result"]["changed"], false);
+    }
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
+}
+
+#[test]
+fn test_identity_with_a_dot_or_slash_uses_the_normal_path_escape() {
+    let temp_dir = TempDir::new().unwrap();
+    let config_path = write_temp(&temp_dir, "dotted.json", "{\"items\":[]}\n");
+    let declared = ["--id-at", "/items", "--id-field", "id"];
+    for (identifier, address) in [("case.add", "/items/case.add"), ("a/b~c", "/items/a~1b~0c")] {
+        let item = serde_json::json!({"id": identifier, "name": "value"}).to_string();
+        let mut args = vec!["add", config_path.as_str(), "/items", "--json", &item];
+        args.extend(declared);
+        assert!(run(&args).status.success(), "{identifier}");
+
+        let name = format!("{address}/name");
+        let mut args = vec!["value", config_path.as_str(), name.as_str()];
+        args.extend(declared);
+        assert_eq!(run(&args).stdout, b"value", "{identifier}");
+
+        let mut args = vec!["paths", config_path.as_str(), "/items"];
+        args.extend(declared);
+        assert_eq!(run(&args).stdout, format!("{address}\n").as_bytes());
+
+        let mut args = vec!["unset", config_path.as_str(), address];
+        args.extend(declared);
+        assert!(run(&args).status.success(), "{identifier}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(config_path).unwrap(),
+        "{\"items\":[]}\n"
+    );
+}
+
+#[test]
+fn test_unset_refuses_a_duplicate_identity_without_changing_source() {
+    let temp_dir = TempDir::new().unwrap();
+    let cases = [
+        (
+            "duplicates.json",
+            "{\n  \"items\": [\n    {\"id\": \"same\", \"secret\": \"first\"},\n    {\"id\": \"same\", \"secret\": \"second\"}\n  ]\n}\n",
+        ),
+        #[cfg(feature = "yaml")]
+        (
+            "duplicates.yaml",
+            "items:\n  - id: same\n    secret: first\n  - id: same\n    secret: second\n",
+        ),
+    ];
+
+    for (name, source) in cases {
+        let config_path = write_temp(&temp_dir, name, source);
+        let removed = run(&[
+            "unset",
+            &config_path,
+            "/items/same",
+            "--id-at",
+            "/items",
+            "--id-field",
+            "id",
+        ]);
+
+        assert_eq!(removed.status.code(), Some(1), "{name}: {removed:?}");
+        assert_eq!(error_code(&removed), "document_ambiguous_match");
+        assert!(!String::from_utf8_lossy(&removed.stderr).contains("first"));
+        assert!(!String::from_utf8_lossy(&removed.stderr).contains("second"));
+        assert_eq!(std::fs::read_to_string(config_path).unwrap(), source);
+    }
+}
+
+/// A declaration over something that is not an array is a structural fault.
+#[test]
+fn test_identity_declared_on_a_non_array_is_a_structural_error() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = "{\"items\":\"not an array\"}\n";
+    let config_path = write_temp(&temp_dir, "scalar-items.json", source);
+
+    let removed = run(&[
+        "unset",
+        &config_path,
+        "/items/same",
+        "--id-at",
+        "/items",
+        "--id-field",
+        "id",
+    ]);
+
+    assert_eq!(removed.status.code(), Some(1), "{removed:?}");
+    assert_eq!(error_code(&removed), "document_type_mismatch");
+    assert_eq!(std::fs::read_to_string(config_path).unwrap(), source);
+}
+
+#[test]
+fn test_keyed_edits_on_a_nested_path() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = "{\n  \"cfg\": {\n    \"users\": [\n      {\"uid\": \"a\", \"role\": \"admin\"}\n    ]\n  }\n}\n";
+    let config_path = write_temp(&temp_dir, "config.json", source);
+
+    let added = run(&[
+        "add",
+        &config_path,
+        "/cfg/users",
+        "--json",
+        r#"{"uid":"bob","role":"dev"}"#,
+        "--id-at",
+        "/cfg/users",
+        "--id-field",
+        "uid",
+    ]);
+    assert!(added.status.success(), "{added:?}");
+    let removed = run(&[
+        "unset",
+        &config_path,
+        "/cfg/users/a",
+        "--id-at",
+        "/cfg/users",
+        "--id-field",
+        "uid",
+    ]);
+    assert!(removed.status.success(), "{removed:?}");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        parsed["cfg"]["users"],
+        serde_json::json!([{"uid":"bob","role":"dev"}])
+    );
+}
+
+/// A secret never sits on argv: every literal spelling is refused at a
+/// protected destination, and the error never suggests one or repeats it.
+#[test]
+fn a_secret_cannot_be_written_from_argv() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = "{\"list_secret\":[],\"db\":{},\"PASSWORD\":\"\"}\n";
+    let config_path = write_temp(&temp_dir, "secrets.json", source);
+    let canary = "argv_canary";
+    let object = r#"{"inner_secret":"argv_canary"}"#;
+    let url = "https://u:argv_canary@h/";
+    for arguments in [
+        vec!["set", &config_path, "/password_secret", canary],
+        vec!["set", &config_path, "/password_secret", "--text", canary],
+        vec![
+            "set",
+            &config_path,
+            "/password_secret",
+            "--json",
+            "\"argv_canary\"",
+        ],
+        vec![
+            "set",
+            &config_path,
+            "/PASSWORD",
+            canary,
+            "--secret-name",
+            "PASSWORD",
+        ],
+        vec!["set", &config_path, "/db", "--json", object],
+        vec!["set", &config_path, "/home_url", url],
+        vec!["add", &config_path, "/list_secret", canary],
+    ] {
+        let output = run(&arguments);
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(error_code(&output), "document_secret_argv", "{arguments:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains(canary), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
+    }
+    // Nothing secret is on argv for a blank.
+    for value in [&["--text", ""][..], &["--json", "null"][..]] {
+        let mut arguments = vec!["set", config_path.as_str(), "/password_secret"];
+        arguments.extend(value);
+        let output = run(&arguments);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+    }
+}
+
+/// `--text-env` and `--text-prompt` only feed secret destinations.
+#[test]
+fn protected_sources_are_refused_at_an_open_destination() {
+    let temp_dir = TempDir::new().unwrap();
+    let source = "{\"name\":\"demo\"}\n";
+    let config_path = write_temp(&temp_dir, "config.json", source);
+    for channel in [
+        &["--text-env", "AFDATA_TEST_UNSET"][..],
+        &["--text-prompt"][..],
+    ] {
+        let mut arguments = vec!["set", config_path.as_str(), "/name"];
+        arguments.extend(channel);
+        let output = run(&arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+        assert_eq!(error_code(&output), "document_usage_error");
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
+    }
+    // And only `set` takes them.
+    for arguments in [
+        vec!["add", &config_path, "/l", "--text-env", "X"],
+        vec!["array", "--text-env", "X"],
+        vec!["emit", "result", "--text-prompt"],
+    ] {
+        let output = run(&arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+    }
+}
+
+#[test]
+fn a_secret_never_replaces_a_collection_without_replace() {
+    let dir = TempDir::new().unwrap();
+    let original = "{\"db\":{\"host\":\"h\"}}\n";
+    let path = write_temp(&dir, "s.json", original);
+    let output = afdata()
+        .args([
+            "set",
+            path.as_str(),
+            "/db",
+            "--text-env",
+            "AFDATA_TEST_SECRET",
+            "--secret-name",
+            "db",
+        ])
+        .env("AFDATA_TEST_SECRET", "x")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(error_code(&output), "document_usage_error");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+fn test_read_commands_can_address_a_keyed_list_by_identity() {
+    let document =
+        br#"{"identities":[{"identity":"me","email":"a@x"},{"identity":"you","email":"b@x"}]}"#;
+    let declared = ["--id-at", "/identities", "--id-field", "identity"];
+    let read = |arguments: &[&str], document: &[u8]| {
+        let mut arguments = arguments.to_vec();
+        arguments.extend(declared);
+        run_with_stdin(&arguments, document)
+    };
+
+    // Undeclared, an array takes indices only.
+    let refused = run_with_stdin(&["value", "-", "/identities/me/email"], document);
+    assert_eq!(error_code(&refused), "document_invalid_path");
+
+    let resolved = read(&["value", "-", "/identities/me/email"], document);
+    assert!(resolved.status.success(), "{resolved:?}");
+    assert_eq!(resolved.stdout, b"a@x");
+    let keys = read(&["keys", "-", "/identities/you"], document);
+    assert_eq!(keys.stdout, b"email\nidentity\n", "{keys:?}");
+    let names = read(&["keys", "-", "/identities"], document);
+    assert_eq!(names.stdout, b"me\nyou\n", "{names:?}");
+    let got = read(&["get", "-", "/identities/you/email"], document);
+    assert_eq!(json_stdout(&got)["result"]["value"], "b@x");
+
+    let missing = read(&["value", "-", "/identities/nobody/email"], document);
+    assert_eq!(error_code(&missing), "document_identity_not_found");
+
+    let duplicates =
+        br#"{"identities":[{"identity":"me","email":"first"},{"identity":"me","email":"second"}]}"#;
+    let ambiguous = read(&["value", "-", "/identities/me/email"], duplicates);
+    assert!(!ambiguous.status.success(), "{ambiguous:?}");
+    assert_eq!(error_code(&ambiguous), "document_ambiguous_match");
+    assert!(!String::from_utf8_lossy(&ambiguous.stderr).contains("first"));
+    assert!(!String::from_utf8_lossy(&ambiguous.stderr).contains("second"));
+
+    // A missing or non-string identity is a structural fault, not a miss.
+    for broken in [
+        &br#"{"identities":[{"other":1}]}"#[..],
+        br#"{"identities":[{"identity":3}]}"#,
+    ] {
+        let output = read(&["has", "-", "/identities/me"], broken);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(error_code(&output), "document_identity_invalid");
+    }
+}
+
+/// Every address `paths` emits under a declared identity reads and writes
+/// back under the same declaration.
+#[test]
+fn test_identified_paths_round_trip_through_the_write_verbs() {
+    let temp_dir = TempDir::new().unwrap();
+    let file = write_temp(
+        &temp_dir,
+        "identities.json",
+        r#"{"identities":[{"identity":"me","email":"a@b.c"},{"identity":"you","email":"d@e.f"}]}"#,
+    );
+    let declared = ["--id-at", "/identities", "--id-field", "identity"];
+    let call = |arguments: &[&str]| {
+        let mut arguments = arguments.to_vec();
+        arguments.extend(declared);
+        run(&arguments)
+    };
+
+    let listed = call(&["paths", &file, "/identities/me"]);
+    assert!(listed.status.success(), "{listed:?}");
+    assert_eq!(
+        listed.stdout,
+        b"/identities/me/email\n/identities/me/identity\n"
+    );
+
+    let written = call(&["set", &file, "/identities/me/email", "z"]);
+    assert!(written.status.success(), "{written:?}");
+    assert_eq!(call(&["value", &file, "/identities/me/email"]).stdout, b"z");
+    assert_eq!(
+        call(&["value", &file, "/identities/you/email"]).stdout,
+        b"d@e.f"
+    );
+
+    let removed = call(&["unset", &file, "/identities/me/email"]);
+    assert!(removed.status.success(), "{removed:?}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        r#"{"identities":[{"identity":"me"},{"identity":"you","email":"d@e.f"}]}"#
+    );
+}
+
+#[test]
+fn test_write_verbs_refuse_ambiguous_and_missing_identities() {
+    let temp_dir = TempDir::new().unwrap();
+    let file = write_temp(
+        &temp_dir,
+        "dupes.json",
+        r#"{"xs":[{"id":"me","v":1},{"id":"me","v":2}]}"#,
+    );
+    let before = std::fs::read_to_string(&file).unwrap();
+
+    for verb in [
+        vec!["set", &file, "/xs/me/v", "--json", "9"],
+        vec!["unset", &file, "/xs/me/v"],
+    ] {
+        let mut arguments = verb.clone();
+        arguments.extend(["--id-at", "/xs", "--id-field", "id"]);
+        let refused = run(&arguments);
+        assert!(!refused.status.success(), "{verb:?}: {refused:?}");
+        assert_eq!(error_code(&refused), "document_ambiguous_match", "{verb:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+
+    let file = write_temp(&temp_dir, "one.json", r#"{"xs":[{"id":"me","v":1}]}"#);
+    let missing = run(&[
+        "set",
+        &file,
+        "/xs/nobody/v",
+        "x",
+        "--id-at",
+        "/xs",
+        "--id-field",
+        "id",
+    ]);
+    assert_eq!(error_code(&missing), "document_identity_not_found");
+}
+
+/// The same edit through a format whose writer preserves source.
+#[cfg(feature = "yaml")]
+#[test]
+fn test_identified_write_preserves_yaml_source() {
+    let temp_dir = TempDir::new().unwrap();
+    let file = write_temp(
+        &temp_dir,
+        "hosts.yaml",
+        "# fleet\nhosts:\n  - name: alpha   # first\n    port: 1\n  - name: beta\n    port: 2\n",
+    );
+    let written = run(&[
+        "set",
+        &file,
+        "/hosts/beta/port",
+        "--json",
+        "9",
+        "--id-at",
+        "/hosts",
+        "--id-field",
+        "name",
+    ]);
+    assert!(written.status.success(), "{written:?}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "# fleet\nhosts:\n  - name: alpha   # first\n    port: 1\n  - name: beta\n    port: 9\n"
+    );
+}
+
+/// Markdown names its blocks and sections by their text; naming a field with
+/// `--id-field` is the more specific statement, and it means exact match.
+#[cfg(feature = "markdown")]
+#[test]
+fn test_explicit_identity_overrides_the_format_rule() {
+    let temp_dir = TempDir::new().unwrap();
+    let readme = write_temp(&temp_dir, "README.md", "# T\n\n## A Quick Look\n\nx.\n");
+    let builtin = run(&[
+        "value",
+        &readme,
+        "/h1/0/h2/look/text",
+        "--input-format",
+        "markdown",
+    ]);
+    assert_eq!(String::from_utf8_lossy(&builtin.stdout), "A Quick Look");
+
+    let declared = |path: &str| {
+        run(&[
+            "value",
+            &readme,
+            path,
+            "--input-format",
+            "markdown",
+            "--id-at",
+            "/h1/0/h2",
+            "--id-field",
+            "text",
+        ])
+    };
+    let exact = declared("/h1/0/h2/look/text");
+    assert!(!exact.status.success(), "{exact:?}");
+    assert_eq!(error_code(&exact), "document_identity_not_found");
+    let full = declared("/h1/0/h2/A Quick Look/text");
+    assert_eq!(String::from_utf8_lossy(&full.stdout), "A Quick Look");
+}
+
+#[test]
+fn test_keys_and_paths_list_declared_identities() {
+    let temp_dir = TempDir::new().unwrap();
+    let path = write_temp(
+        &temp_dir,
+        "runtimes.json",
+        "{\"runtimes\":[{\"name\":\"alpha 2.0\",\"ok\":true},{\"name\":\"beta\",\"ok\":false}]}\n",
+    );
+    let declared = ["--id-at", "/runtimes", "--id-field", "name"];
+    let call = |arguments: &[&str]| {
+        let mut arguments = arguments.to_vec();
+        arguments.extend(declared);
+        run(&arguments)
+    };
+    let keys = call(&["keys", &path, "/runtimes"]);
+    assert_eq!(keys.stdout, b"alpha 2.0\nbeta\n", "{keys:?}");
+    let paths = call(&["paths", &path, "/runtimes"]);
+    assert_eq!(paths.stdout, b"/runtimes/alpha 2.0\n/runtimes/beta\n");
+    let got = call(&["value", &path, "/runtimes/alpha 2.0/ok"]);
+    assert_eq!(got.stdout, b"true", "{got:?}");
+    assert_eq!(run(&["keys", &path, "/runtimes"]).stdout, b"0\n1\n");
+}
+
+/// A declaration reaches one array: nested arrays still take indices.
+#[test]
+fn test_identity_declaration_does_not_leak_into_nested_arrays() {
+    let temp_dir = TempDir::new().unwrap();
+    let ports = write_temp(
+        &temp_dir,
+        "ports.json",
+        "{\"servers\":[{\"name\":\"web\",\"ports\":[80,443]},{\"name\":\"db\",\"ports\":[5432]}]}\n",
+    );
+    let declared = ["--id-at", "/servers", "--id-field", "name"];
+    for (command, expected) in [("keys", "0\n1\n"), ("count", "2")] {
+        let mut args = vec![command, ports.as_str(), "/servers/web/ports"];
+        args.extend(declared);
+        let output = run(&args);
+        assert_eq!(output.stdout, expected.as_bytes(), "{output:?}");
+    }
+}
+
+#[test]
+fn test_identity_listing_errors_leave_stdout_empty() {
+    let temp_dir = TempDir::new().unwrap();
+    for (name, contents, code) in [
+        (
+            "missing.json",
+            "{\"a\":[{\"name\":\"x\"},{\"other\":1}]}\n",
+            "document_identity_invalid",
+        ),
+        (
+            "num.json",
+            "{\"a\":[{\"name\":3}]}\n",
+            "document_identity_invalid",
+        ),
+        (
+            "dup.json",
+            "{\"a\":[{\"name\":\"x\"},{\"name\":\"y\"},{\"name\":\"x\"}]}\n",
+            "document_ambiguous_match",
+        ),
+    ] {
+        let path = write_temp(&temp_dir, name, contents);
+        for command in ["keys", "paths"] {
+            let out = run(&[command, &path, "/a", "--id-at", "/a", "--id-field", "name"]);
+            assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+            assert!(out.stdout.is_empty());
+            assert_eq!(error_code(&out), code, "{name} {command}");
+        }
+    }
+}
+
+#[test]
+fn object_rejects_a_repeated_field() {
+    let output = run(&["object", "--field", "email", "1", "--field", "email", "2"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(error_code(&output), "cli_invalid_argument_value");
+}
+
+#[test]
+fn object_takes_any_field_name() {
+    for field in ["", "a=b", "a.b", "a#b", "two words", "é", "--key"] {
+        let flag = format!("--field={field}");
+        let output = run(&["object", &flag, "v"]);
+        assert!(output.status.success(), "{field:?}: {output:?}");
+        let parsed = json_stdout(&output);
+        assert_eq!(parsed[field], "v", "{field:?}");
+    }
+}
+
+#[test]
+fn object_rejects_bad_json_duplicates_and_unpaired_fields() {
+    for arguments in [
+        &["object", "--field", "a", "--json", "{nope"][..],
+        &["object", "--field", "a", "1", "--field", "a", "2"],
+        &["object", "--field", "a", "1", "--field", "a", "--json", "2"],
+        &["object", "no-field"],
+        &["object", "--field", "a"],
+        &["object", "--field", "a", "--field", "b", "x"],
+        &["object", "--field", "a", "x", "y"],
+        &["object", "--json", "1"],
+        &["object", "--field", "a", "--reveal-secret", "x"],
+    ] {
+        assert_usage_rejected(&run(arguments));
+    }
+}
+
+#[test]
+fn object_accepts_secret_named_keys_given_as_literals() {
+    // An explicit literal is built as given; nothing masks it.
+    let output = run(&["object", "--field", "api_key_secret", "sk-argv"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(json_stdout(&output)["api_key_secret"], "sk-argv");
+}
+
+/// One item means the same value in every command that takes one.
+#[test]
+fn an_item_reads_the_same_through_every_channel_and_command() {
+    let dir = TempDir::new().unwrap();
+    let text = "line\n\\back é";
+    let text_file = write_temp(&dir, "value.txt", text);
+    let json_file = write_temp(&dir, "value.json", r#"{"a":[1,null]}"#);
+    let structured = serde_json::json!({"a":[1,null]});
+    let cases: [(&[&str], serde_json::Value); 4] = [
+        (&["--text-file", &text_file], serde_json::json!(text)),
+        (&["--json-file", &json_file], structured.clone()),
+        (&["--text", text], serde_json::json!(text)),
+        (&["--json", r#"{"a":[1,null]}"#], structured),
+    ];
+    for (item, expected) in cases {
+        let mut args = vec!["array"];
+        args.extend(item);
+        assert_eq!(
+            json_stdout(&run(&args)),
+            serde_json::json!([expected]),
+            "{item:?}"
+        );
+        let mut args = vec!["object", "--field", "k"];
+        args.extend(item);
+        assert_eq!(
+            json_stdout(&run(&args)),
+            serde_json::json!({ "k": expected }),
+            "{item:?}"
+        );
+        let mut args = vec!["emit", "result"];
+        args.extend(item);
+        assert_eq!(json_stdout(&run(&args))["result"], expected, "{item:?}");
+
+        let target = write_temp(&dir, "doc.json", "{\"l\":[]}\n");
+        let mut args = vec!["set", target.as_str(), "/k"];
+        args.extend(item);
+        assert!(run(&args).status.success(), "{item:?}");
+        let mut args = vec!["add", target.as_str(), "/l"];
+        args.extend(item);
+        assert!(run(&args).status.success(), "{item:?}");
+        assert_eq!(
+            json_stdout(&run(&["read", &target])),
+            serde_json::json!({"k": expected, "l": [expected]}),
+            "{item:?}"
+        );
+    }
+}
+
+/// An external value that is protected, or lands somewhere protected, is
+/// refused whole, never masked.
+#[test]
+fn constructors_refuse_protected_external_data_without_reveal() {
+    for (arguments, stdin) in [
+        (
+            &["object", "--field", "k_secret", "--json-file", "-"][..],
+            &b"\"canary\""[..],
+        ),
+        (
+            &["object", "--field", "k", "--json-file", "-"],
+            br#"{"t_secret":"canary"}"#,
+        ),
+        (&["array", "--json-file", "-"], br#"{"t_secret":"canary"}"#),
+        (
+            &["object", "--field", "home_url", "--text-file", "-"],
+            b"https://u:canary@h/",
+        ),
+        (
+            &[
+                "object",
+                "--field",
+                "TOKEN",
+                "--text-file",
+                "-",
+                "--secret-name",
+                "TOKEN",
+            ],
+            b"canary",
+        ),
+    ] {
+        let output = run_with_stdin(arguments, stdin);
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+        assert_eq!(error_code(&output), "document_secret_redacted");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("canary"));
+
+        let mut revealed = arguments.to_vec();
+        revealed.insert(1, "--reveal-secret");
+        let output = run_with_stdin(&revealed, stdin);
+        assert!(output.status.success(), "{revealed:?}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("canary"));
+    }
+}
+
+#[test]
+fn construction_and_read_verbs_reject_output_options() {
+    for args in [
+        &["object", "--output", "yaml"][..],
+        &["object", "--output-to", "stdout"][..],
+        &["array", "--output", "yaml"][..],
+        &["array", "--output-to", "stderr"][..],
+        &["read", "-", "--output", "yaml"][..],
+        &["read", "-", "--output-to", "stdout"][..],
+        &["has", "-", "/a", "--output", "yaml"][..],
+        &["has", "-", "/a", "--output-to", "stdout"][..],
+        &["count", "-", "/a", "--output", "yaml"][..],
+        &["count", "-", "/a", "--output-to", "stdout"][..],
+    ] {
+        assert_usage_rejected(&run_with_stdin(args, b"{\"a\":1}"));
+    }
+}
+
+#[test]
+fn read_prints_bare_subtrees_and_round_trips() {
+    let temp_dir = TempDir::new().unwrap();
+    let path = write_temp(
+        &temp_dir,
+        "doc.json",
+        r#"{"obj":{"k":[1,2.50],"s":"v"},"arr":[1,"two"],"str":"hi","n":3}"#,
+    );
+    for (key, expected) in [
+        ("/obj", r#"{"k":[1,2.50],"s":"v"}"#),
+        ("/arr", r#"[1,"two"]"#),
+        ("/str", r#""hi""#),
+        ("/n", "3"),
+        ("/obj/k/1", "2.50"),
+    ] {
+        let output = run(&["read", &path, key]);
+        assert!(output.status.success(), "{key}");
+        assert_eq!(output.stdout, format!("{expected}\n").as_bytes(), "{key}");
+        let again = run_with_stdin(&["read", "-"], &output.stdout);
+        assert_eq!(again.stdout, output.stdout, "{key}");
+    }
+    let whole = run(&["read", &path]);
+    assert!(whole.status.success());
+    let again = run_with_stdin(&["read", "-"], &whole.stdout);
+    assert_eq!(again.stdout, whole.stdout);
+
+    let missing = run(&["read", &path, "/nope"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert_eq!(error_code(&missing), "document_path_not_found");
+}
+
+/// `read --to` converts, exactly or not at all.
+#[cfg(all(feature = "toml", feature = "yaml"))]
+#[test]
+fn read_to_another_format_is_exact_or_refused() {
+    let source = br#"{"a":{"b":[1,"true"]},"s":"no"}"#;
+    for format in ["json", "yaml", "toml"] {
+        let written = run_with_stdin(&["read", "-", "--to", format], source);
+        assert!(written.status.success(), "{format}: {written:?}");
+        let back = run_with_stdin(&["read", "-", "--input-format", format], &written.stdout);
+        assert_eq!(
+            json_stdout(&back),
+            serde_json::from_slice::<serde_json::Value>(source).unwrap(),
+            "{format}"
+        );
+    }
+    for (format, input) in [
+        ("toml", &br#"{"a":null}"#[..]),
+        ("toml", b"[1]"),
+        ("dotenv", br#"{"a":1}"#),
+        ("ini", br#"{"a":{"b":{"c":"d"}}}"#),
+    ] {
+        let output = run_with_stdin(&["read", "-", "--to", format], input);
+        assert_eq!(output.status.code(), Some(1), "{format}: {output:?}");
+        assert!(output.stdout.is_empty(), "{format}");
+    }
+}
+
+#[test]
+fn read_refuses_protected_data_where_get_masks_it() {
+    const DOC: &[u8] = br#"{"db":{"host":"h","pass_secret":"hunter2"},"top_secret":"t"}"#;
+    for path in ["", "/db", "/db/pass_secret", "/top_secret"] {
+        let output = run_with_stdin(&["read", "-", path], DOC);
+        assert_eq!(output.status.code(), Some(1), "{path}: {output:?}");
+        assert!(output.stdout.is_empty(), "{path}");
+        assert_eq!(error_code(&output), "document_secret_redacted", "{path}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("hunter2"));
+    }
+    assert_eq!(
+        run_with_stdin(&["read", "-", "/db/host"], DOC).stdout,
+        b"\"h\"\n"
+    );
+    let masked = run_with_stdin(&["get", "-", "/db"], DOC);
+    assert_eq!(
+        json_stdout(&masked)["result"]["value"]["pass_secret"],
+        "***"
+    );
+
+    let revealed = run_with_stdin(&["read", "-", "/db", "--reveal-secret"], DOC);
+    assert_eq!(
+        revealed.stdout,
+        b"{\"host\":\"h\",\"pass_secret\":\"hunter2\"}\n"
+    );
+    // A string that merely equals the mask is data and passes.
+    assert_eq!(
+        run_with_stdin(&["read", "-"], br#"{"a":"***"}"#).stdout,
+        b"{\"a\":\"***\"}\n"
+    );
+}
+
+#[test]
+fn read_default_replaces_a_missing_or_null_path_with_compact_json() {
+    const DOC: &[u8] = br#"{"o":{"k":1},"z":null,"list":[{"id":"x","v":1}]}"#;
+    // The default is parsed and re-serialized, not echoed byte for byte.
+    for key in ["/missing", "/o/missing/deeper", "/z"] {
+        let output = run_with_stdin(&["read", "-", key, "--default", "[ 1 , 2 ]"], DOC);
+        assert_eq!(output.status.code(), Some(0), "{key}: {output:?}");
+        assert_eq!(output.stdout, b"[1,2]\n", "{key}");
+        assert!(output.stderr.is_empty(), "{key}");
+    }
+    let named = run_with_stdin(
+        &[
+            "read",
+            "-",
+            "/list/nope",
+            "--id-at",
+            "/list",
+            "--id-field",
+            "id",
+            "--default",
+            "{}",
+        ],
+        DOC,
+    );
+    assert_eq!(named.status.code(), Some(0), "{named:?}");
+    assert_eq!(named.stdout, b"{}\n");
+
+    // A present value ignores the default.
+    let present = run_with_stdin(&["read", "-", "/o", "--default", "[]"], DOC);
+    assert_eq!(present.stdout, b"{\"k\":1}\n");
+    let present = run_with_stdin(&["read", "-", "/list/0/v", "--default", "[]"], DOC);
+    assert_eq!(present.stdout, b"1\n");
+}
+
+#[test]
+fn read_default_does_not_hide_ambiguity_bad_defaults_or_unreadable_documents() {
+    const DOC: &[u8] = br#"{"list":[{"id":"x"},{"id":"x"}],"s":"v"}"#;
+    let ambiguous = run_with_stdin(
+        &[
+            "read",
+            "-",
+            "/list/x",
+            "--id-at",
+            "/list",
+            "--id-field",
+            "id",
+            "--default",
+            "[]",
+        ],
+        DOC,
+    );
+    assert_eq!(ambiguous.status.code(), Some(1));
+    assert!(ambiguous.stdout.is_empty());
+    assert_eq!(error_code(&ambiguous), "document_ambiguous_match");
+
+    // An invalid default is refused even when the path exists.
+    for key in ["/s", "/missing"] {
+        let bad = run_with_stdin(&["read", "-", key, "--default", "{bad"], DOC);
+        assert_eq!(bad.status.code(), Some(2), "{key}");
+        assert!(bad.stdout.is_empty(), "{key}");
+        assert_eq!(error_code(&bad), "cli_invalid_argument_value", "{key}");
+    }
+
+    let temp_dir = TempDir::new().unwrap();
+    let absent = temp_dir.path().join("absent.json");
+    let unreadable = run(&["read", absent.to_str().unwrap(), "/a", "--default", "[]"]);
+    assert_eq!(unreadable.status.code(), Some(1));
+    assert!(unreadable.stdout.is_empty());
+    assert_eq!(error_code(&unreadable), "document_io_failed");
+
+    let parse = run_with_stdin(&["read", "-", "/a", "--default", "[]"], b"{broken");
+    assert_eq!(parse.status.code(), Some(1));
+    assert!(parse.stdout.is_empty());
+    assert_eq!(error_code(&parse), "document_parse_failed");
+
+    // Without --default a miss is still an error.
+    let plain = run_with_stdin(&["read", "-", "/missing"], DOC);
+    assert_eq!(error_code(&plain), "document_path_not_found");
+}
+
+#[test]
+fn values_missing_ok_forgives_a_missing_each_parent_only() {
+    const DOC: &[u8] = br#"{"a":{"e":[],"z":null,"l":["x","y"],"o":[{"n":"p"},{"m":1}]},"s":"v"}"#;
+    let each = |parent: &str, extra: &[&str]| {
+        let mut args = vec!["values", "-", "", "--each", parent];
+        args.extend(extra);
+        run_with_stdin(&args, DOC)
+    };
+    let plain = each("/a/nope", &[]);
+    assert_eq!(plain.status.code(), Some(1));
+    assert!(plain.stdout.is_empty());
+    assert_eq!(error_code(&plain), "document_path_not_found");
+
+    for parent in ["/a/nope", "/nope/deeper", "/nope", "/a/z", "/a/e"] {
+        let output = each(parent, &["--missing-ok"]);
+        assert_eq!(output.status.code(), Some(0), "{parent}: {output:?}");
+        assert!(output.stdout.is_empty(), "{parent}");
+        assert!(output.stderr.is_empty(), "{parent}");
+    }
+
+    // A scalar where a container is needed is still an error, and so is a
+    // path through one.
+    let scalar = each("/s", &["--missing-ok"]);
+    assert_eq!(scalar.status.code(), Some(1));
+    assert_eq!(error_code(&scalar), "document_not_container");
+    let through = each("/s/x", &["--missing-ok"]);
+    assert_eq!(error_code(&through), "document_type_mismatch");
+
+    // Leaf misses stay with --default-text, with or without --missing-ok.
+    let leaf = run_with_stdin(
+        &["values", "-", "/n", "--each", "/a/o", "--missing-ok"],
+        DOC,
+    );
+    assert_eq!(leaf.status.code(), Some(1));
+    assert!(leaf.stdout.is_empty());
+    assert_eq!(error_code(&leaf), "document_path_not_found");
+    let filled = run_with_stdin(
+        &["values", "-", "/n", "--each", "/a/o", "--default-text", ""],
+        DOC,
+    );
+    assert_eq!(filled.stdout, b"p\n\n", "{filled:?}");
+    let named = run_with_stdin(&["values", "-", "/a/nope"], DOC);
+    assert_eq!(error_code(&named), "document_path_not_found");
+    // --missing-ok belongs to --each.
+    let output = run_with_stdin(&["values", "-", "/a/nope", "--missing-ok"], DOC);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+}
+
+#[test]
+fn path_encodes_each_segment_and_none_names_the_root() {
+    for (arguments, expected) in [
+        (&["path"][..], ""),
+        (&["path", ""], "/"),
+        (&["path", "packages", "", "version"], "/packages//version"),
+        (&["path", "a/b", "c~d"], "/a~1b/c~0d"),
+    ] {
+        let output = run(arguments);
+        assert_eq!(output.status.code(), Some(0), "{arguments:?}: {output:?}");
+        assert_eq!(output.stdout, expected.as_bytes(), "{arguments:?}");
+    }
+    for args in [
+        &["path", "a", "--output", "yaml"][..],
+        &["path", "a", "--output-to", "stdout"][..],
+    ] {
+        let output = run(args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn a_fallback_never_covers_a_path_through_a_scalar_or_null() {
+    for arguments in [
+        &["value", "-", "/b/version", "--default-text", "bare"][..],
+        &["value", "-", "/z/version", "--default-text", "bare"],
+        &[
+            "values",
+            "-",
+            "/b/version",
+            "/c/version",
+            "--default-text",
+            "",
+        ],
+        &["values", "-", "/x", "--each", "/b/x", "--missing-ok"],
+        &["read", "-", "/s/version", "--default", "[]"],
+        &["has", "-", "/b/version"],
+        &["keys", "-", "/z/version", "--missing-ok"],
+        &["count", "-", "/s/version", "--missing-ok"],
+    ] {
+        let output = run_with_stdin(arguments, SCALAR_MIDDLE_DOC);
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+        assert_eq!(
+            error_code(&output),
+            "document_type_mismatch",
+            "{arguments:?}"
+        );
+    }
+    // The reachable shape still reads normally.
+    let output = run_with_stdin(
+        &["value", "-", "/c/version", "--default-text", "bare"],
+        SCALAR_MIDDLE_DOC,
+    );
+    assert_eq!(output.stdout, b"2");
+}
+
+#[test]
+fn read_default_needs_a_path() {
+    let dir = TempDir::new().unwrap();
+    let file = write_temp(&dir, "doc.json", r#"{"a":1}"#);
+    let output = run(&["read", &file]);
+    assert_eq!(output.stdout, b"{\"a\":1}\n");
+    let output = run(&["read", &file, "/missing", "--default", "[]"]);
+    assert_eq!(output.stdout, b"[]\n");
+    let output = run(&["read", &file, "--default", "[]"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(error_code(&output), "cli_unregistered_combination");
+}
+
+#[cfg(feature = "toml")]
+#[test]
+fn toml_inline_array_of_tables_takes_add_and_unset() {
+    let dir = TempDir::new().unwrap();
+    let path = write_temp(&dir, "inline.toml", "deps = [{ name = \"a\" }]\n");
+    let output = run(&["add", &path, "/deps", "--json", r#"{"name":"b"}"#]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        run(&["read", &path, "/deps"]).stdout,
+        b"[{\"name\":\"a\"},{\"name\":\"b\"}]\n"
+    );
+    let output = run(&[
+        "unset",
+        &path,
+        "/deps/a",
+        "--id-at",
+        "/deps",
+        "--id-field",
+        "name",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        run(&["read", &path, "/deps"]).stdout,
+        b"[{\"name\":\"b\"}]\n"
+    );
+}
+
+/// A malformed `--json` is an argument error: exit 2, decided before the
+/// target is opened, so a missing file does not change the answer.
+#[test]
+fn malformed_json_is_an_argument_error_before_any_io() {
+    let dir = TempDir::new().unwrap();
+    let existing = write_temp(&dir, "doc.yaml", "a: 1\n");
+    let missing = dir.path().join("missing.yaml");
+    let missing = missing.to_str().unwrap();
+    for target in [existing.as_str(), missing] {
+        for value in ["abc", "{bad", "1 2"] {
+            for arguments in [
+                vec!["set", target, "/a", "--json", value],
+                vec!["add", target, "/a", "--json", value],
+            ] {
+                let output = run(&arguments);
+                assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+                assert_eq!(error_code(&output), "cli_invalid_argument_value");
+                let message = json_stderr(&output)["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                assert!(!message.contains(value), "{message}");
+            }
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "a: 1\n");
+}
+
+#[test]
+fn validate_checks_built_in_contracts_only_when_named() {
+    let spec = agent_first_data::CliSpec::new("sample", "1.0.0")
+        .command(agent_first_data::CommandSpec::root());
+    let spec = serde_json::to_vec(&spec).unwrap();
+    let output = run_with_stdin(&["validate", "-", "--contract", "cli-spec"], &spec);
+    assert!(output.status.success(), "{output:?}");
+
+    let help = run(&["--help", "--output", "json"]);
+    assert!(help.status.success(), "{help:?}");
+    let output = run_with_stdin(&["validate", "-", "--contract", "cli-help"], &help.stdout);
+    assert!(output.status.success(), "{output:?}");
+    let mut bad_help = json_stdout(&help);
+    bad_help["result"]["help"]["command_path"] = serde_json::Value::Null;
+    let output = run_with_stdin(
+        &["validate", "-", "--contract", "cli-help"],
+        &serde_json::to_vec(&bad_help).unwrap(),
+    );
+    assert_eq!(
+        json_stderr(&output)["error"]["findings"][0]["pointer"],
+        "/result/help/command_path"
+    );
+
+    // Without --contract a document is judged as a protocol event.
+    let output = run_with_stdin(&["validate", "-"], &spec);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(error_code(&output), "validation_failed");
+    for arguments in [
+        vec!["validate", "-", "--contract", "other"],
+        vec!["validate", "-", "--contract", "cli-spec", "--strict"],
+        vec![
+            "validate",
+            "-",
+            "--contract",
+            "cli-spec",
+            "--schema",
+            "x.json",
+        ],
+        vec!["validate", "-", "--schema", "x.json", "--per-event"],
+    ] {
+        let output = run_with_stdin(&arguments, &spec);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+    }
+}
+
+#[test]
+fn constructors_take_values_from_files_and_stdin_in_argument_order() {
+    let folder = TempDir::new().unwrap();
+    let file = write_temp(&folder, "record.json", r#"{"a":2}"#);
+    let output = run_with_stdin(
+        &[
+            "array",
+            "first",
+            "--json-file",
+            &file,
+            "--json",
+            "false",
+            "--json-file",
+            "-",
+            "last",
+        ],
+        b"[42]",
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        json_stdout(&output),
+        serde_json::json!(["first", {"a":2}, false, [42], "last"])
+    );
+    let output = run_with_stdin(
+        &[
+            "object",
+            "--field",
+            "record",
+            "--json-file",
+            &file,
+            "--field",
+            "text",
+            "--text-file",
+            "-",
+        ],
+        b"true",
+    );
+    assert_eq!(
+        json_stdout(&output),
+        serde_json::json!({"record":{"a":2},"text":"true"})
+    );
+}
+
+#[test]
+fn constructors_report_source_errors() {
+    type ErrorCase<'a> = (&'a [&'a str], &'a [u8], i32, &'a str, &'a str);
+    let cases: &[ErrorCase<'_>] = &[
+        (
+            &["--json-file", "-", "--text-file", "-"],
+            b"{}",
+            2,
+            "cli_invalid_argument_value",
+            "stdin may only be named once",
+        ),
+        (
+            &["--json-fd", "7", "--text-fd", "7"],
+            b"",
+            2,
+            "cli_invalid_argument_value",
+            "may only be named once",
+        ),
+        (
+            &["--json-file", ""],
+            b"",
+            2,
+            "cli_invalid_argument_value",
+            "must not be empty",
+        ),
+        (
+            &["--json-file", "-", "--max-input-bytes", "2"],
+            b"[12]",
+            1,
+            "document_too_large",
+            "stdin",
+        ),
+        (
+            &["--json-file", "-"],
+            b"[",
+            1,
+            "document_parse_failed",
+            "stdin is not one valid JSON value",
+        ),
+        (
+            &["--json-file", "/nonexistent/value.json"],
+            b"",
+            1,
+            "value_source_unreadable",
+            "value.json",
+        ),
+    ];
+    for &(args, input, status, code, detail) in cases {
+        let output = run_with_stdin(&[&["array"], args].concat(), input);
+        assert_eq!(output.status.code(), Some(status), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(error_code(&output), code, "{args:?}");
+        let diagnostic = json_stderr(&output);
+        assert!(
+            diagnostic["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(detail),
+            "{diagnostic}"
+        );
+    }
 }

@@ -1,6 +1,6 @@
-//! Format-independent document values: dot-path get/set/add/remove, type-directed
-//! CLI-string coercion, keyed-list (slug-addressed array) helpers, and typed
-//! serde adapters, backed by pluggable JSON/TOML/YAML/dotenv/INI format readers
+//! Format-independent document values: JSON Pointer locate/set/append/unset,
+//! type-directed CLI-string coercion, declared array identities, and typed serde
+//! adapters, backed by pluggable JSON/TOML/YAML/dotenv/INI format readers
 //! and writers, plus a read-only CommonMark block reader.
 //!
 //! # Features
@@ -21,7 +21,7 @@
 pub mod coerce;
 pub mod error;
 pub mod file;
-pub mod keyed;
+pub mod identity;
 pub mod path;
 mod source;
 pub mod traverse;
@@ -38,15 +38,12 @@ pub use error::{DocumentError, DocumentResult};
 #[cfg(any(feature = "cli", feature = "schema-validate"))]
 pub use file::read_capped_file;
 pub use file::{CreateMode, CreateOptions, Document, DocumentFile, SymlinkPolicy};
-pub use keyed::{
-    Addressing, ArrayRule, KeyedList, MatchKind, add_keyed, remove_keyed, validate_array_slug,
-};
-pub use path::{PathStep, PatternSegment, join_path, parse_path, parse_path_pattern};
+pub use identity::{Addressing, ArrayIdentity, check_identities, identifiers};
+pub use path::{PathStep, join_path, parse_path};
 pub use traverse::{
-    Located, MissingContainer, expand_path_pattern, get_path, get_path_ref, locate,
-    locate_with_route, resolve_path, set_path, unset_path,
+    Located, children, get_path, get_path_ref, locate, locate_with_route, resolve_path, set_path,
+    unset_path,
 };
-pub(crate) use traverse::{append_position_refused, keyed_prefix_matches};
 pub use typed::{from_value, to_value};
 pub use value::Value;
 pub(crate) use value::non_finite_spelling;

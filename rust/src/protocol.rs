@@ -657,7 +657,7 @@ pub fn validate_protocol_stream(
             });
         }
         match event.get("kind").and_then(Value::as_str) {
-            Some("log") | Some("progress") => {
+            Some("log" | "progress") => {
                 if terminal_seen {
                     violations.push(violation(
                         "stream_non_terminal_after_terminal",
@@ -666,7 +666,7 @@ pub fn validate_protocol_stream(
                     ));
                 }
             }
-            Some("result") | Some("error") => {
+            Some("result" | "error") => {
                 if terminal_seen {
                     violations.push(violation(
                         "stream_duplicate_terminal",

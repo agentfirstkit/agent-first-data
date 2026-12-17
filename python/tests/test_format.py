@@ -7,39 +7,39 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from agent_first_data import (
-    json_result,
-    json_error,
-    json_progress,
-    json_log,
-    LogLevel,
-    EventBuildError,
-    validate_protocol_event,
-    validate_protocol_stream,
-    EventDecodeError,
-    DecodedResult,
     DecodedError,
-    DecodedProgress,
     DecodedLog,
-    decode_protocol_event,
-    RedactionPolicy,
-    PlainStyle,
-    OutputOptions,
+    DecodedProgress,
+    DecodedResult,
+    EventBuildError,
+    EventDecodeError,
+    LogLevel,
     OutputFormat,
-    redacted_value,
+    OutputOptions,
+    PlainStyle,
+    RedactionPolicy,
+    decode_protocol_event,
+    is_valid_bcp47,
+    is_valid_rfc3339,
+    is_valid_rfc3339_date,
+    is_valid_rfc3339_time,
+    json_error,
+    json_log,
+    json_progress,
+    json_result,
+    normalize_utc_offset,
     redact_argv,
     redact_url_secrets,
     redact_urls_in_text,
+    redacted_value,
     render,
-    normalize_utc_offset,
-    is_valid_rfc3339_date,
-    is_valid_rfc3339_time,
-    is_valid_rfc3339,
-    is_valid_bcp47,
+    validate_protocol_event,
+    validate_protocol_stream,
 )
 from agent_first_data.format import (
+    _extract_currency_code,
     _format_bytes_human,
     _format_with_commas,
-    _extract_currency_code,
 )
 
 FIXTURES_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "spec", "fixtures")
@@ -102,7 +102,13 @@ def test_redact_fixtures():
     for case in _load("redact.json"):
         name = case["name"]
         options = _redaction_options(case)
-        got = redacted_value(case["input"], secret_names=options.secret_names, url_names=options.url_names, reveal_names=options.reveal_names, policy=options.policy)
+        got = redacted_value(
+            case["input"],
+            secret_names=options.secret_names,
+            url_names=options.url_names,
+            reveal_names=options.reveal_names,
+            policy=options.policy,
+        )
         assert got == case["expected"], f"[redact/{name}] got {got!r}"
 
 
@@ -140,7 +146,9 @@ def test_redact_argv_fixtures():
             with pytest.raises(TypeError):
                 redact_argv(case["input"], reveal_names=options.reveal_names)  # type: ignore[call-arg]
             continue
-        assert not options.reveal_names, f"[redact_argv/{name}] reveal_names needs requires"
+        assert not options.reveal_names, (
+            f"[redact_argv/{name}] reveal_names needs requires"
+        )
         got = redact_argv(
             case["input"],
             secret_names=options.secret_names,
@@ -169,15 +177,25 @@ def test_redaction_options_fixtures():
         )
         assert got == expected, f"[redaction_options/{name}] value mismatch: {got}"
 
-        got_json = json.loads(render(case["input"], OutputFormat.JSON, options=output_options))
-        assert got_json == expected, f"[redaction_options/{name}] json mismatch: {got_json}"
+        got_json = json.loads(
+            render(case["input"], OutputFormat.JSON, options=output_options)
+        )
+        assert got_json == expected, (
+            f"[redaction_options/{name}] json mismatch: {got_json}"
+        )
 
         if "expected_yaml" in case:
             got_yaml = render(case["input"], OutputFormat.YAML, options=output_options)
-            assert got_yaml == case["expected_yaml"], f"[redaction_options/{name}] yaml mismatch: {got_yaml!r}"
+            assert got_yaml == case["expected_yaml"], (
+                f"[redaction_options/{name}] yaml mismatch: {got_yaml!r}"
+            )
         if "expected_plain" in case:
-            got_plain = render(case["input"], OutputFormat.PLAIN, options=output_options)
-            assert got_plain == case["expected_plain"], f"[redaction_options/{name}] plain mismatch: {got_plain!r}"
+            got_plain = render(
+                case["input"], OutputFormat.PLAIN, options=output_options
+            )
+            assert got_plain == case["expected_plain"], (
+                f"[redaction_options/{name}] plain mismatch: {got_plain!r}"
+            )
 
 
 def test_security_fixtures():
@@ -185,13 +203,16 @@ def test_security_fixtures():
     for case in fixture["redaction_cases"]:
         name = case["name"]
         output_options = _redaction_options(case)
-        assert redacted_value(
-            case["input"],
-            secret_names=output_options.secret_names,
-            url_names=output_options.url_names,
-            reveal_names=output_options.reveal_names,
-            policy=output_options.policy,
-        ) == case["expected"]
+        assert (
+            redacted_value(
+                case["input"],
+                secret_names=output_options.secret_names,
+                url_names=output_options.url_names,
+                reveal_names=output_options.reveal_names,
+                policy=output_options.policy,
+            )
+            == case["expected"]
+        )
         outputs = (
             render(case["input"], OutputFormat.JSON, options=output_options),
             render(case["input"], OutputFormat.YAML, options=output_options),
@@ -199,9 +220,13 @@ def test_security_fixtures():
         )
         for output in outputs:
             for needle in case["must_contain"]:
-                assert needle in output, f"[security/{name}] output missing {needle!r}: {output}"
+                assert needle in output, (
+                    f"[security/{name}] output missing {needle!r}: {output}"
+                )
             for needle in case["must_not_contain"]:
-                assert needle not in output, f"[security/{name}] output leaked {needle!r}: {output}"
+                assert needle not in output, (
+                    f"[security/{name}] output leaked {needle!r}: {output}"
+                )
 
 
 # --- URL fragments carry secrets too ---
@@ -289,7 +314,9 @@ def test_off_policy_disables_every_path():
 
 def test_absent_url_policy_matches_the_all_policy():
     url = "https://u:pw@h/cb?token_secret=abc#id_token_secret=xyz"
-    assert redact_url_secrets(url) == redact_url_secrets(url, policy=RedactionPolicy.All)
+    assert redact_url_secrets(url) == redact_url_secrets(
+        url, policy=RedactionPolicy.All
+    )
 
 
 # --- `_secret` stripping follows redaction ---
@@ -300,7 +327,9 @@ def _plain(value, policy):
 
 
 def test_plain_strips_secret_suffix_once_the_value_is_redacted():
-    assert _plain({"api_key_secret": "sk-live-xxx"}, RedactionPolicy.All) == "api_key=***"
+    assert (
+        _plain({"api_key_secret": "sk-live-xxx"}, RedactionPolicy.All) == "api_key=***"
+    )
 
 
 def test_plain_keeps_secret_suffix_when_redaction_is_off():
@@ -334,14 +363,18 @@ def test_plain_keeps_secret_suffix_on_an_unredacted_subtree():
         _plain({"db_secret": {"password": "hunter2"}}, RedactionPolicy.Off)
         == "db_secret.password=hunter2"
     )
-    assert _plain({"db_secret": {"password": "hunter2"}}, RedactionPolicy.All) == "db=***"
+    assert (
+        _plain({"db_secret": {"password": "hunter2"}}, RedactionPolicy.All) == "db=***"
+    )
 
 
 def test_plain_unstripped_secret_key_does_not_collide_with_its_stem():
     # Keeping the suffix also means no collision to fall back from: both fields
     # keep their own name and value.
     assert (
-        _plain({"api_key": "public", "api_key_secret": "sk-live-xxx"}, RedactionPolicy.Off)
+        _plain(
+            {"api_key": "public", "api_key_secret": "sk-live-xxx"}, RedactionPolicy.Off
+        )
         == "api_key=public api_key_secret=sk-live-xxx"
     )
 
@@ -370,7 +403,13 @@ def _build_protocol_case_event(typ, args):
     elif kind == "progress":
         builder = json_progress({"message": args["message"], **args.get("fields", {})})
     elif kind == "log":
-        builder = json_log({"level": args["level"], "message": args["message"], **args.get("fields", {})})
+        builder = json_log(
+            {
+                "level": args["level"],
+                "message": args["message"],
+                **args.get("fields", {}),
+            }
+        )
     else:
         raise ValueError(f"unknown fixture type: {typ}")
 
@@ -390,7 +429,9 @@ def test_protocol_fixtures():
             except ValueError:
                 pass
             else:
-                raise AssertionError(f"[protocol/{name}] invalid event unexpectedly passed")
+                raise AssertionError(
+                    f"[protocol/{name}] invalid event unexpectedly passed"
+                )
             continue
 
         result = _build_protocol_case_event(case["type"], case["args"]).to_dict()
@@ -413,7 +454,9 @@ def test_protocol_stream_fixtures():
         except ValueError as exc:
             assert not valid, f"[protocol_streams/{name}] unexpected error: {exc}"
         else:
-            assert valid, f"[protocol_streams/{name}] invalid stream unexpectedly passed"
+            assert valid, (
+                f"[protocol_streams/{name}] invalid stream unexpectedly passed"
+            )
 
 
 def test_protocol_strict_fixtures():
@@ -428,11 +471,9 @@ def test_protocol_strict_fixtures():
 
 # --- LogLevel string shape ---
 #
-# LogLevel is `class LogLevel(str, Enum)`, not `enum.StrEnum`, because StrEnum
-# is 3.11-only and the package's requires-python floor is lower. The two spell
-# `str(member)`/`format(member)` differently ('info' vs 'LogLevel.INFO'), and
-# that spelling has moved between Python releases, so nothing may render a
-# LogLevel through its `__str__`. The wire form is the value in all four
+# No renderer reads LogLevel through `__str__`, so a caller's own `str`-mix-in
+# enum, which spells `str(member)` differently, renders the same way. The wire
+# form is the value in all four
 # language implementations (Go's `type LogLevel string`, TypeScript's
 # `"debug" | "info" | ...`), and these pin that for Python.
 
@@ -455,7 +496,10 @@ def test_log_level_renders_as_its_value_in_every_format():
 
 def test_log_level_renders_as_its_value_when_nested_or_used_as_a_key():
     payload = {"levels": [LogLevel.DEBUG, LogLevel.ERROR], LogLevel.INFO: "seen"}
-    assert render(payload, OutputFormat.JSON) == '{"levels":["debug","error"],"info":"seen"}'
+    assert (
+        render(payload, OutputFormat.JSON)
+        == '{"levels":["debug","error"],"info":"seen"}'
+    )
     assert render(payload, OutputFormat.PLAIN) == "info=seen levels=debug,error"
 
 
@@ -470,11 +514,10 @@ def test_redacted_value_normalizes_str_enum_members_to_plain_strings():
 
 def test_error_builder_rejects_reserved_extension_fields():
     # 0.16 spec: reserved fields must not be writable, errors are collected at build()
-    try:
-        json_error("explicit", "message").fields({"code": "wrong", "message": "wrong", "hint": "wrong", "detail": 1}).build()
-        assert False, "should have raised EventBuildError"
-    except Exception as e:
-        assert "cannot override reserved field" in str(e)
+    with pytest.raises(EventBuildError, match="cannot override reserved field"):
+        json_error("explicit", "message").fields(
+            {"code": "wrong", "message": "wrong", "hint": "wrong", "detail": 1}
+        ).build()
 
 
 def test_error_builder_empty_code_deferred_to_build():
@@ -561,16 +604,24 @@ def test_output_format_fixtures():
 
         json_text = render(inp, OutputFormat.JSON)
         got_json = json.loads(json_text)
-        assert got_json == case["expected_json"], f"[output/{name}] json mismatch: {got_json}"
+        assert got_json == case["expected_json"], (
+            f"[output/{name}] json mismatch: {got_json}"
+        )
         if "expected_json_text" in case:
-            assert json_text == case["expected_json_text"], f"[output/{name}] json text mismatch: {json_text!r}"
+            assert json_text == case["expected_json_text"], (
+                f"[output/{name}] json text mismatch: {json_text!r}"
+            )
 
         got_yaml = render(inp, OutputFormat.YAML)
-        assert got_yaml == case["expected_yaml"], f"[output/{name}] yaml mismatch: {got_yaml!r}"
+        assert got_yaml == case["expected_yaml"], (
+            f"[output/{name}] yaml mismatch: {got_yaml!r}"
+        )
 
         if "expected_plain" in case:
             got_plain = render(inp, OutputFormat.PLAIN)
-            assert got_plain == case["expected_plain"], f"[output/{name}] plain mismatch: {got_plain!r}"
+            assert got_plain == case["expected_plain"], (
+                f"[output/{name}] plain mismatch: {got_plain!r}"
+            )
 
 
 def test_render_yaml_raw_keeps_suffix_keys_and_structure():
@@ -645,7 +696,9 @@ def test_render_json_unsupported_value_does_not_leak_secret():
         def __repr__(self) -> str:
             return "Secret(sk-live-123)"
 
-    out = render({"meta": SecretRepr(), "api_key_secret": "sk-live-123"}, OutputFormat.JSON)
+    out = render(
+        {"meta": SecretRepr(), "api_key_secret": "sk-live-123"}, OutputFormat.JSON
+    )
     assert "sk-live-123" not in out
     parsed = json.loads(out)
     assert parsed["api_key_secret"] == "***"
@@ -727,7 +780,13 @@ def test_decode_protocol_event_result():
 
 
 def test_decode_protocol_event_error():
-    event = json_error("not_found", "missing").hint("check the id").field("id", "abc").retryable().build()
+    event = (
+        json_error("not_found", "missing")
+        .hint("check the id")
+        .field("id", "abc")
+        .retryable()
+        .build()
+    )
     decoded = decode_protocol_event(render(event.to_dict(), OutputFormat.JSON))
     assert isinstance(decoded, DecodedError)
     assert decoded.code == "not_found"
@@ -747,7 +806,9 @@ def test_decode_protocol_event_progress():
 
 
 def test_decode_protocol_event_log():
-    event = json_log({"level": "warn", "message": "slow query", "duration_ms": 900}).build()
+    event = json_log(
+        {"level": "warn", "message": "slow query", "duration_ms": 900}
+    ).build()
     decoded = decode_protocol_event(render(event.to_dict(), OutputFormat.JSON))
     assert isinstance(decoded, DecodedLog)
     assert decoded.log == {"level": "warn", "message": "slow query", "duration_ms": 900}
@@ -769,7 +830,9 @@ def test_decode_protocol_event_invalid_envelope_raises():
 
 
 def test_decode_protocol_event_accepts_base_profile():
-    decoded = decode_protocol_event('{"kind":"error","error":{"code":"failed","message":"Failed"}}')
+    decoded = decode_protocol_event(
+        '{"kind":"error","error":{"code":"failed","message":"Failed"}}'
+    )
     assert decoded.retryable is None
     assert decoded.trace is None
 
@@ -787,17 +850,25 @@ def test_number_fidelity_fixtures():
     for case in _load("number_fidelity.json"):
         name = case["name"]
         decoded = decode_protocol_event(case["input_line"])
-        assert isinstance(decoded, DecodedResult), f"[number_fidelity/{name}] expected DecodedResult"
+        assert isinstance(decoded, DecodedResult), (
+            f"[number_fidelity/{name}] expected DecodedResult"
+        )
 
         got_json = render(decoded.result, OutputFormat.JSON)
-        assert got_json == case["expected_json"], f"[number_fidelity/{name}] json mismatch: {got_json!r}"
+        assert got_json == case["expected_json"], (
+            f"[number_fidelity/{name}] json mismatch: {got_json!r}"
+        )
 
         if "expected_yaml" in case:
             got_yaml = render(decoded.result, OutputFormat.YAML)
-            assert got_yaml == case["expected_yaml"], f"[number_fidelity/{name}] yaml mismatch: {got_yaml!r}"
+            assert got_yaml == case["expected_yaml"], (
+                f"[number_fidelity/{name}] yaml mismatch: {got_yaml!r}"
+            )
         if "expected_plain" in case:
             got_plain = render(decoded.result, OutputFormat.PLAIN)
-            assert got_plain == case["expected_plain"], f"[number_fidelity/{name}] plain mismatch: {got_plain!r}"
+            assert got_plain == case["expected_plain"], (
+                f"[number_fidelity/{name}] plain mismatch: {got_plain!r}"
+            )
 
 
 def test_decoded_numbers_beyond_python_conversion_limits_still_render():
@@ -806,11 +877,15 @@ def test_decoded_numbers_beyond_python_conversion_limits_still_render():
     integer = "9" * 5000
     exponent = "1e+" + "9" * 5000
     for literal in (integer, exponent):
-        decoded = decode_protocol_event('{"kind":"result","result":' + literal + ',"trace":{}}')
+        decoded = decode_protocol_event(
+            '{"kind":"result","result":' + literal + ',"trace":{}}'
+        )
         assert render(decoded.result, OutputFormat.JSON) == literal
         assert render(decoded.result, OutputFormat.YAML) == "---\n" + literal
         assert render(decoded.result, OutputFormat.PLAIN) == literal
-    decoded = decode_protocol_event('{"kind":"result","result":{"cost_jpy":' + integer + '},"trace":{}}')
+    decoded = decode_protocol_event(
+        '{"kind":"result","result":{"cost_jpy":' + integer + '},"trace":{}}'
+    )
     assert render(decoded.result, OutputFormat.PLAIN) == "cost_jpy=" + integer
 
 
@@ -824,9 +899,13 @@ def test_protocol_decode_fixtures():
             valid = False
         assert valid is case["valid"], f"[protocol_decode/{case['name']}]"
         if "expected_result_json" in case:
-            assert isinstance(decoded, DecodedResult), f"[protocol_decode/{case['name']}]"
+            assert isinstance(decoded, DecodedResult), (
+                f"[protocol_decode/{case['name']}]"
+            )
             got = render(decoded.result, OutputFormat.JSON)
-            assert got == case["expected_result_json"], f"[protocol_decode/{case['name']}] got {got!r}"
+            assert got == case["expected_result_json"], (
+                f"[protocol_decode/{case['name']}] got {got!r}"
+            )
 
 
 def test_number_fidelity_does_not_regress_ordinary_decoded_numbers_in_plain_output():
@@ -835,7 +914,13 @@ def test_number_fidelity_does_not_regress_ordinary_decoded_numbers_in_plain_outp
     # ordinary ones; _try_process_field must normalize back to a float for
     # Plain's suffix arithmetic or this would silently stop formatting a
     # decoded cpu_percent for any event with a float suffix field.
-    line = json.dumps({"kind": "result", "result": {"duration_ms": 42, "size_bytes": 5242880, "cpu_percent": 85.5}, "trace": {}})
+    line = json.dumps(
+        {
+            "kind": "result",
+            "result": {"duration_ms": 42, "size_bytes": 5242880, "cpu_percent": 85.5},
+            "trace": {},
+        }
+    )
     decoded = decode_protocol_event(line)
     plain = render(decoded.result, OutputFormat.PLAIN)
     assert plain == "cpu=85.5% duration=42ms size=5.0MiB"
@@ -851,7 +936,13 @@ def test_signed_fiat_i64_min_formats_without_overflow():
 
 def test_output_options_preserve_existing_positional_arguments():
     options = OutputOptions((), ("legacy",), None, PlainStyle.Raw)
-    rendered = json.loads(render({"legacy": "https://example.test/?token_secret=hidden"}, OutputFormat.JSON, options=options))
+    rendered = json.loads(
+        render(
+            {"legacy": "https://example.test/?token_secret=hidden"},
+            OutputFormat.JSON,
+            options=options,
+        )
+    )
     assert rendered == {"legacy": "https://example.test/?token_secret=***"}
 
 
@@ -861,7 +952,9 @@ def test_timestamp_now_stamps_log_and_progress_payloads():
     before = time.time_ns() // 1_000_000
     source = {"message": "m", "timestamp_epoch_ms": 1}
     log = json_log(source).timestamp_now().build().to_dict()["log"]
-    progress = json_progress({"message": "m"}).timestamp_now().build().to_dict()["progress"]
+    progress = (
+        json_progress({"message": "m"}).timestamp_now().build().to_dict()["progress"]
+    )
     after = time.time_ns() // 1_000_000
     for payload in (log, progress):
         assert isinstance(payload["timestamp_epoch_ms"], int)
@@ -871,7 +964,10 @@ def test_timestamp_now_stamps_log_and_progress_payloads():
 
 
 def test_timestamp_now_leaves_non_object_payload_unchanged():
-    assert json_log(["custom", 1]).timestamp_now().build().to_dict()["log"] == ["custom", 1]
+    assert json_log(["custom", 1]).timestamp_now().build().to_dict()["log"] == [
+        "custom",
+        1,
+    ]
 
 
 def test_structural_route_redaction():
@@ -879,7 +975,10 @@ def test_structural_route_redaction():
 
     for case in _load("redacted_value_at.json"):
         path = case["path"]
-        assert redacted_value_at(path, case["input"], policy=RedactionPolicy.TraceOnly) == case["expected"]
+        assert (
+            redacted_value_at(path, case["input"], policy=RedactionPolicy.TraceOnly)
+            == case["expected"]
+        )
         assert is_secret_path(path, policy=RedactionPolicy.TraceOnly) is case["secret"]
 
 
@@ -907,14 +1006,22 @@ def test_native_values_normalize_before_rendering():
 
 
 def test_mapping_keys_admit_strings_and_integers_only():
-    assert json.loads(render({1: "a", "b": 2, -3: 4}, OutputFormat.JSON)) == {"1": "a", "b": 2, "-3": 4}
+    assert json.loads(render({1: "a", "b": 2, -3: 4}, OutputFormat.JSON)) == {
+        "1": "a",
+        "b": 2,
+        "-3": 4,
+    }
     for key in (None, (1, 2), 1.5, b"k"):
-        assert json.loads(render({"m": {key: 1}}, OutputFormat.JSON)) == {"m": "<unsupported:dict>"}
+        assert json.loads(render({"m": {key: 1}}, OutputFormat.JSON)) == {
+            "m": "<unsupported:dict>"
+        }
 
 
 def test_datetime_beyond_utc_range_is_unsupported():
     late = datetime(9999, 12, 31, 23, 0, tzinfo=timezone(timedelta(hours=-5)))
-    assert json.loads(render({"at": late}, OutputFormat.JSON)) == {"at": "<unsupported:datetime>"}
+    assert json.loads(render({"at": late}, OutputFormat.JSON)) == {
+        "at": "<unsupported:datetime>"
+    }
 
 
 def test_decimal_is_a_number_when_finite():
@@ -923,7 +1030,9 @@ def test_decimal_is_a_number_when_finite():
     assert render({"n": Decimal("1.50")}, OutputFormat.JSON) == '{"n":1.50}'
     assert render({"n": Decimal("1E+3")}, OutputFormat.PLAIN) == "n=1000"
     for text in ("NaN", "Infinity", "-Infinity"):
-        assert json.loads(render({"n": Decimal(text)}, OutputFormat.JSON)) == {"n": "<unsupported:number>"}
+        assert json.loads(render({"n": Decimal(text)}, OutputFormat.JSON)) == {
+            "n": "<unsupported:number>"
+        }
 
 
 def test_shared_slug_fixtures():

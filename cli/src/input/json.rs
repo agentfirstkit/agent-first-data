@@ -1,4 +1,5 @@
 use crate::output::build_error_event;
+use agent_first_data::document::Format as DocumentFormat;
 use agent_first_data::{ProcessEmitter, json_error};
 use serde_json::{Value, json};
 
@@ -23,7 +24,7 @@ pub(crate) fn parse_json_or_jsonl(text: &str) -> Result<JsonInput, JsonParseErro
             line: None,
         });
     }
-    match serde_json::from_str::<Value>(text) {
+    match strict_json(text) {
         Ok(value) => Ok(JsonInput::Single(value)),
         Err(whole_error) => {
             let mut values = Vec::new();
@@ -31,7 +32,7 @@ pub(crate) fn parse_json_or_jsonl(text: &str) -> Result<JsonInput, JsonParseErro
                 if line.trim().is_empty() {
                     continue;
                 }
-                match serde_json::from_str::<Value>(line) {
+                match strict_json(line) {
                     Ok(value) => values.push(value),
                     Err(line_error) => {
                         return Err(JsonParseError {
@@ -56,6 +57,15 @@ pub(crate) fn parse_json_or_jsonl(text: &str) -> Result<JsonInput, JsonParseErro
         }
     }
 }
+/// JSON as the document reader accepts it: a repeated key is refused rather
+/// than resolved by keeping the last one.
+fn strict_json(text: &str) -> Result<Value, String> {
+    DocumentFormat::Json
+        .load(text)
+        .map_err(|error| error.to_string())?;
+    serde_json::from_str(text).map_err(|error| error.to_string())
+}
+
 pub(crate) fn emit_parse_error(err: JsonParseError, emitter: &mut ProcessEmitter) -> u8 {
     let mut fields = serde_json::Map::new();
     if let Some(line) = err.line {

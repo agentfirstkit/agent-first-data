@@ -150,7 +150,7 @@ fn reads_supported_document_formats_and_rolls_back_invalid_edits() {
     let mut file = crate::document::DocumentFile::open(&path, None).unwrap();
     let result = file
         .edit_and_validate_schema::<Value>(registry.validator_for(FIRST).unwrap(), |draft| {
-            draft.set("key", crate::document::Value::Bool(false))
+            draft.set("/key", crate::document::Value::Bool(false))
         });
     assert!(matches!(
         result,

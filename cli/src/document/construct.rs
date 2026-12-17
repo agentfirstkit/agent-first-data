@@ -1,54 +1,84 @@
-use super::{CommandError, compact_json_line, parse_embedded_json};
-use crate::arguments::{repeated_strings, unique_pairs};
-use agent_first_data::document::join_path;
-use agent_first_data::{CliStop, ResolvedInvocation};
-use serde_json::Value;
-use std::collections::HashSet;
+//! Values built from arguments alone: a path, an object, an array.
+
+use super::{CommandError, finish_raw};
+use super::{DocumentOptions, encode, holds_protected, output_format};
+use crate::arguments::repeated_strings;
+use crate::item::{self, Channels, Input};
+use agent_first_data::document::{Format as DocumentFormat, PathStep, Value, join_path};
+use agent_first_data::{CliStop, ProcessEmitter, ResolvedInvocation};
 
 pub(crate) fn bind_path(invocation: &ResolvedInvocation) -> Result<Vec<u8>, CliStop> {
-    let segments = repeated_strings(invocation, "segment")?;
-    let path = join_path(&segments);
-    if path.is_empty() {
-        return Err(CliStop::invalid_argument(
-            "SEGMENT values must form a nonempty dot-path",
-            "provide a nonempty segment or two or more segments",
+    Ok(join_path(&repeated_strings(invocation, "segment")?).into_bytes())
+}
+
+pub(crate) struct Construct {
+    items: Vec<(Option<String>, Input)>,
+    object: bool,
+    to: DocumentFormat,
+    options: DocumentOptions,
+}
+
+pub(crate) fn bind_construct(invocation: &ResolvedInvocation) -> Result<Construct, CliStop> {
+    Ok(Construct {
+        items: item::bind(invocation, Channels::Open)?,
+        object: invocation.action_id() == "object",
+        to: output_format(invocation)?,
+        options: DocumentOptions::from_invocation(invocation)?,
+    })
+}
+
+impl Construct {
+    pub(crate) fn run(self, emitter: &mut ProcessEmitter) -> u8 {
+        let Construct {
+            items,
+            object,
+            to,
+            options,
+        } = self;
+        finish_raw(build(items, object, to, &options), &options, emitter)
+    }
+}
+
+/// An explicit literal is taken as given; a value from outside argv is refused
+/// when it, or the place it lands, is protected — never masked.
+fn build(
+    items: Vec<(Option<String>, Input)>,
+    object: bool,
+    to: DocumentFormat,
+    options: &DocumentOptions,
+) -> Result<Vec<u8>, CommandError> {
+    // Known from the arguments, so refused before any source is read.
+    if !object && to.requires_object_root() {
+        return Err(CommandError::runtime(
+            "document_unrepresentable",
+            format!("{} holds only an object at its root", to.cli_name()),
         ));
     }
-    Ok(path.into_bytes())
-}
-
-/// `object`: argv-built JSON object. `FIELD=VALUE` is a string, `--json
-/// FIELD=JSON` embeds parsed JSON; keys are literal (a `.` is not a path) and
-/// split at the first `=`, as in `add`. Nothing is redacted: every byte came
-/// from the caller's own argv. A `_secret` key is accepted exactly as `set`
-/// accepts a bare VALUE for one; only `set --secret-from` keeps a secret out
-/// of argv.
-pub(crate) fn bind_object(invocation: &ResolvedInvocation) -> Result<Vec<u8>, CliStop> {
-    let mut seen = HashSet::new();
-    let strings = unique_pairs(invocation.key_values("fields")?, &mut seen)?;
-    let embedded = unique_pairs(invocation.key_values("json")?, &mut seen)?;
-    let mut object = serde_json::Map::new();
-    for (name, value) in strings {
-        object.insert(name, Value::String(value));
+    let redactor = options.redactor();
+    let mut budget = options.budget();
+    let mut values = Vec::with_capacity(items.len());
+    for (name, input) in items {
+        let external = !input.is_literal();
+        let value = input.read(&mut budget)?;
+        let step = name.clone().map_or(PathStep::Element, PathStep::Field);
+        if external && !options.reveal_secret && holds_protected(&redactor, &mut vec![step], &value)
+        {
+            return Err(CommandError::runtime(
+                "document_secret_redacted",
+                "a value read from outside argv is protected; pass --reveal-secret",
+            ));
+        }
+        values.push((name, value));
     }
-    for (name, text) in embedded {
-        let value = parse_embedded_json(&text, &format!("--json value for `{name}`"))?;
-        object.insert(name, value);
-    }
-    compact_json_line(&Value::Object(object)).map_err(CommandError::into_stop)
-}
-
-/// `array`: argv-built JSON array; each VALUE is a string unless `--json`
-/// parses every one as JSON text.
-pub(crate) fn bind_array(invocation: &ResolvedInvocation) -> Result<Vec<u8>, CliStop> {
-    let as_json = invocation.flag("json")?;
-    let mut items = Vec::new();
-    for value in invocation.texts("values")? {
-        items.push(if as_json {
-            parse_embedded_json(value, "array element")?
-        } else {
-            Value::String(value.to_string())
-        });
-    }
-    compact_json_line(&Value::Array(items)).map_err(CommandError::into_stop)
+    let value = if object {
+        Value::Object(
+            values
+                .into_iter()
+                .filter_map(|(name, value)| Some((name?, value)))
+                .collect(),
+        )
+    } else {
+        Value::Array(values.into_iter().map(|(_, value)| value).collect())
+    };
+    encode(&value, to)
 }

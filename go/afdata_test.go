@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -434,18 +435,14 @@ func TestProtocolFixtures(t *testing.T) {
 			case "progress":
 				payload := map[string]any{"message": args["message"]}
 				if fields, ok := args["fields"].(map[string]any); ok {
-					for key, value := range fields {
-						payload[key] = value
-					}
+					maps.Copy(payload, fields)
 				}
 				event := NewJSONProgress(payload).Build()
 				result = event.Value()
 			case "log":
 				payload := map[string]any{"level": args["level"], "message": args["message"]}
 				if fields, ok := args["fields"].(map[string]any); ok {
-					for key, value := range fields {
-						payload[key] = value
-					}
+					maps.Copy(payload, fields)
 				}
 				event := NewJSONLog(payload).Build()
 				result = event.Value()

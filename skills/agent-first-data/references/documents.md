@@ -4,17 +4,18 @@
 
 Use `afdata` document commands instead of `sed`, regex replacement, or a
 generic reserializer when reading or editing JSON, TOML, YAML, dotenv, INI, or
-Markdown frontmatter, and when reading Markdown structure. Mutating commands
-preserve unrelated comments, order, quoting, anchors, and body text.
+Markdown frontmatter, and when reading Markdown structure or property lists.
+Edits preserve unrelated comments, order, quoting, anchors, and body text.
 
 ## Contents
 
 - [Select the command](#select-the-command)
+- [Addresses](#addresses)
 - [Read safely](#read-safely)
-- [Write exact types](#write-exact-types)
+- [Write values](#write-values)
+- [Secrets](#secrets)
 - [Building JSON in a shell](#building-json-in-a-shell)
-- [Keyed lists](#keyed-lists)
-- [Addressing an array element by content](#addressing-an-array-element-by-content)
+- [Arrays whose elements have identities](#arrays-whose-elements-have-identities)
 - [Markdown](#markdown)
 - [Property lists](#property-lists)
 - [Mutation safety and errors](#mutation-safety-and-errors)
@@ -24,168 +25,120 @@ preserve unrelated comments, order, quoting, anchors, and body text.
 
 | Need | Command |
 |---|---|
-| Whole document or subtree as an AFDATA record | `get FILE [KEY]` |
-| One raw scalar for shell use | `value FILE KEY` |
-| Whole document or subtree as bare compact JSON | `json FILE` or `json FILE KEY [--default JSON]` |
-| Whether a key exists | `has FILE KEY` |
-| How many direct children a container has | `count FILE [KEY [--missing-ok]]` |
-| Build a JSON object or array from arguments | `object [FIELD=VALUE]... [--json FIELD=JSON]...`, `array [VALUE]... [--json]` |
-| Many scalars from a single parse | `values FILE KEY... [--missing-ok] [--null]` |
-| Immediate children as reusable dot-paths | `paths FILE [KEY]` |
-| Immediate children as literal external names | `keys FILE [KEY]` |
-| Write one value | `set FILE KEY VALUE` |
-| Insert into a slug-keyed object array | `add FILE KEY SLUG FIELD=VALUE...` |
-| Remove a slug-keyed item | `remove FILE KEY SLUG` |
-| Remove one dot-path | `unset FILE KEY` |
+| A document or subtree as an AFDATA result event, secrets masked | `get FILE [PATH]` |
+| A document or subtree as a new document | `read FILE [PATH] [--to FORMAT] [--default JSON]` |
+| One scalar for shell use | `value FILE PATH [--default-text TEXT]` |
+| Many scalars from one parse | `values FILE PATH... [--each PARENT] [--null] [--missing-ok] [--default-text TEXT]` |
+| Presence, type, number of children | `has FILE PATH`, `type FILE [PATH]`, `count FILE [PATH] [--missing-ok]` |
+| Children as literal names, or as reusable paths | `keys FILE [PATH]`, `paths FILE [PATH]` |
+| Build a path from free text | `path -- SEGMENT...` |
+| Build a JSON object or array | `object (--field NAME ITEM)...`, `array ITEM... [--to FORMAT]` |
+| Write one value, creating missing object parents | `set FILE PATH ITEM [--replace]` |
+| Append one element to an existing array | `add FILE PATH ITEM` |
+| Delete one value | `unset FILE PATH` |
 
-For file-oriented commands the first positional is the file. Reads accept
-`-` for stdin and parse it as JSON by default. Use `--input-format` for another
-format. Mutations reject stdin.
+Run `afdata <command> --help` for the exact arguments. Reads accept `-` for
+stdin and parse it as JSON unless `--input-format` says otherwise. Edits take a
+file.
+
+## Addresses
+
+A `PATH` is a JSON Pointer (RFC 6901): `/server/port`, `/items/0/name`. The
+empty string is the document root, and `""` is also how to say so where a path
+is required. Inside a segment `~1` is `/` and `~0` is `~`; every other
+character, including `.`, is literal. An array segment is a decimal index
+without a leading zero. `-` never addresses an array element. A path has at
+most 128 segments.
+
+Build a path from free text (URLs, file names, versions) with
+`afdata path -- SEGMENT...`, never with a hand-written replacement. It prints no
+trailing newline. Assign it, then read:
+
+```bash
+p="$(afdata path -- "$url")" && afdata value urls.json "$p"
+```
+
+INI root strings are `/key` and section entries are `/section/key`. dotenv
+paths have exactly one segment. An INI root key and a section cannot share a
+name. For an extensionless or `.conf` file, pass `--input-format ini`.
 
 ## Read safely
 
-`get KEY` and `json KEY` print the value exactly as it appears inside the whole
-redacted document. Pass `--secret-name FIELD` for every exact legacy secret
-name. Any secret field on the path hides everything beneath it, so
-`vault_secret.inner.leaf` reads `***`; an absent (`null`) secret stays null. An
-`_url` field on the path keeps its URL scrubbing, for one element of an `_url`
-array as much as for the field itself. An array element named by its
-`--slug-field` value is judged by its own fields, never by that name:
-`servers.api_secret` reads the element whose `name` is `api_secret`, and only
-its real `_secret` fields are hidden.
+Choose by what the next program needs.
 
-`value` writes a scalar with no envelope and no trailing newline: the output is
-the exact bytes, so two calls in a terminal run together. Use `values` when you
-want one value per line. It rejects containers. On failure its stdout is empty and the structured error goes to
-stderr, so shell substitution cannot capture an error as data:
+- `value` writes the bytes of one scalar with no newline. It rejects objects,
+  arrays and null, so the string `{}` and an empty object stay
+  distinguishable.
+- `read` writes JSON types faithfully: a string keeps its quotes, `false` stays
+  a boolean. `--to toml|yaml|dotenv|ini` writes another format, and refuses
+  with `document_unrepresentable` or `document_unsupported_operation`, writing
+  nothing, when that format cannot hold the value exactly.
+- `get` wraps the value in a result event and is the only one that masks
+  secrets instead of refusing.
 
-```bash
-port="$(afdata value config.toml server.port --default 8080)"
-```
-
-Values under a secret field and URL values containing credentials require the
-explicit, auditable `--reveal-secret` option, judged by the same path as `get`.
-Credential-free URLs remain readable.
-
-Build a path from free text (URLs, file paths, versions) with
-`afdata path -- SEGMENT...`, never with a hand-written replacement: it escapes
-`\`, `.` and `*` exactly as the path parser reads them back, and prints the
-path with no trailing newline. Assign it first, then read:
-`p="$(afdata path -- "$url")" && afdata value urls.json -- "$p"`. Zero segments is a usage
-error (exit 2). Empty keys are allowed in multi-segment paths. A single empty
-segment is `cli_invalid_argument_value` (exit 2).
-
-`get` preserves JSON types and structure inside its result envelope. `value`
-deliberately stringifies one scalar into raw shell bytes. Use `get` (or the
-typed library API) for read-modify-write work; use `value` only when the next
-consumer explicitly wants a scalar string. For a CLI round trip, take the
-typed value from `get` and write it with the matching `set --value-type`
-(`json` for a container); never feed `value` output back when type matters.
-
-CLI document file reads and edits (and `lint`) accept regular files up to
-16 MiB by default. When a `document_too_large` error names a file you mean to
-read, pass `--max-file-bytes BYTES`; the same budget caps stdin (`-`).
-
-Rust callers: the Document API section of the Rust crate README covers `locate`, capped opens, typed decode and edit, and atomic writes.
-
-### Existence and null
-
-`has` answers "is the key there"; `--default` and `--missing-ok` answer "is there a
-readable value".
-
-`has` prints `true` or `false` (no trailing newline) and exits 0 either way.
-In a script, check the command status before branching on the text:
+On failure stdout is empty and the error event is on stderr, so substitution
+cannot capture an error as data:
 
 ```bash
-present="$(afdata has config.toml server.port)" || exit "$?"
-if [ "$present" = true ]; then
-  printf '%s\n' 'server.port exists'
-fi
+port="$(afdata value config.toml /server/port --default-text 8080)"
 ```
 
-A key holding `null`
-exists (`has` prints `true`), but it is not a readable value: `count`, `keys`,
-`paths` and a `*` container read it as empty only with `--missing-ok`, and
-without it fail with `document_null_value`. A missing segment, or a path that runs
-through a scalar, is `false`.
-Only an unreadable or unparseable document, or a malformed path, is an error
-(empty stdout, exit 1). Do not test existence with `get ... || ...`, which
-reads every failure as "absent".
+`$(...)` strips trailing newlines. Use `values --null` or `read` when they are
+data.
 
-### Defaults
+### Presence, type and cardinality
 
-`--default VALUE` applies when the path leads to no value (absent, running through
-a scalar such as `b.version` when `b` is a string, or null); an empty string is a
-real value. Without `--default` the same situations are errors:
-`document_path_not_found` for a missing key, `document_type_mismatch` when the
-path runs through a scalar, and `document_null_value` for null.
+| Selected input | `has` | `type` | `count` | `value` | `read` |
+|---|---|---|---|---|---|
+| Missing member, index or identity | `false` | error | error | error | error |
+| `null` | `true` | `null` | error | error | `null` |
+| `""` | `true` | `string` | error | no bytes | `""` |
+| `false` | `true` | `boolean` | error | `false` | `false` |
+| `[]`, `{}` | `true` | `array`, `object` | `0` | error | `[]`, `{}` |
 
-`json` writes the value at KEY (the whole document without KEY) as one line of
-compact JSON and a newline, with no envelope: the shell equivalent of
-`jq '.key'`, and it converts TOML, YAML and the other readable formats to JSON.
-Redaction matches `get`; `--reveal-secret` lifts it. Reach for `json` when the
-next consumer wants a document or subtree as JSON, `value` when it wants a
-scalar's bytes. A missing KEY is `document_path_not_found`; `--default JSON`
-prints the given JSON (re-serialized compact) for a missing, scalar-blocked or null KEY instead,
-so a missing subtree can read as `[]` in one call. An invalid default is
-`cli_invalid_argument_value` (exit 2), and an ambiguous match never falls back. `value` never
-prints a container, so the string `{}` and the object `{}` stay distinguishable.
+`has` exits successfully for either answer; check its status before comparing
+the text. A path that runs **through** a string, number, boolean or null is a
+structural error (`document_type_mismatch`) for every command, and no fallback
+hides it.
 
-### Counting
+Fallbacks cover only absence and null:
 
-`count` prints how many direct children an object or array has, as a decimal
-integer with no trailing newline: `n="$(afdata count config.toml servers)"`. It
-does not recurse, a scalar is `document_not_container`, and a missing KEY is
-`document_path_not_found` unless `--missing-ok`, which answers `0`. Without
-KEY it counts the document root: `n="$(cmd | afdata count -)"`.
+| Command | Fallback | Effect |
+|---|---|---|
+| `read PATH` | `--default JSON` | writes that JSON value |
+| `value`, `values` | `--default-text TEXT` | writes that text |
+| `count PATH` | `--missing-ok` | `0` |
+| `keys PATH`, `paths PATH`, `values --each PARENT` | `--missing-ok` | no records |
+
+The root takes no fallback. A present empty string, zero or `false` is a value
+and is never replaced.
+
+### Size
+
+`--max-input-bytes` (16 MiB by default) bounds everything one command reads:
+documents, item files, descriptors and streams together. Only regular files are
+accepted as files. Exceeding it is `document_too_large`.
 
 ### Iteration
 
-`values` takes `--missing-ok` when a `*` container (or any segment before it)
-may be absent: that KEY then contributes no records. It never forgives a
-missing leaf; that stays with `--default`. `--null` separates records with NUL,
-so a value holding a newline stays one record.
-
-`paths` emits root-relative grammar-escaped paths that feed back into every read
-and write verb — `get`/`value`/`set`/`unset` — unchanged. Pass the same
-`--slug-field` you listed with, or a content-addressed path arrives at a verb
-that cannot resolve it. `keys` emits raw immediate names for external tools.
-They differ when a key contains a dot or space.
-
-Read either stream into an array with `afdata_into` (NUL-framed), or redirect a
-`--null` run from a temporary file into `read -r -d ''`; never use command
-substitution in a `for` loop. Path grammar escapes a literal dot as `\.` and a
-literal backslash as `\\`, and a literal star as `\*`. Unknown escapes are
-errors. Empty segments address empty-string keys (`packages..version`); an
-empty-string key at the document root has no standalone path spelling.
-`keys` and `paths` refuse secret subtrees. Names containing a newline require
-`--null`; NUL-containing names cannot be emitted by either framing. An
-unrepresentable name returns `document_unframeable_name` with empty stdout.
-
-#### Iterating an array
-
-Use a `*` segment to read one column in index order. With `--default ''` a
-missing or null field is an empty line:
+`--each PARENT` reads the given paths relative to every child of `PARENT`, in
+child order. Paths are grouped by path, then by child:
 
 ```bash
-afdata values Cargo.toml 'bin.*.name' 'bin.*.path' --default ''
+afdata values Cargo.toml /name /path --each /bin --default-text ''
 ```
 
-With several patterns, all lines of the first pattern come first, then all of
-the second; they are not interleaved per element.
+`values` without `--null` emits one line per value and fails with
+`document_multiline_value` when a value holds a newline. `keys` and `paths`
+likewise need `--null` for a name holding a newline.
 
-Never assign a column to a variable and feed the loop with `<<<`. `$(...)`
-strips every trailing newline, so trailing empty values disappear, and `<<<`
-adds one back, so an empty result still runs the loop once. Columns of
-different length, or a phantom empty element, arrive with exit 0.
-
-In a script that sources the kit, read each column into a Bash array with
-`afdata_into` and loop over the index. Entries are NUL-framed, so empty values
-and values holding a newline stay intact, and an empty array runs zero times:
+Never assign a column to a variable and feed a loop with `<<<`: trailing empty
+values disappear and an empty result still runs once. In a script that sources
+the kit, read each column into an array with `afdata_into`:
 
 ```bash
-afdata_into names values config.json 'items.*.name'
-afdata_into emails values config.json 'items.*.email' --default ''
+afdata_into names values config.json /name --each /items
+afdata_into emails values config.json /email --each /items --default-text ''
 i=0
 while [ "$i" -lt "${#names[@]}" ]; do
   printf '%s %s\n' "${names[$i]}" "${emails[$i]}"
@@ -193,214 +146,139 @@ while [ "$i" -lt "${#names[@]}" ]; do
 done
 ```
 
-Without the kit, write each column to a file and redirect the file into the
-loop. `afdata values … > "$file"` is a plain command, so its failure reaches
-`set -e`:
+Without the kit, write each column to a file and redirect the files into the
+loop, so that a failed read reaches `set -e`.
+
+## Write values
+
+Every value is an **item**, and each way of supplying one is its own option.
+
+| Item | Supplies |
+|---|---|
+| `TEXT` or `--text TEXT` | a string |
+| `--json JSON` | one JSON value of any type |
+| `--text-file FILE`, `--json-file FILE` | the same from a file, `-` for stdin |
+| `--text-fd N`, `--json-fd N` | the same from an inherited descriptor, 3 and up |
+| `--text-env NAME`, `--text-prompt` | a secret string; `set` only |
 
 ```bash
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-afdata values config.json 'items.*.name' > "$tmp/names"
-afdata values config.json 'items.*.email' --default '' > "$tmp/emails"
-while IFS= read -r name <&3 && IFS= read -r email <&4; do
-  printf '%s %s\n' "$name" "$email"
-done 3< "$tmp/names" 4< "$tmp/emails"
+afdata set config.toml /server/port --json 8080
+afdata set config.toml /server/name web
+afdata set config.json /routes --json '[{"path":"/"}]'
+afdata add config.toml /features fast
 ```
 
-A value holding a newline cannot be one line: `values` fails with
-`document_multiline_value` and names the path. Use `afdata_into`, or add
-`--null` and read with `read -r -d ''`.
+Text from a file or stream is taken exactly, a trailing newline included.
 
-Boundaries. If an element is a scalar where the path needs to go deeper
-(`items.*.name.first` with `name` a string), that is `document_type_mismatch`
-without `--default`; with it, that element yields the default, the same as an
-absent or `null` one. Only a pattern that ends on a collection (`items.*` where
-an element is an object) is not covered: it is `document_not_scalar` either way.
+- Bare `TEXT` never silently changes a type: over a boolean or number it is
+  refused. `--text` says the string is intended.
+- Replacing a value with a different kind of container, or a container with a
+  scalar, needs `--replace`.
+- `set` creates missing object parents. It never creates or extends an array;
+  use `add`, which requires the array to exist.
+- `unset` of something already absent succeeds. So does writing the value that
+  is already there. Both report `"changed": false` and leave the file alone.
 
-Second choice, when the loop must stop early on a condition: take the indices
-from `keys`, never from probing for a missing field, and read each element with
-one `values` call. Data arriving on stdin can be read only once, so write it to
-a file first:
+The result event is `document_set`, `document_added` or `document_unset` with
+`format`, `file`, `path` and `changed`.
+
+Format limits: TOML has no null, and its arrays of tables are edited element by
+element. dotenv and INI hold strings only. Appending to a YAML flow sequence is
+refused; rewrite it as a block sequence. Markdown structure and property lists
+are read-only.
+
+## Secrets
+
+A value is protected when a field on its path is named `*_secret`, or is named
+by `--secret-name FIELD` (repeatable), or is a URL that carries credentials.
+
+| Command | Protected data |
+|---|---|
+| `get` | masked; any path beneath a secret answers the mask, present or not |
+| `read`, `value`, `values` | the whole command is refused unless `--reveal-secret` |
+| `has`, `type`, `count`, `keys`, `paths` | refused for anything beneath a secret |
+| `object`, `array` | protected data from an external source is refused unless `--reveal-secret`; literals are yours |
+
+Write a secret without putting it in argv:
 
 ```bash
-afdata_mktemp file
-cat > "$file"   # stdin is consumed once; keep it for every pass below
-afdata_into indices keys "$file" identities --input-format json
-for index in ${indices[@]+"${indices[@]}"}; do
-  afdata_into fields values "$file" "identities.$index.id" "identities.$index.email" \
-    --input-format json --default ''
-  printf '%s %s\n' "${fields[0]}" "${fields[1]}"
-done
+afdata set config.json /api_key_secret --text-prompt
+afdata set config.json /api_key_secret --text-env API_KEY
+printf %s "$token" | afdata set config.json /api_key_secret --text-file -
 ```
 
-To find an element by one of its field values instead of walking all of them,
-see [Addressing an array element by content](#addressing-an-array-element-by-content).
-
-## Write exact types
-
-A bare `set` value and each bare `FIELD=VALUE` is always a string. Use:
-
-```bash
-afdata set config.toml server.port 8080 --value-type number
-afdata set config.toml feature.enabled true --value-type bool
-afdata set config.json cache.value --value-type null
-afdata set config.toml routes '[{"path":"/"}]' --value-type json
-```
-
-`--value-type null` takes no VALUE and is not supported by TOML.
-`--value-type json` is the only way to write an object or array. Overwriting
-anything that is not already a string requires an explicit value type — a
-differently-typed scalar, and also an existing array or object, where a bare
-value would discard the whole container. The error names both ways out: keep
-what is there (`--value-type json` for a container, its own type for a scalar),
-or replace it deliberately with `--value-type string`.
-
-`set` creates missing object parents along the dot-path. It does not replace an
-existing scalar or incompatible container in the middle of the path; that is a
-path/type error. Treat parent creation as part of the requested mutation and
-review the full path before writing.
-
-For an existing array, `set FILE features.- c` appends one typed element while
-preserving existing comments. On an array, `-` always names that append
-position and never an element, even under `--slug-field` when an element's
-slug is `-` (address that one by index): it is valid only as the last segment
-of a `set` path, and `get`, `value`, `unset` or a mid-path `-` fail with
-`document_invalid_path`. Object key `-` is ordinary; out-of-range numeric
-indices still fail. Appending to a YAML flow sequence (`features: [a, b]`) is
-`document_unsupported_operation`; its existing elements can still be set.
-Rewrite it as a block sequence to append.
-Missing object parents are created, including YAML block mappings. No array
-parents or holes are created: `-` under a path that does not exist is
-`document_invalid_path` (create the array first with `--value-type json` and
-`[]`), never a literal `-` key.
-
-TOML source-preserving edits support arrays, numeric array elements, inline
-tables, and ordinary tables. They retain surrounding comments, decor, key
-order, trailing-comma style, and untouched datetime syntax. Arrays of tables
-are edited element by element, addressed by index or by a keyed-list identity;
-replacing one whole is refused. Do not fall back to a generic TOML reserializer.
-
-INI entries before the first `[section]` header are document-root strings and
-use a bare path (`http-password`); section entries use `section.key`. A root key
-and section cannot share a name, because both would occupy the same top-level
-address. For an extensionless or `.conf` file used as a value source, name the
-format explicitly: `file+ini:PATH#DOT_PATH`.
-
-For secrets, do not put values in argv. Use
-`--secret-from stdin|prompt|fd:<N>|env:<VAR>`. There is no inline argv form.
-`stdin` and `fd:<N>` store the bytes exactly, a trailing newline included, so
-feed them with `printf %s`, not `echo`.
+A literal secret in argv is `document_secret_argv`. Protected sources write only
+into protected fields; name the field with `--secret-name` when its name does
+not already say so.
 
 ## Building JSON in a shell
 
-Do not splice shell variables into a `printf '{"k":"%s"}'` template: a quote,
-backslash or newline in the value yields invalid JSON. `object` and `array`
-build the text from arguments and escape it. Each prints one line of compact
-JSON with a trailing newline, so the result can go straight to `> file`, a
-JSONL stream, or `afdata json -`. Both are raw-output verbs: no `--output` or
-`--output-to`, and no redaction, because every byte came from your own argv.
-
-`object` takes `FIELD=VALUE` strings (split at the first `=`; the key is
-literal, a `.` is not a path) and `--json FIELD=JSON` for anything that is not
-a string. A FIELD without `=`, an empty key, or a repeated key is
-`cli_invalid_argument_value` (exit 2); invalid JSON text is
-`cli_invalid_argument_value` too; no fields prints `{}`.
+Do not splice variables into a `printf '{"k":"%s"}'` template. `object` and
+`array` escape what they are given and print one line of compact JSON. They do
+not redact, so never send their output to a log when it holds a secret.
 
 ```bash
 # a config file
-afdata object name="$name" root="$dir" --json port=8080 --json debug=false > config.json
+afdata object --field name "$name" --field port --json 8080 > config.json
 
 # a result event payload
-payload="$(afdata object path="$file" --json bytes="$size")"
+payload="$(afdata object --field path "$file" --field bytes --json "$size")"
 afdata_result --json "$payload"
 
 # a string array from the positional parameters
 files="$(afdata array -- "$@")"
-afdata object --json files="$files"
+afdata object --field files --json "$files"
+
+# embed part of another document, keeping its types
+afdata read settings.json /limits | afdata object --field limits --json-file -
 ```
 
-When a positional argument comes from a variable (`"$@"`, a file name, a URL, a
-version), write `--` before it: flags may appear between positionals and apply
-to all of them, so a value that happens to be `--json` or `-x` would otherwise
-change the result or fail. `object`'s `FIELD=VALUE` begins with a literal field
-name and needs no `--`.
+Each `--field NAME` takes the item that follows it. Names are literal and may
+not repeat. Array elements keep argument order. Write `--` before positional
+text that comes from a variable, so a value such as `--json` stays text.
 
-`array` makes every VALUE a string; with `--json` every VALUE is parsed as JSON
-text (do not mix the two). No elements prints `[]`. A `_secret` key is accepted
-as given, the same as `set` with a bare VALUE, but argv is visible to other
-processes: write secrets with `set --secret-from`.
+A pipeline cannot undo a write when its producer fails. When the next step edits
+a file, finish the producer and check its status first.
 
-## Keyed lists
+## Arrays whose elements have identities
 
-`add` and `remove` operate on arrays of objects addressed by a slug and always
-require `--slug-field FIELD`; identity is never inferred. Keyed lists exist in
-JSON, YAML, and TOML (an array of tables or an inline array of inline tables);
-dotenv and INI have no arrays to key.
-
-Empty, all-digit, and `-` slugs are reserved for path syntax and `add`
-rejects them with `document_unaddressable_key`. An existing slug on `add`
-is `document_slug_exists`. A missing slug on
-`remove` is `document_slug_not_found`. Wrap the command deliberately if
-idempotence is required. If `remove` finds the same exact slug more than once,
-it reports `document_ambiguous_match` and leaves the document unchanged rather
-than guessing or removing several elements.
-
-`KEY` is the dot-path to the array. If the document root is itself the keyed
-array, pass an explicit empty argument: `afdata add FILE "" SLUG ...` or
-`afdata remove FILE "" SLUG ...`.
-
-## Addressing an array element by content
-
-A nonempty ASCII-decimal path segment addresses an index. An index beyond
-the platform's range is an error. Named segments need a declaration because
-nothing in `identities.me.email` tells afdata which field of an `identities`
-element `me` is supposed to match:
+By default an array segment is an index. To address elements by a field,
+declare the array and the field together, once per array:
 
 ```bash
-afdata value config.json identities.me.email --slug-field identity
+afdata value config.json /identities/me/email --id-at /identities --id-field name
 ```
 
-`--slug-field` works on addressed reads (`get`, `json`, `value`, `values`,
-`has`, `count`, `keys`, `paths`) and writes (`set`, `unset`, `add`, `remove`).
-Whole-document `get`/`json` and root-level `count`/`keys`/`paths` reject it.
-Without it a non-numeric segment is `document_path_not_found`. A slug that
-matches nothing is `document_slug_not_found` — never a scan for something close,
-and on `unset` an error rather than a silent "nothing to remove". If an external
-document contains the same exact slug more than once, the read *or write* is
-`document_ambiguous_match` with candidate indices; afdata never takes the first,
-so no edit lands on a guessed element.
-Slug text uses the normal path grammar: for example, `case.add` is addressed as
-`items.case\.add`. If a decimal segment also matches a slug on a different element, the read
-or write reports `document_ambiguous_match`. `remove` selects by the exact
-slug and can remove legacy elements with numeric slugs.
+At a declared array the segment is that exact identifier and never an index.
+Elements must carry the field as a string, and identifiers must be unique:
+otherwise the command fails (`document_identity_invalid`,
+`document_ambiguous_match`) rather than choosing one. A missing identifier is
+`document_identity_not_found`. `add` refuses an identifier already in use
+(`document_identity_exists`).
 
-Markdown needs no declaration: its value is a tree afdata built, so the format
-states its own rule (see below). Passing `--slug-field` anyway overrides that
-rule and switches to exact matching.
+A secret field cannot identify elements, and `keys`, `paths` and `--each`
+refuse an array whose identifiers are protected URLs: an identifier travels in
+paths, listings and error messages.
 
-### Enumerate first, then address by name
+Each declared array must lie on the way to, or beneath, a path the command
+asks for. A declaration anywhere else is refused before the file is read, so a
+misspelled `--id-at` cannot silently fall back to indices.
 
-`--slug-field` alone only declares how a slug segment on the path is matched;
-`keys` and `paths` on an array still list indices. Add `--slugs` (accepted only
-together with `--slug-field`) and `keys` lists each element's slug instead,
-while `paths` prints the escaped path that `value`/`get` accept back (with the
-same `--slug-field`). `--slugs` is all-or-nothing: an element without a string
-in that field is `document_type_mismatch` (the message names the index), a
-repeated slug is `document_ambiguous_match` (with the indices), and `paths` on
-an empty or all-digit slug is `document_unaddressable_key` (`keys` lists it);
-stdout stays empty in every case. Predicates stay in the shell:
+`keys` and `paths` on a declared array list identifiers, and the paths they
+print are accepted back with the same declaration:
 
 ```bash
-afdata_into listed paths runtimes.json runtimes --slug-field name --slugs
-for path in ${listed[@]+"${listed[@]}"}; do
-  case "$path" in runtimes.iOS\ 27*) ;; *) continue ;; esac
-  available="$(afdata value runtimes.json --slug-field name -- "$path.isAvailable")"
-  [ "$available" = true ] && echo "$path"
+afdata_into listed paths runtimes.json /runtimes --id-at /runtimes --id-field name
+for p in ${listed[@]+"${listed[@]}"}; do
+  afdata value runtimes.json "$p/name" --id-at /runtimes --id-field name
 done
 ```
 
-Without `--slugs`, `keys`/`paths` list indices, and Markdown's own array
-rule does not switch them to slugs.
+`set` cannot rename or remove the identifier its own path selects
+(`document_identity_changed`).
+
+Markdown needs no declaration: a segment that is not an index matches an
+element's heading or text (see below).
 
 ## Markdown
 
@@ -415,7 +293,7 @@ The two frontmatter readings edit only the metadata block and leave the body
 byte-for-byte unchanged.
 
 `markdown` is **read-only**, and a mutating verb does not accept the value at
-all: `set`/`unset`/`add`/`remove` reject `--input-format markdown` while parsing
+all: `set`/`unset`/`add` reject `--input-format markdown` while parsing
 argv (`cli_invalid_argument_value`, exit 2). `lint` rejects it too — it judges
 field names against the naming convention, and these names are afdata's own.
 
@@ -424,17 +302,17 @@ shallower, so the document reads as a tree of sections. Anything before the
 first heading is `preamble`.
 
 ```
-preamble.blocks    everything before the first heading, in source order
-preamble.paragraph its CommonMark paragraph blocks (skips non-paragraph blocks)
-preamble.blockquote its blockquote blocks only
-h1.0.text          the first level-1 heading's text
-h1.0.level         1
-h1.0.source_start_line / source_end_line the whole section's inclusive range
-h1.0.heading_end_line the inclusive end of the heading itself
-h1.0.paragraph     that section's paragraphs only
-h1.0.blockquote    that section's blockquotes only
-h1.0.blocks        that section's blocks, all kinds, in source order
-h1.0.h2.0          its first level-2 subsection
+/preamble/blocks    everything before the first heading, in source order
+/preamble/paragraph its CommonMark paragraph blocks (skips non-paragraph blocks)
+/preamble/blockquote its blockquote blocks only
+/h1/0/text          the first level-1 heading's text
+/h1/0/level         1
+/h1/0/source_start_line, /h1/0/source_end_line the whole section's inclusive range
+/h1/0/heading_end_line the inclusive end of the heading itself
+/h1/0/paragraph     that section's paragraphs only
+/h1/0/blockquote    that section's blockquotes only
+/h1/0/blocks        that section's blocks, all kinds, in source order
+/h1/0/h2/0          its first level-2 subsection
 ```
 
 A first-line `+++` or `---` and a matching closing line at column zero
@@ -465,7 +343,7 @@ carry `destination_url`; an image's alt text is its flattened `text`. Each
 node has a `text`, so a word addresses a link too:
 
 ```bash
-afdata value README.md 'h1.0.h2.bash.paragraph.kit guide.inlines.guide.destination_url' --input-format markdown
+afdata value README.md '/h1/0/h2/bash/paragraph/kit guide/inlines/guide/destination_url' --input-format markdown
 ```
 
 Section `source_start_line` / `source_end_line` cover the heading and everything
@@ -482,21 +360,21 @@ element's `text` as a case-insensitive substring, so a memorable word out of a
 heading is a far steadier address than an index that moves:
 
 ```bash
-afdata value README.md h1.0.text --input-format markdown              # the title
-afdata value README.md h1.0.paragraph.0.text --input-format markdown  # the synopsis
-afdata value README.md h1.0.h2.suffixes.text --input-format markdown  # a section by name
+afdata value README.md /h1/0/text --input-format markdown              # the title
+afdata value README.md /h1/0/paragraph/0/text --input-format markdown  # the synopsis
+afdata value README.md /h1/0/h2/suffixes/text --input-format markdown  # a section by name
 ```
 
 Matching several elements is `document_ambiguous_match`, which reports the
 candidate indices without copying document text into an error — pick a word
-that separates. Matching none is `document_slug_not_found`.
+that separates. Matching none is `document_identity_not_found`.
 
 **Line numbers are 1-based, inclusive, and count `\n`** — the same lines `sed`,
 `awk`, `head`, `git diff`, and an editor count, so a range goes straight to
 them:
 
 ```bash
-end=$(afdata value README.md h1.0.paragraph.0.source_end_line --input-format markdown)
+end=$(afdata value README.md /h1/0/paragraph/0/source_end_line --input-format markdown)
 sed -n "1,${end}p" README.md      # the title and synopsis, exactly
 ```
 
@@ -508,9 +386,9 @@ both rules agree on them.
 Apply your own layout convention on top; do not assume one is built in. "The
 title is the H1" and "the synopsis is the first paragraph" are your project's
 rules, so assert them. A README opening with a badge line puts that badge in
-`preamble` and still has its title at `h1.0` — but a file whose first heading
-is an `h2`, or which has no heading at all, has no `h1` key, and reading
-`h1.0.text` fails loudly rather than inventing one.
+`preamble` and still has its title at `/h1/0` — but a file whose first heading
+is an `h2`, or which has no heading at all, has no `h1` member, and reading
+`/h1/0/text` fails loudly rather than inventing one.
 
 Outside metadata blocks, the reader uses CommonMark. GFM tables read as
 paragraphs, and footnotes, task lists, and strikethrough are disabled. Heading
@@ -526,7 +404,7 @@ badge/table syntax does not occupy that position.
 ## Property lists
 
 `.plist` files are detected from the extension; `-` reads stdin with
-`--input-format plist`. The format is **read-only**: `set`/`unset`/`add`/`remove` reject
+`--input-format plist`. The format is **read-only**: `set`/`unset`/`add` reject
 `--input-format plist` while parsing argv (`cli_invalid_argument_value`, exit 2);
 `lint` reads it. A write verb on a plist detected by extension fails at runtime
 with `document_unsupported_operation`. Values map one to one:
@@ -559,62 +437,30 @@ serialize concurrent edits themselves.
 
 Branch on stable `error.code`, not message text. Common runtime codes include:
 
-- `document_path_not_found`
-- `document_invalid_path`
-- `document_type_mismatch`
-- `document_slug_not_found`
-- `document_slug_exists`
-- `document_ambiguous_match`
-- `document_non_finite_number` — JSON and raw scalar reads refuse the named
-  non-finite number. `get --output yaml` preserves it as a number.
-  `get --output plain` shows its spelling.
-- `document_parse_failed`
-- `document_source_refused`
-- `document_shared_node`
-- `document_format_unknown`
-- `document_unsupported_operation`
-- `document_invalid_argument`
-- `document_target_exists`
-- `document_too_large`
-- `document_write_would_corrupt`
-- `document_io_failed`
-- `document_not_scalar` — `value` was pointed at a collection; list its
-  children with `keys` or read it whole with `get`.
-- `document_not_container` — `keys`/`paths` was pointed at a scalar; read it
-  with `value`.
-- `document_secret_redacted`
-- `document_multiline_value` — `values` met a value holding a newline; read that
-  path with `value`, or use `--null`.
-- `document_unframeable_value` — `values --null` met a value holding a NUL byte;
-  read that path with `value`.
-- `document_unaddressable_key` — `paths` would print a path that cannot be read
-  back (an empty or all-digit slug, or an empty-string key at the root); use
-  `keys`.
-- `document_empty` — the file or stdin was empty, so there was nothing to parse.
-
-These codes describe different things that all read as "it did not parse",
-and the difference is what to fix:
-
-- `document_format_unknown` — the file's extension named no format, so nothing
-  was parsed. Pass `--input-format`.
-- `document_parse_failed` — a parser read the file and rejected it. The file is
-  malformed; the message carries the format and position, never the text.
-- `document_invalid_path` — the *address* is malformed (a bad escape, a trailing
-  `\`, a bare `*`, an index beyond the platform's range). The file is fine; fix
-  the path.
-- `document_source_refused` — the file parses, and afdata declines to answer
-  about it anyway. Markdown containing a bare `\r` is one case: CommonMark
-  ends a line there and `sed`/`awk`/`git` do not, so no single
-  `source_start_line` would be right for both; convert the file to LF or CRLF.
-  Markdown blocks and inline spans nested more than 48 levels deep are the other.
-
-`document_unsupported_operation` means the format cannot express the edit —
-a read-only backend, an escaped key (`a\.b`) on a YAML write path, an append
-to a YAML flow sequence, or an INI name or value that would not read back
-unchanged (INI has no quoting for a newline, edge whitespace, or a
-delimiter in a name). Replacing a TOML array of tables whole is refused; its
-elements are edited, added, and removed one by one. It is not retryable as-is;
-change the verb, the path, or the format.
+- `document_path_not_found`, `document_identity_not_found`
+- `document_type_mismatch`: the path runs through a non-container
+- `document_null_value`
+- `document_invalid_path`: the address is malformed; the file is fine
+- `document_identity_invalid`, `document_identity_exists`,
+  `document_identity_changed`, `document_ambiguous_match`
+- `document_not_scalar`, `document_not_container`
+- `document_secret_redacted`, `document_secret_argv`
+- `document_multiline_value`, `document_unframeable_value`,
+  `document_unframeable_name`
+- `document_non_finite_number`
+- `document_unrepresentable`: the target format cannot hold the value exactly
+- `document_unsupported_operation`: the format or layout cannot express the
+  edit; change the command, path or format
+- `document_format_unknown`: the extension named no format; pass
+  `--input-format`
+- `document_parse_failed`: the file is malformed
+- `document_source_refused`: the file parses and afdata declines to answer
+  about it, such as Markdown holding a bare `\r`
+- `document_commit_uncertain`: the new file is in place but its durability is
+  unconfirmed; read it before retrying, above all before repeating an `add`
+- `document_shared_node`, `document_write_would_corrupt`
+- `document_too_large`, `document_io_failed`, `document_empty`,
+  `document_target_exists`
 
 `document_shared_node` means a YAML edit would change more keys than the one
 named, because the bytes are shared: the path runs through an alias, sits inside
@@ -626,13 +472,6 @@ edit.
 `document_target_exists` is the expected no-clobber result from
 `create_atomic`; decide explicitly whether the existing file wins or a
 subsequent call may opt into replacement.
-
-`document_too_large` is a capped read finding more bytes than the caller
-allowed. It is separate from `document_io_failed` so a size budget can be
-enforced without matching on a message: missing, unreadable, and not-a-regular
--file stay `document_io_failed`, and only the cap reports this. The file was not
-parsed. Rust callers choose an explicit cap; CLI callers raise the 16 MiB
-default with `--max-file-bytes`.
 
 `create_atomic` also refuses a document whose format disagrees with the path
 (`document_unsupported_operation`), because installing it would produce a file
@@ -647,7 +486,7 @@ Writing a whole sequence or mapping into YAML *is* supported, including inside
 Markdown frontmatter, and keeps every byte outside that value: surrounding
 keys, their comments, key order, quote styles, and the body. What it cannot
 keep are comments and blank lines *inside* the collection being replaced —
-those go with the value they annotated. Editing a single element (`tags.1`) or
+those go with the value they annotated. Editing a single element (`/tags/1`) or
 appending one leaves its neighbours, and their comments, untouched.
 
 `document_write_would_corrupt` means the edit was rendered, read back, and
@@ -655,25 +494,17 @@ found unparseable or different from the requested value, so it was refused befor
 unchanged. Treat it as a bug in the tool, not as something to retry.
 
 No error message quotes document content: a parse failure reports the format
-and position, a type mismatch reports the path and the type it found. Branch on
-the code and the path, never on a value you expect to see echoed back.
+and position, a type mismatch reports the path and the type it found.
 
-Malformed invocation is `document_usage_error` with exit 2; runtime document
-errors exit 1. A `cli_*` code (also exit 2) means the arguments did not parse
-into a registered command shape — an unknown flag, a missing positional — and
-nothing was read; `cli_invalid_argument_value` also covers a value outside its
-declared range (`--max-file-bytes 0`), a malformed `FIELD=VALUE`, a repeated
-field, and an empty `--slug-field`. `document_usage_error` means the
-shape parsed but a value is unusable for the command: `-` given to a mutation,
-a malformed `--secret-from` source, or a bare value that would overwrite a
-non-string without `--value-type`. A successful mutation result
-includes the path written.
+A usage error exits 2: `document_usage_error` when the arguments parse but a
+value is unusable, a `cli_*` code when they match no registered command shape,
+in which case nothing was read. Other document failures exit 1.
 
 ## Exit criteria
 
-1. The chosen format and dot-path target are explicit.
+1. The format and path are explicit.
 2. Reads cannot leak a secret.
 3. Secret writes avoid argv.
-4. Value type is explicit whenever it is not a string.
+4. A value that is not a string is written with `--json`.
 5. Unrelated source text remains unchanged.
-6. The result path or stable error code is checked.
+6. The result or stable error code is checked.

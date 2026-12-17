@@ -1,5 +1,7 @@
 # Agent-First Data for Go
 
+Requires Go 1.21 or later.
+
 ```bash
 go get github.com/agentfirstkit/agent-first-data/go
 ```

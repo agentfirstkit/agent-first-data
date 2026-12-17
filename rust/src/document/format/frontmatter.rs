@@ -119,8 +119,7 @@ fn split_at_closing_line<'a>(
     loop {
         let line_end = source[idx..]
             .find('\n')
-            .map(|offset| idx + offset)
-            .unwrap_or(source.len());
+            .map_or(source.len(), |offset| idx + offset);
         let line = &source[idx..line_end];
         if line.trim_end() == marker {
             return Some(Parts {

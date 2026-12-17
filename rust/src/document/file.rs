@@ -363,7 +363,7 @@ impl DocumentFile {
     /// Persist the document — every edit staged since [`open`](DocumentFile::open)
     /// — to its path in a single atomic write.
     ///
-    /// The mutation verbs (`set`/`unset`/`add`/`remove`) stage their
+    /// The mutation verbs (`set`/`unset`/`add`) stage their
     /// source-preserving edit in memory and do **not** touch disk; this is the
     /// one commit point. That lets a caller apply several edits and inspect the
     /// result via [`value`](Document::value) (e.g. deserialize-and-validate)

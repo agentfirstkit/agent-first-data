@@ -81,7 +81,7 @@ pub(crate) fn load_binary(bytes: &[u8]) -> DocumentResult<Value> {
             detail: error.to_string(),
         }
     })?;
-    convert(parsed)
+    convert(bounded(parsed)?)
 }
 
 /// Parse an XML property list into a [`Value`].
@@ -92,7 +92,51 @@ pub fn load(content: &str) -> DocumentResult<Value> {
             detail: error.to_string(),
         }
     })?;
-    convert(parsed)
+    convert(bounded(parsed)?)
+}
+
+/// The deepest nesting read, the same as the JSON reader's.
+const MAX_DEPTH: usize = 128;
+
+/// Refuse a tree nested past [`MAX_DEPTH`] before anything walks it
+/// recursively. The check, and the disposal of a refused tree, both use an
+/// explicit stack: even dropping such a value would overflow the call stack.
+fn bounded(value: ::plist::Value) -> DocumentResult<::plist::Value> {
+    let mut pending = vec![(&value, 0)];
+    let mut too_deep = false;
+    while let Some((node, depth)) = pending.pop() {
+        if depth > MAX_DEPTH {
+            too_deep = true;
+            break;
+        }
+        match node {
+            ::plist::Value::Array(items) => {
+                pending.extend(items.iter().map(|item| (item, depth + 1)));
+            }
+            ::plist::Value::Dictionary(map) => {
+                pending.extend(map.values().map(|item| (item, depth + 1)));
+            }
+            _ => {}
+        }
+    }
+    drop(pending);
+    if !too_deep {
+        return Ok(value);
+    }
+    let mut dismantle = vec![value];
+    while let Some(node) = dismantle.pop() {
+        match node {
+            ::plist::Value::Array(items) => dismantle.extend(items),
+            ::plist::Value::Dictionary(map) => {
+                dismantle.extend(map.into_iter().map(|(_, item)| item));
+            }
+            _ => {}
+        }
+    }
+    Err(DocumentError::ParseError {
+        format: "plist".to_string(),
+        detail: format!("plist nests deeper than {MAX_DEPTH} levels"),
+    })
 }
 
 fn convert(value: ::plist::Value) -> DocumentResult<Value> {

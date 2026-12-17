@@ -60,90 +60,17 @@ may appear in any subset; conditional optional relationships require separate
 combinations. `CliSpec::build()` rejects overlap, invalid defaults, uncovered
 arguments, invalid output contracts, and duplicate identities.
 
-An argument whose value should not be typed on the command line declares where
-it may come from instead: `ArgSpec::sources(SourceSet::config())` accepts
-`env:NAME` and `file:PATH[#DOT_PATH]`; use
-`file+FORMAT:PATH#DOT_PATH` when the filename cannot identify any document
-format enabled in the build. `SourceSet::stream()` adds `stdin`, `fd:N`, and
-`prompt`, and `host_scheme` declares one the application reads itself. A bare
-value is still the value, including an empty string, and `literal:` is the
-escape hatch for one that starts with a prefix. Declare it rather than
-describing it in `about`: help and `--docs` render the syntax from the
-declaration, and argv naming a scheme the argument does not accept is rejected
-as `cli_invalid_argument_value` before anything is opened.
-
-A host scheme uses a lowercase `name`, documents syntax beginning with that
-exact `name:`, and cannot collide with another host scheme or
-`env`/`file`/`stdin`/`fd`/`prompt`/`literal`. A host-only set is valid.
-
-A file value source without `#DOT_PATH` reads the complete UTF-8 file verbatim,
-without document parsing or scalar conversion. An explicit `#` requires a
-non-empty document address. Whole files and stream sources (`stdin`, `fd:N`)
-read through `read()` are capped at 16 MiB and preserve trailing whitespace;
-credential streams through `read_secret()` and terminal prompts retain their
-1 MiB bound. File sources require regular files. Addressed file sources retain
-their typed scalar semantics.
-
-Read the already classified source with `invocation.source(id)?` in a handler
-and carry it into the command value. When that command runs, call `read()`
-for an ordinary value or `read_secret()` for a credential. `SecretString` masks
-its own value under `Debug` and `Display`. Call `expose_secret()` only where
-the credential is consumed. Ordinary `read()` errors may include the file
-name and parser diagnostics.
-Reads are capped, empty strings remain values, and an `fd:N` read never closes
-the caller-owned descriptor. Prompting is refused on an argument whose id does
-not end in `_secret`.
-
-`ResolvedInvocation` exposes typed accessors such as `text(id)` and
-`optional_text(id)`. They return `Result`, with `None` inside `Ok` for an
-omitted, declared optional value. A mismatched id or type is a program defect
-reported as `cli_invocation_invalid` at exit 1. A bound invocation owns its
-handler.
-`BoundCliSpec::call_every_combination()` checks handler argument ids with
-synthetic invocations. It actually runs every handler: use it only when the
-handlers are pure projections from argv to command values, then carry out those
-commands separately.
-
-An invocation must match exactly one combination. Known arguments in an
-unregistered mixture return:
-
-```json
-{"kind":"error","error":{"code":"cli_unregistered_combination","message":"arguments do not match a registered CLI combination","retryable":false,"hint":"run `tool sync --help` and choose one registered combination"},"trace":{}}
-```
-
-CLI parse and match errors use exit 2 and strict JSON on stderr before domain I/O. The `code`
-names the failure, so the same rule covers CLI and document errors alike:
-branch on `error.code`, never on message text.
-
-`cli_unknown_command`, `cli_unknown_argument`, `cli_missing_argument_value`,
-`cli_invalid_argument_value`, `cli_duplicate_argument`,
-`cli_unexpected_positional`, `cli_unregistered_combination`,
-`cli_invalid_utf8`. A CLI not compiled from a registry reports the generic
-`cli_error`; the Bash kit, which has no registry, also names a repeated option
-or flag `cli_duplicate_argument`.
-
-`message` identifies a safe argument spelling or the failure category and
-`hint` gives the command to run next; neither ever carries a raw value.
-
-The full command path comes first. There are no application globals, shorts,
-abbreviations, optional-value options, compatibility no-ops, rule priorities,
-or post-parse combination callbacks. Reserved built-ins are reserved only where
-AFDATA parses them: `--help`, `--output`, `--output-to`, `--stdout-file`, and
-`--stderr-file` at every command; `--version` and `--docs` at the root command
-only, so a subcommand may declare its own (`tool release --version 1.2.0`).
-
-Output tokens do not select or distinguish business combinations. Select one
-application shape first, then validate output against only that combination.
-Parse/match errors do not trust unresolved output tokens.
-
-After `CliSpec::build()` and `bind_actions`, resolve argv to `BoundOutcome<R>`
-and execute `BoundOutcome::Run(invocation)` with `invocation.run()`. Unbound
-`BuiltCliSpec::resolve_from` still returns `CliOutcome`. The application owns
-its process lifecycle: finite commands, long-running event streams, raw bytes,
-custom redaction, and
-pre-resolution security checks do not share one execution host. Use the
-resolved `OutputPlan` with AFDATA emitters and sinks rather than reparsing
-output flags.
+An argument whose value should not be typed on the command line is declared
+with the channels that may supply it. Each channel is its own option:
+`SourcedArg::new("--token-secret", [SourceChannel::Argv, SourceChannel::Env,
+SourceChannel::File])` yields `--token-secret`, `--token-secret-env NAME` and
+`--token-secret-file PATH` (`-` is stdin); `Fd` adds `--token-secret-fd N` and
+`Prompt` adds `--token-secret-prompt`. Add it with `CommandSpec::sourced` and
+put `arg.group()` in a `Combination`, which makes the options exclusive. A
+value is never parsed for a prefix, so every string can be typed literally.
+Leave out `Argv` when the value must never appear in process arguments.
+Declaring the channels renders them in help and `--docs`, and nothing is read
+until the handler asks.
 
 ## Version
 

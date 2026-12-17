@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"reflect"
@@ -321,9 +322,7 @@ func (b *JSONErrorBuilder) Build() (Event, error) {
 	}
 
 	errorPayload := make(map[string]any)
-	for k, v := range b.fields {
-		errorPayload[k] = v
-	}
+	maps.Copy(errorPayload, b.fields)
 	errorPayload["code"] = b.code
 	errorPayload["message"] = b.message
 	errorPayload["retryable"] = b.retryable
@@ -371,9 +370,7 @@ func stampTimestamp(payload any, epochMs int64) any {
 		}
 	}
 	stamped := make(map[string]any, len(object)+1)
-	for key, value := range object {
-		stamped[key] = value
-	}
+	maps.Copy(stamped, object)
 	stamped["timestamp_epoch_ms"] = epochMs
 	return stamped
 }
@@ -678,7 +675,8 @@ func (r Redactor) ValueAt(path []*string, value any) any {
 	}
 	root := value
 	for i := len(path) - 1; i >= 0; i-- {
-		if field := path[i]; field != nil {
+		field := path[i]
+		if field != nil {
 			root = map[string]any{*field: root}
 		} else {
 			root = []any{root}
@@ -1388,12 +1386,12 @@ func redactURLInStrDepth(s string, context redactionContext, depth int) (string,
 	if depth >= 16 {
 		return redactedMarker, true
 	}
-	schemeSep := strings.Index(s, "://")
-	if schemeSep < 0 {
+	before, after, ok := strings.Cut(s, "://")
+	if !ok {
 		return "", false
 	}
-	scheme := s[:schemeSep]
-	rest := s[schemeSep+3:]
+	scheme := before
+	rest := after
 
 	// Authority runs from after "://" to the first '/', '?', or '#'.
 	authEnd := strings.IndexAny(rest, "/?#")
@@ -1632,11 +1630,11 @@ func hasNonNumericPort(authority string) bool {
 func redactQuery(query string, context redactionContext, depth int) string {
 	segments := strings.Split(query, "&")
 	for i, segment := range segments {
-		eq := strings.Index(segment, "=")
-		if eq < 0 {
+		before, after, ok0 := strings.Cut(segment, "=")
+		if !ok0 {
 			continue
 		}
-		rawKey := segment[:eq]
+		rawKey := before
 		// Form-decode the name (`+` → space, percent-decode) for the check.
 		name := formDecodeName(segment)
 		if context.isSecretKey(name) {
@@ -1645,7 +1643,7 @@ func redactQuery(query string, context redactionContext, depth int) string {
 		}
 		// A redirect target carries its own parameters: redact a nested URL
 		// in place, or the whole value when it arrived encoded.
-		rawValue := segment[eq+1:]
+		rawValue := after
 		value := formDecodeValue(rawValue)
 		redacted, ok := redactURLInStrDepth(value, context, depth+1)
 		if !ok && strings.ContainsAny(value, "?#") && !strings.Contains(value, "@") &&
@@ -1715,10 +1713,10 @@ func formDecodeValue(rawValue string) string {
 // '='), matching application/x-www-form-urlencoded: '+' → space then
 // percent-decode, preserving malformed escapes and repairing invalid UTF-8.
 func formDecodeName(segment string) string {
-	eq := strings.Index(segment, "=")
+	before, _, ok := strings.Cut(segment, "=")
 	rawKey := segment
-	if eq >= 0 {
-		rawKey = segment[:eq]
+	if ok {
+		rawKey = before
 	}
 	return formDecodeValue(rawKey)
 }
@@ -2812,8 +2810,8 @@ func isNumeric(value any) bool {
 }
 
 func isDecimalIntegerString(s string) bool {
-	if strings.HasPrefix(s, "-") {
-		s = strings.TrimPrefix(s, "-")
+	if after, ok := strings.CutPrefix(s, "-"); ok {
+		s = after
 	}
 	if s == "" {
 		return false

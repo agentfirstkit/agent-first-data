@@ -107,25 +107,74 @@ impl Format {
     }
 
     /// This format's own rule for resolving a **non-numeric** path segment
-    /// against an array, or `None` when only a caller-declared keyed list can.
+    /// against an array, or `None` when only a caller-declared identity can.
     ///
     /// A format earns a rule by owning the shape of its own value. Markdown's
     /// value is a tree afdata synthesized — every node carries `text` because
-    /// this crate put it there — so `h2.look` can be answered from the format
+    /// this crate put it there — so `/h2/look` can be answered from the format
     /// alone. JSON, TOML, YAML, dotenv, and INI hand back whatever the file
-    /// said; nothing in `deps.foo` tells afdata which field of a `deps` element
+    /// said; nothing in `/deps/foo` tells afdata which field of a `deps` element
     /// `foo` is supposed to match, and inventing one is the shape-guessing this
     /// crate exists to refuse. Those keep needing an explicit
-    /// [`KeyedList`](crate::document::KeyedList).
+    /// [`ArrayIdentity`](crate::document::ArrayIdentity).
     #[must_use]
-    pub const fn array_rule(self) -> Option<crate::document::ArrayRule<'static>> {
+    pub const fn heading_field(self) -> Option<&'static str> {
         match self {
             #[cfg(feature = "markdown")]
-            Self::Markdown => Some(crate::document::ArrayRule {
-                field: "text",
-                match_kind: crate::document::MatchKind::Contains,
-            }),
+            Self::Markdown => Some("text"),
             _ => None,
+        }
+    }
+
+    /// Every format this build compiles in.
+    #[must_use]
+    pub const fn compiled() -> &'static [Format] {
+        &[
+            Self::Json,
+            #[cfg(feature = "toml")]
+            Self::Toml,
+            #[cfg(feature = "yaml")]
+            Self::Yaml,
+            #[cfg(feature = "dotenv")]
+            Self::Dotenv,
+            #[cfg(feature = "ini")]
+            Self::Ini,
+            #[cfg(feature = "toml")]
+            Self::TomlFrontmatter,
+            #[cfg(feature = "yaml")]
+            Self::YamlFrontmatter,
+            #[cfg(feature = "markdown")]
+            Self::Markdown,
+            #[cfg(feature = "plist")]
+            Self::Plist,
+        ]
+    }
+
+    /// Whether [`save`](Format::save) can write a new document. A read-only
+    /// format cannot, and neither can frontmatter, which is only ever edited
+    /// inside the file that holds it.
+    #[must_use]
+    pub const fn can_encode(self) -> bool {
+        match self {
+            #[cfg(feature = "toml")]
+            Self::TomlFrontmatter => false,
+            #[cfg(feature = "yaml")]
+            Self::YamlFrontmatter => false,
+            _ => !self.is_read_only(),
+        }
+    }
+
+    /// Whether a document in this format must be an object at its root.
+    #[must_use]
+    pub const fn requires_object_root(self) -> bool {
+        match self {
+            #[cfg(feature = "toml")]
+            Self::Toml => true,
+            #[cfg(feature = "dotenv")]
+            Self::Dotenv => true,
+            #[cfg(feature = "ini")]
+            Self::Ini => true,
+            _ => false,
         }
     }
 

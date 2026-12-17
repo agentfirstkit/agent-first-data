@@ -301,11 +301,7 @@ fn unknown_schema() -> SchemaViolation {
 }
 
 fn input_error() -> SchemaViolation {
-    SchemaViolation::new(
-        "schema_input_invalid",
-        "",
-        "Could not read or parse the document within the input limit",
-    )
+    SchemaViolation::new("schema_input_invalid", "", "Could not parse the document")
 }
 
 /// An ordered set of schemas with deterministic identification.
@@ -470,10 +466,11 @@ pub fn parse_input(text: &str, format: Option<Format>) -> Result<Value, SchemaVi
 }
 
 fn parse_document(text: &str, format: Format) -> Result<Value, SchemaViolation> {
-    Document::parse(text, format)
-        .ok()
-        .and_then(|doc| serde_json::to_value(doc.value()).ok())
-        .ok_or_else(input_error)
+    let document = Document::parse(text, format).map_err(|error| {
+        // The parser's own reason, which quotes no document content.
+        SchemaViolation::new("schema_input_invalid", "", error.to_string())
+    })?;
+    serde_json::to_value(document.value()).map_err(|_| input_error())
 }
 
 #[cfg(test)]

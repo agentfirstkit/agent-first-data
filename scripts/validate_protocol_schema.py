@@ -23,8 +23,6 @@ than per-event; `validate_protocol_stream` and the fixtures' own `valid` flags
 cover that in the language test suites.
 """
 
-from __future__ import annotations
-
 import json
 import subprocess
 import sys
@@ -34,7 +32,7 @@ from pathlib import Path
 # Importing a sibling script must not leave a `scripts/__pycache__` behind.
 sys.dont_write_bytecode = True
 
-from validate_protocol_docs import (  # noqa: E402  (after the bytecode switch)
+from validate_protocol_docs import (
     check_against_schema,
     sourced_documented_events,
 )
@@ -102,7 +100,12 @@ def implementation_verdicts(events: list[dict], strict: bool) -> list[str | None
         if strict:
             command.append("--strict")
         completed = subprocess.run(
-            command, cwd=ROOT, capture_output=True, text=True, encoding="utf-8"
+            command,
+            check=False,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
         )
     try:
         event = json.loads(completed.stdout)
@@ -111,7 +114,9 @@ def implementation_verdicts(events: list[dict], strict: bool) -> list[str | None
             f"afdata validate produced no event (exit {completed.returncode}):\n"
             f"{completed.stderr.strip()}"
         ) from None
-    payload = event.get("error") if event.get("kind") == "error" else event.get("result")
+    payload = (
+        event.get("error") if event.get("kind") == "error" else event.get("result")
+    )
     verdicts: list[str | None] = [None] * len(events)
     for finding in (payload or {}).get("findings", []):
         if finding.get("severity") != "error":
@@ -167,7 +172,10 @@ def main() -> int:
         )
 
     if failures:
-        print("protocol-v1-event.schema.json disagrees with the implementation:\n", file=sys.stderr)
+        print(
+            "protocol-v1-event.schema.json disagrees with the implementation:\n",
+            file=sys.stderr,
+        )
         print("\n\n".join(f"  - {failure}" for failure in failures), file=sys.stderr)
         return 1
 

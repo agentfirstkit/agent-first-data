@@ -1,37 +1,28 @@
-//! Reading a value that named where it is, and the policy that separates a
-//! printable value from a credential.
+//! Reading a value from the source the caller chose, and the policy that
+//! separates a printable value from a credential.
 //!
-//! The grammar — which sources exist, which an argument accepts, how one value
-//! is classified — belongs to the CLI core and lives in
-//! [`crate::cli_spec::SourceSet`]. This is the other half: doing the read, and
-//! deciding what may then be done with the result.
+//! Which sources a command offers is declared in the CLI core, one option per
+//! channel ([`crate::cli_spec::SourcedArg`]). This is the other half: doing the
+//! read, and deciding what may then be done with the result.
 //!
-//! # Mechanism there, policy here
+//! Nothing about a source is specific to secrets. What differs is what may be
+//! done with the result, and that difference is carried by the *return type*
+//! rather than by a flag someone can forget:
 //!
-//! Nothing about a source is specific to secrets — reading a dot path out of a
-//! config file is the same operation whether it yields a password or a port.
-//! What differs is what may be done with the result, and that difference is
-//! carried by the *return type* rather than by a flag someone can forget:
-//!
-//! - [`ValueSource::read`] answers a [`String`]. Its errors may quote the file
-//!   and the parser's own complaint, because being helpful is the point.
+//! - [`ValueSource::read`] answers a [`String`].
 //! - [`ValueSource::read_secret`] answers a
 //!   [`SecretString`](crate::value_source::SecretString), which cannot be
 //!   printed, logged, or serialized without saying `expose_secret` out loud.
-//!   Its errors are stripped of anything that could echo what was read, and it
-//!   refuses a non-string value outright — a credential is never a number.
 //!
-//! Both cap the read. An unbounded read of a caller-named path is a denial of
-//! service regardless of what the bytes turn out to be.
-
-use std::fmt;
-use std::path::Path;
+//! Every source yields UTF-8 text verbatim. Selecting a value inside a document
+//! is the document layer's job, not a source's. Every read is capped: an
+//! unbounded read of a caller-named path is a denial of service regardless of
+//! what the bytes turn out to be.
 
 use crate::cli_spec::{SourceError, ValueSource};
-use crate::document::{DocumentFile, Format, Value};
 
 /// 16 MiB read limit for file-backed value sources, and the CLI's default
-/// document budget (`--max-file-bytes`).
+/// document budget.
 ///
 /// Library callers of [`DocumentFile::open_capped`] choose their own budget.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -42,74 +33,32 @@ type Result<T> = std::result::Result<T, SourceError>;
 
 // ── SecretString ────────────────────────────────────────────────────────────
 
-/// A string that cannot be printed by accident.
-///
-/// `Debug` and `Display` both render `***`, and there is deliberately no
-/// `Serialize`: a payload that genuinely needs the value asks for it with
-/// [`SecretString::expose_secret`], which is greppable in review in a way that
-/// `format!("{value}")` is not.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SecretString(String);
-
-impl SecretString {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    /// The value itself. Call this at the boundary that needs it — the header
-    /// being signed, the connection being opened — and nowhere else.
-    #[must_use]
-    pub fn expose_secret(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-impl fmt::Debug for SecretString {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("***")
-    }
-}
-
-impl fmt::Display for SecretString {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("***")
-    }
-}
-
-impl From<String> for SecretString {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
-}
+pub use crate::SecretString;
 
 impl ValueSource {
     /// Read the value.
     ///
-    /// Errors may quote the file and the parser's complaint: for an ordinary
-    /// value, saying what was wrong with it is the whole point of the error.
-    /// A scalar that is not a string — a port, a boolean — is rendered in its
-    /// canonical spelling; a collection is refused.
     pub fn read(&self) -> Result<String> {
-        read_with(self, Policy::Plain)
+        self.read_capped(MAX_FILE_BYTES)
+    }
+
+    /// Read a printable value with a caller-selected byte limit.
+    pub fn read_capped(&self, max_bytes: u64) -> Result<String> {
+        read_with(self, max_bytes, max_bytes)
     }
 
     /// Read the value as a secret.
     ///
     /// The result cannot be printed without [`SecretString::expose_secret`],
-    /// errors carry nothing that could echo what was read, and a non-string
-    /// value is refused rather than coerced.
+    /// and streams and prompts keep a 1 MiB bound.
     pub fn read_secret(&self) -> Result<SecretString> {
-        read_with(self, Policy::Secret).map(SecretString)
+        read_with(self, MAX_FILE_BYTES, MAX_STREAM_BYTES as u64).map(SecretString::new)
     }
 }
 
-fn read_with(source: &ValueSource, policy: Policy) -> Result<String> {
-    match source {
+/// `stream_bytes` bounds what arrives over a pipe or descriptor.
+fn read_with(source: &ValueSource, max_bytes: u64, stream_bytes: u64) -> Result<String> {
+    let value = match source {
         ValueSource::Literal(value) => Ok(value.clone()),
         ValueSource::Env(name) => std::env::var(name).map_err(|error| {
             let reason = match error {
@@ -118,166 +67,47 @@ fn read_with(source: &ValueSource, policy: Policy) -> Result<String> {
             };
             SourceError::unreadable(format!("environment variable `{name}` {reason}"))
         }),
-        ValueSource::File {
+        ValueSource::File(path) => crate::document::file::read_capped_file(
             path,
-            dot_path,
-            format,
-        } => read_file(path, dot_path, format.as_deref(), policy),
-        ValueSource::Stdin if policy == Policy::Secret => {
-            read_stream(std::io::stdin().lock(), "stdin")
-        }
-        ValueSource::Stdin => {
-            read_stream_with_limit(std::io::stdin().lock(), "stdin", MAX_FILE_BYTES as usize)
-        }
-        ValueSource::Fd(number) => read_fd(
-            *number,
-            if policy == Policy::Secret {
-                MAX_STREAM_BYTES
-            } else {
-                MAX_FILE_BYTES as usize
-            },
-        ),
-        ValueSource::Prompt => read_prompt(),
-        ValueSource::Host { scheme, .. } => Err(SourceError::unreadable(format!(
-            "`{scheme}` is a host-defined source; this crate cannot read it"
-        ))),
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Policy {
-    Plain,
-    Secret,
-}
-
-fn read_file(
-    path: &Path,
-    dot_path: &str,
-    named_format: Option<&str>,
-    policy: Policy,
-) -> Result<String> {
-    // A named format only says how to parse a document, and a whole-file read
-    // parses nothing; accepting one would silently ignore it.
-    if let Some(name) = named_format
-        && dot_path.is_empty()
-    {
-        return Err(SourceError::invalid(format!(
-            "`file+{name}:` needs a `#DOT_PATH`; use `file:PATH` to read the whole file"
-        )));
-    }
-    if let Some(name) = named_format
-        && Format::from_cli_name(name).is_none()
-    {
-        return Err(SourceError::invalid(format!(
-            "`file+{name}:` is not a format this build reads"
-        )));
-    }
-    // No document address means the complete UTF-8 file, without parsing or
-    // scalar conversion. This also supports documents passed to typed callers.
-    if dot_path.is_empty() {
-        return crate::document::file::read_capped_file(
-            path,
-            MAX_FILE_BYTES,
+            max_bytes,
             crate::document::SymlinkPolicy::Follow,
         )
-        .map_err(|error| SourceError::unreadable(error.redacted_message()));
-    }
-    // A named format is resolved here rather than in the grammar: the CLI core
-    // that parses argv is not allowed to know what a document format is, so it
-    // carries the caller's word and this is where the word becomes a parser.
-    let format = match named_format {
-        Some(name) => Format::from_cli_name(name).ok_or_else(|| {
-            SourceError::invalid(format!("`file+{name}:` is not a format this build reads"))
-        })?,
-        None => Format::detect(path).ok_or_else(|| match Format::unavailable(path) {
-            Some(feature) => SourceError::unreadable(format!(
-                "cannot read {}: this build has no {feature} support",
-                path.display()
-            )),
-            None => SourceError::invalid(format!(
-                "cannot tell the config format of {} from its name; name it with \
-                 file+FORMAT:{}#{dot_path}, or use a .json/.toml/.yaml/.env/.ini file",
-                path.display(),
-                path.display()
-            )),
-        })?,
-    };
-    // `open_capped` rejects a non-regular file before reading a byte and limits
-    // the read, so naming a device or a huge file fails instead of hanging.
-    let document = DocumentFile::open_capped(path, Some(format), MAX_FILE_BYTES).map_err(
-        |error| match policy {
-            // `redacted_message` drops the parser detail, which for a
-            // secret-bearing file is the part that would quote the secret.
-            Policy::Secret => SourceError::unreadable(format!(
-                "cannot read {} config {}: {}",
-                format.name(),
-                path.display(),
-                error.redacted_message()
-            )),
-            Policy::Plain => SourceError::unreadable(format!(
-                "cannot read {} config {}: {error}",
-                format.name(),
-                path.display()
-            )),
-        },
-    )?;
-    let value = document.value_at(dot_path).map_err(|error| {
-        if error.code() == "document_path_not_found" {
-            SourceError::unreadable(format!("{dot_path} was not found in {}", path.display()))
-        } else {
-            SourceError::unreadable(format!("cannot resolve {dot_path} in {}", path.display()))
+        .map_err(|error| match error {
+            crate::document::DocumentError::TooLarge { .. } => {
+                SourceError::too_large(error.redacted_message())
+            }
+            _ => SourceError::unreadable(error.redacted_message()),
+        }),
+        ValueSource::Stdin => {
+            read_stream_with_limit(std::io::stdin().lock(), "stdin", stream_bytes)
         }
-    })?;
-    scalar(value, path, dot_path, policy)
-}
-
-fn scalar(value: Value, path: &Path, dot_path: &str, policy: Policy) -> Result<String> {
-    let refused = |kind: &str| {
-        SourceError::unreadable(format!(
-            "{dot_path} in {} is {kind}, which is not a value",
-            path.display()
-        ))
-    };
-    match value {
-        Value::String(value) => Ok(value),
-        // A credential is text. A number that resolves where a secret was
-        // expected is a mis-addressed dot path, not a password.
-        other if policy == Policy::Secret => Err(SourceError::unreadable(format!(
-            "{dot_path} in {} is {}; a secret must be a string",
-            path.display(),
-            other.kind_name()
-        ))),
-        Value::Integer(value) => Ok(value.to_string()),
-        Value::Unsigned(value) => Ok(value.to_string()),
-        Value::Float(value) => Ok(value.to_string()),
-        Value::Number(value) => Ok(value),
-        Value::Bool(value) => Ok(value.to_string()),
-        Value::Null => Err(refused("null")),
-        Value::Array(_) => Err(refused("an array")),
-        Value::Object(_) => Err(refused("an object")),
+        ValueSource::Fd(number) => read_fd(*number, stream_bytes),
+        ValueSource::Prompt => read_prompt(),
+    }?;
+    if value.len() as u64 > max_bytes {
+        return Err(SourceError::too_large(format!(
+            "source value exceeds {max_bytes} bytes"
+        )));
     }
+    Ok(value)
 }
 
 /// Verbatim, including any trailing newline: a value may legitimately end in
 /// whitespace, and this crate cannot tell that from a shell that added one.
 /// Use `printf '%s'` rather than `echo`.
-fn read_stream<R: std::io::Read>(reader: R, source: &str) -> Result<String> {
-    read_stream_with_limit(reader, source, MAX_STREAM_BYTES)
-}
-
 fn read_stream_with_limit<R: std::io::Read>(
     reader: R,
     source: &str,
-    max_bytes: usize,
+    max_bytes: u64,
 ) -> Result<String> {
     use std::io::Read;
     let mut bytes = Vec::new();
     reader
-        .take((max_bytes + 1) as u64)
+        .take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| SourceError::unreadable(format!("read from {source}: {error}")))?;
-    if bytes.len() > max_bytes {
-        return Err(SourceError::unreadable(format!(
+    if bytes.len() as u64 > max_bytes {
+        return Err(SourceError::too_large(format!(
             "{source} exceeds {max_bytes} bytes"
         )));
     }
@@ -286,7 +116,7 @@ fn read_stream_with_limit<R: std::io::Read>(
 }
 
 #[cfg(unix)]
-fn read_fd(number: i32, max_bytes: usize) -> Result<String> {
+fn read_fd(number: i32, max_bytes: u64) -> Result<String> {
     #[cfg(feature = "libc")]
     let file = {
         use std::os::fd::FromRawFd;
@@ -316,7 +146,7 @@ fn read_fd(number: i32, max_bytes: usize) -> Result<String> {
 }
 
 #[cfg(not(unix))]
-fn read_fd(_number: i32, _max_bytes: usize) -> Result<String> {
+fn read_fd(_number: i32, _max_bytes: u64) -> Result<String> {
     Err(SourceError::unreadable(
         "the `fd` source is unsupported on this platform",
     ))
@@ -336,6 +166,11 @@ fn read_prompt() -> Result<String> {
     let restore_tty = tty.try_clone().map_err(|error| {
         SourceError::unreadable(format!("prepare terminal echo restoration: {error}"))
     })?;
+    // Armed before the terminal changes and dropped after it is put back, so no
+    // interrupt can leave it silent.
+    let _interrupts = terminal_attributes(&tty)
+        .and_then(|original| InterruptGuard::arm(&tty, original))
+        .map_err(|error| SourceError::unreadable(format!("prepare for interrupts: {error}")))?;
     let original = disable_terminal_echo(&tty)
         .map_err(|error| SourceError::unreadable(format!("disable terminal echo: {error}")))?;
     let _echo = EchoGuard {
@@ -344,8 +179,12 @@ fn read_prompt() -> Result<String> {
     };
     write!(tty, "Value: ")
         .map_err(|error| SourceError::unreadable(format!("write the prompt: {error}")))?;
-    let reader = std::io::BufReader::new(&mut tty);
-    let value = read_prompt_line(reader);
+    let value = read_terminal_line(
+        &mut tty,
+        original.c_cc[libc::VERASE],
+        original.c_cc[libc::VKILL],
+        original.c_cc[libc::VEOF],
+    );
     // The newline the person typed is the terminator, not part of the value.
     let _ = writeln!(tty);
     value
@@ -544,7 +383,12 @@ fn read_console_line(console: &std::fs::File) -> Result<String> {
 fn disable_terminal_echo(tty: &std::fs::File) -> std::io::Result<libc::termios> {
     let original = terminal_attributes(tty)?;
     let mut quiet = original;
-    quiet.c_lflag &= !libc::ECHO;
+    // Not canonical: a terminal line discipline truncates a long line (at 1024
+    // bytes on macOS, 4095 on Linux), so the line is assembled here instead.
+    // Signals stay on.
+    quiet.c_lflag &= !(libc::ECHO | libc::ICANON);
+    quiet.c_cc[libc::VMIN] = 1;
+    quiet.c_cc[libc::VTIME] = 0;
     set_terminal_attributes(tty, &quiet)?;
     if terminal_attributes(tty)?.c_lflag & libc::ECHO != 0 {
         // Put back what was there before refusing: a half-applied change is
@@ -585,7 +429,143 @@ fn set_terminal_attributes(tty: &std::fs::File, attributes: &libc::termios) -> s
     Ok(())
 }
 
-#[cfg(any(all(unix, feature = "libc"), windows, test))]
+/// One line typed at a terminal that is in neither echo nor canonical mode, with
+/// the editing keys that mode would have honoured. Input past the cap is still
+/// consumed to the end of the line, so none of it reaches whatever reads next.
+#[cfg(all(unix, feature = "libc"))]
+fn read_terminal_line<R: std::io::Read>(
+    mut reader: R,
+    erase: u8,
+    kill: u8,
+    end: u8,
+) -> Result<String> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    loop {
+        let mut byte = [0_u8];
+        let read = match reader.read(&mut byte) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(SourceError::unreadable(format!(
+                    "read from the terminal: {error}"
+                )));
+            }
+        };
+        let byte = byte[0];
+        if read == 0 || byte == end {
+            if line.is_empty() {
+                return Err(SourceError::unreadable(
+                    "the terminal closed before a value was entered",
+                ));
+            }
+            break;
+        }
+        if byte == b'\n' || byte == b'\r' {
+            break;
+        }
+        if byte == erase || byte == 0x08 {
+            // One character: its continuation bytes, then its first byte.
+            while line.pop().is_some_and(|last| last & 0xc0 == 0x80) {}
+        } else if byte == kill {
+            line.clear();
+        } else if line.len() < MAX_STREAM_BYTES {
+            line.push(byte);
+        } else {
+            too_long = true;
+        }
+    }
+    if too_long {
+        return Err(SourceError::unreadable(format!(
+            "prompt exceeds {MAX_STREAM_BYTES} bytes"
+        )));
+    }
+    String::from_utf8(line)
+        .map_err(|_| SourceError::unreadable("the terminal answer must be valid UTF-8"))
+}
+
+/// The terminal an interrupt has to put back, and how it was.
+#[cfg(all(unix, feature = "libc"))]
+static ASKING: std::sync::atomic::AtomicPtr<(libc::c_int, libc::termios)> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Restores the terminal when a signal that would end the process arrives while
+/// a question is open: no destructor runs then. Only signals left at their
+/// default action are taken over; a program that handles one itself keeps it.
+#[cfg(all(unix, feature = "libc"))]
+struct InterruptGuard {
+    saved: Box<(libc::c_int, libc::termios)>,
+    replaced: Vec<(libc::c_int, libc::sigaction)>,
+    _one_question: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(all(unix, feature = "libc"))]
+extern "C" fn restore_terminal_and_die(signal: libc::c_int) {
+    let saved = ASKING.load(std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: a non-null pointer is the live allocation an armed guard owns;
+    // `tcsetattr` and `raise` are async-signal-safe. `SA_RESETHAND` has already
+    // put the default action back, so raising again ends the process.
+    unsafe {
+        if let Some((terminal, original)) = saved.as_ref() {
+            libc::tcsetattr(*terminal, libc::TCSAFLUSH, original);
+        }
+        libc::raise(signal);
+    }
+}
+
+#[cfg(all(unix, feature = "libc"))]
+impl InterruptGuard {
+    fn arm(tty: &std::fs::File, original: libc::termios) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd as _;
+
+        static QUESTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let one_question = QUESTION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = Self {
+            saved: Box::new((tty.as_raw_fd(), original)),
+            replaced: Vec::new(),
+            _one_question: one_question,
+        };
+        ASKING.store(&mut *guard.saved, std::sync::atomic::Ordering::SeqCst);
+        for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: `sigaction` is plain data for which zero is valid, and
+            // both pointers are live for each call.
+            unsafe {
+                let mut current: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, std::ptr::null(), &mut current) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if current.sa_sigaction != libc::SIG_DFL {
+                    continue;
+                }
+                let mut ours: libc::sigaction = std::mem::zeroed();
+                ours.sa_sigaction =
+                    restore_terminal_and_die as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                ours.sa_flags = libc::SA_RESETHAND | libc::SA_NODEFER;
+                libc::sigemptyset(&mut ours.sa_mask);
+                if libc::sigaction(signal, &ours, std::ptr::null_mut()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                guard.replaced.push((signal, current));
+            }
+        }
+        Ok(guard)
+    }
+}
+
+#[cfg(all(unix, feature = "libc"))]
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        for (signal, previous) in &self.replaced {
+            // SAFETY: `previous` is what `sigaction` reported for this signal.
+            unsafe { libc::sigaction(*signal, previous, std::ptr::null_mut()) };
+        }
+        ASKING.store(std::ptr::null_mut(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(any(windows, test))]
 fn read_prompt_line<R: std::io::BufRead>(reader: R) -> Result<String> {
     use std::io::BufRead;
 
@@ -674,29 +654,29 @@ impl Drop for EchoGuard {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn temp_file(name: &str, content: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("afdata-value-source-{name}-{}", std::process::id()));
+        std::fs::write(&path, content).expect("write test source");
+        path
+    }
+
     #[test]
     fn whole_file_sources_preserve_text_and_accept_large_documents() {
         let directory = tempfile::tempdir().expect("temporary source directory");
         let path = directory.path().join("request.json");
         let text = format!("{{\"text\":\"{}\"}}\n", "x".repeat(1300 * 1024));
         std::fs::write(&path, &text).expect("write source");
-        let source = ValueSource::File {
-            path,
-            dot_path: String::new(),
-            format: None,
-        };
-        assert_eq!(source.read().expect("read complete file"), text);
         assert_eq!(
-            read_stream_with_limit(text.as_bytes(), "stdin", MAX_FILE_BYTES as usize)
-                .expect("read stream"),
+            ValueSource::File(path).read().expect("read complete file"),
             text
         );
-        let directory_source = ValueSource::File {
-            path: directory.path().to_owned(),
-            dot_path: String::new(),
-            format: None,
-        };
-        assert!(directory_source.read().is_err());
+        assert!(
+            ValueSource::File(directory.path().to_owned())
+                .read()
+                .is_err()
+        );
     }
 
     #[cfg(all(unix, feature = "libc"))]
@@ -713,12 +693,10 @@ mod tests {
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+                .map_or(0, |d| d.as_nanos())
         ));
-        let mut file = match std::fs::File::create(&path) {
-            Ok(file) => file,
-            Err(_) => return,
+        let Ok(mut file) = std::fs::File::create(&path) else {
+            return;
         };
         let _ = file.write_all(b"not a terminal");
 
@@ -746,8 +724,7 @@ mod tests {
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+                .map_or(0, |d| d.as_nanos())
         ));
         let Ok(file) = std::fs::File::options()
             .create(true)
@@ -852,201 +829,6 @@ mod tests {
         }
     }
 
-    use crate::cli_spec::SourceSet;
-    use std::path::PathBuf;
-
-    fn temp_config(name: &str, extension: &str, content: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "afdata-value-source-{name}-{}.{extension}",
-            std::process::id()
-        ));
-        std::fs::write(&path, content).expect("write test config");
-        path
-    }
-
-    /// Every format this build can parse. The list is assembled by feature
-    /// because `scripts/test.sh unit` also runs `--no-default-features
-    /// --features cli`, where a `.toml` file is not a format this binary knows
-    /// — and a source that answers "no toml support" there is correct
-    /// behavior, not a failure to assert against.
-    fn readable_formats() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
-        // In the `cli`-only test build none of the conditional pushes compile,
-        // while every normal build needs the mutability.
-        #[allow(unused_mut)]
-        let mut cases: Vec<(&str, &str, &str, &str)> =
-            vec![("json", "json", r#"{"a":{"b":" v "}}"#, "a.b")];
-        #[cfg(feature = "toml")]
-        cases.push(("toml", "toml", "[a]\nb = ' v '\n", "a.b"));
-        #[cfg(feature = "yaml")]
-        cases.push(("yaml", "yaml", "a:\n  b: ' v '\n", "a.b"));
-        #[cfg(feature = "dotenv")]
-        cases.push(("dotenv", "env", "A_B=' v '\n", "A_B"));
-        cases
-    }
-
-    #[test]
-    fn a_file_source_reads_one_address_out_of_every_format() {
-        for (name, extension, content, dot_path) in readable_formats() {
-            let path = temp_config(name, extension, content);
-            let source = ValueSource::File {
-                path: path.clone(),
-                dot_path: dot_path.to_string(),
-                format: None,
-            };
-            let read = source.read();
-            let secret = source.read_secret();
-            std::fs::remove_file(&path).expect("remove test config");
-            // Verbatim: surrounding space is part of the value.
-            assert_eq!(read.as_deref(), Ok(" v "), "{name}");
-            assert_eq!(
-                secret.expect("secret read").expose_secret(),
-                " v ",
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_empty_string_is_still_a_value() {
-        let path = temp_config("empty", "json", r#"{"empty":""}"#);
-        let source = ValueSource::File {
-            path: path.clone(),
-            dot_path: "empty".to_string(),
-            format: None,
-        };
-        assert_eq!(source.read().as_deref(), Ok(""));
-        let secret = source.read_secret().expect("empty secret remains explicit");
-        assert!(secret.is_empty());
-        std::fs::remove_file(&path).expect("remove test config");
-    }
-
-    /// A filename does not always say what a file is. `phoenix.conf`,
-    /// `/etc/*.conf`, an extensionless credential file — refusing those sent
-    /// callers back to `grep | cut`, which is the thing a source replaces.
-    ///
-    /// INI-gated: without that parser this build genuinely cannot read the
-    /// file, and refusing to is the correct answer rather than a failure.
-    #[cfg(feature = "ini")]
-    #[test]
-    fn a_named_format_reads_a_file_whose_name_cannot_say_what_it_is() {
-        let path = temp_config("named", "conf", "http-password=abc123\nauto-liquidity=2m\n");
-        let named = ValueSource::File {
-            path: path.clone(),
-            dot_path: "http-password".to_string(),
-            format: Some("ini".to_string()),
-        };
-        let unnamed = ValueSource::File {
-            path: path.clone(),
-            dot_path: "http-password".to_string(),
-            format: None,
-        };
-        let bad_name = ValueSource::File {
-            path: path.clone(),
-            dot_path: "http-password".to_string(),
-            format: Some("nonsense".to_string()),
-        };
-        let read = named.read_secret();
-        let without = unnamed.read();
-        let bad = bad_name.read();
-        std::fs::remove_file(&path).expect("remove test config");
-
-        assert_eq!(read.expect("named format").expose_secret(), "abc123");
-        // Without the name, the error says how to supply one rather than only
-        // that it could not guess.
-        let without = without.expect_err("no extension to detect");
-        assert!(without.message().contains("file+FORMAT:"), "{without}");
-        let bad = bad.expect_err("unknown format");
-        assert!(
-            bad.message().contains("not a format this build reads"),
-            "{bad}"
-        );
-    }
-
-    #[test]
-    fn a_named_format_without_an_address_is_refused_not_ignored() {
-        let source = ValueSource::File {
-            path: PathBuf::from("does-not-matter.cfg"),
-            dot_path: String::new(),
-            format: Some("toml".to_string()),
-        };
-        let error = source.read().expect_err("a format with nothing to parse");
-        assert!(error.message().contains("#DOT_PATH"), "{error}");
-    }
-
-    /// The policy difference, in one place: an ordinary value may be a port; a
-    /// secret may not.
-    #[test]
-    fn a_non_string_scalar_is_a_value_but_never_a_secret() {
-        let path = temp_config("scalar", "json", r#"{"port":5432,"on":true}"#);
-        let port = ValueSource::File {
-            path: path.clone(),
-            dot_path: "port".to_string(),
-            format: None,
-        };
-        assert_eq!(port.read().as_deref(), Ok("5432"));
-        let error = port.read_secret().expect_err("a secret must be a string");
-        assert!(error.message().contains("must be a string"), "{error}");
-
-        let on = ValueSource::File {
-            path: path.clone(),
-            dot_path: "on".to_string(),
-            format: None,
-        };
-        assert_eq!(on.read().as_deref(), Ok("true"));
-        std::fs::remove_file(&path).expect("remove test config");
-    }
-
-    /// The other policy difference: a plain read explains itself, a secret read
-    /// refuses to quote anything it saw.
-    #[test]
-    fn a_secret_read_never_echoes_what_it_read() {
-        let canary = "AFDATA_SOURCE_CANARY";
-        // JSON so the assertion holds in every feature combination the gate
-        // builds; what is under test is the policy, not the parser.
-        let path = temp_config("malformed", "json", &format!(r#"{{"a": [ {canary}"#));
-        let source = ValueSource::File {
-            path: path.clone(),
-            dot_path: "a".to_string(),
-            format: None,
-        };
-        let plain = source.read().expect_err("malformed");
-        let secret = source.read_secret().expect_err("malformed");
-        std::fs::remove_file(&path).expect("remove test config");
-        assert!(
-            !secret.message().contains(canary),
-            "secret read leaked: {secret}"
-        );
-        // The plain read is allowed to be helpful; that is the difference.
-        assert!(plain.message().contains("cannot read"), "{plain}");
-    }
-
-    #[test]
-    fn a_collection_is_not_a_value() {
-        let path = temp_config("collection", "json", r#"{"a":{"b":1},"c":[1],"d":null}"#);
-        for (dot_path, expected) in [("a", "an object"), ("c", "an array"), ("d", "null")] {
-            let source = ValueSource::File {
-                path: path.clone(),
-                dot_path: dot_path.to_string(),
-                format: None,
-            };
-            let error = source.read().expect_err(dot_path);
-            assert!(error.message().contains(expected), "{dot_path}: {error}");
-        }
-        std::fs::remove_file(&path).expect("remove test config");
-    }
-
-    /// Parsed by the core, read by nobody: a host scheme is the host's to read.
-    #[test]
-    fn a_host_scheme_is_not_this_crates_to_read() {
-        let error = SourceSet::config()
-            .host_scheme("container", "container:NAME")
-            .parse("container:x")
-            .expect("parses")
-            .read()
-            .expect_err("this crate cannot read it");
-        assert_eq!(error.code(), "value_source_unreadable");
-    }
-
     #[test]
     fn an_unset_environment_source_names_what_it_tried() {
         const ABSENT: &str = "AFDATA_TEST_ABSENT_VALUE_SOURCE";
@@ -1084,11 +866,12 @@ mod tests {
     #[test]
     fn a_stream_is_read_verbatim_and_capped() {
         assert_eq!(
-            read_stream(" v \n".as_bytes(), "test").as_deref(),
+            read_stream_with_limit(" v \n".as_bytes(), "test", 64).as_deref(),
             Ok(" v \n")
         );
         let oversized = vec![b'x'; MAX_STREAM_BYTES + 1];
-        let error = read_stream(oversized.as_slice(), "test").expect_err("over the cap");
+        let error = read_stream_with_limit(oversized.as_slice(), "test", MAX_STREAM_BYTES as u64)
+            .expect_err("over the cap");
         assert!(error.message().contains("exceeds"), "{error}");
     }
 
@@ -1128,7 +911,7 @@ mod tests {
         use std::io::{Read, Seek};
         use std::os::fd::AsRawFd;
 
-        let path = temp_config("fd", "txt", "descriptor value");
+        let path = temp_file("fd", "descriptor value");
         let mut file = std::fs::File::open(&path).expect("open test descriptor");
         let source = ValueSource::Fd(file.as_raw_fd());
         assert_eq!(source.read().as_deref(), Ok("descriptor value"));

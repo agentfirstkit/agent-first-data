@@ -150,6 +150,18 @@ wrong answer: it leaves every sibling directory reachable. `VALUE` carrying a
 `..` segment is refused outright (`guard_traversal_segment`) rather than
 normalized away.
 
+On Windows a rooted path that names no drive (`/c/...`, `\\dir`) is refused too
+(`guard_unnamed_drive`): pass `C:/...`.
+
+In Git Bash, use `afdata_cli value "$file" /name` or
+`afdata_into names values "$file" /name --each /items`. Put the input file
+(or `-`) immediately after the verb. The Bash kit converts an absolute POSIX
+input path with `cygpath -m` and disables MSYS argument conversion for that
+invocation so JSON Pointers arrive unchanged. Use Windows paths such as
+`C:/data/input.json` for additional file arguments or when options precede the
+input. For direct binary calls, scope the setting to the command, for example
+`MSYS2_ARG_CONV_EXCL='*' afdata value C:/data/input.json /name`.
+
 The root belongs to the call site, not to the function being called. A helper
 shared by callers that legitimately write all over a checkout cannot name one,
 and the checkout root is not the fallback — it reads as protection while leaving

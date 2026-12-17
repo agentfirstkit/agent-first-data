@@ -1,16 +1,13 @@
-//! CLI-facing value construction for `set`/`add`: a bare VALUE/FIELD=VALUE is
-//! always [`Value::String`] with zero coercion — no shape-guessing, no type
-//! prefixes. An exact type is requested explicitly via [`ValueType`] (`set`'s
-//! `--value-type` flag); [`guard_bare_overwrite`] is the heterogeneous-overwrite
-//! guard that turns a bare VALUE silently rewriting what is already at the path
-//! — a scalar of another type, or a whole container — into an argument error
-//! instead.
+//! Typed value construction from text: an exact type is requested explicitly
+//! through [`ValueType`], and nothing is guessed from the text's shape.
+//! [`guard_bare_overwrite`] refuses a plain string that would silently replace
+//! a scalar of another type, or a whole container.
 
 use crate::document::{DocumentError, DocumentResult, Value};
 
-/// The exact type an explicit `--value-type` requests for a `set` VALUE.
+/// The exact type a caller requests for a value given as text.
 ///
-/// `String` is also the *implicit* type of a bare VALUE (zero coercion) —
+/// `String` is also the *implicit* type of bare text (zero coercion) —
 /// see [`guard_bare_overwrite`] for the rule that keeps that implicit choice
 /// from silently overwriting a differently-typed existing scalar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +20,7 @@ pub enum ValueType {
 }
 
 impl ValueType {
-    /// Parse a `--value-type` flag value. `None` for anything else.
+    /// Parse a type name. `None` for anything else.
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "string" => Some(Self::String),
@@ -35,8 +32,7 @@ impl ValueType {
         }
     }
 
-    /// The flag spelling this variant was parsed from (used in error
-    /// messages and the heterogeneous-overwrite guard's escape hatches).
+    /// The name this variant parses from.
     pub fn name(self) -> &'static str {
         match self {
             Self::String => "string",
@@ -48,13 +44,13 @@ impl ValueType {
     }
 }
 
-/// Construct a `Value` from a CLI string per an explicit [`ValueType`].
+/// Construct a `Value` from text per an explicit [`ValueType`].
 ///
-/// `raw` is the VALUE positional; it must be `None` for [`ValueType::Null`]
+/// `raw` is the text; it must be `None` for [`ValueType::Null`]
 /// (null takes no payload) and `Some` for every other type. `number`/`bool`
 /// parse strictly (an invalid literal is a [`DocumentError::InvalidArgument`],
 /// not a silent fallback to string); `json` is the only entry point for
-/// arrays, objects, and an "exact-type scalar" (`--value-type json` value
+/// arrays, objects, and an "exact-type scalar" (the JSON text
 /// `"8080"` writes the *string* `"8080"`, not the number). `number` is
 /// literal-faithful: an oversized integer or high-precision float is
 /// preserved digit for digit via [`Value::Number`].
@@ -63,7 +59,7 @@ pub fn value_from_type(value_type: ValueType, raw: Option<&str>) -> DocumentResu
         ValueType::Null => match raw {
             None => Ok(Value::Null),
             Some(_) => Err(DocumentError::InvalidArgument {
-                detail: "--value-type null takes no VALUE".to_string(),
+                detail: "a null value takes no text".to_string(),
             }),
         },
         ValueType::String => Ok(Value::String(require_value(raw, value_type)?.to_string())),
@@ -72,29 +68,30 @@ pub fn value_from_type(value_type: ValueType, raw: Option<&str>) -> DocumentResu
             parse_bool(raw)
                 .map(Value::Bool)
                 .ok_or_else(|| DocumentError::InvalidArgument {
-                    detail: "VALUE is not a boolean for --value-type bool; expected true or false"
-                        .to_string(),
+                    detail: "not a boolean; expected true or false".to_string(),
                 })
         }
         ValueType::Number => parse_number_literal(require_value(raw, value_type)?),
         ValueType::Json => {
             let raw = require_value(raw, value_type)?;
-            serde_json::from_str::<serde_json::Value>(raw)
-                .map(Value::from)
-                .map_err(|error| DocumentError::InvalidArgument {
-                    detail: format!("VALUE is not valid JSON for --value-type json: {error}"),
-                })
+            // The document reader's own decoding, so a repeated key is
+            // refused here as it is in a file.
+            crate::document::Format::Json.load(raw).map_err(|error| {
+                DocumentError::InvalidArgument {
+                    detail: format!("not valid JSON: {error}"),
+                }
+            })
         }
     }
 }
 
 fn require_value(raw: Option<&str>, value_type: ValueType) -> DocumentResult<&str> {
     raw.ok_or_else(|| DocumentError::InvalidArgument {
-        detail: format!("--value-type {} requires a VALUE", value_type.name()),
+        detail: format!("a {} value needs text", value_type.name()),
     })
 }
 
-/// Parse a `--value-type number` literal strictly as a JSON number (no
+/// Parse a number literal strictly as a JSON number (no
 /// leading zeros, no `+` sign, no `Infinity`/`NaN` — the same grammar the
 /// document layer's JSON reader accepts), preserving its exact digits via
 /// [`Value::Number`] when it does not fit `Integer`/`Unsigned`/`Float`
@@ -107,7 +104,7 @@ fn parse_number_literal(text: &str) -> DocumentResult<Value> {
         .filter(serde_json::Value::is_number)
         .map(Value::from)
         .ok_or_else(|| DocumentError::InvalidArgument {
-            detail: "VALUE is not a number literal for --value-type number".to_string(),
+            detail: "not a number literal".to_string(),
         })
 }
 
@@ -133,7 +130,7 @@ pub enum ScalarKind {
 }
 
 impl ScalarKind {
-    /// The `--value-type` spelling that keeps a value of this kind.
+    /// The [`ValueType`] name that keeps a value of this kind.
     pub fn value_type_name(self) -> &'static str {
         match self {
             Self::Null => "null",
@@ -178,8 +175,7 @@ pub fn scalar_kind(value: &Value) -> Option<ScalarKind> {
     }
 }
 
-/// What a bare VALUE would overwrite, and the `--value-type` that would keep
-/// it — see [`guard_bare_overwrite`].
+/// What a bare string would overwrite, and the type that would keep it — see [`guard_bare_overwrite`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BareOverwrite {
     /// A scalar of a different kind: the type changes.
@@ -197,7 +193,7 @@ impl BareOverwrite {
         }
     }
 
-    /// The `--value-type` spelling that preserves what is already there.
+    /// The [`ValueType`] name that preserves what is already there.
     ///
     /// A container has no scalar type to keep, so preserving it means writing
     /// it back as a JSON literal.
@@ -210,12 +206,11 @@ impl BareOverwrite {
 }
 
 /// The heterogeneous-overwrite guard, which closes the "no silent type
-/// rewrites" rule: a bare VALUE (implicit `--value-type
-/// string`) is always a string, so writing one over anything that is not
+/// rewrites" rule: bare text is always a string, so writing one over anything that is not
 /// already a string rewrites what is there. That is an argument error, not a
 /// coercion decision. Returns what would be overwritten so the caller can name
-/// both escape hatches (`--value-type <kind>` to keep it, `--value-type
-/// string` to convert deliberately).
+/// both ways out: state the kind to keep it, or `string` to convert
+/// deliberately.
 ///
 /// Containers are guarded too, and are the reason this returns more than a
 /// [`ScalarKind`]: `set config.json deps hello` over a three-element array
@@ -224,7 +219,7 @@ impl BareOverwrite {
 /// signal at all.
 ///
 /// `Ok(())` only when there is nothing to guard: the target is absent (a new
-/// key) or already a string. Never called when `--value-type` was passed
+/// key) or already a string. Not for a type the caller stated
 /// explicitly — an explicit type is a deliberate declaration, not a silent
 /// rewrite.
 pub fn guard_bare_overwrite(existing: Option<&Value>) -> Result<(), BareOverwrite> {
@@ -243,10 +238,9 @@ pub fn guard_bare_overwrite(existing: Option<&Value>) -> Result<(), BareOverwrit
 /// consumer that *knows* the target type from the value it is replacing (a
 /// config setter reading typed leaves out of a serialized document).
 ///
-/// This is the library counterpart to the CLI's explicit `--value-type`: the
-/// generic `afdata` CLI must ask the user for the type because it cannot know
-/// it, but a consumer that does — because it holds the existing typed leaf, or
-/// its own schema — should neither add a flag nor re-parse. It is **type
+/// A generic editor must ask for the type because it cannot know it; a caller
+/// that does, because it holds the existing typed leaf or its own schema,
+/// should neither ask nor re-parse. It is **type
 /// directed, not shape guessing**: the existing leaf's [`scalar_kind`] selects
 /// the parse; a `bool`/`number` literal that does not match falls back to a
 /// string; a string, `null`, or absent leaf yields a string; a container leaf
@@ -368,7 +362,7 @@ mod tests {
                 Value::String("b".to_string())
             ])
         );
-        // An exact-type scalar via --value-type json: the string "8080", not
+        // An exact-type scalar via JSON: the string "8080", not
         // the number 8080.
         assert_eq!(
             value_from_type(ValueType::Json, Some("\"8080\"")).unwrap(),

@@ -168,8 +168,20 @@ pub(super) fn combination_usage(
     let mut parts = vec![command_path.to_string()];
     let mut notes = BTreeMap::new();
     let mut defaults = BTreeMap::new();
+    let mut rendered_groups = BTreeSet::new();
     for argument in &command.arguments {
         let id = argument.argument_id.as_str();
+        if let Some((index, group)) = combination.groups.iter().enumerate().find(|(_, group)| {
+            group.members.iter().any(|member| member == id) || group.key.as_deref() == Some(id)
+        }) {
+            if let Some(about) = argument.about.clone() {
+                notes.insert(argument_key(argument), about);
+            }
+            if rendered_groups.insert(index) {
+                parts.push(render_group(command, group));
+            }
+            continue;
+        }
         let fixed = combination.fixed.get(id);
         let required = combination.required.iter().any(|candidate| candidate == id);
         let optional = combination.optional.iter().any(|candidate| candidate == id);
@@ -192,7 +204,7 @@ pub(super) fn combination_usage(
         let token = render_argument(argument, fixed, omittable, visible);
         parts.push(token);
         let key = argument_key(argument);
-        if let Some(about) = argument.rendered_about() {
+        if let Some(about) = argument.about.clone() {
             notes.insert(key.clone(), about);
         }
         // A default is only worth stating where leaving the argument out is
@@ -385,6 +397,41 @@ fn render_argument(
         token = format!("[{token}]");
     }
     token
+}
+
+/// `(a|b)`, `[a|b]...`, or `[--key <NAME> (a|b)]...` for a keyed group.
+fn render_group(command: &CommandSpec, group: &ArgGroup) -> String {
+    let find = |id: &str| {
+        command
+            .arguments
+            .iter()
+            .find(|argument| argument.argument_id == id)
+    };
+    let single = |argument: &ArgSpec| {
+        let mut plain = argument.clone();
+        plain.repeatable = false;
+        render_argument(&plain, None, false, !argument.sensitive)
+    };
+    let mut body = group
+        .members
+        .iter()
+        .filter_map(|id| find(id))
+        .map(single)
+        .collect::<Vec<_>>()
+        .join("|");
+    if let Some(key) = group.key.as_deref().and_then(find) {
+        body = format!("{} ({body})", single(key));
+    }
+    let wrapped = match (group.required, group.key.is_some()) {
+        (true, false) => format!("({body})"),
+        (true, true) => format!("{{{body}}}"),
+        (false, _) => format!("[{body}]"),
+    };
+    if group.repeatable {
+        format!("{wrapped}...")
+    } else {
+        wrapped
+    }
 }
 
 fn render_usage_choices(values: &[String]) -> String {

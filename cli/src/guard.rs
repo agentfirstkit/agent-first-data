@@ -84,6 +84,9 @@ pub(crate) enum GuardError {
     /// never legitimately addressed by traversal, so it is refused before the
     /// path machinery can launder it.
     TraversalSegment,
+    /// On Windows, `VALUE` or `--under` is rooted but names no drive.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    UnnamedDrive,
     /// Hit the built-in reject set shared by every type: the filesystem
     /// root, `$HOME` itself or one of its ancestors, or the current
     /// directory itself or one of its ancestors.
@@ -117,6 +120,7 @@ impl GuardError {
             Self::ContainsNewline => "guard_contains_newline",
             Self::InvalidRoot => "guard_invalid_root",
             Self::TraversalSegment => "guard_traversal_segment",
+            Self::UnnamedDrive => "guard_unnamed_drive",
             Self::Rejected { .. } => "guard_rejected_target",
             Self::OutsideContainment { .. } => "guard_outside_containment",
             Self::SymlinkEscapesContainment { .. } => "guard_symlink_escapes_containment",
@@ -139,6 +143,11 @@ impl std::fmt::Display for GuardError {
                 "VALUE must not contain a `..` segment; name the target directly, because \
                  resolving `..` would silently move the operand out of the directory it appears \
                  to sit in"
+            ),
+            Self::UnnamedDrive => write!(
+                f,
+                "a rooted path must name its drive (`C:/...`): the shell that acts on \
+                 `/c/...` may read it as a different place from the one checked here"
             ),
             Self::Rejected { normalized } => write!(
                 f,
@@ -233,6 +242,7 @@ pub(crate) fn evaluate(
     {
         return Err(GuardError::TraversalSegment);
     }
+    refuse_unnamed_drive(Path::new(value))?;
 
     let normalized = normalize_target(value, cwd).map_err(GuardError::Io)?;
     let canonical_cwd = resolve_missing_ok(cwd).map_err(GuardError::Io)?;
@@ -316,11 +326,24 @@ fn containment_requirements(
 /// operand a verb will act on, so there is no blast radius to preserve — and
 /// leaving it unresolved would make a symlinked root (macOS's `/var`) fail to
 /// contain its own real children.
+/// On Windows, refuse a path that is rooted but names no drive. What it refers
+/// to depends on who reads it, so approving it would approve an unknown target.
+fn refuse_unnamed_drive(path: &Path) -> Result<(), GuardError> {
+    #[cfg(windows)]
+    if path.has_root() && !matches!(path.components().next(), Some(Component::Prefix(_))) {
+        return Err(GuardError::UnnamedDrive);
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    Ok(())
+}
+
 fn resolve_root(root: &str, cwd: &Path) -> Result<PathBuf, GuardError> {
     if root.trim().is_empty() || root.contains('\n') || root.contains('\r') {
         return Err(GuardError::InvalidRoot);
     }
     let candidate = Path::new(root);
+    refuse_unnamed_drive(candidate)?;
     let absolute = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {

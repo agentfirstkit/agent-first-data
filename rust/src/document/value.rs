@@ -26,9 +26,9 @@ pub enum Value {
     /// the format whose number grammar is genuinely arbitrary-precision;
     /// TOML integers are grammar-limited to `i64` and TOML/YAML floats are
     /// canonically `f64` at the format level, so those backends keep using
-    /// `Integer`/`Unsigned`/`Float` for values in range. `set --value-type
-    /// number` also produces this variant, preserving the CLI argument's
-    /// literal spelling the same way.
+    /// `Integer`/`Unsigned`/`Float` for values in range. A value built from
+    /// number text also produces this variant, preserving its literal
+    /// spelling the same way.
     Number(String),
     String(String),
     Array(Vec<Value>),
@@ -165,6 +165,26 @@ impl Value {
 
     pub fn is_array(&self) -> bool {
         matches!(self, Value::Array(_))
+    }
+
+    /// The node at an index-only path, as [`resolve_path`](super::resolve_path)
+    /// writes one.
+    pub(crate) fn get_path_mut(&mut self, path: &str) -> super::DocumentResult<&mut Value> {
+        let mut current = self;
+        for segment in super::parse_path(path)? {
+            let next = match current {
+                Value::Object(object) => object.get_mut(&segment),
+                Value::Array(array) => segment
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| array.get_mut(index)),
+                _ => None,
+            };
+            current = next.ok_or_else(|| super::DocumentError::PathNotFound {
+                path: path.to_string(),
+            })?;
+        }
+        Ok(current)
     }
 
     pub fn as_array(&self) -> Option<&Vec<Value>> {
@@ -484,6 +504,65 @@ mod json_convert {
             Self::try_from(&value)
         }
     }
+}
+
+impl Value {
+    /// Whether two trees hold the same logical values.
+    ///
+    /// `==` compares representations, so a number read from JSON as its literal
+    /// and the same number read from TOML as an `f64` differ. This compares the
+    /// decimals exactly instead: no precision is forgiven, only spelling.
+    #[must_use]
+    pub fn equivalent(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Array(left), Value::Array(right)) => {
+                left.len() == right.len() && left.iter().zip(right).all(|(a, b)| a.equivalent(b))
+            }
+            (Value::Object(left), Value::Object(right)) => {
+                left.len() == right.len()
+                    && left.iter().all(|(key, value)| {
+                        right.get(key).is_some_and(|other| value.equivalent(other))
+                    })
+            }
+            (Value::Float(a), Value::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
+            (Value::Number(a), Value::Number(b)) if a == b => true,
+            // Compare round-trip decimal representations exactly, including exponents.
+            (a, b) if (a.is_integer() || a.is_float()) && (b.is_integer() || b.is_float()) => {
+                let decimal = |value: &Value| match value {
+                    // Shortest round-trip form: the decimal a reader gets back for
+                    // this f64, not its exact binary expansion.
+                    Value::Float(n) => decimal_value(&format!("{n:e}")),
+                    _ => decimal_value(&value.to_string()),
+                };
+                let left = decimal(a);
+                left.is_some() && left == decimal(b)
+            }
+            _ => self == other,
+        }
+    }
+}
+
+fn decimal_value(text: &str) -> Option<(bool, String, i128)> {
+    let negative = text.starts_with('-');
+    let text = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i128>().ok()?),
+        None => (text, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let significant = digits.trim_end_matches('0');
+    let scale = exponent
+        .checked_add((digits.len() - significant.len()) as i128)?
+        .checked_sub(fraction.len() as i128)?;
+    Some((negative, significant.into(), scale))
 }
 
 #[cfg(test)]

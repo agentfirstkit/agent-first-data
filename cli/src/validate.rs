@@ -1,7 +1,7 @@
 use crate::input::json::{JsonInput, emit_parse_error, parse_json_or_jsonl};
-use crate::input::read_input_or_stdin;
-use crate::output::build_error_event;
-use agent_first_data::document::Format as DocumentFormat;
+use crate::input::{read_input_or_stdin, read_text, require_compiled_format};
+use crate::output::{build_error_event, document_error_builder};
+use agent_first_data::document::{DocumentError, Format as DocumentFormat};
 use agent_first_data::{
     ProcessEmitter, ProtocolViolation, json_error, json_result, validate_protocol_event,
     validate_protocol_stream,
@@ -12,6 +12,7 @@ use std::path::Path;
 pub(super) fn run(
     input: &Path,
     schema: Option<&Path>,
+    contract: Option<&str>,
     strict: bool,
     per_event: bool,
     max_bytes: u64,
@@ -22,17 +23,28 @@ pub(super) fn run(
         Err(builder) => return emitter.finish(build_error_event(*builder), 1),
     };
     let path = (input != Path::new("-")).then_some(input);
+    if (schema.is_some() || contract.is_some())
+        && let Err(error) = require_compiled_format(input)
+    {
+        return emitter.finish(build_error_event(document_error_builder(&error)), 1);
+    }
     if let Some(schema) = schema {
-        let result = validate_local_schema(path, &text, schema, max_bytes);
+        let remaining = max_bytes.saturating_sub(text.len() as u64);
+        // Running out of budget is a fact about the call, not about the schema.
+        let source = match read_text(schema, remaining) {
+            Err(error @ DocumentError::TooLarge { .. }) => {
+                return emitter.finish(build_error_event(document_error_builder(&error)), 1);
+            }
+            source => source,
+        };
+        let result = validate_local_schema(path, &text, source);
+        return agent_first_data::schema::emit_validation_result(result, emitter);
+    }
+    if let Some(contract) = contract {
+        let result = validate_contract(path, &text, contract);
         return agent_first_data::schema::emit_validation_result(result, emitter);
     }
     let parsed = parse_json_or_jsonl(&text);
-    if !strict
-        && !per_event
-        && let Some(result) = recognize_schema_input(path, &text, parsed.as_ref().ok())
-    {
-        return agent_first_data::schema::emit_validation_result(result, emitter);
-    }
     let parsed = match parsed {
         Ok(parsed) => parsed,
         Err(err) => return emit_parse_error(err, emitter),
@@ -63,21 +75,15 @@ pub(super) fn run(
 fn validate_local_schema(
     path: Option<&Path>,
     text: &str,
-    schema_path: &Path,
-    max_bytes: u64,
+    schema: Result<String, DocumentError>,
 ) -> Result<(), agent_first_data::schema::Findings> {
     use agent_first_data::schema::{Schema, SchemaViolation, parse_input};
 
-    let source = agent_first_data::document::read_capped_file(
-        schema_path,
-        max_bytes,
-        agent_first_data::document::SymlinkPolicy::Follow,
-    )
-    .map_err(|_| {
+    let source = schema.map_err(|error| {
         vec![SchemaViolation::new(
             "schema_definition_unreadable",
             "",
-            "Could not read the local schema within the input limit",
+            format!("Could not read the local schema: {error}"),
         )]
     })?;
     let schema = Schema::standalone(&source).map_err(|error| vec![error])?;
@@ -86,58 +92,21 @@ fn validate_local_schema(
     schema.validate(&value)
 }
 
-fn recognize_schema_input(
+fn validate_contract(
     path: Option<&Path>,
     text: &str,
-    parsed: Option<&JsonInput>,
-) -> Option<Result<(), agent_first_data::schema::Findings>> {
-    use agent_first_data::schema::{Schema, SchemaRegistry, parse_input};
+    contract: &str,
+) -> Result<(), agent_first_data::schema::Findings> {
+    use agent_first_data::schema::{Schema, parse_input};
 
-    let format = path.and_then(DocumentFormat::detect);
-    let structured_file = format.is_some_and(|format| format != DocumentFormat::Json);
-    let draft;
-    let value = match parsed {
-        Some(JsonInput::Lines(_)) => return None,
-        Some(JsonInput::Single(value)) => value,
-        None => {
-            draft = match parse_input(text, format) {
-                Ok(value) => value,
-                Err(error) if structured_file => return Some(Err(vec![error])),
-                Err(_) => return None,
-            };
-            &draft
-        }
+    let source = match contract {
+        "cli-spec" => include_str!("../../spec/cli-spec-v1.schema.json"),
+        _ => include_str!("../../spec/cli-help-v2.schema.json"),
     };
-    let protocol_event = parsed.is_some() && (value.is_array() || value.get("kind").is_some());
-    let registry = (|| {
-        let help = Schema::from_json(include_str!("../../spec/cli-help-v2.schema.json"))?
-            .fingerprint(|value| {
-                value.pointer("/result/help/schema").and_then(Value::as_str) == Some("cli-help-v2")
-            });
-        SchemaRegistry::new()
-            .with(Schema::from_json(include_str!(
-                "../../spec/cli-spec-v1.schema.json"
-            ))?)?
-            .with(help)
-    })();
-    let registry = match registry {
-        Ok(registry) => registry,
-        Err(error) => return Some(Err(vec![error])),
-    };
-    let recognized = registry.identify(path, value);
-    if recognized
-        .as_ref()
-        .is_ok_and(|schema| schema.id().ends_with("/cli-help-v2.schema.json"))
-        || (!protocol_event
-            && ((parsed.is_none() && structured_file)
-                || value.get("$schema").is_some()
-                || recognized
-                    .err()
-                    .is_none_or(|error| error.code == "schema_ambiguous")))
-    {
-        return Some(registry.validate_value(path, value));
-    }
-    None
+    let schema = Schema::from_json(source).map_err(|error| vec![error])?;
+    let value =
+        parse_input(text, path.and_then(DocumentFormat::detect)).map_err(|error| vec![error])?;
+    schema.validate(&value)
 }
 
 fn validate_single_input(value: Value, strict: bool, findings: &mut Vec<ProtocolViolation>) {

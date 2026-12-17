@@ -17,31 +17,34 @@ import json
 import math
 import re
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
 from urllib.parse import unquote_plus
-
 
 # ═══════════════════════════════════════════
 # Public API: Protocol v1 Event Type
 # ═══════════════════════════════════════════
 
 
-class LogLevel(str, Enum):
+class _StrEnum(str, Enum):
+    """``enum.StrEnum`` for Python 3.9: ``str(member)`` is the value."""
+
+    __str__ = str.__str__
+
+
+class LogLevel(_StrEnum):
     """Log level enum for structured logging.
 
-    A ``str`` mix-in rather than :class:`enum.StrEnum`, which only exists from
-    Python 3.11 and would silently break the floor this package declares in
-    ``pyproject.toml``. The two differ in ``str()``/``format()`` shape (a
-    ``str``-mix-in member renders as ``LogLevel.INFO``, a ``StrEnum`` member as
-    ``info``), and that shape has itself moved between releases — so the wire
-    form is never taken from ``str()``: it is ``.value``, which every renderer
-    reaches through the exact-``str`` normalization in
-    :func:`_sanitize_for_json`.
+    The wire form is never taken from ``str()``: it is ``.value``, which every
+    renderer reaches through the exact-``str`` normalization in
+    :func:`_sanitize_for_json`, so a caller's own ``str``-mix-in enum renders
+    the same way as this one.
     """
+
     DEBUG = "debug"
     INFO = "info"
     WARN = "warn"
@@ -50,7 +53,6 @@ class LogLevel(str, Enum):
 
 class EventBuildError(Exception):
     """Exception raised when building an Event fails."""
-    pass
 
 
 class Event:
@@ -154,6 +156,7 @@ class ErrorBuilder:
         """Add extension fields from a dataclass or mapping."""
         if hasattr(value, "__dataclass_fields__"):
             from dataclasses import asdict
+
             mapping = asdict(value)
         elif isinstance(value, Mapping):
             mapping = value
@@ -181,7 +184,11 @@ class ErrorBuilder:
         """Build and return the Event, raising EventBuildError if there are errors."""
         if self._errors:
             raise EventBuildError("; ".join(self._errors))
-        error = {"code": self._code, "message": self._message, "retryable": self._retryable}
+        error = {
+            "code": self._code,
+            "message": self._message,
+            "retryable": self._retryable,
+        }
         if self._hint is not None:
             error["hint"] = self._hint
         error.update(self._fields)
@@ -303,7 +310,7 @@ def validate_protocol_event(event: Any, *, strict: bool = True) -> None:
     ``strict=False`` for the plain, lenient envelope-shape check only.
     """
     if not isinstance(event, dict):
-        raise ValueError("event must be a JSON object")
+        raise ValueError("event must be a JSON object")  # noqa: TRY004 - ValueError is the validators' contract
     kind = event.get("kind")
     if kind not in ("result", "error", "progress", "log"):
         raise ValueError("event.kind must be one of result, error, progress, log")
@@ -320,14 +327,14 @@ def validate_protocol_event(event: Any, *, strict: bool = True) -> None:
     if not strict:
         return
     if not isinstance(event.get("trace"), dict):
-        raise ValueError("event.trace is required by the strict profile")
+        raise ValueError("event.trace is required by the strict profile")  # noqa: TRY004 - ValueError is the validators' contract
     if kind == "error":
         _validate_strict_error_payload(event["error"])
 
 
 def _validate_error_payload(error: Any) -> None:
     if not isinstance(error, dict):
-        raise ValueError("event.error must be a JSON object")
+        raise ValueError("event.error must be a JSON object")  # noqa: TRY004 - ValueError is the validators' contract
     code = error.get("code")
     if not isinstance(code, str) or code == "":
         raise ValueError("event.error.code must be a non-empty string")
@@ -362,17 +369,21 @@ def validate_protocol_stream(events: Sequence[Any], *, strict: bool = True) -> N
                 raise ValueError(f"event {idx}: duplicate terminal event")
             terminal_seen = True
     if not terminal_seen:
-        raise ValueError("event stream must contain exactly one terminal result or error")
+        raise ValueError(
+            "event stream must contain exactly one terminal result or error"
+        )
 
 
 def _validate_strict_error_payload(error: Any) -> None:
     if not isinstance(error, dict):
-        raise ValueError("event.error must be a JSON object in the strict profile")
+        raise ValueError("event.error must be a JSON object in the strict profile")  # noqa: TRY004 - ValueError is the validators' contract
     # error.code and error.message already validated by validate_protocol_event
     if "retryable" not in error:
         raise ValueError("event.error.retryable is required by the strict profile")
     if not isinstance(error["retryable"], bool):
-        raise ValueError("event.error.retryable must be a boolean in the strict profile")
+        raise ValueError(  # noqa: TRY004 - ValueError is the validators' contract
+            "event.error.retryable must be a boolean in the strict profile"
+        )
 
 
 def _require_non_empty_string(payload: dict, field: str, path: str) -> None:
@@ -390,7 +401,6 @@ def _require_non_empty_string(payload: dict, field: str, path: str) -> None:
 
 class EventDecodeError(Exception):
     """Exception raised when decoding a protocol v1 event line fails."""
-    pass
 
 
 class _RawNumber:
@@ -506,7 +516,9 @@ def _has_lone_surrogate(value: Any) -> bool:
     if isinstance(value, str):
         return _SURROGATE.search(value) is not None
     if isinstance(value, dict):
-        return any(_has_lone_surrogate(k) or _has_lone_surrogate(v) for k, v in value.items())
+        return any(
+            _has_lone_surrogate(k) or _has_lone_surrogate(v) for k, v in value.items()
+        )
     if isinstance(value, list):
         return any(_has_lone_surrogate(item) for item in value)
     return False
@@ -541,7 +553,9 @@ def decode_protocol_event(
     without losing a digit. This is internal — ``_RawNumber`` is never part of the public API.
     """
     if _nesting_exceeds_limit(text):
-        raise EventDecodeError(f"invalid JSON: nesting deeper than {_MAX_PROTOCOL_NESTING}")
+        raise EventDecodeError(
+            f"invalid JSON: nesting deeper than {_MAX_PROTOCOL_NESTING}"
+        )
     try:
         event = json.loads(
             text,
@@ -590,7 +604,8 @@ def decode_protocol_event(
 # Public API: Output Option Types
 # ═══════════════════════════════════════════
 
-class RedactionPolicy(str, Enum):
+
+class RedactionPolicy(_StrEnum):
     """Which fields a redaction pass scrubs. Default (absent policy) is All.
 
     The policy selects a *scope* inside a structured value. A command line
@@ -599,6 +614,7 @@ class RedactionPolicy(str, Enum):
     ``TraceOnly`` redacts in full like ``All``, and only ``Off`` turns
     redaction off.
     """
+
     All = "All"
     TraceOnly = "TraceOnly"
     Off = "Off"
@@ -619,7 +635,7 @@ def _redacts_unscoped_input(policy: RedactionPolicy | None) -> bool:
     return policy != RedactionPolicy.Off
 
 
-class PlainStyle(str, Enum):
+class PlainStyle(_StrEnum):
     """Rendering style for plain (logfmt) output only.
 
     JSON and YAML are structure-preserving and ignore this; only the plain
@@ -683,9 +699,14 @@ def _encode_json_lossless(value: Any) -> str:
     if isinstance(value, _RawNumber):
         return value.literal
     if isinstance(value, dict):
-        return "{" + ",".join(
-            f"{json.dumps(k, ensure_ascii=False)}:{_encode_json_lossless(v)}" for k, v in value.items()
-        ) + "}"
+        return (
+            "{"
+            + ",".join(
+                f"{json.dumps(k, ensure_ascii=False)}:{_encode_json_lossless(v)}"
+                for k, v in value.items()
+            )
+            + "}"
+        )
     if isinstance(value, list):
         return "[" + ",".join(_encode_json_lossless(v) for v in value) + "]"
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
@@ -776,8 +797,13 @@ def redacted_value_at(
     root = value
     for step in reversed(prefix):
         root = [root] if step is None else {step: root}
-    shown = redacted_value(root, secret_names=secret_names, url_names=url_names,
-                           reveal_names=reveal_names, policy=policy)
+    shown = redacted_value(
+        root,
+        secret_names=secret_names,
+        url_names=url_names,
+        reveal_names=reveal_names,
+        policy=policy,
+    )
     for step in prefix:
         if step is None and isinstance(shown, list):
             shown = shown[0]
@@ -798,12 +824,15 @@ def is_secret_path(
     """Whether the structural path has a concealed field within the policy's scope."""
     if policy == RedactionPolicy.Off:
         return False
-    if policy == RedactionPolicy.TraceOnly:
-        if not path or path[0] != "trace":
-            return False
+    if policy == RedactionPolicy.TraceOnly and (not path or path[0] != "trace"):
+        return False
     context = _RedactionContext.from_names(secret_names, (), reveal_names)
-    return any(step is not None and context.is_secret_key(step) and step not in context.reveal_names
-               for step in path)
+    return any(
+        step is not None
+        and context.is_secret_key(step)
+        and step not in context.reveal_names
+        for step in path
+    )
 
 
 def redact_url_secrets(
@@ -996,10 +1025,7 @@ def is_valid_rfc3339_time(value: str) -> bool:
         return True
     fraction = value[9:]
     return (
-        value[8] == "."
-        and bool(fraction)
-        and fraction.isascii()
-        and fraction.isdigit()
+        value[8] == "." and bool(fraction) and fraction.isascii() and fraction.isdigit()
     )
 
 
@@ -1074,7 +1100,12 @@ def _parse_utc_offset_body(body: str) -> tuple[int, int] | None:
         hours, minutes = parts
         if not hours or len(hours) > 2 or len(minutes) != 2:
             return None
-        if not (hours.isascii() and minutes.isascii() and hours.isdigit() and minutes.isdigit()):
+        if not (
+            hours.isascii()
+            and minutes.isascii()
+            and hours.isdigit()
+            and minutes.isdigit()
+        ):
             return None
         return int(hours), int(minutes)
     if not (body.isascii() and body.isdigit()):
@@ -1123,7 +1154,7 @@ MAX_RFC3339_MS = 253402300799999
 def _exact_scalar(value: Any) -> Any:
     """Normalize a str/int instance to the exact builtin type.
 
-    An enum with a ``str``/``int`` mix-in (``class LogLevel(str, Enum)``) *is* a
+    An enum with a ``str``/``int`` mix-in (``class Level(str, Enum)``) *is* a
     ``str``/``int``, so it flows through this module untouched — but its
     ``__str__``/``__format__`` render the member (``LogLevel.INFO``), not the
     value (``info``). JSON serialization reads the underlying value, so the same
@@ -1145,7 +1176,9 @@ def _unicode_scalar_text(value: str) -> str:
     return re.sub(r"[\ud800-\udfff]", "\ufffd", value)
 
 
-def _sanitize_for_json(value: Any, stack: set[int] | None = None, depth: int = 0) -> Any:
+def _sanitize_for_json(
+    value: Any, stack: set[int] | None = None, depth: int = 0
+) -> Any:
     if depth >= MAX_DEPTH:
         return MAX_DEPTH_MARKER
     if stack is None:
@@ -1182,7 +1215,6 @@ def _sanitize_for_json(value: Any, stack: set[int] | None = None, depth: int = 0
         return (text.rstrip("0").rstrip(".") if utc.microsecond else text) + "Z"
     if isinstance(value, (bytes, bytearray, memoryview)):
         return base64.b64encode(bytes(value)).decode("ascii")
-
 
     if isinstance(value, dict):
         obj_id = id(value)
@@ -1245,14 +1277,16 @@ class _RedactionContext:
 
 
 def _key_has_secret_suffix(key: str) -> bool:
-    return key.endswith("_secret") or key.endswith("_SECRET")
+    return key.endswith(("_secret", "_SECRET"))
 
 
 def _key_has_url_suffix(key: str) -> bool:
-    return key.endswith("_url") or key.endswith("_URL")
+    return key.endswith(("_url", "_URL"))
 
 
-def _redact_secrets(value: Any, context: _RedactionContext = _RedactionContext(), depth: int = 0) -> None:
+def _redact_secrets(
+    value: Any, context: _RedactionContext = _RedactionContext(), depth: int = 0
+) -> None:
     if depth >= MAX_DEPTH:
         return
     if isinstance(value, dict):
@@ -1306,7 +1340,9 @@ def _redact_url_value(value: Any, context: _RedactionContext, depth: int) -> Any
 # ═══════════════════════════════════════════
 
 
-def _redact_url_in_str(s: str, context: _RedactionContext, depth: int = 0) -> str | None:
+def _redact_url_in_str(
+    s: str, context: _RedactionContext, depth: int = 0
+) -> str | None:
     """Redact secret components of a single URL string.
 
     Returns the redacted string when ``s`` is a processable URL, or None when it
@@ -1354,10 +1390,14 @@ def _redact_url_in_str(s: str, context: _RedactionContext, depth: int = 0) -> st
 
     new_authority = _redact_userinfo_password(authority)
 
-    return f"{scheme}://{new_authority}{_redact_reference_tail(remainder, context, depth)}"
+    return (
+        f"{scheme}://{new_authority}{_redact_reference_tail(remainder, context, depth)}"
+    )
 
 
-def _redact_reference_tail(remainder: str, context: _RedactionContext, depth: int) -> str:
+def _redact_reference_tail(
+    remainder: str, context: _RedactionContext, depth: int
+) -> str:
     """Redact secret-named parameters of a ``path[?query][#fragment]`` tail.
 
     The tail of an absolute URL and a whole relative reference
@@ -1445,9 +1485,8 @@ def _next_scheme_url_span(text: str, start_at: int) -> tuple[int, int] | None:
                     and not _is_text_url_delimiter(text[end])
                 ):
                     end += 1
-                while (
-                    end > scheme_end + 3
-                    and _is_trailing_text_url_punctuation(text[end - 1])
+                while end > scheme_end + 3 and _is_trailing_text_url_punctuation(
+                    text[end - 1]
                 ):
                     end -= 1
                 if end > scheme_end + 3:
@@ -1564,7 +1603,8 @@ def _redact_query(query: str, context: _RedactionContext, depth: int) -> str:
             and not any(_is_span_terminator_whitespace(c) for c in value)
         ):
             redacted = (
-                REDACTED_MARKER if depth + 1 >= 16
+                REDACTED_MARKER
+                if depth + 1 >= 16
                 else _redact_reference_tail(value, context, depth + 1)
             )
         if redacted is not None and redacted != value:
@@ -1652,7 +1692,7 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _number_str(value: int | float) -> str:
+def _number_str(value: float) -> str:
     """Render a number canonically for YAML/plain output."""
     if isinstance(value, float):
         return _number_literal_str(repr(value))
@@ -1701,7 +1741,9 @@ def _place_decimal_point(literal: str) -> str | None:
     exp = int(shape.group(1) + (shape.group(2) or "0"))
     # point: how many significant digits precede the decimal point.
     point = len(whole) - (len(digits) - len(significant)) + exp
-    if not (_I64_MIN <= exp <= _I64_MAX and _I64_MIN <= point - 1 and point <= _I64_MAX):
+    if not (
+        _I64_MIN <= exp <= _I64_MAX and _I64_MIN <= point - 1 and point <= _I64_MAX
+    ):
         return None
     if 1 <= point <= 21:
         integer, rest = significant[:point], significant[point:]
@@ -1768,7 +1810,9 @@ def _as_int(value: Any) -> int | None:
     # of the binary value would give ...846976 and disagree with Rust.
     if isinstance(value, float) and math.isfinite(value):
         literal = repr(value)
-        integer = _integral_float_text(literal) if re.search(r"[.eE]", literal) else literal
+        integer = (
+            _integral_float_text(literal) if re.search(r"[.eE]", literal) else literal
+        )
         return int(integer) if integer is not None else None
     return None
 
@@ -2094,9 +2138,7 @@ def _format_with_commas(n: int) -> str:
 
 def _extract_currency_code(key: str) -> str | None:
     """Extract currency code from _{code}_cents / _{CODE}_CENTS suffix."""
-    if key.endswith("_cents"):
-        without_cents = key[:-6]
-    elif key.endswith("_CENTS"):
+    if key.endswith(("_cents", "_CENTS")):
         without_cents = key[:-6]
     else:
         return None
@@ -2105,9 +2147,7 @@ def _extract_currency_code(key: str) -> str | None:
 
 def _extract_currency_code_micro(key: str) -> str | None:
     """Extract currency code from _{code}_micro / _{CODE}_MICRO suffix."""
-    if key.endswith("_micro"):
-        without_micro = key[:-6]
-    elif key.endswith("_MICRO"):
+    if key.endswith(("_micro", "_MICRO")):
         without_micro = key[:-6]
     else:
         return None
@@ -2142,7 +2182,9 @@ def _render_yaml_raw(value: Any, indent: int, lines: list[str]) -> None:
         lines.append(f"{prefix}{_yaml_scalar(value)}")
 
 
-def _render_yaml_field_raw(prefix: str, key: str, value: Any, indent: int, lines: list[str]) -> None:
+def _render_yaml_field_raw(
+    prefix: str, key: str, value: Any, indent: int, lines: list[str]
+) -> None:
     if isinstance(value, dict):
         if value:
             lines.append(f"{prefix}{_yaml_key(key)}:")
@@ -2194,8 +2236,11 @@ def _escape_yaml_str(s: str) -> str:
     for character in s:
         if character in short:
             escaped.append(short[character])
-        elif (ord(character) <= 0x1F or 0x7F <= ord(character) <= 0x9F
-              or character in "\u2028\u2029\ufffe\uffff"):
+        elif (
+            ord(character) <= 0x1F
+            or 0x7F <= ord(character) <= 0x9F
+            or character in "\u2028\u2029\ufffe\uffff"
+        ):
             escaped.append(f"\\u{ord(character):04x}")
         else:
             escaped.append(character)
@@ -2212,9 +2257,11 @@ def _is_ambiguous_yaml_key(key: str) -> bool:
     if key.lower() in {"true", "false", "null", "~", ".nan", ".inf", "+.inf", "-.inf"}:
         return True
     unsigned = key[1:] if key.startswith(("+", "-")) else key
-    return unsigned.lower() in {"inf", "infinity", "nan"} or re.fullmatch(
-        r"[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?", key
-    ) is not None
+    return (
+        unsigned.lower() in {"inf", "infinity", "nan"}
+        or re.fullmatch(r"[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?", key)
+        is not None
+    )
 
 
 def _yaml_scalar(value: Any) -> str:
@@ -2264,7 +2311,9 @@ def _collect_plain_pairs(value: Any, prefix: str, pairs: list[tuple[str, str]]) 
             pairs.append((full_key, _plain_scalar(v)))
 
 
-def _collect_plain_pairs_raw(value: Any, prefix: str, pairs: list[tuple[str, str]]) -> None:
+def _collect_plain_pairs_raw(
+    value: Any, prefix: str, pairs: list[tuple[str, str]]
+) -> None:
     if not isinstance(value, dict):
         return
     for key in _sorted_object_keys(value):
@@ -2327,6 +2376,7 @@ def _quote_logfmt_value(value: str) -> str:
     escaped = _escape_plain_controls(escaped)
     return f'"{escaped}"'
 
+
 def _quote_logfmt_key(key: str) -> str:
     if re.fullmatch(r"[A-Za-z0-9_.-]+", key):
         return key
@@ -2348,10 +2398,14 @@ def _embedded_json(value: Any) -> str:
     nested ``1.0`` reads ``1`` and a decoded ``1e5`` reads ``100000`` in every
     SDK rather than in each runtime's own JSON spelling."""
     if isinstance(value, dict):
-        return "{" + ",".join(
-            f"{json.dumps(k, ensure_ascii=False)}:{_embedded_json(value[k])}"
-            for k in _sorted_object_keys(value)
-        ) + "}"
+        return (
+            "{"
+            + ",".join(
+                f"{json.dumps(k, ensure_ascii=False)}:{_embedded_json(value[k])}"
+                for k in _sorted_object_keys(value)
+            )
+            + "}"
+        )
     if isinstance(value, list):
         return "[" + ",".join(_embedded_json(item) for item in value) + "]"
     if isinstance(value, str):

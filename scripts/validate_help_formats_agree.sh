@@ -42,7 +42,7 @@ disagree() {
 
 # Read one scalar of the saved JSON help, or the fallback when it is absent.
 help_value() {
-  afdata_cli value "$WORK/help.json" "$1" --default "${2-}" </dev/null
+  afdata_cli value "$WORK/help.json" "$1" --default-text "${2-}" </dev/null
 }
 
 # The JSON help of one command, saved to $WORK/help.json, and its plain help,
@@ -76,8 +76,8 @@ while [ "${#PENDING[@]}" -gt 0 ]; do
   # shellcheck disable=SC2086
   load_help $command_path
 
-  afdata_into head_fields values "$WORK/help.json" kind result.code result.help.schema \
-    result.help.command_path --default '' </dev/null || disagree "help for [$command_path] is unreadable"
+  afdata_into head_fields values "$WORK/help.json" /kind /result/code /result/help/schema \
+    /result/help/command_path --default-text '' </dev/null || disagree "help for [$command_path] is unreadable"
   kind="${head_fields[0]}"
   code="${head_fields[1]}"
   schema="${head_fields[2]}"
@@ -87,12 +87,12 @@ while [ "${#PENDING[@]}" -gt 0 ]; do
   [ "$schema" = cli-help-v2 ] || disagree "help for [$command_path] has schema '$schema'"
 
   plain="$(cat "$WORK/help.txt")"
-  help_keys_into shape_indexes result.help.shapes
+  help_keys_into shape_indexes /result/help/shapes
   shape_count=0
   expected=""
   for index in ${shape_indexes[@]+"${shape_indexes[@]}"}; do
     shape_count=$((shape_count + 1))
-    expected="$expected$(help_value "result.help.shapes.$index.usage")"$'\n'
+    expected="$expected$(help_value "/result/help/shapes/$index/usage")"$'\n'
   done
   SHAPES_COUNT=$((SHAPES_COUNT + shape_count))
 
@@ -115,9 +115,9 @@ while [ "${#PENDING[@]}" -gt 0 ]; do
   # `notes` and `defaults` entirely while this check stayed green — the "human
   # catalog" was strictly weaker than the JSON.
   missing_notes=""
-  help_keys_into note_names result.help.notes
+  help_keys_into note_names /result/help/notes
   for name in ${note_names[@]+"${note_names[@]}"}; do
-    note="$(help_value "result.help.notes.$name")"
+    note="$(help_value "/result/help/notes/$name")"
     if [[ "$plain" != *"$name"* || "$plain" != *"$note"* ]]; then
       missing_notes="$missing_notes $name: $note;"
     fi
@@ -126,7 +126,7 @@ while [ "${#PENDING[@]}" -gt 0 ]; do
     disagree "plain help for $model_path omits argument notes the JSON carries:$missing_notes"
   fi
   missing_defaults=""
-  help_keys_into default_names result.help.defaults
+  help_keys_into default_names /result/help/defaults
   for name in ${default_names[@]+"${default_names[@]}"}; do
     if [[ "$plain" != *"$name"* ]]; then
       missing_defaults="$missing_defaults $name"
@@ -139,21 +139,21 @@ while [ "${#PENDING[@]}" -gt 0 ]; do
   if [ "$shape_count" -gt 1 ]; then
     undescribed=""
     for index in ${shape_indexes[@]+"${shape_indexes[@]}"}; do
-      if [ -z "$(help_value "result.help.shapes.$index.about")" ]; then
-        undescribed="$undescribed $(help_value "result.help.shapes.$index.id")"
+      if [ -z "$(help_value "/result/help/shapes/$index/about")" ]; then
+        undescribed="$undescribed $(help_value "/result/help/shapes/$index/id")"
       fi
     done
     if [ -n "$undescribed" ]; then
       disagree "$model_path has sibling shapes without a description:$undescribed"
     fi
-  elif [ "$shape_count" -eq 1 ] && [ -n "$(help_value result.help.shapes.0.about)" ]; then
+  elif [ "$shape_count" -eq 1 ] && [ -n "$(help_value /result/help/shapes/0/about)" ]; then
     disagree "$model_path has one shape that repeats a description"
   fi
 
   # Each subcommand is spelled `afdata <path...> --help`; recurse on the path.
-  help_keys_into sub_indexes result.help.subcommands
+  help_keys_into sub_indexes /result/help/subcommands
   for index in ${sub_indexes[@]+"${sub_indexes[@]}"}; do
-    template="$(help_value "result.help.subcommands.$index")"
+    template="$(help_value "/result/help/subcommands/$index")"
     case "$template" in
       "afdata "*" --help") ;;
       *) disagree "non-canonical subcommand help template: '$template'" ;;

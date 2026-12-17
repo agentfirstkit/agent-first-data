@@ -36,23 +36,6 @@ pub(crate) fn set_preserving(content: &str, path: &str, value: &Value) -> Docume
     if is_blank_document(content) {
         return set_in_blank_document(content, &segments, value);
     }
-    if let Some((last, parents)) = segments.split_last()
-        && last == "-"
-        && array_at_path(&load(content)?, &crate::document::join_path(parents), "set").is_ok()
-    {
-        guard_cst_segments(content, parents, "set", false)?;
-        return append_array_item_preserving(content, &crate::document::join_path(parents), value)
-            .map_err(|error| match error {
-                DocumentError::UnsupportedOperation { format, detail, .. } => {
-                    DocumentError::UnsupportedOperation {
-                        format,
-                        operation: "set".into(),
-                        detail,
-                    }
-                }
-                other => other,
-            });
-    }
     let yaml_path = cst_path(&segments, "set")?;
     guard_cst_segments(content, &segments, "set", true)?;
     let mut document = parse_document(content).map_err(|error| DocumentError::ParseError {
@@ -233,7 +216,7 @@ fn set_in_blank_document(
 ) -> DocumentResult<String> {
     if segments
         .iter()
-        .any(|segment| segment == "-" || segment.parse::<usize>().is_ok())
+        .any(|segment| segment.parse::<usize>().is_ok())
     {
         return Err(DocumentError::UnsupportedOperation {
             format: "YAML".to_string(),
@@ -527,6 +510,14 @@ pub(crate) fn unset_preserving(content: &str, path: &str) -> DocumentResult<Stri
     if let (Value::Array(_), Ok(index)) = (parent, leaf.parse::<usize>()) {
         return remove_array_item(content, &parent_path, index, "unset");
     }
+    // The CST path grammar cannot name an empty key for removal.
+    if segments.iter().any(String::is_empty) {
+        return Err(DocumentError::UnsupportedOperation {
+            format: "YAML".to_string(),
+            operation: "unset".to_string(),
+            detail: "an empty mapping key cannot be removed in place".to_string(),
+        });
+    }
     let yaml_path = cst_path(&segments, "unset")?;
     guard_cst_segments(content, &segments, "unset", false)?;
     let mut document = parse_document(content).map_err(|error| DocumentError::ParseError {
@@ -560,7 +551,7 @@ pub(crate) fn append_array_item_preserving(
     path: &str,
     item: &Value,
 ) -> DocumentResult<String> {
-    let segments = array_path_segments(path)?;
+    let segments = crate::document::parse_path(path)?;
     let yaml_path = cst_path(&segments, "add")?;
     let mut document = parse_document(content).map_err(|error| DocumentError::ParseError {
         format: "YAML".to_string(),
@@ -654,22 +645,13 @@ pub(crate) fn append_array_item_preserving(
     Ok(output)
 }
 
-/// Remove one item from a YAML sequence by numeric index.
-pub(crate) fn remove_array_item_preserving(
-    content: &str,
-    path: &str,
-    index: usize,
-) -> DocumentResult<String> {
-    remove_array_item(content, path, index, "remove")
-}
-
 fn remove_array_item(
     content: &str,
     path: &str,
     index: usize,
     operation: &str,
 ) -> DocumentResult<String> {
-    let segments = array_path_segments(path)?;
+    let segments = crate::document::parse_path(path)?;
     let mut item_segments = segments.clone();
     item_segments.push(index.to_string());
     guard_cst_segments(content, &item_segments, operation, false)?;
@@ -768,26 +750,12 @@ fn root_value_span(node: &GreenNode, mut offset: usize) -> Option<(usize, usize)
     span
 }
 
-/// An empty keyed-list prefix names a root sequence. Ordinary set/unset paths
-/// still pass through `parse_path` directly and therefore remain non-empty.
-fn array_path_segments(path: &str) -> DocumentResult<Vec<String>> {
-    if path.is_empty() {
-        Ok(Vec::new())
-    } else {
-        crate::document::parse_path(path)
-    }
-}
-
 fn array_at_path<'a>(
     value: &'a Value,
     path: &str,
     operation: &str,
 ) -> DocumentResult<&'a Vec<Value>> {
-    let target = if path.is_empty() {
-        value
-    } else {
-        crate::document::get_path_ref(value, path, Addressing::INDEX_ONLY)?
-    };
+    let target = crate::document::get_path_ref(value, path, Addressing::INDEX_ONLY)?;
     target
         .as_array()
         .ok_or_else(|| DocumentError::UnsupportedOperation {
@@ -1580,10 +1548,10 @@ mod tests {
     fn new_fields_in_flow_mappings_preserve_their_exact_value_and_source() {
         use crate::document::{Document, Format};
         for (source, path) in [
-            ("{}\n", "field"),
-            ("{existing: before}\n", "field"),
-            ("outer: {}\n", "outer.field"),
-            ("# keep\r\n{}\r\n", "field"),
+            ("{}\n", "/field"),
+            ("{existing: before}\n", "/field"),
+            ("outer: {}\n", "/outer/field"),
+            ("# keep\r\n{}\r\n", "/field"),
         ] {
             for value in [
                 Value::String("new".into()),
@@ -1622,7 +1590,7 @@ mod tests {
         let original = document.value().clone();
         assert!(
             document
-                .set("one:\ntwo", Value::String("injected".into()))
+                .set("/one:\ntwo", Value::String("injected".into()))
                 .is_err()
         );
         assert_eq!(document.source(), source);
@@ -1657,7 +1625,7 @@ mod tests {
     fn exact_number_set_keeps_the_literal() {
         let edited = set_preserving(
             "price: 1.0\n",
-            "price",
+            "/price",
             &Value::Number("12345678901234567890.123456789".to_string()),
         )
         .expect("set");
@@ -1678,7 +1646,7 @@ mod tests {
     fn replacing_a_collection_keeps_every_other_byte() {
         let edited = set_preserving(
             contact_source(),
-            "tags",
+            "/tags",
             &Value::Array(vec![Value::String("vip".into())]),
         )
         .expect("an empty sequence can grow");
@@ -1689,7 +1657,7 @@ mod tests {
 
         // Back to empty, and the inline spelling returns rather than a bare key
         // (which would parse as null) or a two-line `tags:\n  []`.
-        let cleared = set_preserving(&edited, "tags", &Value::Array(Vec::new()))
+        let cleared = set_preserving(&edited, "/tags", &Value::Array(Vec::new()))
             .expect("a sequence can shrink to empty");
         assert_eq!(cleared, contact_source());
     }
@@ -1698,7 +1666,7 @@ mod tests {
     fn replacing_a_collection_quotes_elements_that_need_it() {
         let edited = set_preserving(
             contact_source(),
-            "tags",
+            "/tags",
             &Value::Array(vec![
                 Value::String("true".into()),
                 Value::String("123".into()),
@@ -1711,7 +1679,7 @@ mod tests {
         // Round-trips as the strings that went in, not as bool/int/comment.
         let loaded = load(&edited).expect("the result parses");
         assert_eq!(
-            crate::document::get_path(&loaded, "tags", crate::document::Addressing::INDEX_ONLY)
+            crate::document::get_path(&loaded, "/tags", crate::document::Addressing::INDEX_ONLY)
                 .expect("tags"),
             Value::Array(vec![
                 Value::String("true".into()),
@@ -1729,7 +1697,7 @@ mod tests {
         // place would re-point `# work` at whatever the new last element is.
         let edited = set_preserving(
             "emails:\n  - alice@example.com  # work\nrole: ''\n",
-            "emails",
+            "/emails",
             &Value::Array(vec![Value::String("bob@example.com".into())]),
         )
         .expect("replace");
@@ -1744,7 +1712,7 @@ mod tests {
         let source = "base: &b\n  - x\nother: *b\n";
         let error = set_preserving(
             source,
-            "other",
+            "/other",
             &Value::Array(vec![Value::String("y".into())]),
         )
         .expect_err("an alias target must not be edited through");
@@ -1755,13 +1723,13 @@ mod tests {
     fn a_new_key_can_be_created_with_a_collection_value() {
         let edited = set_preserving(
             "kind: contact\n",
-            "tags",
+            "/tags",
             &Value::Array(vec![Value::String("vip".into())]),
         )
         .expect("a missing key is inserted");
         assert_eq!(edited, "kind: contact\ntags:\n  - vip\n");
 
-        let empty = set_preserving("kind: contact\n", "tags", &Value::Array(Vec::new()))
+        let empty = set_preserving("kind: contact\n", "/tags", &Value::Array(Vec::new()))
             .expect("a missing key can be inserted empty");
         assert_eq!(empty, "kind: contact\ntags: []\n");
     }
@@ -1770,7 +1738,7 @@ mod tests {
     fn replacing_a_collection_keeps_the_source_newline_style() {
         let edited = set_preserving(
             "kind: contact\r\ntags: []\r\nrole: ''\r\n",
-            "tags",
+            "/tags",
             &Value::Array(vec![Value::String("vip".into())]),
         )
         .expect("CRLF source");
@@ -1787,7 +1755,7 @@ mod tests {
         // A mapping whose last entry has no value node (`attachments:` reads as
         // null) gives the CST nothing to anchor an insertion to.
         let source = "kind: draft\nattachments:\n";
-        let edited = set_preserving(source, "sync_intent", &Value::String("send".into()))
+        let edited = set_preserving(source, "/sync_intent", &Value::String("send".into()))
             .expect("a new key can follow a bare-null entry");
         assert_eq!(edited, "kind: draft\nattachments:\nsync_intent: send\n");
     }

@@ -8,8 +8,6 @@ The binary is the one `scripts/test.sh` builds before running them, so the
 tree is judged by its own code rather than by an installed release.
 """
 
-from __future__ import annotations
-
 import json
 import subprocess
 from pathlib import Path
@@ -26,7 +24,7 @@ def code_blocks(path: Path) -> list[dict]:
     `source_start_line` / `source_end_line`.
     """
     run = subprocess.run(
-        [str(AFDATA), "json", str(path), "--input-format", "markdown"],
+        [str(AFDATA), "read", str(path), "--input-format", "markdown"],
         capture_output=True,
         encoding="utf-8",
         check=False,

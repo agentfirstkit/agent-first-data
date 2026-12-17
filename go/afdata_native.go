@@ -24,7 +24,7 @@ var (
 	jsonMarshalerType = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
 	textMarshalerType = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
 	errorType         = reflect.TypeOf((*error)(nil)).Elem()
-	timeType          = reflect.TypeOf(time.Time{})
+	timeType          = reflect.TypeOf((*time.Time)(nil)).Elem()
 	isZeroerType      = reflect.TypeOf((*interface{ IsZero() bool })(nil)).Elem()
 )
 

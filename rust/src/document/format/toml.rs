@@ -62,7 +62,11 @@ fn set_body(content: &str, path: &str, value: &Value) -> DocumentResult<String> 
                         operation: "set".to_string(),
                         detail: "cannot address a key inside a non-table TOML value".to_string(),
                     })?;
-            if table.get(parent).filter(|item| !item.is_none()).is_none() {
+            if table
+                .get(parent)
+                .as_ref()
+                .is_none_or(|item| !!item.is_none())
+            {
                 let mut created = toml_edit::Table::new();
                 created.set_implicit(true);
                 table.insert(parent, toml_edit::Item::Table(created));
@@ -83,13 +87,13 @@ fn set_body(content: &str, path: &str, value: &Value) -> DocumentResult<String> 
     {
         if last == "-" {
             let parent_key = crate::document::join_path(parents);
-            let mut values = match crate::document::get_path(
+            let Value::Array(mut values) = crate::document::get_path(
                 &load(content)?,
                 &parent_key,
                 crate::document::Addressing::INDEX_ONLY,
-            )? {
-                Value::Array(values) => values,
-                _ => return Err(collection_refusal("set", "append target is not an array")),
+            )?
+            else {
+                return Err(collection_refusal("set", "append target is not an array"));
             };
             let unchanged = values.len();
             values.push(value.clone());
@@ -668,9 +672,8 @@ fn array_value_with_prefix(
     existing: Option<&toml_edit::Array>,
     unchanged: usize,
 ) -> DocumentResult<toml_edit::Value> {
-    let existing_values = existing
-        .map(|array| array.iter().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
+    let existing_values =
+        existing.map_or_default(|array| array.iter().cloned().collect::<Vec<_>>());
     let mut array = existing.cloned().unwrap_or_default();
     if array.len() > values.len() {
         // The comment written after element N-1's comma is stored in element
@@ -730,8 +733,7 @@ fn array_value_with_prefix(
                 .last()
                 .and_then(|item| item.decor().prefix())
                 .and_then(toml_edit::RawString::as_str)
-                .map(layout_without_comments)
-                .unwrap_or_default();
+                .map_or_default(layout_without_comments);
             // The first element of `[1]` has no prefix to copy, but a second
             // one still needs the space after its comma.
             let layout = if layout.is_empty() && index > 0 {
@@ -871,29 +873,13 @@ pub(crate) fn append_array_item_preserving(
         if !matches!(target, Value::Array(_)) {
             return Err(collection_refusal("add", "target is not an array"));
         }
-        set_body(body, &format!("{key}.-"), item).map_err(|error| match error {
+        set_body(body, &format!("{key}/-"), item).map_err(|error| match error {
             DocumentError::UnsupportedOperation { detail, .. } => {
                 collection_refusal("add", &detail)
             }
             other => other,
         })
     })
-}
-
-/// Remove the element at `index` from the array at `key`: an inline array, or
-/// an array of tables.
-pub(crate) fn remove_array_item_preserving(
-    content: &str,
-    key: &str,
-    index: usize,
-) -> DocumentResult<String> {
-    if key.is_empty() {
-        return Err(collection_refusal(
-            "remove",
-            "a TOML document root is a table, so it has no array to remove from",
-        ));
-    }
-    keep_bom(content, |body| unset_body(body, &format!("{key}.{index}")))
 }
 
 /// Edit one element of an array of tables: `-` appends a table, an index

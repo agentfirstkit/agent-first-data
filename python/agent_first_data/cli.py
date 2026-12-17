@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import os
 import sys
-from typing import Any, Iterable, Iterator
+from collections.abc import Iterable, Iterator
+from typing import Any
 
 from agent_first_data.format import (
     Event,
     LogLevel,
     OutputOptions,
+    _format_json,
+    _format_plain,
+    _format_yaml,
     json_error,
     json_log,
     json_progress,
     json_result,
-    _format_json,
-    _format_yaml,
-    _format_plain,
     validate_protocol_event,
 )
 
@@ -180,7 +182,9 @@ def cli_parse_log_filters(entries: list[str]) -> LogFilters:
     return LogFilters(entries)
 
 
-def render(value: Any, format: OutputFormat, *, options: OutputOptions | None = None) -> str:
+def render(
+    value: Any, format: OutputFormat, *, options: OutputOptions | None = None
+) -> str:
     """Render a value as JSON, YAML, or plain (logfmt) text for OutputFormat.
 
     The single public render entry point: value x format x options -> str.
@@ -226,7 +230,9 @@ class CliEmitter:
     owns the process exit settles it once with :meth:`exit_code`.
     """
 
-    def __init__(self, writer: Any, diagnostic: Any | None, format: OutputFormat) -> None:
+    def __init__(
+        self, writer: Any, diagnostic: Any | None, format: OutputFormat
+    ) -> None:
         """Internal: use :meth:`stream`, :meth:`finite` or :meth:`from_output_to`."""
         self._writer = writer
         self._diagnostic = diagnostic
@@ -240,19 +246,36 @@ class CliEmitter:
         self._write_raised = False
 
     @classmethod
-    def stream(cls, writer: Any, format: OutputFormat, *, options: OutputOptions | None = None) -> CliEmitter:
+    def stream(
+        cls, writer: Any, format: OutputFormat, *, options: OutputOptions | None = None
+    ) -> CliEmitter:
         """Event-stream mode: every event, including ``error``, goes to ``writer``."""
         return cls(writer, None, format).with_options(options or OutputOptions())
 
     @classmethod
-    def finite(cls, result_writer: Any, diagnostic_writer: Any, format: OutputFormat, *, options: OutputOptions | None = None) -> CliEmitter:
+    def finite(
+        cls,
+        result_writer: Any,
+        diagnostic_writer: Any,
+        format: OutputFormat,
+        *,
+        options: OutputOptions | None = None,
+    ) -> CliEmitter:
         """Finite one-shot mode: ``result`` and raw bytes go to ``result_writer``,
         ``error``/``progress``/``log`` go to ``diagnostic_writer``.
         """
-        return cls(result_writer, diagnostic_writer, format).with_options(options or OutputOptions())
+        return cls(result_writer, diagnostic_writer, format).with_options(
+            options or OutputOptions()
+        )
 
     @classmethod
-    def from_output_to(cls, selector: OutputTo, format: OutputFormat, *, options: OutputOptions | None = None) -> CliEmitter:
+    def from_output_to(
+        cls,
+        selector: OutputTo,
+        format: OutputFormat,
+        *,
+        options: OutputOptions | None = None,
+    ) -> CliEmitter:
         """Build either mode from a parsed :class:`OutputTo` selector, wired to
         the process streams: ``SPLIT`` is finite mode (``result`` → stdout,
         everything else → stderr); ``STDOUT``/``STDERR`` are event-stream mode
@@ -343,7 +366,7 @@ class CliEmitter:
             return self.exit_code(1)
         try:
             self.write_raw(data)
-        except Exception:
+        except Exception:  # noqa: BLE001 - any failed write becomes an exit code
             return self.exit_code(1)
         finally:
             self._terminal_emitted = True
@@ -360,7 +383,9 @@ class CliEmitter:
         kind = envelope["kind"]
         if kind in ("log", "progress"):
             if self._terminal_emitted:
-                raise RuntimeError("cannot emit non-terminal event after terminal event")
+                raise RuntimeError(
+                    "cannot emit non-terminal event after terminal event"
+                )
         elif kind in ("result", "error"):
             if self._terminal_emitted:
                 raise RuntimeError("cannot emit duplicate terminal event")
@@ -377,7 +402,9 @@ class CliEmitter:
         # caller's outcome is now an output failure, not a second attempt.
         if kind in ("result", "error"):
             self._terminal_emitted = True
-        self._write(sink, render(envelope, self._format, options=self._output_options) + "\n")
+        self._write(
+            sink, render(envelope, self._format, options=self._output_options) + "\n"
+        )
 
     def emit_validated_value(self, value: Any) -> None:
         """Emit a dynamic JSON value after strict validation."""
@@ -400,7 +427,7 @@ class CliEmitter:
     def emit_progress(self, message: str) -> None:
         """Emit a progress event."""
         if not isinstance(message, str):
-            raise ValueError("message must be a string")
+            raise ValueError("message must be a string")  # noqa: TRY004 - callers handle ValueError
         # Use the builder to get default trace: {}
         event = json_progress({"message": message}).build()
         self.emit(event)
@@ -410,7 +437,7 @@ class CliEmitter:
         if isinstance(level, str):
             level = LogLevel(level)
         if not isinstance(message, str):
-            raise ValueError("message must be a string")
+            raise ValueError("message must be a string")  # noqa: TRY004 - callers handle ValueError
         event = json_log({"level": level.value, "message": message}).build()
         self.emit(event)
 
@@ -422,7 +449,7 @@ class CliEmitter:
         """
         try:
             self.emit(event)
-        except Exception:
+        except Exception:  # noqa: BLE001 - any failed write becomes an exit code
             return self.exit_code(success_code if self._write_raised else 1)
         return self.exit_code(success_code)
 
@@ -448,18 +475,18 @@ class CliEmitter:
         return 4
 
     def _report_output_write_failed(self) -> None:
-        event = json_error("output_write_failed", "could not write command output").build()
+        event = json_error(
+            "output_write_failed", "could not write command output"
+        ).build()
         sink = self._diagnostic if self._diagnostic is not None else sys.stderr
         if sink is self._failed_sink:
             return
-        try:
+        with contextlib.suppress(Exception):
             line = render(event.to_dict(), self._format) + "\n"
             sink.write(line)
             flush = getattr(sink, "flush", None)
             if flush is not None:
                 flush()
-        except Exception:
-            pass
 
     def finish_result(self, payload: Any) -> int:
         """Convenience over :meth:`finish`: emit a ``result`` payload and return
@@ -470,7 +497,6 @@ class CliEmitter:
         also carries ``retryable`` and extra fields — and pass it to
         :meth:`finish` with the desired exit code."""
         return self.finish(json_result(payload).build(), 0)
-
 
 
 def build_cli_version(
@@ -512,7 +538,6 @@ def cli_render_version(
     """
     rendered = render(build_cli_version(name, display_name, version, build), format)
     return rendered.rstrip("\n") + "\n"
-
 
 
 def build_cli_error(message: str, hint: str | None = None) -> Event:

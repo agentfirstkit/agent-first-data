@@ -28,15 +28,15 @@ afdata_args_parse "$@"
 SPEC_RS="$ROOTPATH/rust/src/cli_spec/spec.rs"
 SCHEMA="$ROOTPATH/spec/cli-spec-v1.schema.json"
 
-# Rust struct, then the dot path of the schema object describing its fields.
+# Rust struct, then the path of the schema object describing its fields.
 STRUCTS=(CliSpec CommandSpec ArgSpec Combination)
 # `$defs` is a literal JSON Schema key, not a shell expansion.
 # shellcheck disable=SC2016
 SCHEMA_PATHS=(
-  'properties'
-  '$defs.command.properties'
-  '$defs.argument.properties'
-  '$defs.combination.properties'
+  '/properties'
+  '/$defs/command/properties'
+  '/$defs/argument/properties'
+  '/$defs/combination/properties'
 )
 
 # The `pub name:` fields of one struct, one per line. The body runs from the
@@ -87,15 +87,15 @@ while [ "$index" -lt "${#STRUCTS[@]}" ]; do
     continue
   fi
 
-  where="${path//./\/}"
+  where="${path#/}"
   for name in ${declared[@]+"${declared[@]}"}; do
     if ! in_array "$name" ${described[@]+"${described[@]}"}; then
-      FAILURES="$FAILURES  - \`$struct.$name\` has no \`$where.$name\` in cli-spec-v1: a spec carrying it fails its own schema (additionalProperties is false)"$'\n'
+      FAILURES="$FAILURES  - \`$struct.$name\` has no \`$where/$name\` in cli-spec-v1: a spec carrying it fails its own schema (additionalProperties is false)"$'\n'
     fi
   done
   for name in ${described[@]+"${described[@]}"}; do
     if ! in_array "$name" ${declared[@]+"${declared[@]}"}; then
-      FAILURES="$FAILURES  - cli-spec-v1 describes \`$where.$name\`, but \`$struct\` has no such field"$'\n'
+      FAILURES="$FAILURES  - cli-spec-v1 describes \`$where/$name\`, but \`$struct\` has no such field"$'\n'
     fi
   done
 done

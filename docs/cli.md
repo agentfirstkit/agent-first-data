@@ -25,24 +25,23 @@ A **shape** is one legal set of arguments that may appear together, under a stab
 
 ## Commands
 
-- [`afdata add`](#afdata-add) — Add an element to a keyed list
-- [`afdata array`](#afdata-array) — Build one JSON array from arguments, as one line of compact JSON with a trailing newline
-- [`afdata count`](#afdata-count) — Print how many direct children the container at KEY has, as a decimal integer with no trailing newline
+- [`afdata add`](#afdata-add) — Append one value to an existing array
+- [`afdata array`](#afdata-array) — Build one array from values, in argument order
+- [`afdata count`](#afdata-count) — Print how many direct children a container has, with no trailing newline
 - [`afdata emit error`](#afdata-emit-error) — Emit a terminal error event
 - [`afdata emit log`](#afdata-emit-log) — Emit a diagnostic log event
-- [`afdata emit result`](#afdata-emit-result) — Emit a terminal result event
-- [`afdata get`](#afdata-get) — Read a document or one value as an AFDATA result
+- [`afdata emit result`](#afdata-emit-result) — Emit a terminal result event carrying one value
+- [`afdata get`](#afdata-get) — Read a document or one value as a redacted AFDATA result
 - [`afdata guard`](#afdata-guard) — Validate a value against a destructive-verb operand type and print its normalized absolute path as raw stdout bytes
-- [`afdata has`](#afdata-has) — Print true or false, with no trailing newline, for whether KEY exists; null counts as present
-- [`afdata json`](#afdata-json) — Read a document or subtree as one line of compact JSON with a trailing newline, no envelope; secrets are redacted as in get
-- [`afdata keys`](#afdata-keys) — List child names as raw lines, without their parent path
+- [`afdata has`](#afdata-has) — Print true or false, with no trailing newline, for whether PATH exists; null counts as present
+- [`afdata keys`](#afdata-keys) — List child names as lines, without their parent path
 - [`afdata lint`](#afdata-lint) — Check AFDATA contracts and suggest naming or value improvements
-- [`afdata object`](#afdata-object) — Build one JSON object from arguments, as one line of compact JSON with a trailing newline
-- [`afdata path`](#afdata-path) — Join literal key segments into one dot-path, escaping backslash, `.` and `*`; raw stdout bytes with no trailing newline
-- [`afdata paths`](#afdata-paths) — List each child's full dot-path as raw lines
-- [`afdata remove`](#afdata-remove) — Remove a keyed-list element by slug
+- [`afdata object`](#afdata-object) — Build one object from fields, each followed by its value
+- [`afdata path`](#afdata-path) — Encode literal key segments as one JSON Pointer, with no trailing newline
+- [`afdata paths`](#afdata-paths) — List each child's full JSON Pointer as lines
+- [`afdata read`](#afdata-read) — Write a document or subtree as a new document, faithfully; refused if it holds protected data and --reveal-secret is absent
 - [`afdata render`](#afdata-render) — Render JSON or JSONL through AFDATA redaction and formatting
-- [`afdata set`](#afdata-set) — Set a value at a dot-path, creating missing object parents
+- [`afdata set`](#afdata-set) — Set one value at a path, creating missing object parents
 - [`afdata shell bash`](#afdata-shell-bash) — Print the sourceable Bash authoring kit
 - [`afdata skill install`](#afdata-skill-install) — Install the Agent-First Data skill
 - [`afdata skill status`](#afdata-skill-status) — Report whether the Agent-First Data skill is installed, valid, and current
@@ -50,78 +49,99 @@ A **shape** is one legal set of arguments that may appear together, under a stab
 - [`afdata skill validate`](#afdata-skill-validate) — Validate an Agent Skill
 - [`afdata slug generate`](#afdata-slug-generate) — Generate a slug from text, using portable slug defaults
 - [`afdata slug validate`](#afdata-slug-validate) — Validate an existing value as a path segment
-- [`afdata unset`](#afdata-unset) — Remove one document entry
-- [`afdata validate`](#afdata-validate) — Validate protocol-v1 events, an event stream, or a schema document
-- [`afdata value`](#afdata-value) — Read one scalar as raw stdout bytes: exact bytes, no trailing newline; for one value per line use values
-- [`afdata values`](#afdata-values) — Read many scalars as raw lines, from one parse of the document
+- [`afdata type`](#afdata-type) — Print the JSON type of a document or addressed value, with no trailing newline
+- [`afdata unset`](#afdata-unset) — Remove one key, index, or identified element
+- [`afdata validate`](#afdata-validate) — Validate a protocol-v1 event stream, or a document against a contract or schema
+- [`afdata value`](#afdata-value) — Write one scalar as raw bytes with no trailing newline; for one per line use values
+- [`afdata values`](#afdata-values) — Write many scalars as lines, from one parse of the document
 
 ### `afdata add`
 
-Add an element to a keyed list
+Append one value to an existing array
 
 ```
-afdata add <FILE> <KEY> <SLUG> [<FIELD=VALUE>...] --slug-field <FIELD> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter>] [--max-file-bytes <BYTES>]
+afdata add <FILE> <PATH> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] (<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>)
 ```
 
-If omitted, `--max-file-bytes` = `16777216`.
+If omitted, `--max-input-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
-| `FILE` | Document file to mutate |
-| `KEY` | Dot-path to the keyed list |
-| `SLUG` | New element slug |
-| `FIELD=VALUE` | Additional string fields |
-| `--slug-field` | Field that identifies each list element |
+| `FILE` | Document file to change |
+| `PATH` | JSON Pointer to the array |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `TEXT` | A string, taken as written |
+| `--text` | A string, stating the type |
+| `--json` | One JSON value |
+| `--text-file` | A string from a file, or - for stdin |
+| `--json-file` | One JSON value from a file, or - for stdin |
+| `--text-fd` | A string from an inherited descriptor |
+| `--json-fd` | One JSON value from an inherited descriptor |
 
 ### `afdata array`
 
-Build one JSON array from arguments, as one line of compact JSON with a trailing newline
+Build one array from values, in argument order
 
 ```
-afdata array [<VALUE>...] [--json]
+afdata array [--to <json|toml|yaml|dotenv|ini>] [--reveal-secret] [--secret-name <FIELD>...] [--max-input-bytes <BYTES>] [<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>]...
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
+If omitted, `--max-input-bytes` = `16777216`, `--to` = `json`.
+
 | Argument | Meaning |
 |---|---|
-| `VALUE` | Element; a string unless --json is given |
-| `--json` | Parse every VALUE as JSON text |
+| `--to` | Format to write; json is one compact line |
+| `--reveal-secret` | Deliver protected values and URL credentials |
+| `--secret-name` | Extra exact field name to protect |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `TEXT` | A string, taken as written |
+| `--text` | A string, stating the type |
+| `--json` | One JSON value |
+| `--text-file` | A string from a file, or - for stdin |
+| `--json-file` | One JSON value from a file, or - for stdin |
+| `--text-fd` | A string from an inherited descriptor |
+| `--json-fd` | One JSON value from an inherited descriptor |
 
 ### `afdata count`
 
-Print how many direct children the container at KEY has, as a decimal integer with no trailing newline
+Print how many direct children a container has, with no trailing newline
 
-#### `count-root` — Count the document root's immediate children
-
-```
-afdata count <FILE> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>]
-```
-
-#### `count-container` — Count one addressed container's immediate children
+#### `count` — Answer for a container that must exist
 
 ```
-afdata count <FILE> <KEY> [--missing-ok] [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>]
+afdata count <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>]
+```
+
+#### `count-missing-ok` — Answer for a container that may be missing or null
+
+```
+afdata count <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH> --missing-ok
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
 #### Shared defaults
 
-If omitted, `--max-file-bytes` = `16777216`.
+If omitted, `--max-input-bytes` = `16777216`.
 
 Arguments across every shape above:
 
 | Argument | Meaning |
 |---|---|
 | `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
-| `KEY` | Optional dot-path to an object or array; omitted means the document root |
-| `--missing-ok` | Print 0 when the path leads to no container (missing, through a scalar, or null) |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
-| `--slug-field` | Field naming each element of an array on the path |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
+| `--missing-ok` | Answer as for an empty container when PATH is missing or null |
 
 ### `afdata emit error`
 
@@ -153,57 +173,45 @@ afdata emit log <debug|info|warn|error> <MESSAGE>
 
 ### `afdata emit result`
 
-Emit a terminal result event
-
-#### `emit-result-json` — Emit a structured JSON payload
+Emit a terminal result event carrying one value
 
 ```
-afdata emit result --json <JSON>
+afdata emit result [--secret-name <FIELD>...] [--max-input-bytes <BYTES>] (<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>)
 ```
 
-#### `emit-result` — Emit a text message
-
-```
-afdata emit result <MESSAGE>
-```
-
-Arguments across every shape above:
+If omitted, `--max-input-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
-| `MESSAGE` | Result message |
-| `--json` | Structured result payload; redaction applies |
+| `--secret-name` | Extra exact field name to protect |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `TEXT` | A string, taken as written |
+| `--text` | A string, stating the type |
+| `--json` | One JSON value |
+| `--text-file` | A string from a file, or - for stdin |
+| `--json-file` | One JSON value from a file, or - for stdin |
+| `--text-fd` | A string from an inherited descriptor |
+| `--json-fd` | One JSON value from an inherited descriptor |
 
 ### `afdata get`
 
-Read a document or one value as an AFDATA result
-
-#### `get-document` — Read the entire document
+Read a document or one value as a redacted AFDATA result
 
 ```
-afdata get <FILE> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>] [--secret-name <FIELD>...]
+afdata get <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>]
 ```
 
-#### `get-value` — Read one value at KEY
-
-```
-afdata get <FILE> <KEY> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>] [--secret-name <FIELD>...]
-```
-
-#### Shared defaults
-
-If omitted, `--max-file-bytes` = `16777216`.
-
-Arguments across every shape above:
+If omitted, `--max-input-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
 | `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
-| `KEY` | Optional dot-path |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
-| `--slug-field` | Field naming each element of an array on the path |
-| `--secret-name` | Extra exact field name to redact |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
 
 ### `afdata guard`
 
@@ -223,98 +231,60 @@ Output: raw bytes on success; rejects `--output` and `--output-to`; redirect wit
 
 ### `afdata has`
 
-Print true or false, with no trailing newline, for whether KEY exists; null counts as present
+Print true or false, with no trailing newline, for whether PATH exists; null counts as present
 
 ```
-afdata has <FILE> <KEY> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>]
-```
-
-Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
-
-If omitted, `--max-file-bytes` = `16777216`.
-
-| Argument | Meaning |
-|---|---|
-| `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
-| `KEY` | Dot-path to test |
-| `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
-| `--slug-field` | Field naming each element of an array on the path |
-
-### `afdata json`
-
-Read a document or subtree as one line of compact JSON with a trailing newline, no envelope; secrets are redacted as in get
-
-#### `json-document` — Read the entire document
-
-```
-afdata json <FILE> [--reveal-secret] [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>] [--secret-name <FIELD>...]
-```
-
-#### `json-value` — Read the subtree at KEY
-
-```
-afdata json <FILE> <KEY> [--reveal-secret] [--default <JSON>] [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>] [--secret-name <FIELD>...]
+afdata has <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH>
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
-#### Shared defaults
-
-If omitted, `--max-file-bytes` = `16777216`.
-
-Arguments across every shape above:
+If omitted, `--max-input-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
 | `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
-| `KEY` | Optional dot-path; omitted means the whole document |
-| `--reveal-secret` | Allow secret values and URL credentials |
-| `--default` | Fallback JSON text, printed as compact JSON, when the path leads to no value (missing, through a scalar, or null) |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
-| `--slug-field` | Field naming each element of an array on the path |
-| `--secret-name` | Extra exact field name to redact |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
 
 ### `afdata keys`
 
-List child names as raw lines, without their parent path
+List child names as lines, without their parent path
 
-#### `keys-root` — List the document root's immediate children
-
-```
-afdata keys <FILE> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>] [--null]
-```
-
-#### `keys-container` — List one addressed container's immediate children
+#### `keys` — Answer for a container that must exist
 
 ```
-afdata keys <FILE> <KEY> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>] [--missing-ok] [--null]
+afdata keys <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>] [--null]
 ```
 
-#### `keys-slugs` — List one addressed array's elements by their --slug-field value
+#### `keys-missing-ok` — Answer for a container that may be missing or null
 
 ```
-afdata keys <FILE> <KEY> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>] --slug-field <FIELD> [--missing-ok] --slugs [--null]
+afdata keys <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH> --missing-ok [--null]
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
 #### Shared defaults
 
-If omitted, `--max-file-bytes` = `16777216`.
+If omitted, `--max-input-bytes` = `16777216`.
 
 Arguments across every shape above:
 
 | Argument | Meaning |
 |---|---|
 | `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
-| `KEY` | Optional container dot-path |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
-| `--slug-field` | Field naming each element of an array on the path |
-| `--missing-ok` | Print nothing and succeed when the path leads to no container (missing, through a scalar, or null) |
-| `--slugs` | When KEY is an array, list each element's --slug-field value instead of its index |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
+| `--missing-ok` | Answer as for an empty container when PATH is missing or null |
 | `--null` | Use NUL separators |
 
 ### `afdata lint`
@@ -322,166 +292,180 @@ Arguments across every shape above:
 Check AFDATA contracts and suggest naming or value improvements
 
 ```
-afdata lint <INPUT> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|plist>] [--max-file-bytes <BYTES>] [--violations-only] [--schema]
+afdata lint <INPUT> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|plist>] [--max-input-bytes <BYTES>] [--violations-only] [--schema-document]
 ```
 
-If omitted, `--max-file-bytes` = `16777216`.
+If omitted, `--max-input-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
 | `INPUT` | Input file, or - for stdin |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `--violations-only` | Check contracts and skip advisory analysis |
-| `--schema` | Interpret schema property declarations in the input |
+| `--schema-document` | Interpret schema property declarations in the input |
 
 ### `afdata object`
 
-Build one JSON object from arguments, as one line of compact JSON with a trailing newline
+Build one object from fields, each followed by its value
 
 ```
-afdata object [<FIELD=VALUE>...] [--json <FIELD=JSON>...]
+afdata object [--field <NAME> (<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>)]... [--to <json|toml|yaml|dotenv|ini>] [--reveal-secret] [--secret-name <FIELD>...] [--max-input-bytes <BYTES>]
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
+If omitted, `--max-input-bytes` = `16777216`, `--to` = `json`.
+
 | Argument | Meaning |
 |---|---|
-| `FIELD=VALUE` | String field; the key is literal and split at the first = |
-| `--json` | Field whose value is embedded JSON text (number, bool, null, array, object) |
+| `--field` | A literal key for the value that follows |
+| `--to` | Format to write; json is one compact line |
+| `--reveal-secret` | Deliver protected values and URL credentials |
+| `--secret-name` | Extra exact field name to protect |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `TEXT` | A string, taken as written |
+| `--text` | A string, stating the type |
+| `--json` | One JSON value |
+| `--text-file` | A string from a file, or - for stdin |
+| `--json-file` | One JSON value from a file, or - for stdin |
+| `--text-fd` | A string from an inherited descriptor |
+| `--json-fd` | One JSON value from an inherited descriptor |
 
 ### `afdata path`
 
-Join literal key segments into one dot-path, escaping backslash, `.` and `*`; raw stdout bytes with no trailing newline
+Encode literal key segments as one JSON Pointer, with no trailing newline
 
 ```
-afdata path <SEGMENT>...
+afdata path [<SEGMENT>...]
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
 | Argument | Meaning |
 |---|---|
-| `SEGMENT` | One literal key or index. Empty keys are allowed in a multi-segment path |
+| `SEGMENT` | One literal key or index; none names the root |
 
 ### `afdata paths`
 
-List each child's full dot-path as raw lines
+List each child's full JSON Pointer as lines
 
-#### `paths-root` — List the document root's immediate children
-
-```
-afdata paths <FILE> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>] [--null]
-```
-
-#### `paths-container` — List one addressed container's immediate children
+#### `paths` — Answer for a container that must exist
 
 ```
-afdata paths <FILE> <KEY> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>] [--missing-ok] [--null]
+afdata paths <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>] [--null]
 ```
 
-#### `paths-slugs` — List one addressed array's elements by their --slug-field value
+#### `paths-missing-ok` — Answer for a container that may be missing or null
 
 ```
-afdata paths <FILE> <KEY> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>] --slug-field <FIELD> [--missing-ok] --slugs [--null]
+afdata paths <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH> --missing-ok [--null]
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
 #### Shared defaults
 
-If omitted, `--max-file-bytes` = `16777216`.
+If omitted, `--max-input-bytes` = `16777216`.
 
 Arguments across every shape above:
 
 | Argument | Meaning |
 |---|---|
 | `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
-| `KEY` | Optional container dot-path |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
-| `--slug-field` | Field naming each element of an array on the path |
-| `--missing-ok` | Print nothing and succeed when the path leads to no container (missing, through a scalar, or null) |
-| `--slugs` | When KEY is an array, list each element's --slug-field value instead of its index |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
+| `--missing-ok` | Answer as for an empty container when PATH is missing or null |
 | `--null` | Use NUL separators |
 
-### `afdata remove`
+### `afdata read`
 
-Remove a keyed-list element by slug
+Write a document or subtree as a new document, faithfully; refused if it holds protected data and --reveal-secret is absent
+
+#### `read` — Read the document or the value at PATH
 
 ```
-afdata remove <FILE> <KEY> <SLUG> --slug-field <FIELD> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter>] [--max-file-bytes <BYTES>]
+afdata read <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>] [--to <json|toml|yaml|dotenv|ini>] [--reveal-secret]
 ```
 
-If omitted, `--max-file-bytes` = `16777216`.
+#### `read-default` — Read the value at PATH, or a default
+
+```
+afdata read <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH> [--to <json|toml|yaml|dotenv|ini>] [--reveal-secret] --default <JSON>
+```
+
+Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
+
+#### Shared defaults
+
+If omitted, `--max-input-bytes` = `16777216`, `--to` = `json`.
+
+Arguments across every shape above:
 
 | Argument | Meaning |
 |---|---|
-| `FILE` | Document file to mutate |
-| `KEY` | Dot-path to the keyed list |
-| `SLUG` | Element slug |
-| `--slug-field` | Field that identifies each list element |
+| `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
+| `--to` | Format to write; json is one compact line |
+| `--reveal-secret` | Deliver protected values and URL credentials |
+| `--default` | Value to write instead when PATH is missing or null |
 
 ### `afdata render`
 
 Render JSON or JSONL through AFDATA redaction and formatting
 
 ```
-afdata render <INPUT> [--secret-name <FIELD>...] [--max-file-bytes <BYTES>]
+afdata render <INPUT> [--secret-name <FIELD>...] [--max-input-bytes <BYTES>]
 ```
 
-If omitted, `--max-file-bytes` = `16777216`.
+If omitted, `--max-input-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
 | `INPUT` | Input file, or - for stdin |
-| `--secret-name` | Extra exact field name to redact |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
+| `--secret-name` | Extra exact field name to protect |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 
 **Output:** Rendered input values or JSONL, without a `result` envelope. A single value has no final newline. Multi-value JSONL input produces newline-terminated values, separated by YAML document markers in YAML mode. Successful values follow `--output-to`; `split` writes them to stdout.
 
 ### `afdata set`
 
-Set a value at a dot-path, creating missing object parents
-
-#### `set-value` — Set one typed scalar or JSON value
+Set one value at a path, creating missing object parents
 
 ```
-afdata set <FILE> <KEY> <VALUE> [--value-type <string|number|bool|json>] [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>]
+afdata set <FILE> <PATH> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] [--replace] (<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>|--text-env <NAME>|--text-prompt)
 ```
 
-If omitted, `--value-type` = `string`.
-
-#### `set-null` — Set the key to null; takes no VALUE
-
-```
-afdata set <FILE> <KEY> --value-type null [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>]
-```
-
-#### `set-secret` — Set the key from a secret source, never from argv
-
-```
-afdata set <FILE> <KEY> --secret-from <SOURCE> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>]
-```
-
-#### Shared defaults
-
-If omitted, `--max-file-bytes` = `16777216`.
-
-Arguments across every shape above:
+If omitted, `--max-input-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
-| `FILE` | Document file to mutate |
-| `KEY` | Dot-path to set |
-| `VALUE` | Value to write |
-| `--value-type` | Exact VALUE type |
-| `--secret-from` | Read a secret string from stdin, prompt, fd:N, or env:VAR |
+| `FILE` | Document file to change |
+| `PATH` | JSON Pointer to set |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
-| `--slug-field` | Field naming each element of an array on the path |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `--replace` | Allow putting a different kind of value where a container is |
+| `TEXT` | A string, taken as written |
+| `--text` | A string, stating the type |
+| `--json` | One JSON value |
+| `--text-file` | A string from a file, or - for stdin |
+| `--json-file` | One JSON value from a file, or - for stdin |
+| `--text-fd` | A string from an inherited descriptor |
+| `--json-fd` | One JSON value from an inherited descriptor |
+| `--text-env` | A secret string from an environment variable |
+| `--text-prompt` | A secret string asked for on the terminal |
 
 ### `afdata shell bash`
 
@@ -575,15 +559,15 @@ Arguments across every shape above:
 Validate an Agent Skill
 
 ```
-afdata skill validate <INPUT> [--max-file-bytes <BYTES>]
+afdata skill validate <INPUT> [--max-input-bytes <BYTES>]
 ```
 
-If omitted, `--max-file-bytes` = `16777216`.
+If omitted, `--max-input-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
 | `INPUT` | SKILL.md file, directory, or - for stdin |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 
 ### `afdata slug generate`
 
@@ -661,43 +645,73 @@ If omitted, `--policy` = `portable`.
 | `VALUE` | Value to validate as a path segment |
 | `--policy` | Path-segment kind to validate against |
 
-### `afdata unset`
+### `afdata type`
 
-Remove one document entry
+Print the JSON type of a document or addressed value, with no trailing newline
 
 ```
-afdata unset <FILE> <KEY> [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>]
+afdata type <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>]
 ```
 
-If omitted, `--max-file-bytes` = `16777216`.
+Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
+
+If omitted, `--max-input-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
-| `FILE` | Document file to mutate |
-| `KEY` | Dot-path to remove |
+| `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
-| `--slug-field` | Field naming each element of an array on the path |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
+
+### `afdata unset`
+
+Remove one key, index, or identified element
+
+```
+afdata unset <FILE> <PATH> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...]
+```
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `FILE` | Document file to change |
+| `PATH` | JSON Pointer to remove |
+| `--input-format` | Document format override |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--id-field` | The identifying field of the array --id-at names just before |
 
 ### `afdata validate`
 
-Validate protocol-v1 events, an event stream, or a schema document
+Validate a protocol-v1 event stream, or a document against a contract or schema
 
-#### `validate` — Recognize a schema document or validate protocol-v1 events
-
-```
-afdata validate <INPUT> [--strict] [--per-event] [--max-file-bytes <BYTES>]
-```
-
-#### `validate-schema` — Select a local JSON Schema explicitly
+#### `validate` — Validate protocol-v1 events
 
 ```
-afdata validate <INPUT> [--max-file-bytes <BYTES>] --schema <FILE>
+afdata validate <INPUT> [--strict] [--per-event] [--max-input-bytes <BYTES>]
+```
+
+#### `validate-contract` — Validate a built-in document type
+
+```
+afdata validate <INPUT> [--max-input-bytes <BYTES>] --contract <cli-spec|cli-help>
+```
+
+#### `validate-schema` — Validate against a local JSON Schema
+
+```
+afdata validate <INPUT> [--max-input-bytes <BYTES>] --schema <FILE>
 ```
 
 #### Shared defaults
 
-If omitted, `--max-file-bytes` = `16777216`.
+If omitted, `--max-input-bytes` = `16777216`.
 
 Arguments across every shape above:
 
@@ -706,56 +720,72 @@ Arguments across every shape above:
 | `INPUT` | Input file, or - for stdin |
 | `--strict` | Enforce the strict protocol profile |
 | `--per-event` | Validate values independently without stream lifecycle rules |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--contract` | Validate a built-in AFDATA document type |
 | `--schema` | Validate using a local JSON Schema |
 
 ### `afdata value`
 
-Read one scalar as raw stdout bytes: exact bytes, no trailing newline; for one value per line use values
+Write one scalar as raw bytes with no trailing newline; for one per line use values
 
 ```
-afdata value <FILE> <KEY> [--reveal-secret] [--default <VALUE>] [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>] [--secret-name <FIELD>...]
+afdata value <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH> [--reveal-secret] [--default-text <TEXT>]
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
-If omitted, `--max-file-bytes` = `16777216`.
+If omitted, `--max-input-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
 | `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
-| `KEY` | Dot-path to one scalar |
-| `--reveal-secret` | Allow secret values and URL credentials |
-| `--default` | Fallback when the path leads to no value (missing, through a scalar, or null) |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
-| `--slug-field` | Field naming each element of an array on the path |
-| `--secret-name` | Extra exact field name to redact |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `PATH` | JSON Pointer to one scalar |
+| `--reveal-secret` | Deliver protected values and URL credentials |
+| `--default-text` | Text to write instead when PATH is missing or null |
 
 ### `afdata values`
 
-Read many scalars as raw lines, from one parse of the document
+Write many scalars as lines, from one parse of the document
+
+#### `values` — Read the named paths
 
 ```
-afdata values <FILE> <KEY>... [--reveal-secret] [--default <VALUE>] [--missing-ok] [--null] [--input-format <json|toml|yaml|yml|dotenv|env|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-file-bytes <BYTES>] [--slug-field <FIELD>] [--secret-name <FIELD>...]
+afdata values <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH>... [--reveal-secret] [--default-text <TEXT>] [--null]
+```
+
+#### `values-each` — Read paths under each child of one container
+
+```
+afdata values <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH>... --each <PARENT> [--reveal-secret] [--default-text <TEXT>] [--missing-ok] [--null]
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
-If omitted, `--max-file-bytes` = `16777216`.
+#### Shared defaults
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+Arguments across every shape above:
 
 | Argument | Meaning |
 |---|---|
 | `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
-| `KEY` | Dot-path to one scalar; repeat for each value wanted. A `*` segment expands to every child in index or key order, so `items.*.name` yields one line per element; with --default a missing or null field gives an empty line and the line count stays aligned |
-| `--reveal-secret` | Allow secret values and URL credentials |
-| `--default` | Fallback when the path leads to no value (missing, through a scalar, or null) |
-| `--missing-ok` | A KEY whose `*` container, or any segment before it, is missing contributes no records; a missing leaf is still governed by --default |
-| `--null` | Use NUL separators, so values containing newlines are framed intact |
 | `--input-format` | Document format override |
-| `--max-file-bytes` | Largest document to read from a file or stdin, in bytes |
-| `--slug-field` | Field naming each element of an array on the path |
-| `--secret-name` | Extra exact field name to redact |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `PATH` | JSON Pointer to one scalar; with --each, relative to each child |
+| `--each` | Read every PATH under each child of the container at PARENT |
+| `--reveal-secret` | Deliver protected values and URL credentials |
+| `--default-text` | Text for a PATH that is missing or null, keeping lines aligned |
+| `--missing-ok` | Write nothing when PARENT is missing or null |
+| `--null` | Use NUL separators, so values containing newlines are framed intact |
 
 ## Exit codes
 

@@ -6,7 +6,7 @@
 //! resolved outcome into a protocol event and owns AFDATA's `_secret` naming
 //! convention.
 
-use crate::cli_spec::SourceScheme;
+use crate::cli_spec::SourceChannel;
 use crate::cli_spec::{
     ArgValueType, BoundCliSpec, BoundOutcome, BuiltCliSpec, CliError, CliErrorRule, CliSpec,
     CliSpecError, InvocationReadError, OutputPlan, ResolvedHelp, ResolvedInvocation,
@@ -420,18 +420,18 @@ pub fn build_afdata_cli(mut spec: CliSpec) -> Result<BuiltCliSpec, CliSpecError>
         // A prompt suppresses terminal echo and blocks until a person
         // types — the first only means something for a secret, and the
         // second is a hang in the agent-run case this CLI is for. So the
-        // source is available exactly where it earns its cost.
-        if let Some(sources) = &argument.sources
-            && sources.accepts(SourceScheme::Prompt)
-            && !argument.sensitive
+        // channel is available exactly where it earns its cost.
+        if let Some(binding) = &argument.source
+            && binding.channel == SourceChannel::Prompt
+            && !binding.operand.ends_with("_secret")
         {
             return Err(CliSpecError {
                 rule: "prompt_source_without_secret",
                 message: format!(
-                    "argument `{}` accepts the `prompt` source; rename it to `{}_secret`, or \
-                     drop the source — prompting blocks on a terminal for a value that is not \
-                     a credential",
-                    argument.argument_id, argument.argument_id
+                    "operand `{}` offers a prompt; rename it to `{}_secret`, or drop the \
+                     channel — prompting blocks on a terminal for a value that is not a \
+                     credential",
+                    binding.operand, binding.operand
                 ),
             });
         }
@@ -644,7 +644,7 @@ pub fn render_cli_reference(cli: &BuiltCliSpec) -> String {
         let documented: Vec<(&crate::cli_spec::ArgSpec, String)> = command
             .arguments
             .iter()
-            .filter_map(|argument| Some((argument, argument.rendered_about()?)))
+            .filter_map(|argument| Some((argument, argument.about.clone()?)))
             .collect();
         if !documented.is_empty() {
             if model.shapes.len() > 1 {
@@ -879,7 +879,7 @@ pub fn cli_invocation_invalid_event(detail: &str) -> Event {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli_spec::SourceSet;
+    use crate::cli_spec::SourcedArg;
     use crate::cli_spec::{ArgSpec, CliOutcome, Combination, CommandSpec, OutputSpec};
 
     fn output() -> OutputSpec {
@@ -919,27 +919,31 @@ mod tests {
         assert!(partial < write_failed, "{table}");
     }
 
-    /// The syntax lives in the declaration, so help and `--docs` render it and
-    /// no `about` string repeats it. This is the duplication the declaration
-    /// exists to remove.
+    fn sourced_spec(operand: &SourcedArg) -> CliSpec {
+        CliSpec::new("demo", "1").command(
+            CommandSpec::root().sourced(operand).combination(
+                Combination::new("only")
+                    .action("only")
+                    .group(operand.group())
+                    .output(output()),
+            ),
+        )
+    }
+
+    /// Each channel says how the value arrives, so no `about` repeats it.
     #[test]
-    fn a_declared_source_set_renders_itself_into_help_and_docs() {
-        let built = build_afdata_cli(spec_with(
-            ArgSpec::option("--token-secret", "SOURCE")
-                .about("Token this host requires")
-                .sources(SourceSet::config().host_scheme("container", "container:NAME")),
-        ))
-        .expect("registry builds");
+    fn a_sourced_operand_renders_each_channel_into_help_and_docs() {
+        let token = SourcedArg::new("--token-secret", [SourceChannel::Env, SourceChannel::File])
+            .about("Token this host requires");
+        let built = build_afdata_cli(sourced_spec(&token)).expect("registry builds");
 
         let reference = render_cli_reference(&built);
-        assert!(
-            reference.contains(
-                "Token this host requires (the value, or where to read it: env:NAME, \
-                 file[+FORMAT]:PATH[#DOT_PATH], container:NAME, literal:VALUE)"
-            ),
-            "{reference}"
-        );
-
+        for note in [
+            "Token this host requires, from an environment variable",
+            "Token this host requires, from a file, or - for stdin",
+        ] {
+            assert!(reference.contains(note), "{reference}");
+        }
         let CliOutcome::Help(help) = built
             .resolve_from(vec!["demo", "--help"])
             .expect("help resolves")
@@ -947,11 +951,13 @@ mod tests {
             panic!("--help must resolve to help");
         };
         let model = serde_json::to_value(help.model()).expect("help serializes");
-        let note = model["notes"]["--token-secret"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        assert!(note.contains("file[+FORMAT]:PATH[#DOT_PATH]"), "{model}");
+        assert_eq!(
+            model["shapes"][0]["usage"].as_str().map(|usage| {
+                usage.contains("[--token-secret-env <VAR>|--token-secret-file <PATH>]")
+            }),
+            Some(true),
+            "{model}"
+        );
     }
 
     #[test]
@@ -1048,52 +1054,47 @@ mod tests {
         assert!(!error.message.contains("secret-canary"));
     }
 
-    /// A value naming a scheme the argument does not accept is a usage error,
-    /// beside the other argv rejections — and nothing was opened to find out.
     #[test]
-    fn an_unaccepted_scheme_is_an_argv_rejection() {
-        let built = build_afdata_cli(spec_with(
-            ArgSpec::option("--token-secret", "SOURCE").sources(SourceSet::config()),
-        ))
-        .expect("registry builds");
+    fn channels_are_exclusive_and_resolve_unread() {
+        let token = SourcedArg::new("--token-secret", [SourceChannel::Argv, SourceChannel::Env]);
+        let built = build_afdata_cli(sourced_spec(&token)).expect("registry builds");
         let error = built
-            .resolve_from(vec!["demo", "--token-secret", "prompt"])
-            .expect_err("prompt is not in config()");
-        assert_eq!(
-            error.rule,
-            crate::cli_spec::CliErrorRule::InvalidArgumentValue
+            .resolve_from(["demo", "--token-secret", "t", "--token-secret-env", "NAME"])
+            .expect_err("two channels");
+        assert!(error.message.contains("only one of"), "{}", error.message);
+        assert!(
+            built
+                .resolve_from(["demo", "--token-secret-env", ""])
+                .is_err()
         );
-        assert!(error.message.contains("env:NAME"), "{}", error.message);
 
-        // …and one it does accept resolves to the raw string, unread.
-        let outcome = built
-            .resolve_from(vec!["demo", "--token-secret", "env:NAME"])
-            .expect("env is accepted");
-        let CliOutcome::Run(invocation) = outcome else {
-            panic!("must resolve to a run");
-        };
-        assert_eq!(
-            invocation.source("token_secret").unwrap(),
-            &crate::cli_spec::ValueSource::Env("NAME".to_string())
-        );
+        for (argv, expected) in [
+            (
+                ["demo", "--token-secret-env", "NAME"],
+                crate::cli_spec::ValueSource::Env("NAME".to_string()),
+            ),
+            (
+                ["demo", "--token-secret", "env:NAME"],
+                crate::cli_spec::ValueSource::Literal("env:NAME".to_string()),
+            ),
+        ] {
+            let CliOutcome::Run(invocation) = built.resolve_from(argv).expect("accepted") else {
+                panic!("must resolve to a run");
+            };
+            assert_eq!(invocation.source("token_secret").unwrap(), expected);
+        }
     }
 
     /// Prompting suppresses echo and blocks on a terminal. Both only make sense
-    /// for a credential, so the source is refused anywhere else.
+    /// for a credential, so the channel is refused anywhere else.
     #[test]
-    fn the_prompt_source_is_refused_on_a_non_secret_argument() {
-        let error = build_afdata_cli(spec_with(
-            ArgSpec::option("--label", "LABEL").sources(SourceSet::stream()),
-        ))
-        .expect_err("prompt on a non-secret argument");
+    fn the_prompt_channel_is_refused_on_a_non_secret_operand() {
+        let label = SourcedArg::new("--label", [SourceChannel::Prompt]);
+        let error =
+            build_afdata_cli(sourced_spec(&label)).expect_err("prompt on a non-secret operand");
         assert_eq!(error.rule, "prompt_source_without_secret");
-        // The same set is fine once the name says it carries a credential.
-        assert!(
-            build_afdata_cli(spec_with(
-                ArgSpec::option("--token-secret", "SOURCE").sources(SourceSet::stream())
-            ))
-            .is_ok()
-        );
+        let token = SourcedArg::new("--token-secret", [SourceChannel::Prompt]);
+        assert!(build_afdata_cli(sourced_spec(&token)).is_ok());
     }
 
     #[test]

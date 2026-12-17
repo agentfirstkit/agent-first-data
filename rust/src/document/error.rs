@@ -13,9 +13,8 @@ pub enum DocumentError {
         path: String,
         segment: String,
     },
-    /// A non-numeric segment addressed an array that nothing claims: no
-    /// [`KeyedList`](crate::document::KeyedList) registration covers it and its
-    /// format states no rule of its own.
+    /// A segment that is not an index addressed an array nothing declares an
+    /// identity for and whose format states no rule of its own.
     ///
     /// The message names the two ways out rather than the internal type that
     /// happens to be missing — a caller can supply a rule or use an index, and
@@ -23,9 +22,16 @@ pub enum DocumentError {
     UnregisteredArray {
         path: String,
     },
-    SlugNotFound {
-        prefix: String,
-        slug: String,
+    /// No element of the array at `at` has this identifier.
+    IdentityNotFound {
+        at: String,
+        identifier: String,
+    },
+    /// An element of a declared array holds no string in its identity field.
+    IdentityInvalid {
+        at: String,
+        field: String,
+        index: usize,
     },
     /// A non-numeric segment matched several elements of the array at `prefix`.
     ///
@@ -45,12 +51,21 @@ pub enum DocumentError {
     NonFiniteNumber {
         path: String,
     },
-    UnaddressableSlug {
-        prefix: String,
+    IdentityExists {
+        at: String,
+        identifier: String,
     },
-    SlugAlreadyExists {
-        prefix: String,
-        slug: String,
+    /// Elements of a declared array share one identifier, so it names none of
+    /// them. Carries their indices, never the value they share.
+    IdentityDuplicate {
+        at: String,
+        field: String,
+        indices: Vec<usize>,
+    },
+    /// An assignment would rename or remove the identity its own path selected,
+    /// leaving that path pointing at nothing.
+    IdentityChanged {
+        path: String,
     },
     NotTraversable {
         path: String,
@@ -89,7 +104,7 @@ pub enum DocumentError {
         format: String,
         detail: String,
     },
-    /// A dot-path is malformed: a bad escape, a trailing `\`, a bare `*`, an
+    /// A path is malformed: no leading `/`, a bad `~` escape, an
     /// index past the platform's range.
     ///
     /// Distinct from [`Self::ParseError`] because nothing here came from the
@@ -195,12 +210,18 @@ impl fmt::Display for DocumentError {
             DocumentError::UnregisteredArray { path } => {
                 write!(
                     f,
-                    "array at `{path}` has no rule for naming an element by its content; \
-                     address an element by index, or name the field that identifies one"
+                    "array at `{path}` takes an index (`0`, `1`, …) unless a field that \
+                     identifies its elements is declared for it"
                 )
             }
-            DocumentError::SlugNotFound { prefix, slug } => {
-                write!(f, "no element with slug `{slug}` found in `{prefix}`")
+            DocumentError::IdentityNotFound { at, identifier } => {
+                write!(f, "no element `{identifier}` in the array at `{at}`")
+            }
+            DocumentError::IdentityInvalid { at, field, index } => {
+                write!(
+                    f,
+                    "element {index} of the array at `{at}` has no string field `{field}`"
+                )
             }
             DocumentError::NonFiniteNumber { path } => {
                 write!(
@@ -209,14 +230,26 @@ impl fmt::Display for DocumentError {
                     if path.is_empty() { "<root>" } else { path }
                 )
             }
-            DocumentError::UnaddressableSlug { prefix } => {
+            DocumentError::IdentityDuplicate { at, field, indices } => {
+                let indices = indices
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 write!(
                     f,
-                    "an element slug under `{prefix}` has no array path spelling: empty, numeric, and append-marker segments are reserved"
+                    "elements {indices} of the array at `{at}` share one value of `{field}`"
                 )
             }
-            DocumentError::SlugAlreadyExists { prefix, slug } => {
-                write!(f, "slug `{slug}` already exists in `{prefix}`")
+            DocumentError::IdentityChanged { path } => write!(
+                f,
+                "writing `{path}` would change the identifier that path selects"
+            ),
+            DocumentError::IdentityExists { at, identifier } => {
+                write!(
+                    f,
+                    "element `{identifier}` already exists in the array at `{at}`"
+                )
             }
             DocumentError::AmbiguousMatch {
                 prefix,
@@ -370,18 +403,22 @@ impl DocumentError {
             Self::WriteWouldCorrupt { .. } => "document_write_would_corrupt",
             Self::PathNotFound { .. }
             | Self::UnknownSegment { .. }
-            | Self::IndexOutOfBounds { .. }
-            | Self::UnregisteredArray { .. } => "document_path_not_found",
+            | Self::IndexOutOfBounds { .. } => "document_path_not_found",
+            Self::UnregisteredArray { .. } => "document_invalid_path",
             Self::NotTraversable { .. } | Self::TypeMismatch { .. } => "document_type_mismatch",
             Self::NullContainer { .. } => "document_null_value",
             Self::NotContainer { .. } => "document_not_container",
-            Self::SlugNotFound { .. } => "document_slug_not_found",
-            Self::AmbiguousMatch { .. } => "document_ambiguous_match",
+            Self::IdentityNotFound { .. } => "document_identity_not_found",
+            Self::IdentityInvalid { .. } => "document_identity_invalid",
+            Self::AmbiguousMatch { .. } | Self::IdentityDuplicate { .. } => {
+                "document_ambiguous_match"
+            }
+            Self::IdentityChanged { .. } => "document_identity_changed",
             Self::NonFiniteNumber { .. } => "document_non_finite_number",
-            Self::UnaddressableSlug { .. } => "document_unaddressable_key",
-            Self::SlugAlreadyExists { .. } => "document_slug_exists",
+            Self::IdentityExists { .. } => "document_identity_exists",
             Self::EmptyInput { .. } => "document_empty",
-            Self::IoError { .. } | Self::CommitUncertain { .. } => "document_io_failed",
+            Self::IoError { .. } => "document_io_failed",
+            Self::CommitUncertain { .. } => "document_commit_uncertain",
             #[cfg(feature = "schema-validate")]
             Self::SchemaValidation(_) => "document_schema_invalid",
             Self::UnsupportedOperation { .. } => "document_unsupported_operation",
@@ -394,13 +431,11 @@ impl DocumentError {
     /// Whether this error means "nothing is at that address": the family a
     /// caller with a fallback for an absent value is entitled to swallow.
     ///
-    /// A structural miss (no such key, an index past the end, an array nothing
-    /// names elements of) and a named miss (no element matched) qualify, and so
-    /// does a path that runs *through* a scalar ([`Self::NotTraversable`]):
-    /// nothing is at `b.version` when `b` is a string either.
-    /// [`Self::AmbiguousMatch`] deliberately does not — several elements
-    /// answered, so there is something there, just not one thing — and neither
-    /// does a [`Self::TypeMismatch`], which is a real fault.
+    /// No such key, an index past the end, and no element by that identifier
+    /// qualify. Everything else is a fault the caller should see: a path running
+    /// *through* a scalar or `null` ([`Self::NotTraversable`]) means the
+    /// document does not have the shape the caller assumed, and a malformed,
+    /// ambiguous or broken address names nothing in particular.
     #[must_use]
     pub fn is_address_miss(&self) -> bool {
         matches!(
@@ -408,9 +443,7 @@ impl DocumentError {
             Self::PathNotFound { .. }
                 | Self::UnknownSegment { .. }
                 | Self::IndexOutOfBounds { .. }
-                | Self::UnregisteredArray { .. }
-                | Self::SlugNotFound { .. }
-                | Self::NotTraversable { .. }
+                | Self::IdentityNotFound { .. }
         )
     }
 
@@ -561,21 +594,29 @@ mod tests {
                 DocumentError::UnregisteredArray {
                     path: "items".to_string(),
                 },
-                "document_path_not_found",
+                "document_invalid_path",
             ),
             (
-                DocumentError::SlugNotFound {
-                    prefix: "items".to_string(),
-                    slug: "missing".to_string(),
+                DocumentError::IdentityNotFound {
+                    at: "/items".to_string(),
+                    identifier: "missing".to_string(),
                 },
-                "document_slug_not_found",
+                "document_identity_not_found",
             ),
             (
-                DocumentError::SlugAlreadyExists {
-                    prefix: "items".to_string(),
-                    slug: "existing".to_string(),
+                DocumentError::IdentityInvalid {
+                    at: "/items".to_string(),
+                    field: "id".to_string(),
+                    index: 0,
                 },
-                "document_slug_exists",
+                "document_identity_invalid",
+            ),
+            (
+                DocumentError::IdentityExists {
+                    at: "/items".to_string(),
+                    identifier: "existing".to_string(),
+                },
+                "document_identity_exists",
             ),
             (
                 DocumentError::AmbiguousMatch {
@@ -633,6 +674,12 @@ mod tests {
                     detail: "unreadable".to_string(),
                 },
                 "document_io_failed",
+            ),
+            (
+                DocumentError::CommitUncertain {
+                    detail: "unsynchronized".to_string(),
+                },
+                "document_commit_uncertain",
             ),
             (
                 DocumentError::AlreadyExists {

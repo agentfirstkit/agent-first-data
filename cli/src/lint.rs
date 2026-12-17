@@ -1,6 +1,6 @@
 use crate::advisories;
 use crate::input::json::{JsonInput, emit_parse_error, parse_json_or_jsonl};
-use crate::input::{read_document_input, read_input_or_stdin};
+use crate::input::{read_document_input, read_input_or_stdin, require_compiled_format};
 use crate::output::{build_error_event, document_error_builder};
 use agent_first_data::document::Format as DocumentFormat;
 use agent_first_data::{LintOptions, ProcessEmitter, json_error, json_result, lint_value};
@@ -15,6 +15,11 @@ pub(super) fn run(
     max_bytes: u64,
     emitter: &mut ProcessEmitter,
 ) -> u8 {
+    if resolved.is_none()
+        && let Err(error) = require_compiled_format(input)
+    {
+        return emitter.finish(build_error_event(document_error_builder(&error)), 1);
+    }
     // An unrecognized extension or stdin defaults to JSON/JSONL.
     let effective = resolved
         .or_else(|| {

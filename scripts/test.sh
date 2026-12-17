@@ -9,6 +9,19 @@ export PYTHONUTF8=1
 # Test runs import helpers from scripts/. Keep them from leaving an untracked
 # scripts/__pycache__ directory in the checkout.
 export PYTHONDONTWRITEBYTECODE=1
+# Git Bash rewrites an argument that starts with `/` into a Windows path, which
+# would turn every JSON Pointer passed to afdata into something else. Switch the
+# rewriting off, and have `pwd` (here and in every script this one runs) and the
+# temporary directory answer in the form native programs read as it is.
+case "$(uname -s)" in
+  MINGW* | MSYS*)
+    export MSYS2_ARG_CONV_EXCL='*'
+    pwd() { builtin pwd -W; }
+    export -f pwd
+    TMPDIR="$(cygpath -m "${TMPDIR:-/tmp}")"
+    export TMPDIR
+    ;;
+esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTPATH="$(cd "$SCRIPT_DIR/.." && pwd)"
 MODE="${1:-all}"
@@ -18,7 +31,7 @@ export NPM_CONFIG_CACHE="${NPM_CONFIG_CACHE:-$AFDATA_NPM_CACHE}"
 mkdir -p "$NPM_CONFIG_CACHE"
 
 usage() {
-  echo "Usage: $0 [static|unit|e2e|bench|all]" >&2
+  echo "Usage: $0 [static|go|unit|e2e|bench|all]" >&2
 }
 
 ensure_typescript_deps() {
@@ -520,6 +533,9 @@ if [ "$MODE" = "unit" ] || [ "$MODE" = "e2e" ] || [ "$MODE" = "all" ]; then
 fi
 
 case "$MODE" in
+  go)
+    (cd "$ROOTPATH/go" && go test -count=1 ./...)
+    ;;
   static)
     run_static
     ;;

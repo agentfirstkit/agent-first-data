@@ -86,6 +86,18 @@ fn assert_guard_failed(output: &std::process::Output, expected_code: &str) {
 // `path`: base checks and the shared reject set
 // ═══════════════════════════════════════════
 
+#[cfg(windows)]
+#[test]
+fn rooted_paths_without_a_drive_are_ambiguous_as_operands_and_roots() {
+    for path in ["/c/Users/example", r"\Users\example"] {
+        assert_guard_failed(&run(&["guard", "path", path]), "guard_unnamed_drive");
+        assert_guard_failed(
+            &run(&["guard", "path", "child", "--under", path]),
+            "guard_unnamed_drive",
+        );
+    }
+}
+
 #[test]
 fn path_type_accepts_a_real_directory_outside_the_reject_set() {
     let dir = tempfile::tempdir().unwrap();

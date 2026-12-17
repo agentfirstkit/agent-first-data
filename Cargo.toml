@@ -1,6 +1,6 @@
 [package]
 name = "agent-first-data"
-version = "0.42.0"
+version = "0.43.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Self-describing data and structured CLI contracts for AI agents — field-name suffixes for units and secrets, the afdata CLI for rendering, validation, path guards, and reading or editing structured documents (JSON, TOML, YAML, dotenv, INI, Markdown), plus libraries for Rust, Go, Python, TypeScript, and Bash."
@@ -101,7 +101,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"], o
 # Used by the `libc` feature for hardened document opens and by
 # `stream-redirect`, which enables that feature.
 libc = { version = "0.2", optional = true }
-noyalib = { version = "0.0.64", features = ["lossless-u64"], optional = true }
+noyalib = { version = "0.0.65", features = ["lossless-u64"], optional = true }
 toml = { version = "1", optional = true }
 toml_edit = { version = "0.25", optional = true }
 # `default-features = false` drops the HTML renderer and the getopts-driven
@@ -111,7 +111,7 @@ pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 # XML reader only; the serde bridge is not used.
 plist = { version = "1", default-features = false, optional = true }
 
-jsonschema = { version = "0.65", default-features = false, optional = true }
+jsonschema = { version = "0.66", default-features = false, optional = true }
 schemars = { version = "1.2", default-features = false, optional = true }
 
 [dev-dependencies]
@@ -124,3 +124,12 @@ expect_used = "deny"
 panic = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+
+# Shipped binaries: whole-program LTO and a single codegen unit let the linker
+# drop unused code across crates, and stripping removes the symbol table.
+# Panics still report their message and file:line; unwinding stays on so Drop
+# guards (temporary files, atomic-write rollback) run during a panic.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

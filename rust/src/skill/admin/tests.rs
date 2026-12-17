@@ -26,8 +26,7 @@ fn managed_skill_with_body(body: &str) -> String {
 fn temp_skills_dir(name: &str) -> PathBuf {
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     std::env::temp_dir().join(format!(
         "afdata_skill_{name}_{}_{}",
         std::process::id(),

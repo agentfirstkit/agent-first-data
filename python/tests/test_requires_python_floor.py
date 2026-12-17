@@ -109,6 +109,7 @@ MIN_VERSION_BY_BUILTIN = {
     "EncodingWarning": (3, 10),
     "BaseExceptionGroup": (3, 11),
     "ExceptionGroup": (3, 11),
+    "frozendict": (3, 15),
     "PythonFinalizationError": (3, 13),
 }
 
@@ -143,7 +144,7 @@ def declared_floor():
     """
     text = PYPROJECT.read_text(encoding="utf-8")
     match = REQUIRES_PYTHON.search(text)
-    assert match, f"no `requires-python = \">=X.Y\"` found in {PYPROJECT}"
+    assert match, f'no `requires-python = ">=X.Y"` found in {PYPROJECT}'
     return (int(match.group(1)), int(match.group(2)))
 
 
@@ -183,7 +184,11 @@ def _evaluated_annotations(tree):
                 args.vararg,
                 args.kwarg,
             ]
-            found.extend(a.annotation for a in slots if a is not None and a.annotation is not None)
+            found.extend(
+                a.annotation
+                for a in slots
+                if a is not None and a.annotation is not None
+            )
             if node.returns is not None:
                 found.append(node.returns)
             for child in node.decorator_list:
@@ -255,7 +260,9 @@ def scan_source(source, filename, floor):
                 if alias.name in MIN_VERSION_BY_SYMBOL:
                     report(node.lineno, MIN_VERSION_BY_SYMBOL[alias.name], alias.name)
                 bound = alias.asname or alias.name.split(".")[0]
-                module_aliases[bound] = alias.name if alias.asname else alias.name.split(".")[0]
+                module_aliases[bound] = (
+                    alias.name if alias.asname else alias.name.split(".")[0]
+                )
         elif isinstance(node, ast.ImportFrom):
             if node.module == "__future__" or node.level:
                 continue

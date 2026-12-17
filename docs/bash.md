@@ -19,7 +19,7 @@ afdata_args_positional project PROJECT "Project to deploy"
 afdata_args_rest WRANGLER_ARG "Arguments forwarded to wrangler"
 afdata_args_parse "$@"
 
-account_id="$(afdata_cli value "$config_path" cloudflare.account_id)"
+account_id="$(afdata_cli value "$config_path" /cloudflare/account_id)"
 afdata_log info "Preparing ${project} for account ${account_id}"
 
 if [ "$dry_run" = false ]; then
@@ -172,14 +172,23 @@ that reports a result belongs on `afdata_result`.
 
 ## Config and events
 
-Read a config value with `afdata_cli value FILE KEY [--default VALUE]`, so
-format detection, the dot-path grammar, empty-stdout-on-failure behavior, and
-the secret gate apply, along with `--input-format`, `--slug-field` and
-`--reveal-secret`. There is no shorter wrapper to learn:
+In Git Bash, use `afdata_cli value "$file" /name` or
+`afdata_into names values "$file" /name --each /items`. Put the input file
+(or `-`) immediately after the verb. The Bash kit converts an absolute POSIX
+input path with `cygpath -m` and disables MSYS argument conversion for that
+invocation so JSON Pointers arrive unchanged. Use Windows paths such as
+`C:/data/input.json` for additional file arguments or when options precede the
+input. For direct binary calls, scope the setting to the command, for example
+`MSYS2_ARG_CONV_EXCL='*' afdata value C:/data/input.json /name`.
+
+Read a config value with `afdata_cli value FILE PATH [--default-text TEXT]`, so
+format detection, JSON Pointer paths, empty-stdout-on-failure behavior, and
+the secret gate apply, along with `--input-format`, `--id-at`, `--id-field`
+and `--reveal-secret`. There is no shorter wrapper to learn:
 
 ```bash
-host="$(afdata_cli value config.toml server.host --default localhost)"
-token_secret="$(afdata_cli value config.toml service.token_secret --reveal-secret)"
+host="$(afdata_cli value config.toml /server/host --default-text localhost)"
+token_secret="$(afdata_cli value config.toml /service/token_secret --reveal-secret)"
 ```
 
 To build the JSON a config file or `afdata_result --json` needs, use
@@ -200,7 +209,7 @@ NUL framing, so every entry survives intact and an empty entry stays an empty
 element. `VERB` is `values`, `keys` or `paths`; `--null` is added for you:
 
 ```bash
-afdata_into names values config.json 'names.*' --missing-ok
+afdata_into names values config.json '' --each /names --missing-ok
 for name in ${names[@]+"${names[@]}"}; do
   afdata_log info "found ${name}"
 done
@@ -211,7 +220,7 @@ Call it as a plain command, not inside `$(...)`, so afdata's exit status reaches
 the helper returns, it never exits. `ARRAY_NAME` must be a plain variable name.
 It works on Bash 3.2 (no `mapfile`, no namerefs) by reading through a temporary
 file that is removed before it returns. It reads scalar arrays and object keys
-or child paths; for arrays of objects, list the paths and read each element.
+or child paths; for arrays of objects, read each column with `values --each`.
 
 When you would rather not fill an array, use `--null` yourself; NUL is the one
 byte a key or value cannot contain:

@@ -679,29 +679,29 @@ mod tests {
         let key = |name: &str| PathStep::Field(name.to_string());
 
         // A child beneath a secret ancestor is hidden, even a null one.
-        assert_eq!(at("vault_secret.inner.leaf"), (json!("***"), true));
-        assert_eq!(at("vault_secret.list.0"), (json!("***"), true));
-        assert_eq!(at("vault_secret.gone"), (json!("***"), true));
+        assert_eq!(at("/vault_secret/inner/leaf"), (json!("***"), true));
+        assert_eq!(at("/vault_secret/list/0"), (json!("***"), true));
+        assert_eq!(at("/vault_secret/gone"), (json!("***"), true));
         // The secret field itself stays null when it is null.
-        assert_eq!(at("absent_secret"), (Value::Null, true));
+        assert_eq!(at("/absent_secret"), (Value::Null, true));
         // A configured exact name counts like the suffix.
-        assert_eq!(at("api_token"), (json!("***"), true));
+        assert_eq!(at("/api_token"), (json!("***"), true));
         // A URL field scrubs the selected string, and each element of a
         // URL collection, without hiding the readable parts.
         assert_eq!(
-            at("endpoint_url"),
+            at("/endpoint_url"),
             (
                 json!("https://reviewer:***@h/?token_secret=***&page=2"),
                 false
             )
         );
-        assert_eq!(at("mirror_url.0"), (json!("https://u:***@a/"), false));
+        assert_eq!(at("/mirror_url/0"), (json!("https://u:***@a/"), false));
         assert_eq!(
-            at("mirror_url.1.nested"),
+            at("/mirror_url/1/nested"),
             (json!("https://u:***@b/"), false)
         );
         // A plain field is itself.
-        assert_eq!(at("name"), (json!("console"), false));
+        assert_eq!(at("/name"), (json!("console"), false));
         // Revealing a name lifts exactly that name.
         let revealing = Redactor::new().reveal_names(["shown_secret"]);
         assert_eq!(
@@ -713,14 +713,18 @@ mod tests {
 
     #[test]
     fn an_identifier_that_selects_an_element_is_data_not_a_field_name() {
-        use crate::document::{self, Addressing, KeyedList};
+        use crate::document::{self, Addressing, ArrayIdentity};
         let source = document::Value::from(routed_document());
-        let lists = [KeyedList {
-            prefix: "servers",
-            slug_field: "name",
+        let lists = [ArrayIdentity {
+            at: "/servers",
+            field: "name",
         }];
-        let located =
-            document::locate(&source, "servers.api_secret", Addressing::keyed(&lists)).unwrap();
+        let located = document::locate(
+            &source,
+            "/servers/api_secret",
+            Addressing::identified(&lists),
+        )
+        .unwrap();
         assert_eq!(
             located.steps,
             vec![PathStep::Field("servers".to_string()), PathStep::Element]
@@ -736,8 +740,8 @@ mod tests {
 
         let located = document::locate(
             &source,
-            "servers.api_secret.password_secret",
-            Addressing::keyed(&lists),
+            "/servers/api_secret/password_secret",
+            Addressing::identified(&lists),
         )
         .unwrap();
         assert!(redactor.is_secret_path(&located.steps));

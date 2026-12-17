@@ -1,4 +1,5 @@
 """CLI primitives pinned by the shared spec/fixtures/cli_primitives.json."""
+
 import json
 import os
 from io import StringIO
@@ -34,7 +35,9 @@ def test_log_filters():
         assert list(filters) == case["normalized"], f"[{case['name']}]"
         assert filters == LogFilters(case["entries"]), f"[{case['name']}] constructor"
         for event, expected in case["enabled"].items():
-            assert filters.enabled(event) is expected, f"[{case['name']}] enabled({event!r})"
+            assert filters.enabled(event) is expected, (
+                f"[{case['name']}] enabled({event!r})"
+            )
 
 
 def test_log_filters_are_immutable():
@@ -48,7 +51,9 @@ def test_parse_output():
                 cli_parse_output(case["input"])
             assert str(info.value) == case["error"], f"[{case['name']}]"
         else:
-            assert cli_parse_output(case["input"]).value == case["format"], f"[{case['name']}]"
+            assert cli_parse_output(case["input"]).value == case["format"], (
+                f"[{case['name']}]"
+            )
 
 
 def test_parse_output_to():
@@ -58,7 +63,9 @@ def test_parse_output_to():
                 OutputTo.parse(case["input"])
             assert str(info.value) == case["error"], f"[{case['name']}]"
         else:
-            assert OutputTo.parse(case["input"]).value == case["output_to"], f"[{case['name']}]"
+            assert OutputTo.parse(case["input"]).value == case["output_to"], (
+                f"[{case['name']}]"
+            )
 
 
 def test_builders_return_events():
@@ -77,7 +84,9 @@ def test_builders_return_events():
 
 def test_render_unwraps_event():
     event = json_result({"ok": True}).build()
-    assert render(event, OutputFormat.JSON) == render(event.to_dict(), OutputFormat.JSON)
+    assert render(event, OutputFormat.JSON) == render(
+        event.to_dict(), OutputFormat.JSON
+    )
 
 
 def test_emit_takes_events_only():

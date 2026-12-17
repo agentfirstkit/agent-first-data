@@ -73,7 +73,7 @@ fn redactor_from_case(case: &Value) -> Redactor {
     let secret_names = options
         .and_then(|obj| obj.get("secret_names"))
         .and_then(Value::as_array)
-        .map(|names| {
+        .map_or_default(|names| {
             names
                 .iter()
                 .map(|name| {
@@ -82,12 +82,11 @@ fn redactor_from_case(case: &Value) -> Redactor {
                         .to_string()
                 })
                 .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+        });
     let url_names = options
         .and_then(|obj| obj.get("url_names"))
         .and_then(Value::as_array)
-        .map(|names| {
+        .map_or_default(|names| {
             names
                 .iter()
                 .map(|name| {
@@ -96,18 +95,16 @@ fn redactor_from_case(case: &Value) -> Redactor {
                         .to_string()
                 })
                 .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+        });
     let reveal_names = options
         .and_then(|obj| obj.get("reveal_names"))
         .and_then(Value::as_array)
-        .map(|names| {
+        .map_or_default(|names| {
             names
                 .iter()
                 .map(|name| name.as_str().unwrap().to_owned())
                 .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+        });
     let mut redactor = Redactor::new().reveal_names(reveal_names);
     if !secret_names.is_empty() {
         redactor = redactor.secret_names(secret_names);

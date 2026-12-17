@@ -43,13 +43,13 @@ pub use error::{CliError, CliErrorRule, InvocationReadError, InvocationReadProbl
 pub use help::{CliHelpV2, CliShape, ResolvedDocs, ResolvedHelp, ResolvedVersion};
 pub(crate) use help::{argument_key, display_help_default};
 pub use resolve::{
-    BoundCliSpec, BoundInvocation, BoundOutcome, BuiltCliSpec, CliOutcome, OutputPlan,
+    BoundCliSpec, BoundInvocation, BoundOutcome, BuiltCliSpec, CliOutcome, Occurrence, OutputPlan,
     ResolvedInvocation, SyntheticInvocation,
 };
-pub use sources::{HostScheme, SourceError, SourceScheme, SourceSet, ValueSource};
+pub use sources::{SourceBinding, SourceChannel, SourceError, SourcedArg, ValueSource};
 pub use spec::{
-    ArgSpec, ArgSyntax, ArgValueType, CliSpec, CliSpecError, CliValue, Combination, CommandSpec,
-    ExitCodeSpec, FixedValue, OutputLifecycle, OutputSpec,
+    ArgGroup, ArgSpec, ArgSyntax, ArgValueType, CliSpec, CliSpecError, CliValue, Combination,
+    CommandSpec, ExitCodeSpec, FixedValue, OutputLifecycle, OutputSpec,
 };
 
 /// Names AFDATA parses at every command, so no command may declare them.

@@ -30,25 +30,34 @@ afdata_args_begin "validate_versions.sh [OPTIONS]"
 afdata_args_parse "$@"
 
 read_doc() {
-  # FILE KEY [--input-format FORMAT ...]
+  # FILE PATH [--input-format FORMAT ...]
   local file="$1" key="$2"
   shift 2
   afdata_cli value "$ROOTPATH/$file" "$key" "$@" </dev/null
 }
 
-# The lockfile's own entry, whose index moves as dependencies come and go:
-# addressed by its `name` field instead of by position.
+# The lockfile's own entry. Its index moves as dependencies come and go, and
+# package names repeat across versions, so no field identifies an entry: match
+# this package's name against both columns.
 cargo_lock_self_version() {
-  local name segment
-  name="$(read_doc Cargo.toml package.name --input-format toml)"
-  segment="$(afdata_cli path -- "$name")"
-  read_doc Cargo.lock "package.$segment.version" --input-format toml --slug-field name ||
-    { echo "Cargo.lock: no self entry for $name" >&2; return 1; }
+  local name names=() versions=() index=0
+  name="$(read_doc Cargo.toml /package/name --input-format toml)"
+  afdata_into names values "$ROOTPATH/Cargo.lock" /name --each /package --input-format toml </dev/null
+  afdata_into versions values "$ROOTPATH/Cargo.lock" /version --each /package --input-format toml </dev/null
+  while [ "$index" -lt "${#names[@]}" ]; do
+    if [ "${names[$index]}" = "$name" ]; then
+      printf '%s' "${versions[$index]}"
+      return 0
+    fi
+    index=$((index + 1))
+  done
+  echo "Cargo.lock: no self entry for $name" >&2
+  return 1
 }
 
-CANONICAL="$(read_doc Cargo.toml package.version --input-format toml)"
+CANONICAL="$(read_doc Cargo.toml /package/version --input-format toml)"
 lock_versions=()
-afdata_into lock_versions values "$ROOTPATH/typescript/package-lock.json" version packages..version \
+afdata_into lock_versions values "$ROOTPATH/typescript/package-lock.json" /version /packages//version \
   </dev/null || lock_versions=("" "")
 
 # where<TAB>found, one per line.
@@ -56,13 +65,13 @@ FOUND="$(
   printf 'Cargo.toml\t%s\n' "$CANONICAL"
   printf 'Cargo.lock\t%s\n' "$(cargo_lock_self_version)"
   printf 'python/pyproject.toml\t%s\n' \
-    "$(read_doc python/pyproject.toml project.version --input-format toml)"
+    "$(read_doc python/pyproject.toml /project/version --input-format toml)"
   printf 'typescript/package.json\t%s\n' \
-    "$(read_doc typescript/package.json version)"
-  # npm keys the root package by the empty string: `packages..version`.
+    "$(read_doc typescript/package.json /version)"
+  # npm keys the root package by the empty string: `/packages//version`.
   printf 'typescript/package-lock.json\t%s\n' "${lock_versions[0]}"
   printf 'typescript/package-lock.json (packages)\t%s\n' "${lock_versions[1]}"
-  printf 'spore.core.json\t%s\n' "$(read_doc spore.core.json version)"
+  printf 'spore.core.json\t%s\n' "$(read_doc spore.core.json /version)"
   printf 'go/version.go\t%s\n' \
     "$(sed -n 's/^const Version = "\(.*\)"$/\1/p' "$ROOTPATH/go/version.go")"
 )"

@@ -10,8 +10,6 @@ Only self-contained read commands are run — those naming a file that exists
 relative to the repo root, with no shell plumbing and no mutation.
 """
 
-from __future__ import annotations
-
 import shlex
 import subprocess
 import sys
@@ -50,6 +48,8 @@ MUST_HAVE_EXAMPLES = {
 }
 # Read verbs only: a doc example must never mutate the tree it is checked in.
 READ_VERBS = {"get", "value", "values", "keys", "paths", "lint", "render", "validate"}
+
+
 def examples(path: Path) -> list[str]:
     found = []
     for block in (block["text"] for block in code_blocks(path)):
@@ -93,13 +93,18 @@ def main() -> int:
             if len(argv) < 2 or argv[1] not in READ_VERBS:
                 continue
             # The example must name a file that exists here, or it is generic.
-            targets = [a for a in argv[2:] if not a.startswith("-") and Path(ROOT / a).is_file()]
+            targets = [
+                a
+                for a in argv[2:]
+                if not a.startswith("-") and Path(ROOT / a).is_file()
+            ]
             if not targets:
                 continue
             checked += 1
             source_checked += 1
             run = subprocess.run(
                 [str(ROOT / "target/debug/afdata")] + argv[1:],
+                check=False,
                 cwd=ROOT,
                 capture_output=True,
                 encoding="utf-8",

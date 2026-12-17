@@ -487,39 +487,40 @@ path is fixed before that command's arguments are parsed, so the two spellings
 are never ambiguous. Where a subcommand declares neither, `--version` and
 `--docs` past the root stay an unregistered combination.
 
-**Declared value sources.** A string argument MAY declare a non-empty `sources`
-set when its value can be supplied indirectly. The built-in schemes are
-`env:NAME`, `file:PATH[#DOT_PATH]`, `stdin`, `fd:N`, and `prompt`;
-`file+FORMAT:PATH#DOT_PATH` names any document format the build supports when
-the filename does not. A bare argument remains the literal value, and
-`literal:VALUE` escapes a value beginning with a recognized prefix. Source
-arguments cannot declare defaults: a default is a value, never an instruction
-to read the host's environment or filesystem.
+**One option, one value.** Every option takes at most one value. A value is
+never split or inspected to find another meaning inside it: no prefix selects a
+source, and no separator joins two operands into one token.
 
-A file value source without `#DOT_PATH` reads the complete UTF-8 file verbatim,
-without document parsing or scalar conversion. An explicit `#` requires a
-non-empty document address. Whole files and stream sources (`stdin`, `fd:N`)
-read through `read()` are capped at 16 MiB and preserve trailing whitespace;
-credential streams through `read_secret()` and terminal prompts retain their
-1 MiB bound. File sources require regular files. Addressed file sources retain
-their typed scalar semantics.
+**Declared value sources.** When an operand can arrive in more than one way,
+each way is its own option, bound to the operand by
+`source: {operand, channel}`: `argv` (`--NAME`, the value itself), `env`
+(`--NAME-env VAR`), `file` (`--NAME-file PATH`, the whole UTF-8 file verbatim,
+`-` for stdin, `./-` for a file of that name), `fd` (`--NAME-fd N`, `N >= 3`)
+and `prompt` (`--NAME-prompt`, no value, read from the controlling terminal
+without echo and never from stdin). A host offers only the channels it needs,
+and adds a channel of its own as an ordinary option in the same group. Source
+arguments cannot declare defaults: a default is a value, never an instruction to
+read the host's environment or filesystem. A source selects no part of a
+document; reading a value out of one is a separate operation whose output can be
+piped in.
 
-The registry classifies sources but does not read them. It MUST reject a
-recognized scheme outside the argument's declared set as
-`cli_invalid_argument_value` before config, filesystem, terminal, network, or
-domain I/O. The application reads the classified source only when its command
-needs the value. In the Rust reference, `ValueSource::read()` returns a
-`String`; `read_secret()` returns a `SecretString` whose `Debug` and `Display`
-are `***` and whose value is available only through the explicit
-`expose_secret()` boundary. Empty strings are values, not missing sources.
-
-A host MAY add a source it reads itself by declaring a `host_scheme`. Its name
-uses lowercase ASCII letters, digits, and hyphens, begins with a letter, and
-must not duplicate another host source or the reserved `env`, `file`, `stdin`,
-`fd`, `prompt`, or `literal` names. Its displayed syntax begins with that exact
-`name:` and a value placeholder. A host-only source set is valid. The AFDATA
-Rust adapter additionally refuses `prompt` unless the argument id ends in
+The registry judges a source's spelling and does not read it. The application
+reads it only when its command needs the value. In the Rust reference,
+`ValueSource::read()` returns a `String`; `read_secret()` returns a
+`SecretString` whose `Debug` and `Display` are `***` and whose value is
+available only through the explicit `expose_secret()` boundary. Files are capped
+at 16 MiB; stdin and descriptors are capped at the caller's budget, or 1 MiB for
+a secret, as is a prompt. Empty strings are values, not missing sources. The
+AFDATA Rust adapter refuses a `prompt` channel unless the operand ends in
 `_secret`, because prompting blocks and suppresses terminal echo.
+
+**Argument groups.** A combination MAY declare `groups` over its optional
+arguments, judged from argv before anything is read. `members` are alternative
+spellings of one item; `required` demands at least one item; without
+`repeatable` at most one is accepted; `key` names an argument that must occur
+immediately before each item and nowhere else, pairing a name with a value
+without joining them in one token. A handler that needs the interleaving reads
+it as a list of occurrences in command-line order.
 
 **Help scope and output.** Help is generated directly from the same registry
 and answers in **one** round trip: `myapp [command] --help` returns every

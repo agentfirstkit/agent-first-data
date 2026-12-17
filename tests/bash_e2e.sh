@@ -70,7 +70,7 @@ afdata_slug_validate "$actual"
 if afdata_slug_validate "nul.txt" 2>"$TEST_TMP/slug-error.json"; then
   fail "Bash slug helper accepted a reserved segment"
 fi
-actual="$(afdata_cli value "$TEST_TMP/slug-error.json" error.code)"
+actual="$(afdata_cli value "$TEST_TMP/slug-error.json" /error/code)"
 [ "$actual" = "invalid_portable_slug" ] || fail "Bash slug helper lost the structured error"
 [ "$AFDATA_BASH_API_VERSION" -eq 3 ] \
   || fail "unexpected Bash authoring API version"
@@ -81,29 +81,29 @@ host = "example.com"
 TOML
 
 ! declare -F afdata_config_get >/dev/null || fail "afdata_config_get must not exist; callers use afdata_cli value"
-actual="$(afdata_cli value "$TEST_TMP/config.toml" server.host)"; [ "$actual" = example.com ] \
+actual="$(afdata_cli value "$TEST_TMP/config.toml" /server/host)"; [ "$actual" = example.com ] \
   || fail "afdata value did not read the configured value"
-actual="$(afdata_cli value "$TEST_TMP/config.toml" server.port --default 8080)"; [ "$actual" = 8080 ] \
+actual="$(afdata_cli value "$TEST_TMP/config.toml" /server/port --default-text 8080)"; [ "$actual" = 8080 ] \
   || fail "afdata value did not apply the default"
 
 result_output="$(afdata_result "Build complete")"
-actual="$(printf '%s' "$result_output" | afdata_cli value - kind)"; [ "$actual" = result ] \
+actual="$(printf '%s' "$result_output" | afdata_cli value - /kind)"; [ "$actual" = result ] \
   || fail "afdata_result did not emit a result event"
-actual="$(printf '%s' "$result_output" | afdata_cli value - result.message)"; [ "$actual" = "Build complete" ] \
+actual="$(printf '%s' "$result_output" | afdata_cli value - /result)"; [ "$actual" = "Build complete" ] \
   || fail "afdata_result changed the message"
 
 structured_result="$(afdata_result --json '{"duration_ms":12,"count":3,"token_secret":"hidden-canary"}')"
-actual="$(printf '%s' "$structured_result" | afdata_cli value - result.duration_ms)"; [ "$actual" = 12 ] \
+actual="$(printf '%s' "$structured_result" | afdata_cli value - /result/duration_ms)"; [ "$actual" = 12 ] \
   || fail "structured result lost its numeric value"
 printf '%s\n' "$structured_result" > "$TEST_TMP/structured.jsonl"
 afdata_cli lint "$TEST_TMP/structured.jsonl" > "$TEST_TMP/structured-lint.json"
-actual="$(afdata_cli value "$TEST_TMP/structured-lint.json" result.ok)"; [ "$actual" = true ] \
+actual="$(afdata_cli value "$TEST_TMP/structured-lint.json" /result/ok)"; [ "$actual" = true ] \
   || fail "structured result failed lint"
 case "$structured_result" in *hidden-canary*) fail "structured result leaked a secret" ;; esac
 _AFDATA_BASH_CHILD=1 afdata_result --json '{"duration_ms":12,"token_secret":"hidden-canary"}' \
   > "$TEST_TMP/child-json.stdout" 2> "$TEST_TMP/child-json.stderr"
 [ ! -s "$TEST_TMP/child-json.stdout" ] || fail "child emitted a terminal result"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/child-json.stderr" kind)"; [ "$actual" = log ] || fail "child result was not diagnostic"
+actual="$(afdata_cli value --input-format json "$TEST_TMP/child-json.stderr" /kind)"; [ "$actual" = log ] || fail "child result was not diagnostic"
 case "$(cat "$TEST_TMP/child-json.stderr")" in *hidden-canary*) fail "child result leaked a secret" ;; esac
 
 json_error_status=0
@@ -118,7 +118,7 @@ _AFDATA_BASH_CHILD=1 afdata_result --json '{"token_secret":"child-invalid-canary
   > "$TEST_TMP/child-invalid.stdout" 2> "$TEST_TMP/child-invalid.stderr" || child_json_error_status=$?
 [ "$child_json_error_status" -eq 2 ] || fail "child malformed JSON did not return a usage error"
 [ ! -s "$TEST_TMP/child-invalid.stdout" ] || fail "child malformed JSON wrote to stdout"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/child-invalid.stderr" error.code)"; [ "$actual" = cli_invalid_argument_value ] \
+actual="$(afdata_cli value --input-format json "$TEST_TMP/child-invalid.stderr" /error/code)"; [ "$actual" = cli_invalid_argument_value ] \
   || fail "child malformed JSON failed without saying why"
 case "$(cat "$TEST_TMP/child-invalid.stderr")" in *child-invalid-canary*) fail "child JSON parse error echoed the payload" ;; esac
 
@@ -131,7 +131,7 @@ for child_mode in 0 1; do
     > "$TEST_TMP/missing-json.stdout" 2> "$TEST_TMP/missing-json.stderr" || missing_json_status=$?
   [ "$missing_json_status" -eq 2 ] || fail "afdata_result --json (child=$child_mode) did not return a usage error"
   [ ! -s "$TEST_TMP/missing-json.stdout" ] || fail "afdata_result --json (child=$child_mode) wrote to stdout"
-  actual="$(afdata_cli value --input-format json "$TEST_TMP/missing-json.stderr" error.message)"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/missing-json.stderr" /error/message)"
   [ "$actual" \
     = "afdata_result requires a nonempty MESSAGE or --json JSON" ] \
     || fail "afdata_result --json (child=$child_mode) failed with someone else's error"
@@ -140,26 +140,26 @@ done
 # Messages are forwarded as values, so one that starts with `-` is not read
 # as a flag.
 dash_result="$(afdata_result "-5 files")" || fail "afdata_result rejected a message starting with -"
-actual="$(printf '%s' "$dash_result" | afdata_cli value - result.message)"; [ "$actual" = "-5 files" ] \
+actual="$(printf '%s' "$dash_result" | afdata_cli value - /result)"; [ "$actual" = "-5 files" ] \
   || fail "afdata_result changed a message starting with -"
 afdata_log warn "--dry-run set" 2> "$TEST_TMP/dash-log.stderr" \
   || fail "afdata_log rejected a message starting with -"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/dash-log.stderr" log.message)"; [ "$actual" = "--dry-run set" ] \
+actual="$(afdata_cli value --input-format json "$TEST_TMP/dash-log.stderr" /log/message)"; [ "$actual" = "--dry-run set" ] \
   || fail "afdata_log changed a message starting with -"
 dash_error_status=0
 afdata_error build_failed "-x is unsupported" "--no-x instead" \
   2> "$TEST_TMP/dash-error.stderr" || dash_error_status=$?
 [ "$dash_error_status" -eq 1 ] || fail "afdata_error with dash-led text did not return status 1"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/dash-error.stderr" error.message)"; [ "$actual" = "-x is unsupported" ] \
+actual="$(afdata_cli value --input-format json "$TEST_TMP/dash-error.stderr" /error/message)"; [ "$actual" = "-x is unsupported" ] \
   || fail "afdata_error changed a message starting with -"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/dash-error.stderr" error.hint)"; [ "$actual" = "--no-x instead" ] \
+actual="$(afdata_cli value --input-format json "$TEST_TMP/dash-error.stderr" /error/hint)"; [ "$actual" = "--no-x instead" ] \
   || fail "afdata_error changed a hint starting with -"
 
 afdata_log info "Building project" > "$TEST_TMP/log.stdout" 2> "$TEST_TMP/log.stderr"
 [ ! -s "$TEST_TMP/log.stdout" ] || fail "afdata_log wrote to stdout under split routing"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/log.stderr" kind)"; [ "$actual" = log ] \
+actual="$(afdata_cli value --input-format json "$TEST_TMP/log.stderr" /kind)"; [ "$actual" = log ] \
   || fail "afdata_log did not emit a log event"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/log.stderr" log.level)"; [ "$actual" = info ] \
+actual="$(afdata_cli value --input-format json "$TEST_TMP/log.stderr" /log/level)"; [ "$actual" = info ] \
   || fail "afdata_log changed the level"
 
 if afdata_error build_failed "Build failed" "Inspect child output" \
@@ -170,7 +170,7 @@ else
 fi
 [ "$error_status" -eq 1 ] || fail "afdata_error did not return status 1"
 [ ! -s "$TEST_TMP/error.stdout" ] || fail "afdata_error wrote to stdout under split routing"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/error.stderr" error.code)"; [ "$actual" = build_failed ] \
+actual="$(afdata_cli value --input-format json "$TEST_TMP/error.stderr" /error/code)"; [ "$actual" = build_failed ] \
   || fail "afdata_error changed the code"
 
 config_path=""
@@ -210,7 +210,7 @@ else
 fi
 [ "$help_output_status" -eq 2 ] || fail "--help with --output did not return status 2"
 [ ! -s "$TEST_TMP/help-output.stdout" ] || fail "--help with --output wrote raw help to stdout"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/help-output.stderr" error.code)"; [ "$actual" = cli_error ] \
+actual="$(afdata_cli value --input-format json "$TEST_TMP/help-output.stderr" /error/code)"; [ "$actual" = cli_error ] \
   || fail "--help with --output did not emit a structured error"
 
 # An AFDATA Bash child contributes logs to its parent's stream, but only the
@@ -296,7 +296,7 @@ for dup_case in "--tag a --tag b" "--tag=a --tag b" "--dry-run --dry-run" "--out
     dup_status=$?
   fi
   [ "$dup_status" -eq 2 ] || fail "repeated argument '$dup_case' did not return status 2"
-  actual="$(afdata_cli value --input-format json "$TEST_TMP/dup.stderr" error.code)"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/dup.stderr" /error/code)"
   [ "$actual" = cli_duplicate_argument ] \
     || fail "repeated argument '$dup_case' gave error.code $actual"
 done
@@ -373,7 +373,7 @@ else
 fi
 [ "$args_status" -eq 2 ] || fail "unknown argument did not return status 2"
 [ ! -s "$TEST_TMP/args.stdout" ] || fail "argument error wrote to stdout under split routing"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/args.stderr" error.code)"; [ "$actual" = cli_error ] \
+actual="$(afdata_cli value --input-format json "$TEST_TMP/args.stderr" /error/code)"; [ "$actual" = cli_error ] \
   || fail "argument error was not structured"
 
 # Parser failures identify argument names and categories without copying raw
@@ -422,7 +422,7 @@ fi
 [ "$unresolved_output_status" -eq 2 ] || fail "unresolved output selector case did not exit 2"
 [ ! -s "$TEST_TMP/unresolved-output.stdout" ] \
   || fail "unresolved output selector redirected its own parser error"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/unresolved-output.stderr" error.code)"; [ "$actual" = cli_error ] \
+actual="$(afdata_cli value --input-format json "$TEST_TMP/unresolved-output.stderr" /error/code)"; [ "$actual" = cli_error ] \
   || fail "unresolved output selector reformatted its own parser error"
 if grep -q 'positional-canary-secret' "$TEST_TMP/unresolved-output.stderr"; then
   fail "unresolved output selector error copied the raw positional value"
@@ -447,7 +447,7 @@ grep -qx 'child stderr' "$TEST_TMP/run.stderr" \
   || fail "afdata_run did not emit its start log"
 [ "$(grep -c '"kind":"error"' "$TEST_TMP/run.stderr")" -eq 1 ] \
   || fail "afdata_run did not emit one terminal failure"
-actual="$(grep '"kind":"error"' "$TEST_TMP/run.stderr" | afdata_cli value - error.code)"; [ "$actual" = child_process_failed ] \
+actual="$(grep '"kind":"error"' "$TEST_TMP/run.stderr" | afdata_cli value - /error/code)"; [ "$actual" = child_process_failed ] \
   || fail "afdata_run used the wrong child failure code"
 
 afdata_run --quiet bash -c '
@@ -550,7 +550,7 @@ else
 fi
 [ "$guard_empty_status" -eq 1 ] || fail "afdata guard empty VALUE did not exit 1"
 [ -z "$guard_empty_out" ] || fail "afdata guard empty VALUE wrote to stdout"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/guard-empty.stderr" error.code)"; [ "$actual" = guard_empty_value ] \
+actual="$(afdata_cli value --input-format json "$TEST_TMP/guard-empty.stderr" /error/code)"; [ "$actual" = guard_empty_value ] \
   || fail "afdata guard empty VALUE used the wrong error code"
 
 # Nested composition: a value read out of a document, guarded before it ever
@@ -561,7 +561,7 @@ mkdir -p "$guard_nested_root/output"
 cat > "$guard_nested_root/build.json" <<'JSON'
 {"output_dir": "output"}
 JSON
-guard_nested_dir="$(afdata_cli value "$guard_nested_root/build.json" output_dir)"
+guard_nested_dir="$(afdata_cli value "$guard_nested_root/build.json" /output_dir)"
 guard_nested_result="$(
   cd "$guard_nested_root" \
     && afdata_cli guard cwd_path "$guard_nested_dir"
@@ -627,7 +627,7 @@ guard_under_out="$(afdata_cli guard path "$guard_outside_anchor" --under "$guard
 guard_blank_root_out="$(afdata_cli guard path "$guard_anchor/build" --under "" \
   2>"$TEST_TMP/guard-blank-root.stderr")" || true
 [ -z "$guard_blank_root_out" ] || fail "afdata guard accepted a blank --under root"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/guard-blank-root.stderr" error.code)"; [ "$actual" = guard_invalid_root ] \
+actual="$(afdata_cli value --input-format json "$TEST_TMP/guard-blank-root.stderr" /error/code)"; [ "$actual" = guard_invalid_root ] \
   || fail "a blank --under root used the wrong error code"
 
 # A symlink sitting inside the containment root but pointing out of it: `rm`
@@ -639,7 +639,7 @@ ln -s "$guard_outside_anchor" "$guard_anchor/escape_link"
 guard_escape_out="$(afdata_cli guard path "$guard_anchor/escape_link" --under "$guard_anchor" \
   2>"$TEST_TMP/guard-escape.stderr")" || true
 [ -z "$guard_escape_out" ] || fail "afdata guard accepted a symlink escaping the containment root"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/guard-escape.stderr" error.code)"; [ "$actual" = guard_symlink_escapes_containment ] \
+actual="$(afdata_cli value --input-format json "$TEST_TMP/guard-escape.stderr" /error/code)"; [ "$actual" = guard_symlink_escapes_containment ] \
   || fail "a containment-escaping symlink used the wrong error code"
 
 # A symlink that stays inside the root still passes, and still passes as the
@@ -833,6 +833,9 @@ STUB
     ;;
 esac
 chmod +x "$trash_stub_dir/$trash_stub_name"
+# A PATH entry is split on `:`, so it takes the POSIX form even where `pwd`
+# answers with a drive letter.
+trash_stub_path="$(cd "$trash_stub_dir" && builtin pwd)"
 AFDATA_TRASH_STUB_LOG="$TEST_TMP/trash-stub.log"
 export AFDATA_TRASH_STUB_LOG
 : > "$AFDATA_TRASH_STUB_LOG"
@@ -841,7 +844,7 @@ trash_victim="$TEST_TMP/trash-victim"
 mkdir -p "$trash_victim"
 printf 'intact\n' > "$trash_victim/marker"
 
-PATH="$trash_stub_dir:$PATH" afdata_trash tmp_path "$trash_victim"
+PATH="$trash_stub_path:$PATH" afdata_trash tmp_path "$trash_victim"
 # The operand is the last thing logged under either shape. It is checked by
 # looking through it at a file only the victim holds, rather than by comparing
 # text: on Windows the guard hands over a native `C:\…` path, which is the right
@@ -863,7 +866,7 @@ fi
 trash_other_root="$TEST_TMP/trash-other-root"
 mkdir -p "$trash_other_root"
 remove_status=0
-PATH="$trash_stub_dir:$PATH" \
+PATH="$trash_stub_path:$PATH" \
   afdata_trash path "$trash_victim" --under "$trash_other_root" 2>/dev/null \
   || remove_status=$?
 [ "$remove_status" -ne 0 ] || fail "afdata_trash reported success on a rejected value"
@@ -872,7 +875,7 @@ PATH="$trash_stub_dir:$PATH" \
 
 # Idempotent like afdata_remove, and without invoking anything.
 : > "$AFDATA_TRASH_STUB_LOG"
-PATH="$trash_stub_dir:$PATH" afdata_trash tmp_path "$TEST_TMP/trash-absent" \
+PATH="$trash_stub_path:$PATH" afdata_trash tmp_path "$TEST_TMP/trash-absent" \
   || fail "afdata_trash rejected a path that does not exist"
 [ ! -s "$AFDATA_TRASH_STUB_LOG" ] || fail "afdata_trash invoked the trash for an absent path"
 
@@ -883,6 +886,7 @@ PATH="$trash_stub_dir:$PATH" afdata_trash tmp_path "$TEST_TMP/trash-absent" \
 : > "$AFDATA_TRASH_STUB_LOG"
 trash_empty_path="$TEST_TMP/trash-empty-path"
 mkdir -p "$trash_empty_path"
+trash_empty_path="$(cd "$trash_empty_path" && builtin pwd)"
 remove_status=0
 trash_unavailable_stderr="$(PATH="$trash_empty_path" \
   afdata_trash tmp_path "$trash_victim" 2>&1 >/dev/null)" || remove_status=$?
@@ -932,7 +936,7 @@ STUB
   mkdir -p "$trash_victim"
   printf 'intact\n' > "$trash_victim/marker"
   trash_case_status=0
-  trash_case_stderr="$(PATH="$trash_stub_dir:$PATH" \
+  trash_case_stderr="$(PATH="$trash_stub_path:$PATH" \
     afdata_trash tmp_path "$trash_victim" 2>&1 >/dev/null)" || trash_case_status=$?
   [ -e "$trash_victim/marker" ] \
     || fail "the entry point stub was expected to leave its operand alone"
@@ -1051,8 +1055,8 @@ afdata() { "$AFDATA_BIN" "$@"; }
 file_loop() {
   local tmp
   tmp="$(mktemp -d "$TEST_TMP/file-loop.XXXXXX")"
-  afdata values "$1" 'items.*.name' > "$tmp/names"
-  afdata values "$1" 'items.*.email' --default '' > "$tmp/emails"
+  afdata values "$1" /name --each /items > "$tmp/names"
+  afdata values "$1" /email --each /items --default-text '' > "$tmp/emails"
   while IFS= read -r name <&3 && IFS= read -r email <&4; do
     printf '%s %s\n' "$name" "$email"
   done 3< "$tmp/names" 4< "$tmp/emails"
@@ -1078,7 +1082,7 @@ PLAIN
 AFDATA_RAW_OUTPUT=true AFDATA_TEST_LIB="$ROOTPATH/bash/afdata.sh" bash "$plain_script" \
   > "$TEST_TMP/plain.stdout" 2> "$TEST_TMP/plain.stderr" \
   || fail "AFDATA_RAW_OUTPUT in the environment broke an ordinary script"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/plain.stdout" result.message)"
+actual="$(afdata_cli value --input-format json "$TEST_TMP/plain.stdout" /result)"
 [ "$actual" = plain-done ] || fail "ordinary script result was not emitted on stdout: $actual"
 
 # Background process lifecycle.
@@ -1125,7 +1129,7 @@ for seconds_case in "afdata_wait_line $TEST_TMP/x 1 0.5" "afdata_wait_line $TEST
   # shellcheck disable=SC2086
   $seconds_case > "$TEST_TMP/seconds.stdout" 2> "$TEST_TMP/seconds.stderr" || seconds_status=$?
   [ "$seconds_status" -eq 2 ] || fail "'$seconds_case' returned $seconds_status, not 2"
-  actual="$(afdata_cli value --input-format json "$TEST_TMP/seconds.stderr" error.code)"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/seconds.stderr" /error/code)"
   [ "$actual" = cli_error ] || fail "'$seconds_case' error.code was $actual"
 done
 
@@ -1342,38 +1346,57 @@ CASE
 # afdata_into reads an enumeration into a Bash array through NUL framing.
 into_doc="$TEST_TMP/into.json"
 printf '%s' '{"names":["a","b\nc",""],"obj":{"x":1,"y":2},"empty":[]}' > "$into_doc"
+# The test driver normally disables MSYS conversion. Exercise the kit with
+# normal Git Bash defaults and a POSIX filename in the same invocation.
+case "$OSTYPE" in
+  msys*)
+    (
+      unset MSYS2_ARG_CONV_EXCL
+      posix_input="$(cygpath -u "$into_doc")"
+      actual="$(afdata_cli value "$posix_input" /names/0)"
+      [ "$actual" = a ] || fail "Git Bash changed the JSON Pointer"
+      fields=()
+      afdata_into fields keys "$posix_input" /obj
+      [ "${fields[*]}" = "x y" ] || fail "Git Bash changed array input"
+      actual="$(afdata_cli value - /path <<<'{"path":"/keep/me"}')"
+      [ "$actual" = /keep/me ] || fail "Git Bash changed stdin lookup"
+      afdata_slug_generate 'Café Notes' >/dev/null
+      [ -z "${MSYS2_ARG_CONV_EXCL+x}" ] || fail "kit changed caller's conversion policy"
+    )
+    ;;
+esac
 into_tmp="$TEST_TMP/into-tmp"
 mkdir "$into_tmp"
 (
   export TMPDIR="$into_tmp"
-  afdata_into items values "$into_doc" 'names.*'
+  afdata_into items values "$into_doc" '' --each /names
   [ "${#items[@]}" -eq 3 ] || fail "afdata_into values gave ${#items[@]} elements, not 3"
   [ "${items[0]}" = a ] || fail "afdata_into values lost the first element"
   [ "${items[1]}" = $'b\nc' ] || fail "afdata_into split a value holding a newline"
   [ -z "${items[2]}" ] || fail "afdata_into did not keep an empty record"
-  afdata_into items keys "$into_doc" obj
+  afdata_into items keys "$into_doc" /obj
   [ "${#items[@]}" -eq 2 ] && [ "${items[0]}" = x ] && [ "${items[1]}" = y ] \
     || fail "afdata_into keys read the wrong keys"
-  afdata_into items paths "$into_doc" obj
-  [ "${#items[@]}" -eq 2 ] && [ "${items[0]}" = obj.x ] && [ "${items[1]}" = obj.y ] \
+  afdata_into items paths "$into_doc" /obj
+  [ "${#items[@]}" -eq 2 ] && [ "${items[0]}" = /obj/x ] && [ "${items[1]}" = /obj/y ] \
     || fail "afdata_into paths read the wrong paths"
   items=(stale)
-  afdata_into items values "$into_doc" 'empty.*'
+  afdata_into items values "$into_doc" '' --each /empty
   [ "${#items[@]}" -eq 0 ] || fail "afdata_into did not empty the array for an empty container"
   items=(stale)
-  afdata_into items values "$into_doc" 'nope.*' --missing-ok
+  afdata_into items values "$into_doc" '' --each /nope --missing-ok
   [ "${#items[@]}" -eq 0 ] || fail "afdata_into did not honor --missing-ok"
   items=(stale)
-  afdata_into items values "$into_doc" 'names.*' --default 'd'
+  afdata_into items values "$into_doc" '' --each /names --default-text 'd'
   [ "${#items[@]}" -eq 3 ] || fail "afdata_into with --default changed the element count"
   printf '%s' '{"rows":[{"n":"a"},{}]}' > "$TEST_TMP/into-rows.json"
-  afdata_into items values "$TEST_TMP/into-rows.json" 'rows.*.n' --default ''
+  afdata_into items values "$TEST_TMP/into-rows.json" /n --each /rows --default-text ''
   [ "${#items[@]}" -eq 2 ] && [ "${items[0]}" = a ] && [ -z "${items[1]}" ] \
-    || fail "afdata_into dropped the empty element a --default '' produced"
+    || fail "afdata_into dropped the empty element a --default-text '' produced"
 
   into_status=0
   items=(stale)
-  afdata_into items values "$TEST_TMP/no-such-into.json" k 2>"$TEST_TMP/into.err" || into_status=$?
+  afdata_into items values "$TEST_TMP/no-such-into.json" /k 2>"$TEST_TMP/into.err" || into_status=$?
   [ "$into_status" -eq 1 ] || fail "afdata_into returned $into_status for an unreadable file, not 1"
   [ "${#items[@]}" -eq 0 ] || fail "afdata_into left elements after an afdata failure"
   grep -q '"code":"document_io_failed"' "$TEST_TMP/into.err" \
@@ -1385,7 +1408,7 @@ mkdir "$into_tmp"
 into_marker="$TEST_TMP/into-ran"
 for bad_name in "a b" 1a a-b "a;touch $into_marker" "" _afdata_internal_item AFDATA_OUTPUT; do
   into_status=0
-  afdata_into "$bad_name" values "$into_doc" 'names.*' \
+  afdata_into "$bad_name" values "$into_doc" '' --each /names \
     2>"$TEST_TMP/into.err" || into_status=$?
   [ "$into_status" -eq 2 ] || fail "afdata_into accepted array name '$bad_name' (status $into_status)"
   grep -q '"code":"cli_error"' "$TEST_TMP/into.err" \
@@ -1398,7 +1421,7 @@ for bad_name in _afdata_internal_path AFDATA_OUTPUT; do
 done
 [ ! -e "$into_marker" ] || fail "afdata_into evaluated a bad array name"
 into_status=0
-afdata_into items set "$into_doc" k 2>"$TEST_TMP/into.err" || into_status=$?
+afdata_into items set "$into_doc" /k 2>"$TEST_TMP/into.err" || into_status=$?
 [ "$into_status" -eq 2 ] || fail "afdata_into accepted VERB set (status $into_status)"
 into_status=0
 afdata_into items values 2>"$TEST_TMP/into.err" || into_status=$?
@@ -1409,8 +1432,8 @@ afdata_into items values 2>"$TEST_TMP/into.err" || into_status=$?
 # must not run the body.
 iter_out() {
   local doc="$1" i=0 names emails
-  afdata_into names values "$doc" 'items.*.name'
-  afdata_into emails values "$doc" 'items.*.email' --default ''
+  afdata_into names values "$doc" /name --each /items
+  afdata_into emails values "$doc" /email --each /items --default-text ''
   while [ "$i" -lt "${#names[@]}" ]; do
     printf '%s %s\n' "${names[$i]}" "${emails[$i]}"
     i=$((i + 1))

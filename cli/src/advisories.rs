@@ -331,8 +331,7 @@ fn push_missing_suffix(key: &str, category: &str, pointer: &str, findings: &mut 
     let suffixes = REGISTERED_SUFFIXES
         .iter()
         .find(|(name, _)| *name == category)
-        .map(|(_, suffixes)| suffixes.join(", "))
-        .unwrap_or_default();
+        .map_or_default(|(_, suffixes)| suffixes.join(", "));
     let message = if category == "sensitive" {
         format!("If `{key}` holds a credential, mark it with _secret for redaction.")
     } else {

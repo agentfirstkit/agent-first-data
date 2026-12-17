@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -56,13 +57,7 @@ func NewLogFilters(entries []string) LogFilters {
 		if s == "" {
 			continue
 		}
-		duplicate := false
-		for _, existing := range out {
-			if existing == s {
-				duplicate = true
-				break
-			}
-		}
+		duplicate := slices.Contains(out, s)
 		if !duplicate {
 			out = append(out, s)
 		}

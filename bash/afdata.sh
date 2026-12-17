@@ -31,6 +31,27 @@ AFDATA_ARGS_REST=()
 
 afdata_cli() {
   local afdata_bin="${AFDATA_BIN:-afdata}"
+  # MSYS cannot distinguish a JSON Pointer from an absolute file name.
+  # With FILE first, only that operand needs translation. Keep other native
+  # commands (including guard) on their normal argument conversion policy.
+  case "$OSTYPE" in
+    msys*)
+      case "${1:-}" in
+        add|count|get|has|keys|paths|read|set|type|unset|value|values)
+          local verb="$1" file="${2:-}"
+          case "$file" in
+            /*) file="$(cygpath -m -- "$file")" || return ;;
+          esac
+          if [ "$#" -ge 2 ]; then
+            shift 2
+            MSYS2_ARG_CONV_EXCL='*' command "$afdata_bin" "$verb" "$file" "$@"
+            return
+          fi
+          ;;
+        path) MSYS2_ARG_CONV_EXCL='*' command "$afdata_bin" "$@"; return ;;
+      esac
+      ;;
+  esac
   command "$afdata_bin" "$@"
 }
 
@@ -154,7 +175,7 @@ _afdata_function_error() {
 # VERB is values, keys or paths; ARGS are that verb's own arguments, and
 # `--null` is added here. Use it as a plain command, never inside `$(...)`:
 #
-#     afdata_into names values "$file" 'names.*' --missing-ok
+#     afdata_into names values "$file" /name --each /items --missing-ok
 #
 # so afdata's exit status reaches `set -e` instead of being discarded by a
 # substitution. On failure the array is left empty and afdata's status is
@@ -196,7 +217,12 @@ afdata_into() {
   shift 2
   eval "$_afdata_internal_array=()"
   _afdata_internal_tmp="$(mktemp)" || return 1
-  afdata_cli "$_afdata_internal_verb" --null "$@" > "$_afdata_internal_tmp" \
+  # Keep a leading option and its argument together, including a bare --.
+  case "$1" in
+    -?*) set -- --null "$@" ;;
+    *) set -- "$1" --null "${@:2}" ;;
+  esac
+  afdata_cli "$_afdata_internal_verb" "$@" > "$_afdata_internal_tmp" \
     || _afdata_internal_status=$?
   if [ "$_afdata_internal_status" -eq 0 ]; then
     while IFS= read -r -d '' _afdata_internal_item; do
@@ -216,7 +242,8 @@ afdata_slug_generate() {
   fi
   local _afdata_internal_event
   _afdata_internal_event="$(afdata_cli slug generate --output json --output-to split -- "$1")" || return
-  afdata_cli value --input-format json - result.value_slug <<<"$_afdata_internal_event"
+  # Git Bash would rewrite the pointer as a path; this call names no file.
+  afdata_cli value - --input-format json /result/value_slug <<<"$_afdata_internal_event"
 }
 
 afdata_slug_validate() {

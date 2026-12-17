@@ -70,11 +70,14 @@ pub use schema::{Schema, SchemaRegistry, SchemaViolation};
 #[cfg(feature = "cli")]
 pub use schema::{run_validate_cli, validate_cli_command};
 
-/// Reading a value that named where it is — an environment variable, an
-/// address inside a config file, a stream, a terminal prompt — and the policy
-/// that separates a printable value from a credential. The grammar itself is
-/// [`cli_spec::SourceSet`]; what may be done with the result is carried by the
-/// return type, [`value_source::SecretString`].
+mod secret;
+pub use secret::SecretString;
+
+/// Reading a value from the source the caller chose — an environment variable,
+/// a file, a stream, a terminal prompt — and the policy that separates a
+/// printable value from a credential. Which sources a command offers is
+/// declared with [`SourcedArg`]; what may be done with the result is carried by
+/// the return type, [`value_source::SecretString`].
 #[cfg(feature = "cli")]
 pub mod value_source;
 
@@ -130,12 +133,12 @@ pub use cli_afdata::{
 };
 #[cfg(feature = "cli")]
 pub use cli_spec::{
-    ArgSpec, ArgSyntax, ArgValueType, BoundCliSpec, BoundInvocation, BoundOutcome, BuiltCliSpec,
-    CliError, CliErrorRule, CliHelpV2, CliOutcome, CliShape, CliSpec, CliSpecError, CliValue,
-    Combination, CommandSpec, ExitCodeSpec, FixedValue, HostScheme, InvocationReadError,
-    InvocationReadProblem, OutputLifecycle, OutputPlan, OutputSpec, ResolvedDocs, ResolvedHelp,
-    ResolvedInvocation, ResolvedVersion, SourceError, SourceScheme, SourceSet, SyntheticInvocation,
-    ValueSource,
+    ArgGroup, ArgSpec, ArgSyntax, ArgValueType, BoundCliSpec, BoundInvocation, BoundOutcome,
+    BuiltCliSpec, CliError, CliErrorRule, CliHelpV2, CliOutcome, CliShape, CliSpec, CliSpecError,
+    CliValue, Combination, CommandSpec, ExitCodeSpec, FixedValue, InvocationReadError,
+    InvocationReadProblem, Occurrence, OutputLifecycle, OutputPlan, OutputSpec, ResolvedDocs,
+    ResolvedHelp, ResolvedInvocation, ResolvedVersion, SourceBinding, SourceChannel, SourceError,
+    SourcedArg, SyntheticInvocation, ValueSource,
 };
 pub use error_catalog::{ErrorCatalog, ErrorCatalogError, ErrorSpec};
 pub use formatting::render;

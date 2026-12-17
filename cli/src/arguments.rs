@@ -1,7 +1,5 @@
 use agent_first_data::{CliStop, ResolvedInvocation};
 
-use std::collections::HashSet;
-
 pub(super) fn optional_string(
     invocation: &ResolvedInvocation,
     id: &str,
@@ -32,23 +30,4 @@ pub(super) fn nonempty_text<'a>(
         "" => Err(CliStop::invalid_argument(message, hint)),
         text => Ok(text),
     }
-}
-
-/// Repeated `KEY=VALUE` pairs, refusing a key given twice — which would
-/// otherwise keep only its last value.
-pub(super) fn unique_pairs<'a>(
-    pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
-    seen: &mut HashSet<&'a str>,
-) -> Result<Vec<(String, String)>, CliStop> {
-    let mut out = Vec::new();
-    for (name, value) in pairs {
-        if !seen.insert(name) {
-            return Err(CliStop::invalid_argument(
-                &format!("field `{name}` is given more than once"),
-                "give each field once",
-            ));
-        }
-        out.push((name.to_string(), value.to_string()));
-    }
-    Ok(out)
 }

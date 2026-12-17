@@ -35,11 +35,11 @@ fn value_at_reads_a_nested_address() {
     let doc = DocumentFile::open(&path, None).unwrap();
 
     assert_eq!(
-        doc.value_at("database.url").unwrap(),
+        doc.value_at("/database/url").unwrap(),
         Value::String("postgres://x".to_string())
     );
     assert_eq!(
-        doc.value_at("database.missing").unwrap_err().code(),
+        doc.value_at("/database/missing").unwrap_err().code(),
         "document_path_not_found"
     );
 }
@@ -142,7 +142,7 @@ fn create_atomic_requires_explicit_replace() {
     let created =
         DocumentFile::create_atomic(&path, replacement, CreateOptions::new().replace()).unwrap();
 
-    assert_eq!(created.value_at("port").unwrap(), Value::Integer(1024));
+    assert_eq!(created.value_at("/port").unwrap(), Value::Integer(1024));
     assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"port": 1024}"#);
 }
 
@@ -295,7 +295,7 @@ fn edit_rolls_back_memory_and_disk_when_the_closure_fails() {
 
     let error = document
         .edit(|draft| {
-            draft.set("port", Value::Integer(1024))?;
+            draft.set("/port", Value::Integer(1024))?;
             Err(DocumentError::InvalidArgument {
                 detail: "validation failed".to_string(),
             })
@@ -304,7 +304,7 @@ fn edit_rolls_back_memory_and_disk_when_the_closure_fails() {
 
     assert_eq!(error.code(), "document_invalid_argument");
     assert_eq!(document.source(), original);
-    assert_eq!(document.value_at("port").unwrap(), Value::Integer(993));
+    assert_eq!(document.value_at("/port").unwrap(), Value::Integer(993));
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
 }
 
@@ -317,24 +317,24 @@ fn typed_get_and_set_enforce_the_stated_type() {
 
     // Typed get: matching type returns, wrong type is a caught error, Json
     // matches anything.
-    assert!(doc.value_at_typed("port", ValueType::Number).is_ok());
+    assert!(doc.value_at_typed("/port", ValueType::Number).is_ok());
     assert_eq!(
-        doc.value_at_typed("port", ValueType::String)
+        doc.value_at_typed("/port", ValueType::String)
             .unwrap_err()
             .code(),
         "document_type_mismatch"
     );
-    assert!(doc.value_at_typed("host", ValueType::Json).is_ok());
+    assert!(doc.value_at_typed("/host", ValueType::Json).is_ok());
 
     // Typed set: the literal is validated against the stated type.
-    doc.set_typed("port", Some("9090"), ValueType::Number)
+    doc.set_typed("/port", Some("9090"), ValueType::Number)
         .unwrap();
     assert_eq!(
-        doc.value_at("port").unwrap(),
+        doc.value_at("/port").unwrap(),
         Value::from(serde_json::json!(9090))
     );
     assert_eq!(
-        doc.set_typed("port", Some("not-a-number"), ValueType::Number)
+        doc.set_typed("/port", Some("not-a-number"), ValueType::Number)
             .unwrap_err()
             .code(),
         "document_invalid_argument"
@@ -358,7 +358,7 @@ fn decode_and_edit_and_validate_share_one_typed_boundary() {
 
     let error = document
         .edit_and_validate::<Config>(|draft| {
-            draft.set("port", Value::String("invalid".to_string()))
+            draft.set("/port", Value::String("invalid".to_string()))
         })
         .unwrap_err();
     assert_eq!(error.code(), "document_type_mismatch");
@@ -366,10 +366,10 @@ fn decode_and_edit_and_validate_share_one_typed_boundary() {
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
 
     let config = document
-        .edit_and_validate::<Config>(|draft| draft.set("port", Value::Unsigned(9090)))
+        .edit_and_validate::<Config>(|draft| draft.set("/port", Value::Unsigned(9090)))
         .unwrap();
     assert_eq!(config.port, 9090);
-    assert_eq!(document.value_at("port").unwrap(), Value::Unsigned(9090));
+    assert_eq!(document.value_at("/port").unwrap(), Value::Unsigned(9090));
 }
 
 #[cfg(feature = "toml")]
@@ -397,7 +397,7 @@ fn set_scalar_preserves_toml_comments_and_formatting() {
     let path = write_temp(dir.path(), "config.toml", contents);
     let mut doc = DocumentFile::open(&path, None).unwrap();
 
-    doc.set("port", Value::Integer(1024)).unwrap();
+    doc.set("/port", Value::Integer(1024)).unwrap();
     doc.save().unwrap();
 
     let saved = fs::read_to_string(&path).unwrap();
@@ -422,7 +422,7 @@ fn toml_array_edits_never_invent_or_misattribute_a_comment() {
     let mut grown = Document::parse(contents, Format::Toml).unwrap();
     grown
         .set(
-            "paths",
+            "/paths",
             Value::Array(vec![
                 Value::String("a".into()),
                 Value::String("b".into()),
@@ -438,7 +438,7 @@ fn toml_array_edits_never_invent_or_misattribute_a_comment() {
 
     let mut shrunk = Document::parse(contents, Format::Toml).unwrap();
     shrunk
-        .set("paths", Value::Array(vec![Value::String("only".into())]))
+        .set("/paths", Value::Array(vec![Value::String("only".into())]))
         .unwrap();
     assert_eq!(
         shrunk.source(),
@@ -450,7 +450,7 @@ fn toml_array_edits_never_invent_or_misattribute_a_comment() {
     let mut replaced = Document::parse(contents, Format::Toml).unwrap();
     replaced
         .set(
-            "paths",
+            "/paths",
             Value::Array(vec![Value::String("x".into()), Value::String("y".into())]),
         )
         .unwrap();
@@ -463,7 +463,7 @@ fn toml_array_edits_never_invent_or_misattribute_a_comment() {
     let mut inline = Document::parse("paths = [ \"one\" ]\n", Format::Toml).unwrap();
     inline
         .set(
-            "paths",
+            "/paths",
             Value::Array(vec![
                 Value::String("one".into()),
                 Value::String("two".into()),
@@ -481,7 +481,7 @@ fn set_toml_array_preserves_single_line_decor() {
 
     document
         .set(
-            "paths",
+            "/paths",
             Value::Array(vec![
                 Value::String("new".to_string()),
                 Value::String("next".to_string()),
@@ -503,7 +503,7 @@ fn set_toml_array_preserves_multiline_comments_and_trailing_comma() {
 
     document
         .set(
-            "paths",
+            "/paths",
             Value::Array(vec![
                 Value::String("uno".to_string()),
                 Value::String("dos".to_string()),
@@ -524,7 +524,7 @@ fn set_toml_array_element_preserves_its_neighbors() {
     let mut document = Document::parse(contents, Format::Toml).unwrap();
 
     document
-        .set("paths.1", Value::String("changed".to_string()))
+        .set("/paths/1", Value::String("changed".to_string()))
         .unwrap();
 
     assert_eq!(
@@ -539,7 +539,7 @@ fn set_toml_array_can_become_empty_without_touching_neighbors() {
     let contents = "before = 1\npaths = [ \"one\", ] # list\nafter = 2\n";
     let mut document = Document::parse(contents, Format::Toml).unwrap();
 
-    document.set("paths", Value::Array(Vec::new())).unwrap();
+    document.set("/paths", Value::Array(Vec::new())).unwrap();
 
     assert_eq!(
         document.source(),
@@ -557,7 +557,7 @@ fn set_toml_inline_table_preserves_layout_and_comments() {
         "ttl_s": 60
     }));
 
-    document.set("cache", replacement).unwrap();
+    document.set("/cache", replacement).unwrap();
 
     assert_eq!(
         document.source(),
@@ -576,7 +576,7 @@ fn set_toml_ordinary_table_preserves_header_and_unrelated_section() {
         "ttl_s": 60
     }));
 
-    document.set("cache", replacement).unwrap();
+    document.set("/cache", replacement).unwrap();
 
     assert_eq!(
         document.source(),
@@ -589,9 +589,9 @@ fn set_toml_ordinary_table_preserves_header_and_unrelated_section() {
 fn set_toml_collection_preserves_unchanged_datetime_syntax() {
     let contents = "[cache]\nexpires_at = 2026-08-04T12:30:00Z\npaths = [\"one\"]\n";
     let mut document = Document::parse(contents, Format::Toml).unwrap();
-    let replacement = document.value_at("cache").unwrap();
+    let replacement = document.value_at("/cache").unwrap();
 
-    document.set("cache", replacement).unwrap();
+    document.set("/cache", replacement).unwrap();
 
     assert_eq!(document.source(), contents);
 }
@@ -601,9 +601,9 @@ fn set_toml_collection_preserves_unchanged_datetime_syntax() {
 fn set_toml_array_of_tables_is_explicitly_refused() {
     let contents = "[[servers]]\nname = \"one\"\n[[servers]]\nname = \"two\"\n";
     let mut document = Document::parse(contents, Format::Toml).unwrap();
-    let replacement = document.value_at("servers").unwrap();
+    let replacement = document.value_at("/servers").unwrap();
 
-    let error = document.set("servers", replacement).unwrap_err();
+    let error = document.set("/servers", replacement).unwrap_err();
 
     assert_eq!(error.code(), "document_unsupported_operation");
     assert_eq!(document.source(), contents);
@@ -616,7 +616,7 @@ fn save_writes_source_the_parser_accepts() {
     let path = write_temp(dir.path(), "config.ini", "[db]\nhost=localhost\n");
     let mut doc = DocumentFile::open(&path, None).unwrap();
 
-    doc.set("db.port", Value::String("5432".to_string()))
+    doc.set("/db/port", Value::String("5432".to_string()))
         .unwrap();
     doc.save().unwrap();
 
@@ -639,7 +639,7 @@ fn atomic_save_preserves_file_mode() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
     let mut doc = DocumentFile::open(&path, None).unwrap();
 
-    doc.set("port", Value::Integer(1024)).unwrap();
+    doc.set("/port", Value::Integer(1024)).unwrap();
     doc.save().unwrap();
 
     let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -658,7 +658,7 @@ fn symlink_target_is_rejected_for_mutation() {
     let mut doc = DocumentFile::open(&link, None).unwrap();
 
     // Editing in memory is fine; committing through the symlink is not.
-    doc.set("port", Value::Integer(1024)).unwrap();
+    doc.set("/port", Value::Integer(1024)).unwrap();
     let err = doc.save().unwrap_err();
     assert!(matches!(err, DocumentError::UnsupportedOperation { .. }));
 
@@ -695,15 +695,15 @@ fn document_edits_source_in_memory_without_a_file() {
     // The point of the Document/DocumentFile split: source-preserving
     // editing with no file, no I/O, no guards.
     let mut doc = Document::parse("{\n  \"host\": \"old\"\n}\n", Format::Json).unwrap();
-    doc.set("host", Value::String("new".to_string())).unwrap();
-    doc.set("imap.port", Value::Integer(993)).unwrap(); // creates the parent
+    doc.set("/host", Value::String("new".to_string())).unwrap();
+    doc.set("/imap/port", Value::Integer(993)).unwrap(); // creates the parent
 
     assert_eq!(
         doc.source(),
         "{\n  \"host\": \"new\",\n  \"imap\": {\n    \"port\": 993\n  }\n}\n"
     );
     assert_eq!(
-        doc.value_at("imap.port").unwrap(),
+        doc.value_at("/imap/port").unwrap(),
         Value::from(serde_json::json!(993))
     );
 }
@@ -718,15 +718,15 @@ fn unset_is_false_for_anything_already_absent() {
 
     // Absent is absent, at any depth — the answer must not change with the
     // number of segments the caller had to write to name the same nothing.
-    assert!(!doc.unset("service.missing").unwrap());
-    assert!(!doc.unset("missing.parent").unwrap());
-    assert!(!doc.unset("missing.deeply.nested").unwrap());
+    assert!(!doc.unset("/service/missing").unwrap());
+    assert!(!doc.unset("/missing/parent").unwrap());
+    assert!(!doc.unset("/missing/deeply/nested").unwrap());
 
     // Still errors: these describe a path no document could satisfy, not a
     // document that happens not to carry the key.
-    assert!(doc.unset("service.host.child").is_err()); // through a scalar
-    assert!(doc.unset("service.ports.9").is_err()); // index out of range
-    assert!(doc.unset(r"service\q").is_err()); // malformed syntax
+    assert!(doc.unset("/service/host/child").is_err()); // through a scalar
+    assert!(!doc.unset("/service/ports/9").unwrap()); // nothing at that index
+    assert!(doc.unset("/service/~2").is_err()); // malformed syntax
 }
 
 #[cfg(feature = "markdown")]
@@ -738,11 +738,11 @@ fn every_markdown_write_verb_is_refused() {
     // Reading is the whole point, and works — including by content, which
     // `value_at` gets from the format's own rule.
     assert_eq!(
-        doc.value_at("h1.0.text").unwrap(),
+        doc.value_at("/h1/0/text").unwrap(),
         Value::String("Title".to_string())
     );
     assert_eq!(
-        doc.value_at("h1.Tit.paragraph.0.text").unwrap(),
+        doc.value_at("/h1/Tit/paragraph/0/text").unwrap(),
         Value::String("The lead.".to_string())
     );
 
@@ -750,12 +750,11 @@ fn every_markdown_write_verb_is_refused() {
     // answer before reaching a backend: `unset` on an absent path (which
     // is `Ok(false)` for a writable format) and `encode`.
     let refusals: Vec<DocumentError> = vec![
-        doc.set("h1.0.text", Value::String("New".to_string()))
+        doc.set("/h1/0/text", Value::String("New".to_string()))
             .unwrap_err(),
-        doc.add("preamble", "x", "type", &[]).unwrap_err(),
-        doc.remove("preamble", "x", "type").unwrap_err(),
-        doc.unset("h1.0").unwrap_err(),
-        doc.unset("nothing.here").unwrap_err(),
+        doc.add("/preamble", Value::Null).unwrap_err(),
+        doc.unset("/h1/0").unwrap_err(),
+        doc.unset("/nothing/here").unwrap_err(),
         doc.encode().unwrap_err(),
     ];
     for error in refusals {
@@ -791,15 +790,58 @@ fn yaml_write_rejects_cst_ambiguous_mapping_segments() {
     let mut numeric = Document::parse("\"123\": value\n", Format::Yaml).unwrap();
     assert!(
         numeric
-            .set("123", Value::String("changed".to_string()))
+            .set("/123", Value::String("changed".to_string()))
             .is_err()
     );
-    assert!(numeric.unset("123").is_err());
+    assert!(numeric.unset("/123").is_err());
 
     let mut bracketed = Document::parse("\"a[0]\": value\n", Format::Yaml).unwrap();
     assert!(
         bracketed
-            .set("a[0]", Value::String("changed".to_string()))
+            .set("/a[0]", Value::String("changed".to_string()))
             .is_err()
+    );
+}
+
+#[test]
+fn add_appends_only_to_an_existing_array_and_keeps_identities_unique() {
+    use crate::document::{Addressing, ArrayIdentity};
+    let source = "{\n  \"rows\": [\n    { \"id\": \"01\" }\n  ],\n  \"name\": \"x\"\n}\n";
+    let identities = [ArrayIdentity {
+        at: "/rows",
+        field: "id",
+    }];
+    let identified = Addressing::identified(&identities);
+    let row = |id: &str| {
+        Value::Object(
+            [("id".to_string(), Value::String(id.to_string()))]
+                .into_iter()
+                .collect(),
+        )
+    };
+    let mut doc = Document::parse(source, Format::Json).unwrap();
+    for (path, item, code) in [
+        ("/absent", row("a"), "document_path_not_found"),
+        ("/name", row("a"), "document_not_container"),
+        ("/rows", row("01"), "document_identity_exists"),
+        ("/rows", Value::Null, "document_identity_invalid"),
+    ] {
+        let error = doc.add_addressed(path, item, identified).unwrap_err();
+        assert_eq!(error.code(), code, "{path}");
+        assert_eq!(doc.source(), source, "{path}");
+    }
+    doc.add_addressed("/rows", row("a"), identified).unwrap();
+    // Changing an identity into one another element holds is refused.
+    let error = doc
+        .set_addressed("/rows/a/id", Value::String("01".into()), identified)
+        .unwrap_err();
+    assert_eq!(error.code(), "document_ambiguous_match");
+    assert!(doc.unset_addressed("/rows/01", identified).unwrap());
+    assert!(!doc.unset_addressed("/rows/01", identified).unwrap());
+    assert!(doc.unset_addressed("/name/x", identified).is_err());
+    assert_eq!(
+        doc.value_at_typed("/rows", crate::document::ValueType::Json)
+            .unwrap(),
+        Value::Array(vec![row("a")])
     );
 }

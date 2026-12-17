@@ -36,13 +36,13 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v7
         with:
-          go-version-file: go/go.mod
+          go-version: stable
           cache: false
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: "3.15"
 
       - name: Setup Node
         uses: actions/setup-node@v7
@@ -63,3 +63,34 @@ jobs:
       - name: Fixed project checks
         shell: bash
         run: ./scripts/test.sh all
+
+  # The floor is the Python macOS ships, so that interpreter itself runs the
+  # suite: a newer one accepts syntax and library calls the floor does not.
+  python-floor:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Test on the system Python
+        run: |
+          /usr/bin/python3 --version
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/floor"
+          "$RUNNER_TEMP/floor/bin/python" -m pip install pytest
+          cd python
+          "$RUNNER_TEMP/floor/bin/python" -m pytest -q
+
+  go-floor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - name: Test with the minimum Go toolchain
+        working-directory: go
+        env:
+          GOTOOLCHAIN: local
+        run: go test ./...

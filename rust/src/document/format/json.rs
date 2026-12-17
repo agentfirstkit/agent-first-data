@@ -54,16 +54,6 @@ pub(crate) fn set_preserving(content: &str, path: &str, value: &Value) -> Docume
     let document = JsonDocument::parse(content)?;
     let root = document.root();
     let mut output = content.to_string();
-    if segments.last().is_some_and(|segment| segment == "-")
-        && let Some(parent) = resolve(root, &segments[..segments.len() - 1], 0)
-        && matches!(parent.kind, NodeKind::Array(_))
-    {
-        return append_array_item_preserving(
-            content,
-            &crate::document::join_path(&segments[..segments.len() - 1]),
-            value,
-        );
-    }
     match resolve(root, &segments, 0) {
         Some(target) => {
             // Replace the whole existing node span — scalar or collection. A
@@ -312,7 +302,7 @@ pub(crate) fn append_array_item_preserving(
     path: &str,
     item: &Value,
 ) -> DocumentResult<String> {
-    let segments = array_path_segments(path)?;
+    let segments = crate::document::parse_path(path)?;
     let mut parser = Parser::new(content)?;
     let root = parser.parse_value(0)?;
     let target = resolve(&root, &segments, 0).ok_or_else(|| DocumentError::PathNotFound {
@@ -365,36 +355,6 @@ pub(crate) fn append_array_item_preserving(
     Ok(output)
 }
 
-/// Remove one item from a JSON array by numeric index without rebuilding the
-/// document.
-pub(crate) fn remove_array_item_preserving(
-    content: &str,
-    path: &str,
-    index: usize,
-) -> DocumentResult<String> {
-    let segments = array_path_segments(path)?;
-    let mut parser = Parser::new(content)?;
-    let root = parser.parse_value(0)?;
-    let target = resolve(&root, &segments, 0).ok_or_else(|| DocumentError::PathNotFound {
-        path: path.to_string(),
-    })?;
-    let NodeKind::Array(items) = &target.kind else {
-        return Err(DocumentError::UnsupportedOperation {
-            format: "JSON".to_string(),
-            operation: "remove".to_string(),
-            detail: "target is not an array".to_string(),
-        });
-    };
-    if index >= items.len() {
-        return Err(DocumentError::IndexOutOfBounds {
-            path: path.to_string(),
-            index,
-            len: items.len(),
-        });
-    }
-    remove_child(content, target, index, items.iter())
-}
-
 fn remove_child<'a>(
     content: &str,
     parent: &Node,
@@ -421,17 +381,6 @@ fn remove_child<'a>(
     let mut output = content.to_string();
     output.replace_range(range, "");
     Ok(output)
-}
-
-/// An empty keyed-list prefix names a root array. Other document operations
-/// continue to reject an empty dot-path because they require an addressed
-/// child.
-fn array_path_segments(path: &str) -> DocumentResult<Vec<String>> {
-    if path.is_empty() {
-        Ok(Vec::new())
-    } else {
-        crate::document::parse_path(path)
-    }
 }
 
 fn skip_ws_bytes(source: &[u8], mut position: usize) -> usize {

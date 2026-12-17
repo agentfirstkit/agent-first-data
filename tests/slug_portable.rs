@@ -208,6 +208,6 @@ fn slug_lint_distinguishes_violations_from_normalization_advice() {
     assert_eq!(event(&output.stdout)["result"]["advisories"], json!([]));
 
     let schema = json!({"properties": {"folder_slug": {"type": "integer"}}});
-    let output = lint(&schema, &["--schema"]);
+    let output = lint(&schema, &["--schema-document"]);
     assert_eq!(output.status.code(), Some(1));
 }

@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Validate documented AFDATA events through the afdata CLI itself."""
 
-from __future__ import annotations
-
 import json
 import re
 import subprocess
@@ -11,7 +9,6 @@ import tempfile
 from pathlib import Path
 
 from markdown_blocks import code_blocks
-
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = (
@@ -43,7 +40,9 @@ def sourced_documented_events() -> list[tuple[str, dict]]:
             raise ValueError(f"legacy code:ok example in {path.relative_to(ROOT)}")
         if "use `code` / `result` / `error` / `trace` structure" in text:
             raise ValueError(f"legacy protocol checklist in {path.relative_to(ROOT)}")
-        json_blocks = [block["text"] for block in code_blocks(path) if block["language"] == "json"]
+        json_blocks = [
+            block["text"] for block in code_blocks(path) if block["language"] == "json"
+        ]
         for number, block in enumerate(json_blocks, start=1):
             values = []
             try:
@@ -185,9 +184,11 @@ def check_against_schema(value, schema, root: dict, where: str) -> list[str]:
     unknown = sorted(set(schema) - KNOWN_KEYWORDS)
     if unknown:
         return [
-            f"{where}: schema uses {', '.join(unknown)}, which this checker does "
-            f"not implement — it would pass silently. Extend the checker or validate "
-            f"this document with a real JSON Schema implementation."
+            (
+                f"{where}: schema uses {', '.join(unknown)}, which this checker does "
+                f"not implement — it would pass silently. Extend the checker or validate "
+                f"this document with a real JSON Schema implementation."
+            )
         ]
 
     if "const" in schema and value != schema["const"]:
@@ -220,9 +221,13 @@ def check_against_schema(value, schema, root: dict, where: str) -> list[str]:
             )
         if "pattern" in schema and not re.search(schema["pattern"], value):
             problems.append(f"{where}: {value!r} does not match {schema['pattern']!r}")
-    elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        if "minimum" in schema and value < schema["minimum"]:
-            problems.append(f"{where}: {value} is below the minimum {schema['minimum']}")
+    elif (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and "minimum" in schema
+        and value < schema["minimum"]
+    ):
+        problems.append(f"{where}: {value} is below the minimum {schema['minimum']}")
 
     problems += check_combinators(value, schema, root, where)
     return problems
@@ -334,9 +339,14 @@ def main() -> int:
         print(f"protocol documentation validation failed: {error}", file=sys.stderr)
         return 1
     if not events:
-        print("protocol documentation validation failed: no protocol events found", file=sys.stderr)
+        print(
+            "protocol documentation validation failed: no protocol events found",
+            file=sys.stderr,
+        )
         return 1
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", encoding="utf-8") as handle:
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".json", encoding="utf-8"
+    ) as handle:
         json.dump(events, handle)
         handle.flush()
         result = subprocess.run(

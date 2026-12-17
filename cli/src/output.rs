@@ -26,7 +26,7 @@ pub(super) fn document_error_builder(err: &DocumentError) -> ErrorBuilder {
     let builder = json_error(err.code(), &message);
     match err.code() {
         // No stdin alternative here: `set`/`unset`/`add`/`remove` refuse `-`.
-        "document_too_large" => builder.hint("raise the limit with --max-file-bytes BYTES"),
+        "document_too_large" => builder.hint("raise the limit with --max-input-bytes BYTES"),
         "document_format_unknown" => builder.hint("pass --input-format FORMAT"),
         "document_io_failed" if message.ends_with("is not a regular file") => {
             builder.hint("pass `-` to read stdin")

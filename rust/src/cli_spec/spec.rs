@@ -252,6 +252,13 @@ impl CommandSpec {
         self
     }
 
+    /// Declare every channel of a sourced operand. Each combination that accepts
+    /// it takes [`SourcedArg::group`].
+    pub fn sourced(mut self, operand: &SourcedArg) -> Self {
+        self.arguments.extend(operand.args());
+        self
+    }
+
     pub fn combination(mut self, combination: Combination) -> Self {
         self.combinations.push(combination);
         self
@@ -387,16 +394,11 @@ pub struct ArgSpec {
     /// derives it from AFDATA's `_secret` suffix.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sensitive: bool,
-    /// The sources this argument accepts beside a literal value.
-    ///
-    /// Declared rather than assumed: a source turns an argument into a reader
-    /// of files and environment variables, which is right for a credential and
-    /// wrong for most everything else. The core validates that a value names
-    /// only a scheme in this set, and renders the syntax into help so no host
-    /// repeats it in an `about` string. Reading happens in the host, when it
-    /// chooses — see [`crate::value_source`].
+    /// The logical operand this option supplies, and through which channel.
+    /// Declared by [`SourcedArg`](super::SourcedArg); a handler reads it with
+    /// [`ResolvedInvocation::source`](super::ResolvedInvocation::source).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sources: Option<SourceSet>,
+    pub source: Option<SourceBinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
 }
@@ -480,7 +482,7 @@ impl ArgSpec {
             default: None,
             repeatable: false,
             sensitive: false,
-            sources: None,
+            source: None,
             about: None,
         }
     }
@@ -527,7 +529,7 @@ impl ArgSpec {
             default: None,
             repeatable: false,
             sensitive: false,
-            sources: None,
+            source: None,
             about: None,
         }
     }
@@ -563,40 +565,9 @@ impl ArgSpec {
         self
     }
 
-    /// Accept the value indirectly, from any source in `sources`.
-    ///
-    /// The help text follows from the set, so `about` should say what the value
-    /// *is* and leave the syntax to this. Reading is the host's, at the moment
-    /// it chooses: [`crate::cli_spec::SourceSet::parse`] on the resolved
-    /// string, then `read` or `read_secret`.
-    #[must_use]
-    pub fn sources(mut self, sources: SourceSet) -> Self {
-        self.sources = Some(sources);
-        self
-    }
-
     pub fn about(mut self, about: impl Into<String>) -> Self {
         self.about = nonempty(about.into());
         self
-    }
-
-    /// What a reader is told about this argument: what the value means, plus
-    /// how it may be sourced.
-    ///
-    /// Hosts declare those separately — `about` says what the value *is*, the
-    /// source set says where it may come from — and every rendering path joins
-    /// them here. That is the whole reason the set is declared rather than
-    /// written into prose: a single flag's syntax is otherwise repeated across
-    /// every row of a generated reference that mentions it — dozens, for a
-    /// widely-used one — each a place to forget when a source is added.
-    #[must_use]
-    pub fn rendered_about(&self) -> Option<String> {
-        match (&self.about, &self.sources) {
-            (Some(about), Some(sources)) => Some(format!("{about} ({})", sources.syntax_summary())),
-            (Some(about), None) => Some(about.clone()),
-            (None, Some(sources)) => Some(sources.syntax_summary()),
-            (None, None) => None,
-        }
     }
 }
 
@@ -630,7 +601,67 @@ pub struct Combination {
     pub required: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub optional: Vec<String>,
+    /// Constraints over how several optional arguments may occur together.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<ArgGroup>,
     pub output: OutputSpec,
+}
+
+/// Arguments of one combination that stand for one logical operand.
+///
+/// Each occurrence of any member is one item. The group says how many items the
+/// call may carry and, when it names a `key`, that every item is introduced by
+/// that argument. It is judged from argv alone, before anything is read.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgGroup {
+    /// Alternative spellings of one item; all are optional arguments of the
+    /// combination.
+    pub members: Vec<String>,
+    /// At least one item must be given.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub required: bool,
+    /// More than one item may be given.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub repeatable: bool,
+    /// An argument that names each item: one occurrence immediately before one
+    /// member occurrence, with no other application argument between them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+impl ArgGroup {
+    /// At most one item from `members`.
+    pub fn new<I, S>(members: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            members: members.into_iter().map(Into::into).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Demand at least one item.
+    #[must_use]
+    pub fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+
+    /// Allow any number of items, in the order given.
+    #[must_use]
+    pub fn repeatable(mut self) -> Self {
+        self.repeatable = true;
+        self
+    }
+
+    /// Introduce every item with `argument_id`.
+    #[must_use]
+    pub fn keyed_by(mut self, argument_id: impl Into<String>) -> Self {
+        self.key = Some(argument_id.into());
+        self
+    }
 }
 
 impl Combination {
@@ -642,6 +673,7 @@ impl Combination {
             fixed: BTreeMap::new(),
             required: Vec::new(),
             optional: Vec::new(),
+            groups: Vec::new(),
             output: OutputSpec::protocol_finite(
                 ["json", "yaml", "plain"],
                 ["split", "stdout", "stderr"],
@@ -698,6 +730,18 @@ impl Combination {
     {
         self.optional
             .extend(argument_ids.into_iter().map(Into::into));
+        self
+    }
+
+    /// Constrain a group of this combination's arguments. Members and the key
+    /// are added to the optional set.
+    pub fn group(mut self, group: ArgGroup) -> Self {
+        for id in group.members.iter().chain(group.key.iter()) {
+            if !self.optional.contains(id) {
+                self.optional.push(id.clone());
+            }
+        }
+        self.groups.push(group);
         self
     }
 

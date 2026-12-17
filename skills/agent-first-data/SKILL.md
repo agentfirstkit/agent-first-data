@@ -98,8 +98,8 @@ These apply to a one-off command as much as to a script.
   `$(afdata guard ...)` inside the `rm` operand itself; its failure is lost.
 - Move a person's own files with `afdata_trash`; it refuses rather than deletes
   when the move cannot be undone. Build output and scratch use `afdata_remove`.
-- Read structured files with `afdata value`, `get`, `keys`, or `values`, and
-  edit them with `afdata set`; never `jq`, `grep`, `sed`, or `python3 -c`.
+- Read structured files with `afdata value`, `read`, `keys`, or `values`, and
+  edit them with `afdata set`, `add`, or `unset`; never `jq`, `grep`, `sed`, or `python3 -c`.
 - When a script parses arguments, emits logs or results, or runs child
   processes, use the Bash kit instead of hand-written option parsing or ad hoc
   JSON.
@@ -133,7 +133,7 @@ Validate with `afdata`:
 
 ```bash
 afdata lint payload.json
-afdata lint --schema schema.json
+afdata lint --schema-document schema.json
 afdata lint --violations-only payload.json
 afdata validate event.json --per-event --strict
 afdata validate events.jsonl --strict
@@ -141,10 +141,11 @@ afdata render payload.json --output yaml
 afdata skill validate skills/example-skill
 ```
 
-- Run `lint` on serialized data and `lint --schema` on JSON Schema or API
+- Run `lint` on serialized data and `lint --schema-document` on JSON Schema or API
   declarations. A completed report contains `violations` and `advisories`.
   Suggestions alone produce `ok: true` and exit 0. `--violations-only` skips suggestions.
-- Validate a CLI spec or a machine-help document with `afdata validate FILE`.
+- Validate a CLI spec or a machine-help document with
+  `afdata validate FILE --contract cli-spec` or `--contract cli-help`.
   For a custom JSON Schema, run `afdata validate config.toml --schema config.schema.json`.
   Use `-` for stdin. Validation runs offline and reports finding codes and
   JSON Pointers.

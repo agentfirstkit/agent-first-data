@@ -16,8 +16,7 @@ impl<'a> DotenvDocument<'a> {
         let value = parse_semantic(source)?;
         let keys = value
             .as_object()
-            .map(|object| object.keys().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|object| object.keys().cloned().collect());
         Ok(Self { source, keys })
     }
 
@@ -160,22 +159,36 @@ fn logical_lines(content: &str) -> DocumentResult<Vec<(usize, &str)>> {
     Ok(lines)
 }
 
-/// dotenv has no whole-document writer: re-rendering from the generic value would
-/// lose comments, ordering, and quoting. [`Format::save`](super::Format::save)
-/// therefore refuses; edits go through `set_preserving` / `unset_preserving`,
-/// which splice only the touched assignment.
-pub fn save(_value: &Value) -> DocumentResult<String> {
-    Err(DocumentError::UnsupportedOperation {
-        format: "dotenv".to_string(),
-        operation: "save".to_string(),
-        detail: "dotenv files are read-only because rewriting would lose comments, ordering, and quoting"
-            .to_string(),
-    })
+/// Write a new dotenv document from a flat map of strings, one assignment per
+/// key. Editing an existing file goes through `set_preserving` and
+/// `unset_preserving` instead, which keep its comments, order, and quoting.
+pub fn save(value: &Value) -> DocumentResult<String> {
+    let Value::Object(entries) = value else {
+        return Err(unsupported("save", "dotenv requires an object"));
+    };
+    let mut output = String::new();
+    for (key, value) in entries {
+        let Value::String(value) = value else {
+            return Err(unsupported("save", "dotenv values are strings"));
+        };
+        if !valid_key(key) {
+            return Err(unsupported("save", "a key is not a dotenv variable name"));
+        }
+        output.push_str(key);
+        output.push('=');
+        output.push_str(&encode_value(value));
+        output.push('\n');
+    }
+    if parse_semantic(&output).ok().as_ref() != Some(value) {
+        return Err(unsupported("save", "a value does not read back unchanged"));
+    }
+    Ok(output)
 }
 
 /// Set one variable while preserving every other source byte: an existing
 /// assignment is rewritten in place, and a missing one is appended as a new line.
-pub(crate) fn set_preserving(content: &str, key: &str, value: &Value) -> DocumentResult<String> {
+pub(crate) fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResult<String> {
+    let key = &variable(path, "set")?;
     let Value::String(value) = value else {
         return Err(unsupported("set", "dotenv values are strings"));
     };
@@ -184,8 +197,16 @@ pub(crate) fn set_preserving(content: &str, key: &str, value: &Value) -> Documen
 }
 
 /// Remove one existing assignment while preserving every other source byte.
-pub(crate) fn unset_preserving(content: &str, key: &str) -> DocumentResult<String> {
-    edit_line(content, key, None)
+pub(crate) fn unset_preserving(content: &str, path: &str) -> DocumentResult<String> {
+    edit_line(content, &variable(path, "unset")?, None)
+}
+
+/// A dotenv document is one flat table, so a path names exactly one variable.
+fn variable(path: &str, operation: &str) -> DocumentResult<String> {
+    match <[String; 1]>::try_from(crate::document::parse_path(path)?) {
+        Ok([key]) => Ok(key),
+        Err(_) => Err(unsupported(operation, "a dotenv path names one variable")),
+    }
 }
 
 fn edit_line(content: &str, key: &str, replacement: Option<&str>) -> DocumentResult<String> {
@@ -496,7 +517,7 @@ mod tests {
     fn editing_a_multiline_value_replaces_its_whole_assignment() {
         let source = "# before\r\n export A = \"first # value\r\nB=inside\"\t# keep\r\nB=after\r\n";
         let value = Value::String("\"quoted\"\r\t\n".into());
-        let edited = set_preserving(source, "A", &value).unwrap();
+        let edited = set_preserving(source, "/A", &value).unwrap();
         assert!(edited.starts_with("# before\r\n export A = "));
         assert!(edited.ends_with("\t# keep\r\nB=after\r\n"));
         assert!(!edited.contains("B=inside"));
@@ -506,7 +527,7 @@ mod tests {
         assert_eq!(values["A"], value);
         assert_eq!(values["B"], Value::String("after".into()));
         assert_eq!(
-            unset_preserving(source, "A").unwrap(),
+            unset_preserving(source, "/A").unwrap(),
             "# before\r\nB=after\r\n"
         );
     }
@@ -521,7 +542,7 @@ mod tests {
             "a\r\nb\tc",
         ] {
             let value = Value::String(value.into());
-            let edited = set_preserving("A=old # keep\n", "A", &value).unwrap();
+            let edited = set_preserving("A=old # keep\n", "/A", &value).unwrap();
             let Value::Object(values) = load(&edited).unwrap() else {
                 panic!("expected an object");
             };
@@ -529,7 +550,7 @@ mod tests {
             assert!(edited.ends_with(" # keep\n"));
         }
         assert_eq!(
-            set_preserving("A=\"old # value\"\n", "A", &Value::String("new".into())).unwrap(),
+            set_preserving("A=\"old # value\"\n", "/A", &Value::String("new".into())).unwrap(),
             "A=new\n"
         );
     }
@@ -556,7 +577,7 @@ mod tests {
             "a\\\nb",
         ] {
             let value = Value::String(value.into());
-            let edited = set_preserving("", "A", &value).unwrap();
+            let edited = set_preserving("", "/A", &value).unwrap();
             let Value::Object(values) = load(&edited).unwrap() else {
                 panic!("expected an object");
             };

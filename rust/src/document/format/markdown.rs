@@ -9,19 +9,19 @@
 //! `blocks`/`paragraph` pair.
 //!
 //! ```text
-//! preamble.blocks.0   → { type: "frontmatter", format: "toml", text: "" }
-//! preamble.paragraph.0 → { type: "paragraph", text: "CI" }       (a badge line)
-//! h1.0.text           → "Real"
-//! h1.0.paragraph.0    → { type: "paragraph", text: "The lead." }
-//! h1.0.blocks.1       → { type: "code", language: "bash", text: "…" }
-//! h1.0.h2.0.text      → "A quick look"
+//! /preamble/blocks/0   → { type: "frontmatter", format: "toml", text: "" }
+//! /preamble/paragraph/0 → { type: "paragraph", text: "CI" }       (a badge line)
+//! /h1/0/text           → "Real"
+//! /h1/0/paragraph/0    → { type: "paragraph", text: "The lead." }
+//! /h1/0/blocks/1       → { type: "code", language: "bash", text: "…" }
+//! /h1/0/h2/0/text      → "A quick look"
 //! ```
 //!
 //! Segments are matched by content as well as by index (see
-//! [`Format::array_rule`](crate::document::Format::array_rule)): `h2.look`
+//! [`Format::heading_field`](crate::document::Format::heading_field)): `/h2/look`
 //! finds the section headed "A quick look", and matching several sections is an
 //! error rather than a guess. That is what makes an address survive editing —
-//! `h2.3` moves the moment a section is inserted above it, and a top-level
+//! `/h2/3` moves the moment a section is inserted above it, and a top-level
 //! index moves the moment a badge line appears above the title.
 //!
 //! Sections are the reason the tree is not flat. A heading level is the one
@@ -930,7 +930,7 @@ mod tests {
         get_path(
             &load(source).unwrap(),
             path,
-            Addressing::INDEX_ONLY.with_array_rule(Format::Markdown.array_rule()),
+            Addressing::INDEX_ONLY.with_heading_field(Format::Markdown.heading_field()),
         )
     }
 
@@ -983,8 +983,8 @@ mod tests {
     fn probe_1_setext_heading_is_a_heading() {
         // An underlined title is a heading; `^# ` never sees it.
         let source = "Title\n=====\n\nThe lead.\n";
-        assert_eq!(text(source, "h1.0.text"), "Title");
-        assert_eq!(text(source, "h1.0.paragraph.0.text"), "The lead.");
+        assert_eq!(text(source, "/h1/0/text"), "Title");
+        assert_eq!(text(source, "/h1/0/paragraph/0/text"), "The lead.");
     }
 
     #[test]
@@ -993,10 +993,10 @@ mod tests {
         // where a caller can see it, and does not shift the title.
         let source = "<!-- generated -->\n\n# Real\n\nThe lead.\n";
         assert_eq!(
-            shape(source, "preamble.blocks"),
+            shape(source, "/preamble/blocks"),
             [("html".to_string(), "<!-- generated -->".to_string())]
         );
-        assert_eq!(text(source, "h1.0.text"), "Real");
+        assert_eq!(text(source, "/h1/0/text"), "Real");
     }
 
     #[test]
@@ -1006,11 +1006,11 @@ mod tests {
         // preamble and the title is still `h1.0`.
         let source = "[![CI](a.svg)](b)\n\n# Real\n\nThe lead.\n";
         assert_eq!(
-            shape(source, "preamble.blocks"),
+            shape(source, "/preamble/blocks"),
             [("paragraph".to_string(), "CI".to_string())]
         );
-        assert_eq!(text(source, "h1.0.text"), "Real");
-        assert_eq!(text(source, "h1.0.paragraph.0.text"), "The lead.");
+        assert_eq!(text(source, "/h1/0/text"), "Real");
+        assert_eq!(text(source, "/h1/0/paragraph/0/text"), "The lead.");
     }
 
     #[test]
@@ -1019,16 +1019,16 @@ mod tests {
         // caller asking for a synopsis gets a failure, not the code.
         let source = "# Real\n\n```bash\nafdata get x\n```\n";
         assert_eq!(
-            shape(source, "h1.0.blocks"),
+            shape(source, "/h1/0/blocks"),
             [("code".to_string(), "afdata get x".to_string())]
         );
-        assert_eq!(shape(source, "h1.0.paragraph"), []);
+        assert_eq!(shape(source, "/h1/0/paragraph"), []);
         assert_eq!(
-            at(source, "h1.0.paragraph.0").unwrap_err().code(),
+            at(source, "/h1/0/paragraph/0").unwrap_err().code(),
             "document_path_not_found"
         );
         assert_eq!(
-            at(source, "h1.0.blocks.0.language").unwrap(),
+            at(source, "/h1/0/blocks/0/language").unwrap(),
             Value::String("bash".to_string())
         );
     }
@@ -1039,11 +1039,11 @@ mod tests {
         // and the whole file is preamble.
         let source = "```\n# Real\n```\n";
         assert_eq!(
-            shape(source, "preamble.blocks"),
+            shape(source, "/preamble/blocks"),
             [("code".to_string(), "# Real".to_string())]
         );
         assert_eq!(
-            at(source, "h1.0").unwrap_err().code(),
+            at(source, "/h1/0").unwrap_err().code(),
             "document_path_not_found"
         );
     }
@@ -1054,13 +1054,13 @@ mod tests {
         // paragraph it appears in rather than joining it. It also opens a
         // sibling section, so the lead stops there too.
         let source = "# Real\n\nThe lead.\n# looks like heading\nmore.\n";
-        assert_eq!(text(source, "h1.0.text"), "Real");
+        assert_eq!(text(source, "/h1/0/text"), "Real");
         assert_eq!(
-            shape(source, "h1.0.paragraph"),
+            shape(source, "/h1/0/paragraph"),
             [("paragraph".to_string(), "The lead.".to_string())]
         );
-        assert_eq!(text(source, "h1.1.text"), "looks like heading");
-        assert_eq!(text(source, "h1.1.paragraph.0.text"), "more.");
+        assert_eq!(text(source, "/h1/1/text"), "looks like heading");
+        assert_eq!(text(source, "/h1/1/paragraph/0/text"), "more.");
     }
 
     #[test]
@@ -1069,11 +1069,11 @@ mod tests {
         // scanner that strips leading whitespace, and is code to CommonMark.
         let source = "    # Indented\n\nAfter.\n";
         assert_eq!(
-            types(source, "preamble.blocks"),
+            types(source, "/preamble/blocks"),
             ["code".to_string(), "paragraph".to_string()]
         );
         assert_eq!(
-            at(source, "h1.0").unwrap_err().code(),
+            at(source, "/h1/0").unwrap_err().code(),
             "document_path_not_found"
         );
     }
@@ -1083,7 +1083,7 @@ mod tests {
         // Flattening gives this for free; a scanner needs a special case for
         // it, and still leaks the inner markers of the partial-emphasis form.
         assert_eq!(
-            text("# Real\n\n**A bold tagline.**\n", "h1.0.paragraph.0.text"),
+            text("# Real\n\n**A bold tagline.**\n", "/h1/0/paragraph/0/text"),
             "A bold tagline."
         );
         // Partial emphasis, a code span, and a link all flatten to plain text
@@ -1091,7 +1091,7 @@ mod tests {
         assert_eq!(
             text(
                 "# T\n\nA **bold** `span` and a [link](https://example.com).\n",
-                "h1.0.paragraph.0.text"
+                "/h1/0/paragraph/0/text"
             ),
             "A bold span and a link."
         );
@@ -1102,18 +1102,18 @@ mod tests {
     #[test]
     fn headings_nest_by_level() {
         let source = "# A\n\na.\n\n## B\n\nb.\n\n### C\n\nc.\n\n## D\n\nd.\n\n# E\n";
-        assert_eq!(text(source, "h1.0.text"), "A");
-        assert_eq!(text(source, "h1.0.paragraph.0.text"), "a.");
-        assert_eq!(text(source, "h1.0.h2.0.text"), "B");
-        assert_eq!(text(source, "h1.0.h2.0.h3.0.text"), "C");
-        assert_eq!(text(source, "h1.0.h2.0.h3.0.paragraph.0.text"), "c.");
+        assert_eq!(text(source, "/h1/0/text"), "A");
+        assert_eq!(text(source, "/h1/0/paragraph/0/text"), "a.");
+        assert_eq!(text(source, "/h1/0/h2/0/text"), "B");
+        assert_eq!(text(source, "/h1/0/h2/0/h3/0/text"), "C");
+        assert_eq!(text(source, "/h1/0/h2/0/h3/0/paragraph/0/text"), "c.");
         // `D` closes `B` (same level) and `C` with it.
-        assert_eq!(text(source, "h1.0.h2.1.text"), "D");
+        assert_eq!(text(source, "/h1/0/h2/1/text"), "D");
         assert_eq!(
-            at(source, "h1.0.h2.1.h3.0").unwrap_err().code(),
+            at(source, "/h1/0/h2/1/h3/0").unwrap_err().code(),
             "document_path_not_found"
         );
-        assert_eq!(text(source, "h1.1.text"), "E");
+        assert_eq!(text(source, "/h1/1/text"), "E");
     }
 
     #[test]
@@ -1121,9 +1121,9 @@ mod tests {
         // `### C` under `# A` with no `## ` between: C is A's child, filed by
         // its own level rather than promoted to one it does not have.
         let source = "# A\n\n### C\n\nc.\n";
-        assert_eq!(text(source, "h1.0.h3.0.text"), "C");
+        assert_eq!(text(source, "/h1/0/h3/0/text"), "C");
         assert_eq!(
-            at(source, "h1.0.h2.0").unwrap_err().code(),
+            at(source, "/h1/0/h2/0").unwrap_err().code(),
             "document_path_not_found"
         );
     }
@@ -1133,17 +1133,17 @@ mod tests {
         // No invented level-1 wrapper: `h2` is simply where the sections are,
         // and a caller demanding `h1.0` fails loudly.
         let source = "## Only\n\ntext.\n";
-        assert_eq!(text(source, "h2.0.text"), "Only");
+        assert_eq!(text(source, "/h2/0/text"), "Only");
         assert_eq!(
-            at(source, "h1.0").unwrap_err().code(),
+            at(source, "/h1/0").unwrap_err().code(),
             "document_path_not_found"
         );
     }
 
     #[test]
     fn preamble_is_always_present_and_empty_for_a_clean_file() {
-        assert_eq!(shape("# T\n\nlead\n", "preamble.blocks"), []);
-        assert_eq!(shape("", "preamble.blocks"), []);
+        assert_eq!(shape("# T\n\nlead\n", "/preamble/blocks"), []);
+        assert_eq!(shape("", "/preamble/blocks"), []);
     }
 
     // ---- addressing by content --------------------------------------------
@@ -1152,22 +1152,22 @@ mod tests {
     fn a_section_is_addressable_by_a_word_of_its_heading() {
         let source = "# T\n\n## A Quick Look\n\ninside look.\n\n## Supported suffixes\n\ns.\n";
         // Case-insensitive substring: the memorable word, not the full text.
-        assert_eq!(text(source, "h1.0.h2.look.text"), "A Quick Look");
+        assert_eq!(text(source, "/h1/0/h2/look/text"), "A Quick Look");
         assert_eq!(
-            text(source, "h1.0.h2.look.paragraph.0.text"),
+            text(source, "/h1/0/h2/look/paragraph/0/text"),
             "inside look."
         );
-        assert_eq!(text(source, "h1.0.h2.SUFFIX.text"), "Supported suffixes");
+        assert_eq!(text(source, "/h1/0/h2/SUFFIX/text"), "Supported suffixes");
         // Content and index address the same section.
         assert_eq!(
-            at(source, "h1.0.h2.look.text").unwrap(),
-            at(source, "h1.0.h2.0.text").unwrap()
+            at(source, "/h1/0/h2/look/text").unwrap(),
+            at(source, "/h1/0/h2/0/text").unwrap()
         );
         // Matching a body paragraph does not leak in: `h2` holds only headings,
         // which is the whole reason the tree is not flat.
         assert_eq!(
-            at(source, "h1.0.h2.inside").unwrap_err().code(),
-            "document_slug_not_found"
+            at(source, "/h1/0/h2/inside").unwrap_err().code(),
+            "document_identity_not_found"
         );
     }
 
@@ -1181,18 +1181,18 @@ mod tests {
         let two = "# T\n\n## A\n\na\n\n## B\n\nb\n";
         for source in [one, two] {
             assert_eq!(
-                at(source, "h1.0.h2..text").unwrap_err().code(),
-                "document_slug_not_found"
+                at(source, "/h1/0/h2//text").unwrap_err().code(),
+                "document_identity_not_found"
             );
         }
         // Named addressing still works.
-        assert_eq!(text(two, "h1.0.h2.A.text"), "A");
+        assert_eq!(text(two, "/h1/0/h2/A/text"), "A");
     }
 
     #[test]
     fn a_word_matching_several_sections_is_refused() {
         let source = "# T\n\n## Quick look\n\na.\n\n## Another look\n\nb.\n";
-        let error = at(source, "h1.0.h2.look").unwrap_err();
+        let error = at(source, "/h1/0/h2/look").unwrap_err();
         assert_eq!(error.code(), "document_ambiguous_match");
         // The refusal reports structural indices, never matched document text.
         let message = error.to_string();
@@ -1200,13 +1200,13 @@ mod tests {
         assert!(!message.contains("Quick look"), "{message}");
         assert!(!message.contains("Another look"), "{message}");
         // A word that separates them resolves.
-        assert_eq!(text(source, "h1.0.h2.Another.text"), "Another look");
+        assert_eq!(text(source, "/h1/0/h2/Another/text"), "Another look");
     }
 
     #[test]
     fn content_addressing_lowercases_unicode() {
         let source = "# T\n\n## Überblick\n\ninside.\n";
-        assert_eq!(text(source, "h1.0.h2.ÜBER.text"), "Überblick");
+        assert_eq!(text(source, "/h1/0/h2/ÜBER/text"), "Überblick");
     }
 
     #[test]
@@ -1215,7 +1215,7 @@ mod tests {
         // and its position moves with every edit above it.
         let source = "# T\n\nThe lead.\n\n> **Ask your agent:** \"Do the thing.\"\n";
         assert_eq!(
-            text(source, "h1.0.blocks.Ask your agent.text"),
+            text(source, "/h1/0/blocks/Ask your agent/text"),
             "Ask your agent: \"Do the thing.\""
         );
     }
@@ -1225,7 +1225,10 @@ mod tests {
     #[test]
     fn wrapped_paragraph_joins_onto_one_line() {
         assert_eq!(
-            text("# T\n\nLead line one\nline two.\n", "h1.0.paragraph.0.text"),
+            text(
+                "# T\n\nLead line one\nline two.\n",
+                "/h1/0/paragraph/0/text"
+            ),
             "Lead line one line two."
         );
     }
@@ -1233,10 +1236,10 @@ mod tests {
     #[test]
     fn heading_level_is_reported_for_every_depth() {
         let source = "# a\n\n## b\n\n###### f\n";
-        assert_eq!(at(source, "h1.0.level").unwrap(), Value::Integer(1));
-        assert_eq!(at(source, "h1.0.h2.0.level").unwrap(), Value::Integer(2));
+        assert_eq!(at(source, "/h1/0/level").unwrap(), Value::Integer(1));
+        assert_eq!(at(source, "/h1/0/h2/0/level").unwrap(), Value::Integer(2));
         assert_eq!(
-            at(source, "h1.0.h2.0.h6.0.level").unwrap(),
+            at(source, "/h1/0/h2/0/h6/0/level").unwrap(),
             Value::Integer(6)
         );
     }
@@ -1247,7 +1250,7 @@ mod tests {
         assert_eq!(
             shape(
                 "> **Ask your agent:** \"Wrapped across\n> two lines.\"\n",
-                "preamble.blocks"
+                "/preamble/blocks"
             ),
             [(
                 "blockquote".to_string(),
@@ -1257,19 +1260,19 @@ mod tests {
         // Two paragraphs are two blocks, and that boundary is structure, so it
         // survives as a newline rather than dissolving into a space.
         assert_eq!(
-            shape("> first\n>\n> second\n", "preamble.blocks"),
+            shape("> first\n>\n> second\n", "/preamble/blocks"),
             [("blockquote".to_string(), "first\nsecond".to_string())]
         );
     }
 
     #[test]
     fn list_reports_its_items_and_whether_it_is_ordered() {
-        let bullet = at("- one\n- two\n", "preamble.blocks.0").unwrap();
+        let bullet = at("- one\n- two\n", "/preamble/blocks/0").unwrap();
         assert_eq!(bullet.get("text").and_then(Value::as_str), Some("one\ntwo"));
         assert_eq!(bullet.get("ordered"), Some(&Value::Bool(false)));
 
         assert_eq!(
-            at("1. one\n2. two\n", "preamble.blocks.0")
+            at("1. one\n2. two\n", "/preamble/blocks/0")
                 .unwrap()
                 .get("ordered"),
             Some(&Value::Bool(true))
@@ -1279,7 +1282,7 @@ mod tests {
         // not. That is a rendering difference, not a content one, so the two
         // must read the same.
         assert_eq!(
-            at("- one\n\n- two\n", "preamble.blocks.0")
+            at("- one\n\n- two\n", "/preamble/blocks/0")
                 .unwrap()
                 .get("text")
                 .and_then(Value::as_str),
@@ -1288,7 +1291,7 @@ mod tests {
 
         // A nested list is a block inside its item, and flattens with it.
         assert_eq!(
-            at("- one\n  - inner\n- two\n", "preamble.blocks.0")
+            at("- one\n  - inner\n- two\n", "/preamble/blocks/0")
                 .unwrap()
                 .get("text")
                 .and_then(Value::as_str),
@@ -1302,35 +1305,35 @@ mod tests {
         // paragraphs of the body, so `preamble` reported prose that was really
         // metadata and a caller reading "the first paragraph" got TOML.
         let toml = "+++\ntitle = \"T\"\n\n[extra]\ntagline = \"x\"\n+++\n\n# Real\n\nThe lead.\n";
-        assert_eq!(types(toml, "preamble.blocks"), ["frontmatter".to_string()]);
+        assert_eq!(types(toml, "/preamble/blocks"), ["frontmatter".to_string()]);
         assert_eq!(
-            at(toml, "preamble.blocks.0.format").unwrap(),
+            at(toml, "/preamble/blocks/0/format").unwrap(),
             Value::String("toml".to_string())
         );
         // Deliberately not copied into `text`: which fields it holds is TOML's
         // answer, and `--input-format toml-frontmatter` is how you get them.
         // This structural view must not bypass field-name-based redaction.
-        assert_eq!(text(toml, "preamble.blocks.0.text"), "");
+        assert_eq!(text(toml, "/preamble/blocks/0/text"), "");
         // The body reads exactly as it would without the block.
-        assert_eq!(text(toml, "h1.0.text"), "Real");
-        assert_eq!(text(toml, "h1.0.paragraph.0.text"), "The lead.");
+        assert_eq!(text(toml, "/h1/0/text"), "Real");
+        assert_eq!(text(toml, "/h1/0/paragraph/0/text"), "The lead.");
 
         let yaml = "---\ntitle: T\n---\n\n# Real\n";
-        assert_eq!(types(yaml, "preamble.blocks"), ["frontmatter".to_string()]);
+        assert_eq!(types(yaml, "/preamble/blocks"), ["frontmatter".to_string()]);
         assert_eq!(
-            at(yaml, "preamble.blocks.0.format").unwrap(),
+            at(yaml, "/preamble/blocks/0/format").unwrap(),
             Value::String("yaml".to_string())
         );
-        assert_eq!(text(yaml, "h1.0.text"), "Real");
+        assert_eq!(text(yaml, "/h1/0/text"), "Real");
     }
 
     #[test]
     fn dashes_away_from_the_start_keep_their_commonmark_meaning() {
         // A setext underline and an isolated thematic break keep their
         // CommonMark meaning.
-        assert_eq!(text("Setext\n---\n\nbody\n", "h2.0.text"), "Setext");
+        assert_eq!(text("Setext\n---\n\nbody\n", "/h2/0/text"), "Setext");
         assert_eq!(
-            types("# T\n\na\n\n---\n\nb\n", "h1.0.blocks"),
+            types("# T\n\na\n\n---\n\nb\n", "/h1/0/blocks"),
             [
                 "paragraph".to_string(),
                 "rule".to_string(),
@@ -1348,19 +1351,19 @@ mod tests {
         // the lead paragraph into a title.
         let source = "- a\n  - b\n\n\nAfter.\n";
         assert_eq!(
-            at(source, "preamble.blocks.0.type").unwrap(),
+            at(source, "/preamble/blocks/0/type").unwrap(),
             Value::String("list".to_string())
         );
         assert_eq!(
-            at(source, "preamble.blocks.0.source_start_line").unwrap(),
+            at(source, "/preamble/blocks/0/source_start_line").unwrap(),
             Value::Integer(1)
         );
         assert_eq!(
-            at(source, "preamble.blocks.0.source_end_line").unwrap(),
+            at(source, "/preamble/blocks/0/source_end_line").unwrap(),
             Value::Integer(2)
         );
         assert_eq!(
-            at(source, "preamble.blocks.1.source_start_line").unwrap(),
+            at(source, "/preamble/blocks/1/source_start_line").unwrap(),
             Value::Integer(5)
         );
 
@@ -1368,19 +1371,19 @@ mod tests {
         // still do, so the trim cannot over-correct.
         let mixed = "# H\n\npara\n\n```\ncode\n```\n\n> quote\n\n---\n\ntail\n";
         for (address, start, end) in [
-            ("h1.0.blocks.0", 3, 3),
-            ("h1.0.blocks.1", 5, 7),
-            ("h1.0.blocks.2", 9, 9),
-            ("h1.0.blocks.3", 11, 11),
-            ("h1.0.blocks.4", 13, 13),
+            ("/h1/0/blocks/0", 3, 3),
+            ("/h1/0/blocks/1", 5, 7),
+            ("/h1/0/blocks/2", 9, 9),
+            ("/h1/0/blocks/3", 11, 11),
+            ("/h1/0/blocks/4", 13, 13),
         ] {
             assert_eq!(
-                at(mixed, &format!("{address}.source_start_line")).unwrap(),
+                at(mixed, &format!("{address}/source_start_line")).unwrap(),
                 Value::Integer(start),
                 "{address} start"
             );
             assert_eq!(
-                at(mixed, &format!("{address}.source_end_line")).unwrap(),
+                at(mixed, &format!("{address}/source_end_line")).unwrap(),
                 Value::Integer(end),
                 "{address} end"
             );
@@ -1392,14 +1395,14 @@ mod tests {
         // No extensions: a table is not a block kind here, and the pipe rows
         // are a paragraph. That is the specification's reading, not a gap.
         assert_eq!(
-            shape("| a | b |\n|---|---|\n| 1 | 2 |\n", "preamble.blocks"),
+            shape("| a | b |\n|---|---|\n| 1 | 2 |\n", "/preamble/blocks"),
             [(
                 "paragraph".to_string(),
                 "| a | b | |---|---| | 1 | 2 |".to_string()
             )]
         );
         assert_eq!(
-            shape("| a | b |\n|---|---|\n| 1 | 2 |\n", "preamble.paragraph"),
+            shape("| a | b |\n|---|---|\n| 1 | 2 |\n", "/preamble/paragraph"),
             [(
                 "paragraph".to_string(),
                 "| a | b | |---|---| | 1 | 2 |".to_string()
@@ -1411,7 +1414,7 @@ mod tests {
     fn badge_syntax_remains_in_the_paragraph_view() {
         let source = "# T\n\n[![CI](a.svg)](b)\n\nThe lead.\n";
         assert_eq!(
-            shape(source, "h1.0.paragraph"),
+            shape(source, "/h1/0/paragraph"),
             [
                 ("paragraph".to_string(), "CI".to_string()),
                 ("paragraph".to_string(), "The lead.".to_string()),
@@ -1424,44 +1427,44 @@ mod tests {
     #[test]
     fn atx_heading_and_blocks_report_inclusive_source_lines() {
         let source = "# Title\n\nLead line one\nline two.\n\n```rs\nfn main() {}\n```\n";
-        assert_eq!(integer(source, "h1.0.source_start_line"), 1);
-        assert_eq!(integer(source, "h1.0.source_end_line"), 8);
-        assert_eq!(integer(source, "h1.0.source_start_line"), 1);
-        assert_eq!(integer(source, "h1.0.heading_end_line"), 1);
-        assert_eq!(integer(source, "h1.0.paragraph.0.source_start_line"), 3);
-        assert_eq!(integer(source, "h1.0.paragraph.0.source_end_line"), 4);
-        assert_eq!(integer(source, "h1.0.blocks.1.source_start_line"), 6);
-        assert_eq!(integer(source, "h1.0.blocks.1.source_end_line"), 8);
+        assert_eq!(integer(source, "/h1/0/source_start_line"), 1);
+        assert_eq!(integer(source, "/h1/0/source_end_line"), 8);
+        assert_eq!(integer(source, "/h1/0/source_start_line"), 1);
+        assert_eq!(integer(source, "/h1/0/heading_end_line"), 1);
+        assert_eq!(integer(source, "/h1/0/paragraph/0/source_start_line"), 3);
+        assert_eq!(integer(source, "/h1/0/paragraph/0/source_end_line"), 4);
+        assert_eq!(integer(source, "/h1/0/blocks/1/source_start_line"), 6);
+        assert_eq!(integer(source, "/h1/0/blocks/1/source_end_line"), 8);
     }
 
     #[test]
     fn setext_heading_range_includes_its_underline() {
         let source = "My Project\n==========\n\nThe synopsis.\n\n## Install\n";
-        assert_eq!(integer(source, "h1.0.source_start_line"), 1);
-        assert_eq!(integer(source, "h1.0.heading_end_line"), 2);
-        assert_eq!(integer(source, "h1.0.source_end_line"), 6);
-        assert_eq!(integer(source, "h1.0.h2.0.source_start_line"), 6);
-        assert_eq!(integer(source, "h1.0.h2.0.source_end_line"), 6);
-        assert_eq!(integer(source, "h1.0.paragraph.0.source_start_line"), 4);
-        assert_eq!(integer(source, "h1.0.paragraph.0.source_end_line"), 4);
+        assert_eq!(integer(source, "/h1/0/source_start_line"), 1);
+        assert_eq!(integer(source, "/h1/0/heading_end_line"), 2);
+        assert_eq!(integer(source, "/h1/0/source_end_line"), 6);
+        assert_eq!(integer(source, "/h1/0/h2/0/source_start_line"), 6);
+        assert_eq!(integer(source, "/h1/0/h2/0/source_end_line"), 6);
+        assert_eq!(integer(source, "/h1/0/paragraph/0/source_start_line"), 4);
+        assert_eq!(integer(source, "/h1/0/paragraph/0/source_end_line"), 4);
     }
 
     #[test]
     fn line_ranges_are_utf8_safe_and_newline_style_independent() {
         let source = "# 中文标题\r\n\r\n这是首段，\r\n也是首段。\r\n\r\n## 安装";
-        assert_eq!(integer(source, "h1.0.source_start_line"), 1);
-        assert_eq!(integer(source, "h1.0.heading_end_line"), 1);
-        assert_eq!(integer(source, "h1.0.paragraph.0.source_start_line"), 3);
-        assert_eq!(integer(source, "h1.0.paragraph.0.source_end_line"), 4);
-        assert_eq!(integer(source, "h1.0.h2.0.source_start_line"), 6);
-        assert_eq!(integer(source, "h1.0.h2.0.heading_end_line"), 6);
+        assert_eq!(integer(source, "/h1/0/source_start_line"), 1);
+        assert_eq!(integer(source, "/h1/0/heading_end_line"), 1);
+        assert_eq!(integer(source, "/h1/0/paragraph/0/source_start_line"), 3);
+        assert_eq!(integer(source, "/h1/0/paragraph/0/source_end_line"), 4);
+        assert_eq!(integer(source, "/h1/0/h2/0/source_start_line"), 6);
+        assert_eq!(integer(source, "/h1/0/h2/0/heading_end_line"), 6);
     }
 
     #[test]
     fn nesting_beyond_the_block_depth_is_refused_not_a_stack_overflow() {
         let nested = |depth: usize| format!("# T\n{}x\n", "> ".repeat(depth));
         // The heading closes first, so the innermost paragraph adds one level.
-        assert_eq!(text(&nested(47), "h1.0.blockquote.0.text"), "x");
+        assert_eq!(text(&nested(47), "/h1/0/blockquote/0/text"), "x");
         for depth in [48, 100_000] {
             let error = load(&nested(depth)).unwrap_err();
             assert_eq!(error.code(), "document_source_refused");
@@ -1496,52 +1499,52 @@ mod tests {
         // The endings every current tool writes are unaffected, and both
         // rules agree on them.
         let crlf = "# T\r\n\r\nLead\r\ncontinued\r\n\r\n## End\r\n";
-        assert_eq!(integer(crlf, "h1.0.paragraph.0.source_start_line"), 3);
-        assert_eq!(integer(crlf, "h1.0.paragraph.0.source_end_line"), 4);
-        assert_eq!(integer(crlf, "h1.0.h2.0.source_start_line"), 6);
+        assert_eq!(integer(crlf, "/h1/0/paragraph/0/source_start_line"), 3);
+        assert_eq!(integer(crlf, "/h1/0/paragraph/0/source_end_line"), 4);
+        assert_eq!(integer(crlf, "/h1/0/h2/0/source_start_line"), 6);
 
         // No final newline still numbers its last line.
         let bare = "# T\n\nLead";
-        assert_eq!(integer(bare, "h1.0.paragraph.0.source_end_line"), 3);
+        assert_eq!(integer(bare, "/h1/0/paragraph/0/source_end_line"), 3);
     }
 
     #[test]
     fn frontmatter_range_includes_both_delimiters() {
         let source = "---\ntitle: T\nnested:\n  token_secret: hidden\n---\n\n# T\n";
-        assert_eq!(integer(source, "preamble.blocks.0.source_start_line"), 1);
-        assert_eq!(integer(source, "preamble.blocks.0.source_end_line"), 5);
-        assert_eq!(text(source, "preamble.blocks.0.text"), "");
+        assert_eq!(integer(source, "/preamble/blocks/0/source_start_line"), 1);
+        assert_eq!(integer(source, "/preamble/blocks/0/source_end_line"), 5);
+        assert_eq!(text(source, "/preamble/blocks/0/text"), "");
 
         let source = "+++\r\n\r\ntoken_secret = \"canary\"\r\n+++\t\r\nTitle\r\n=====\r\n";
-        assert_eq!(integer(source, "preamble.blocks.0.source_start_line"), 1);
-        assert_eq!(integer(source, "preamble.blocks.0.source_end_line"), 4);
-        assert_eq!(text(source, "preamble.blocks.0.text"), "");
-        assert_eq!(integer(source, "h1.0.source_start_line"), 5);
-        assert_eq!(integer(source, "h1.0.heading_end_line"), 6);
-        assert_eq!(text(source, "h1.0.text"), "Title");
+        assert_eq!(integer(source, "/preamble/blocks/0/source_start_line"), 1);
+        assert_eq!(integer(source, "/preamble/blocks/0/source_end_line"), 4);
+        assert_eq!(text(source, "/preamble/blocks/0/text"), "");
+        assert_eq!(integer(source, "/h1/0/source_start_line"), 5);
+        assert_eq!(integer(source, "/h1/0/heading_end_line"), 6);
+        assert_eq!(text(source, "/h1/0/text"), "Title");
 
         let source = "---\n---\n---\n\n# T";
-        assert_eq!(types(source, "preamble.blocks"), ["frontmatter", "rule"]);
-        assert_eq!(integer(source, "h1.0.source_start_line"), 5);
+        assert_eq!(types(source, "/preamble/blocks"), ["frontmatter", "rule"]);
+        assert_eq!(integer(source, "/h1/0/source_start_line"), 5);
 
         let source = "---\ntitle: T\n...\n\n# T\n\n---\n";
-        assert_eq!(integer(source, "preamble.blocks.0.source_end_line"), 3);
-        assert_eq!(integer(source, "h1.0.source_start_line"), 5);
-        assert_eq!(types(source, "h1.0.blocks"), ["rule"]);
+        assert_eq!(integer(source, "/preamble/blocks/0/source_end_line"), 3);
+        assert_eq!(integer(source, "/h1/0/source_start_line"), 5);
+        assert_eq!(types(source, "/h1/0/blocks"), ["rule"]);
 
         let source = "---\n\n# Body\n";
-        assert_eq!(types(source, "preamble.blocks"), ["rule"]);
-        assert_eq!(text(source, "h1.0.text"), "Body");
+        assert_eq!(types(source, "/preamble/blocks"), ["rule"]);
+        assert_eq!(text(source, "/h1/0/text"), "Body");
 
         let source = "---\n\n# Inside the fences\n\n---\n\n# Body\n";
-        assert_eq!(types(source, "preamble.blocks"), ["frontmatter"]);
-        assert_eq!(text(source, "h1.0.text"), "Body");
+        assert_eq!(types(source, "/preamble/blocks"), ["frontmatter"]);
+        assert_eq!(text(source, "/h1/0/text"), "Body");
     }
 
     #[test]
     fn thematic_break_is_a_block_with_no_text() {
         assert_eq!(
-            shape("# T\n\na\n\n---\n\nb\n", "h1.0.blocks"),
+            shape("# T\n\na\n\n---\n\nb\n", "/h1/0/blocks"),
             [
                 ("paragraph".to_string(), "a".to_string()),
                 ("rule".to_string(), String::new()),
@@ -1551,7 +1554,7 @@ mod tests {
         // The paragraph view skips it, so "the second paragraph" stays the
         // second paragraph.
         assert_eq!(
-            shape("# T\n\na\n\n---\n\nb\n", "h1.0.paragraph"),
+            shape("# T\n\na\n\n---\n\nb\n", "/h1/0/paragraph"),
             [
                 ("paragraph".to_string(), "a".to_string()),
                 ("paragraph".to_string(), "b".to_string()),
@@ -1566,21 +1569,21 @@ mod tests {
         // file then has no section at all, which fails loudly — the outcome to
         // keep, against publishing "\u{feff}Title" as a name.
         assert_eq!(
-            types("\u{feff}# Title\n\nlead\n", "preamble.blocks"),
+            types("\u{feff}# Title\n\nlead\n", "/preamble/blocks"),
             ["paragraph".to_string(), "paragraph".to_string()]
         );
     }
 
     #[test]
     fn empty_document_has_no_blocks() {
-        assert_eq!(shape("", "preamble.blocks"), []);
-        assert_eq!(shape("\n\n   \n", "preamble.blocks"), []);
+        assert_eq!(shape("", "/preamble/blocks"), []);
+        assert_eq!(shape("\n\n   \n", "/preamble/blocks"), []);
     }
 
     #[test]
     fn code_block_keeps_its_lines_and_drops_one_trailing_newline() {
         assert_eq!(
-            shape("```\nline one\nline two\n```\n", "preamble.blocks"),
+            shape("```\nline one\nline two\n```\n", "/preamble/blocks"),
             [("code".to_string(), "line one\nline two".to_string())]
         );
     }
@@ -1592,7 +1595,7 @@ mod tests {
         let source =
             "See [the **docs**](docs.md), ![alt *x*](img.png) and `code` <b>b</b>\\\nend\n";
         assert_eq!(
-            text(source, "preamble.paragraph.0.text"),
+            text(source, "/preamble/paragraph/0/text"),
             "See the docs, alt x and code b end"
         );
         let kinds = |path: &str| -> Vec<(String, String)> {
@@ -1622,7 +1625,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            kinds("preamble.paragraph.0.inlines"),
+            kinds("/preamble/paragraph/0/inlines"),
             pairs(&[
                 ("text", "See "),
                 ("link", "the docs"),
@@ -1639,20 +1642,20 @@ mod tests {
             ])
         );
         assert_eq!(
-            kinds("preamble.paragraph.0.inlines.docs.inlines"),
+            kinds("/preamble/paragraph/0/inlines/docs/inlines"),
             pairs(&[("text", "the "), ("strong", "docs")])
         );
         assert_eq!(
-            text(source, "preamble.paragraph.0.inlines.docs.destination_url"),
+            text(source, "/preamble/paragraph/0/inlines/docs/destination_url"),
             "docs.md"
         );
         assert_eq!(
-            text(source, "preamble.paragraph.0.inlines.3.destination_url"),
+            text(source, "/preamble/paragraph/0/inlines/3/destination_url"),
             "img.png"
         );
         // Alt text is plain text when rendered, so an image has no children.
         assert!(
-            at(source, "preamble.paragraph.0.inlines.3.inlines").is_err(),
+            at(source, "/preamble/paragraph/0/inlines/3/inlines").is_err(),
             "an image reports flattened alt text only"
         );
     }
@@ -1660,9 +1663,9 @@ mod tests {
     #[test]
     fn a_heading_and_its_section_report_inlines() {
         let source = "# Run `serve` now\n";
-        assert_eq!(text(source, "h1.0.text"), "Run serve now");
-        assert_eq!(text(source, "h1.0.inlines.1.type"), "code");
-        assert_eq!(text(source, "h1.0.inlines.1.text"), "serve");
+        assert_eq!(text(source, "/h1/0/text"), "Run serve now");
+        assert_eq!(text(source, "/h1/0/inlines/1/type"), "code");
+        assert_eq!(text(source, "/h1/0/inlines/1/text"), "serve");
     }
 
     /// A soft break is a wrapped line, which is presentation: it joins the
@@ -1670,10 +1673,10 @@ mod tests {
     #[test]
     fn a_soft_break_joins_adjacent_text() {
         assert_eq!(
-            text("one\ntwo\n", "preamble.paragraph.0.inlines.0.text"),
+            text("one\ntwo\n", "/preamble/paragraph/0/inlines/0/text"),
             "one two"
         );
-        assert!(at("one\ntwo\n", "preamble.paragraph.0.inlines.1").is_err());
+        assert!(at("one\ntwo\n", "/preamble/paragraph/0/inlines/1").is_err());
     }
 
     /// A code fence inside a list item or a blockquote is still a `code`
@@ -1681,31 +1684,31 @@ mod tests {
     #[test]
     fn containers_report_their_child_blocks() {
         let source = "- item\n\n  ```bash\n  nested\n  ```\n\n> ```json\n> {}\n> ```\n";
-        assert_eq!(text(source, "preamble.blocks.0.blocks.0.type"), "item");
+        assert_eq!(text(source, "/preamble/blocks/0/blocks/0/type"), "item");
         assert_eq!(
-            text(source, "preamble.blocks.0.blocks.0.blocks.1.type"),
+            text(source, "/preamble/blocks/0/blocks/0/blocks/1/type"),
             "code"
         );
         assert_eq!(
-            text(source, "preamble.blocks.0.blocks.0.blocks.1.language"),
+            text(source, "/preamble/blocks/0/blocks/0/blocks/1/language"),
             "bash"
         );
         assert_eq!(
-            text(source, "preamble.blocks.0.blocks.0.blocks.1.text"),
+            text(source, "/preamble/blocks/0/blocks/0/blocks/1/text"),
             "nested"
         );
         assert_eq!(
             integer(
                 source,
-                "preamble.blocks.0.blocks.0.blocks.1.source_start_line"
+                "/preamble/blocks/0/blocks/0/blocks/1/source_start_line"
             ),
             3
         );
-        assert_eq!(text(source, "preamble.blocks.1.blocks.0.type"), "code");
-        assert_eq!(text(source, "preamble.blocks.1.blocks.0.language"), "json");
-        assert_eq!(text(source, "preamble.blocks.1.blocks.0.text"), "{}");
+        assert_eq!(text(source, "/preamble/blocks/1/blocks/0/type"), "code");
+        assert_eq!(text(source, "/preamble/blocks/1/blocks/0/language"), "json");
+        assert_eq!(text(source, "/preamble/blocks/1/blocks/0/text"), "{}");
         // The flattened view is unchanged.
-        assert_eq!(text(source, "preamble.blocks.0.text"), "item\nnested");
+        assert_eq!(text(source, "/preamble/blocks/0/text"), "item\nnested");
     }
 
     /// The reported tree of the deepest file the reader accepts must still be

@@ -1,6 +1,6 @@
 {
   "name": "agent-first-data",
-  "version": "0.42.0",
+  "version": "0.43.0",
   "description": "Self-describing data and structured CLI contracts for AI agents — field-name suffixes for units and secrets, the afdata CLI for rendering, validation, path guards, and reading or editing structured documents (JSON, TOML, YAML, dotenv, INI, Markdown), plus libraries for Rust, Go, Python, TypeScript, and Bash.",
   "license": "MIT",
   "repository": {
@@ -8,6 +8,9 @@
     "url": "https://github.com/agentfirstkit/agent-first-data"
   },
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
@@ -33,10 +36,10 @@
     "test": "npm run build && node --import tsx --test src/*.test.ts"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
   },
   "dependencies": {
     "lossless-json": "^4.3.4"

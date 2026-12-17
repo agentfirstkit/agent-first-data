@@ -1,29 +1,31 @@
 """Tests for agent_first_data CLI helpers."""
+
 import json
 import sys
+from io import BytesIO, StringIO
 
 import pytest
-from io import BytesIO, StringIO
+
 from agent_first_data import (
+    CliEmitter,
+    LogLevel,
     OutputFormat,
+    OutputOptions,
     OutputTo,
     PlainStyle,
-    OutputOptions,
-    LogLevel,
-    CliEmitter,
+    build_cli_error,
+    build_cli_version,
+    cli_parse_log_filters,
+    cli_parse_output,
+    cli_render_version,
     json_error,
     json_log,
     json_result,
-    cli_parse_output,
-    cli_parse_log_filters,
     render,
-    build_cli_error,
-    build_cli_version,
-    cli_render_version,
 )
 
-
 # ── cli_parse_output ──────────────────────────────────────────────────────────
+
 
 def test_parse_output_all_formats():
     assert cli_parse_output("json") is OutputFormat.JSON
@@ -51,12 +53,16 @@ def test_parse_output_error_omits_value():
 
 # ── cli_parse_log_filters ─────────────────────────────────────────────────────
 
+
 def test_parse_log_filters_trims_and_lowercases():
     assert list(cli_parse_log_filters(["  Query  ", "ERROR"])) == ["query", "error"]
 
 
 def test_parse_log_filters_deduplicates():
-    assert list(cli_parse_log_filters(["query", "error", "Query", "query"])) == ["query", "error"]
+    assert list(cli_parse_log_filters(["query", "error", "Query", "query"])) == [
+        "query",
+        "error",
+    ]
 
 
 def test_parse_log_filters_removes_empty():
@@ -68,10 +74,15 @@ def test_parse_log_filters_empty_list():
 
 
 def test_parse_log_filters_preserves_order():
-    assert list(cli_parse_log_filters(["startup", "request", "retry"])) == ["startup", "request", "retry"]
+    assert list(cli_parse_log_filters(["startup", "request", "retry"])) == [
+        "startup",
+        "request",
+        "retry",
+    ]
 
 
 # ── build_cli_error ───────────────────────────────────────────────────────────
+
 
 def test_build_cli_error_required_fields():
     v = build_cli_error("missing --sql").to_dict()
@@ -86,6 +97,7 @@ def test_build_cli_error_required_fields():
 
 def test_build_cli_error_is_valid_json():
     import json
+
     v = build_cli_error("oops").to_dict()
     s = render(v, OutputFormat.JSON)
     parsed = json.loads(s)
@@ -114,10 +126,11 @@ def test_build_cli_error_never_raises_on_empty_message():
 
 # ── render ────────────────────────────────────────────────────────────────────
 
+
 def test_render_dispatches_json():
     v = json_result({"size_bytes": 1024}).build().to_dict()
     out = render(v, OutputFormat.JSON)
-    assert "size_bytes" in out   # json: raw keys, no suffix processing
+    assert "size_bytes" in out  # json: raw keys, no suffix processing
     assert "\n" not in out
 
 
@@ -125,7 +138,7 @@ def test_render_dispatches_yaml():
     v = json_result({"size_bytes": 1024}).build().to_dict()
     out = render(v, OutputFormat.YAML)
     assert out.startswith("---")
-    assert "size_bytes: 1024" in out   # yaml: structure-preserving, raw keys/values
+    assert "size_bytes: 1024" in out  # yaml: structure-preserving, raw keys/values
     assert "size:" not in out
 
 
@@ -150,13 +163,16 @@ def test_render_dispatches_raw_yaml_with_options():
 def test_render_yaml_ignores_style_option():
     """PlainStyle no longer affects YAML: Readable and Raw dispatch to identical output."""
     v = {"size_bytes": 1024}
-    readable = render(v, OutputFormat.YAML, options=OutputOptions(style=PlainStyle.Readable))
+    readable = render(
+        v, OutputFormat.YAML, options=OutputOptions(style=PlainStyle.Readable)
+    )
     raw = render(v, OutputFormat.YAML, options=OutputOptions(style=PlainStyle.Raw))
     assert readable == raw
     assert "size_bytes: 1024" in readable
 
 
 # ── CliEmitter ────────────────────────────────────────────────────────────────
+
 
 def test_cli_emitter_writes_events_and_tracks_terminal():
     writer = StringIO()
@@ -194,7 +210,7 @@ def test_cli_emitter_framing_all_formats():
             log_idx = out.index('kind: "log"')
             result_idx = out.index('kind: "result"')
             assert log_idx < result_idx, "records must stay in emission order"
-            assert 'level: "info"' in out    # yaml: structure-preserving, raw keys
+            assert 'level: "info"' in out  # yaml: structure-preserving, raw keys
             assert "rows: 2" in out
 
 
@@ -263,6 +279,7 @@ def test_cli_emitter_convenience_methods():
 
 # ── OutputTo parsing ──────────────────────────────────────────────────────────
 
+
 def test_output_to_parse_all_variants():
     assert OutputTo.parse("split") is OutputTo.SPLIT
     assert OutputTo.parse("stdout") is OutputTo.STDOUT
@@ -288,6 +305,7 @@ def test_output_to_parse_is_case_sensitive():
 
 
 # ── CliEmitter two-mode routing ───────────────────────────────────────────────
+
 
 def test_finite_split_routes_result_and_diagnostics_separately():
     out = StringIO()
@@ -376,6 +394,7 @@ def test_finite_split_still_enforces_terminal_lifecycle():
 
 
 # ── CliEmitter.finish / finish_result ─────────────────────────────────────────
+
 
 def test_finish_returns_success_code_on_success():
     buf = StringIO()
@@ -468,7 +487,12 @@ def test_finish_reports_an_unwritable_result_on_the_diagnostic_sink():
 def test_finish_returns_1_on_a_protocol_violation():
     buf = StringIO()
     emitter = CliEmitter.stream(buf, OutputFormat.JSON).with_strict_protocol()
-    assert emitter.finish({"kind": "error", "error": {"code": "failed", "message": "Failed"}}, 2) == 1
+    assert (
+        emitter.finish(
+            {"kind": "error", "error": {"code": "failed", "message": "Failed"}}, 2
+        )
+        == 1
+    )
     assert buf.getvalue() == ""
 
 
@@ -494,7 +518,9 @@ def test_finish_returns_1_on_lifecycle_violation():
 
 
 def test_build_cli_version_standard_shape():
-    v = build_cli_version("agent-cli", "Agent CLI Example", "1.2.3", "abc1234").to_dict()
+    v = build_cli_version(
+        "agent-cli", "Agent CLI Example", "1.2.3", "abc1234"
+    ).to_dict()
     assert v["kind"] == "result"
     assert v["result"]["code"] == "version"
     assert v["result"]["name"] == "agent-cli"
@@ -537,9 +563,18 @@ def test_real_stdout_closed_pipe_has_clean_process_exit():
     os.close(reader)
     try:
         child = subprocess.run(
-            [sys.executable, "-c", "from agent_first_data import CliEmitter, OutputFormat, OutputTo; "
-             "raise SystemExit(CliEmitter.from_output_to(OutputTo.SPLIT, OutputFormat.JSON).finish_result({'ok': True}))"],
-            stdout=writer, stderr=subprocess.PIPE, timeout=10,
+            [
+                sys.executable,
+                "-c",
+                (
+                    "from agent_first_data import CliEmitter, OutputFormat, OutputTo; "
+                    "raise SystemExit(CliEmitter.from_output_to(OutputTo.SPLIT, OutputFormat.JSON).finish_result({'ok': True}))"
+                ),
+            ],
+            check=False,
+            stdout=writer,
+            stderr=subprocess.PIPE,
+            timeout=10,
         )
     finally:
         os.close(writer)
@@ -577,7 +612,10 @@ def test_exit_code_reports_stream_mode_failure_once_on_stderr(capsys):
     assert emitter.exit_code(0) == 4
     assert emitter.exit_code(0) == 4
     lines = capsys.readouterr().err.splitlines()
-    assert len(lines) == 1 and json.loads(lines[0])["error"]["code"] == "output_write_failed"
+    assert (
+        len(lines) == 1
+        and json.loads(lines[0])["error"]["code"] == "output_write_failed"
+    )
 
 
 def test_custom_broken_pipe_descriptor_is_not_redirected(monkeypatch):
@@ -596,7 +634,9 @@ def test_custom_broken_pipe_descriptor_is_not_redirected(monkeypatch):
         assert emitter.exit_code(1) == 0
 
 
-@pytest.mark.parametrize("method,args", [("emit_progress", ("",)), ("emit_log", ("info", ""))])
+@pytest.mark.parametrize(
+    "method,args", [("emit_progress", ("",)), ("emit_log", ("info", ""))]
+)
 @pytest.mark.parametrize("strict", [False, True])
 def test_empty_messages_follow_the_protocol_profile(method, args, strict):
     sink = StringIO()

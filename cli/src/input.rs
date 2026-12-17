@@ -21,10 +21,10 @@ pub(super) fn read_input_format(
         .map_err(usage_stop)
 }
 
-/// `--max-file-bytes`: the registry's range keeps it positive and its default
+/// `--max-input-bytes`: the registry's range keeps it positive and its default
 /// supplies it, so this is only the conversion to a byte count.
 pub(super) fn read_max_bytes(invocation: &ResolvedInvocation) -> Result<u64, CliStop> {
-    Ok(invocation.integer::<u64>("max_file_bytes")?)
+    Ok(invocation.integer::<u64>("max_input_bytes")?)
 }
 
 /// Read UTF-8 input from a file or explicit stdin under the same byte limit.
@@ -32,18 +32,20 @@ pub(super) fn read_input_or_stdin(
     input: &Path,
     max_bytes: u64,
 ) -> Result<String, Box<ErrorBuilder>> {
+    read_text(input, max_bytes).map_err(|error| Box::new(document_error_builder(&error)))
+}
+
+/// [`read_input_or_stdin`] keeping the error, for a caller that judges it.
+pub(super) fn read_text(input: &Path, max_bytes: u64) -> Result<String, DocumentError> {
     if input != Path::new("-") {
-        return read_cli_file(input, max_bytes, SymlinkPolicy::Follow);
+        return read_capped_file(input, max_bytes, SymlinkPolicy::Follow);
     }
-    let bytes =
-        read_stdin_capped(max_bytes).map_err(|error| Box::new(document_error_builder(&error)))?;
-    String::from_utf8(bytes).map_err(|error| {
-        Box::new(document_error_builder(&DocumentError::IoError {
-            detail: format!("failed to read stdin: {error}"),
-        }))
+    String::from_utf8(read_stdin_capped(max_bytes)?).map_err(|error| DocumentError::IoError {
+        detail: format!("failed to read stdin: {error}"),
     })
 }
 
+#[cfg(feature = "skill")]
 pub(super) fn read_cli_file(
     path: &Path,
     max_bytes: u64,
@@ -53,18 +55,27 @@ pub(super) fn read_cli_file(
         .map_err(|error| Box::new(document_error_builder(&error)))
 }
 
+/// Refuse a file whose name says it is in a format this build has no reader
+/// for, rather than let a command that falls back to JSON misread it.
+pub(super) fn require_compiled_format(path: &Path) -> Result<(), DocumentError> {
+    match DocumentFormat::unavailable(path) {
+        Some(feature) => Err(DocumentError::UnsupportedOperation {
+            format: feature.to_string(),
+            operation: "open".to_string(),
+            detail: format!("requires Cargo feature `{feature}`"),
+        }),
+        None => Ok(()),
+    }
+}
+
 /// Parse an explicit `--input-format` value into a [`DocumentFormat`].
 fn parse_document_format(name: &str) -> Result<DocumentFormat, String> {
-    DocumentFormat::from_cli_name(name).ok_or_else(|| {
-        format!(
-            "unsupported --input-format `{name}`; expected json, toml, yaml, yml, dotenv, env, \
-             ini, toml-frontmatter, yaml-frontmatter, markdown, or plist"
-        )
-    })
+    DocumentFormat::from_cli_name(name)
+        .ok_or_else(|| format!("unsupported --input-format `{name}`"))
 }
 
 /// Read stdin to EOF under the same byte budget a document file gets, so a
-/// stream cannot pull more into memory than `--max-file-bytes` allows.
+/// stream cannot pull more into memory than `--max-input-bytes` allows.
 fn read_stdin_capped(max_bytes: u64) -> Result<Vec<u8>, DocumentError> {
     let mut bytes = Vec::new();
     std::io::stdin()

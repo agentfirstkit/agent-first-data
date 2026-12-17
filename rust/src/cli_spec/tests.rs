@@ -50,104 +50,140 @@ fn sample_spec() -> Result<BuiltCliSpec, CliSpecError> {
 /// where every other argument rule is: at build time, before a host can ship a
 /// flag that promises a source it could never read.
 #[test]
-fn a_source_set_must_belong_to_a_string_argument_with_no_default() {
-    let spec = |argument: ArgSpec| {
-        let id = argument.argument_id.clone();
+fn source_bindings_are_held_to_their_channel() {
+    let spec = |arguments: Vec<ArgSpec>| {
+        let ids: Vec<String> = arguments.iter().map(|a| a.argument_id.clone()).collect();
+        let mut command = CommandSpec::root();
+        for argument in arguments {
+            command = command.arg(argument);
+        }
         CliSpec::new("demo", "1.0.0")
             .lifecycle_output(protocol())
             .command(
-                CommandSpec::root().arg(argument).combination(
+                command.combination(
                     Combination::new("only")
                         .action("only")
-                        .required([id])
+                        .optional(ids)
+                        .output(protocol()),
+                ),
+            )
+            .build()
+    };
+    let token = SourcedArg::new("--token", [SourceChannel::Env, SourceChannel::Fd]);
+    assert!(spec(token.args()).is_ok());
+
+    let mut defaulted = token.args();
+    defaulted[0] = defaulted[0].clone().default("NAME");
+    assert_eq!(spec(defaulted).unwrap_err().rule, "invalid_source_binding");
+
+    let mut twice = token.args();
+    let mut again = ArgSpec::option("--other", "VAR");
+    again.source = twice[0].source.clone();
+    twice.push(again);
+    assert_eq!(spec(twice).unwrap_err().rule, "duplicate_source_binding");
+}
+
+#[test]
+fn argument_groups_pair_and_exclude() {
+    let items = |repeatable: bool| {
+        let text = ArgSpec::option("--text", "TEXT");
+        let json = ArgSpec::option_json("--json", "JSON");
+        let field = ArgSpec::option("--field", "NAME");
+        if repeatable {
+            vec![text.repeatable(), json.repeatable(), field.repeatable()]
+        } else {
+            vec![text, json]
+        }
+    };
+    let spec = |group: ArgGroup, arguments: Vec<ArgSpec>| {
+        let mut command = CommandSpec::root();
+        for argument in arguments {
+            command = command.arg(argument);
+        }
+        CliSpec::new("demo", "1.0.0")
+            .lifecycle_output(protocol())
+            .command(
+                command.combination(
+                    Combination::new("only")
+                        .action("only")
+                        .group(group)
                         .output(protocol()),
                 ),
             )
             .build()
     };
 
-    // A flag carries no value, and an enum's values are already known.
-    let error = spec(ArgSpec::flag("--verbose").sources(SourceSet::config()))
-        .expect_err("a flag cannot take a source");
-    assert_eq!(error.rule, "sources_value_type");
-    let error = spec(ArgSpec::option_enum("--mode", ["a", "b"]).sources(SourceSet::config()))
-        .expect_err("an enum cannot take a source");
-    assert_eq!(error.rule, "sources_value_type");
-
-    let error = spec(ArgSpec::option("--token", "SOURCE").sources(SourceSet::new([])))
-        .expect_err("an empty set says nothing");
-    assert_eq!(error.rule, "sources_empty");
-
-    // A default that is a source would be read from the host's environment
-    // without anyone asking, which is not what a default means here.
-    let error = spec(
-        ArgSpec::option("--token", "SOURCE")
-            .sources(SourceSet::config())
-            .default("env:TOKEN"),
-    )
-    .expect_err("a sourced argument cannot default");
-    assert_eq!(error.rule, "sources_default");
-
-    assert!(spec(ArgSpec::option("--token", "SOURCE").sources(SourceSet::config())).is_ok());
-}
-
-#[test]
-fn source_sets_reject_ambiguous_host_grammars_and_deserialized_duplicates() {
-    let spec = |sources: SourceSet| {
-        CliSpec::new("demo", "1.0.0")
-            .lifecycle_output(protocol())
-            .command(
-                CommandSpec::root()
-                    .arg(ArgSpec::option("--token", "SOURCE").sources(sources))
-                    .combination(
-                        Combination::new("only")
-                            .action("only")
-                            .required(["token"])
-                            .output(protocol()),
-                    ),
-            )
-            .build()
-    };
-
-    let duplicate_built_in: SourceSet =
-        serde_json::from_value(serde_json::json!({"schemes": ["env", "env"]})).unwrap();
-    assert_eq!(
-        spec(duplicate_built_in).unwrap_err().rule,
-        "sources_duplicate_scheme"
-    );
-
-    let duplicate_host = SourceSet::new([])
-        .host_scheme("container", "container:NAME")
-        .host_scheme("container", "container:ID");
-    assert_eq!(
-        spec(duplicate_host).unwrap_err().rule,
-        "host_source_duplicate"
-    );
-
-    for (sources, rule) in [
-        (
-            SourceSet::new([]).host_scheme("env", "env:NAME"),
-            "host_source_name_reserved",
-        ),
-        (
-            SourceSet::new([]).host_scheme("Container", "Container:NAME"),
-            "host_source_name_invalid",
-        ),
-        (
-            SourceSet::new([]).host_scheme("container", "vault:NAME"),
-            "host_source_syntax_invalid",
-        ),
-        (
-            SourceSet::new([]).host_scheme("container", "container:"),
-            "host_source_syntax_invalid",
-        ),
+    let one = spec(ArgGroup::new(["text", "json"]).required(), items(false)).unwrap();
+    assert!(one.resolve_from(["demo", "--text", "a"]).is_ok());
+    for argv in [
+        &["demo"][..],
+        &["demo", "--text", "a", "--json", "1"],
+        &["demo", "--text", "a", "--text", "b"],
     ] {
-        assert_eq!(spec(sources).unwrap_err().rule, rule);
+        assert!(one.resolve_from(argv.iter().copied()).is_err(), "{argv:?}");
     }
 
-    // A host is allowed to be the only source. The serialized schema must
-    // therefore allow an empty built-in list when host_schemes is non-empty.
-    assert!(spec(SourceSet::new([]).host_scheme("container", "container:NAME")).is_ok());
+    let fields = spec(
+        ArgGroup::new(["text", "json"])
+            .repeatable()
+            .keyed_by("field"),
+        items(true),
+    )
+    .unwrap();
+    for argv in [
+        &["demo"][..],
+        &[
+            "demo",
+            "--field",
+            "a",
+            "--json",
+            "1",
+            "--field",
+            "b",
+            "--text=--c",
+        ],
+    ] {
+        assert!(
+            fields.resolve_from(argv.iter().copied()).is_ok(),
+            "{argv:?}"
+        );
+    }
+    for argv in [
+        &["demo", "--text", "a"][..],
+        &["demo", "--field", "a"],
+        &["demo", "--field", "a", "--field", "b", "--text", "c"],
+        &["demo", "--field", "a", "--text", "b", "--text", "c"],
+    ] {
+        assert!(
+            fields.resolve_from(argv.iter().copied()).is_err(),
+            "{argv:?}"
+        );
+    }
+
+    let outcome = fields
+        .resolve_from([
+            "demo", "--field", "a", "--json", "1", "--field", "b", "--text", "x",
+        ])
+        .unwrap();
+    let CliOutcome::Run(invocation) = outcome else {
+        panic!("must run");
+    };
+    let order: Vec<_> = invocation
+        .occurrences(&["field", "text", "json"])
+        .unwrap()
+        .into_iter()
+        .map(|o| {
+            (
+                o.argument_id.to_string(),
+                o.text.unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    let expected = [("field", "a"), ("json", "1"), ("field", "b"), ("text", "x")];
+    assert_eq!(
+        order,
+        expected.map(|(id, text)| (id.to_string(), text.to_string()))
+    );
 }
 
 #[test]
@@ -1458,7 +1494,10 @@ fn a_misordered_command_name_says_what_is_wrong() {
 
 /// A registry with one root combination over `arguments`, each `required`
 /// (declared required) or optional.
-fn reading_spec(arguments: Vec<(ArgSpec, bool)>) -> BuiltCliSpec {
+fn reading_spec(
+    arguments: Vec<(ArgSpec, bool)>,
+    operands: Vec<(SourcedArg, bool)>,
+) -> BuiltCliSpec {
     let required: Vec<String> = arguments
         .iter()
         .filter(|(_, required)| *required)
@@ -1473,16 +1512,19 @@ fn reading_spec(arguments: Vec<(ArgSpec, bool)>) -> BuiltCliSpec {
     for (argument, _) in arguments {
         command = command.arg(argument);
     }
+    let mut combination = Combination::new("inspect")
+        .action("inspect")
+        .required(required)
+        .optional(optional)
+        .output(protocol());
+    for (operand, required) in operands {
+        command = command.sourced(&operand);
+        let mut group = operand.group();
+        group.required = required;
+        combination = combination.group(group);
+    }
     CliSpec::new("demo", "1")
-        .command(
-            command.combination(
-                Combination::new("inspect")
-                    .action("inspect")
-                    .required(required)
-                    .optional(optional)
-                    .output(protocol()),
-            ),
-        )
+        .command(command.combination(combination))
         .build()
         .unwrap()
 }
@@ -1497,17 +1539,20 @@ fn invocation_of(spec: &BuiltCliSpec, argv: &[&str]) -> ResolvedInvocation {
     invocation
 }
 
+fn token_operand() -> SourcedArg {
+    SourcedArg::new("--token", [SourceChannel::Argv, SourceChannel::Env])
+}
+
 fn reading_fixture() -> BuiltCliSpec {
-    reading_spec(vec![
-        (ArgSpec::option("--label", "LABEL"), true),
-        (ArgSpec::option("--note", "NOTE"), false),
-        (ArgSpec::flag("--verbose"), false),
-        (ArgSpec::option("--count", "N").range(0, 1000), true),
-        (
-            ArgSpec::option("--token", "SOURCE").sources(SourceSet::config()),
-            true,
-        ),
-    ])
+    reading_spec(
+        vec![
+            (ArgSpec::option("--label", "LABEL"), true),
+            (ArgSpec::option("--note", "NOTE"), false),
+            (ArgSpec::flag("--verbose"), false),
+            (ArgSpec::option("--count", "N").range(0, 1000), true),
+        ],
+        vec![(token_operand(), true)],
+    )
 }
 
 #[test]
@@ -1541,7 +1586,7 @@ fn reading_the_wrong_type_is_refused() {
     for error in [
         invocation.text("verbose").unwrap_err(),
         invocation.integer::<i64>("label").unwrap_err(),
-        invocation.text("token").unwrap_err(),
+        invocation.integer::<i64>("token").unwrap_err(),
         invocation.flag("label").unwrap_err(),
         invocation.texts("label").unwrap_err(),
     ] {
@@ -1549,7 +1594,7 @@ fn reading_the_wrong_type_is_refused() {
     }
     assert_eq!(
         invocation.source("label").unwrap_err().problem,
-        InvocationReadProblem::WrongType
+        InvocationReadProblem::Undeclared
     );
 }
 
@@ -1651,7 +1696,10 @@ fn call_every_combination_accepts_legal_false_and_absent_optional_reads() {
 
 #[test]
 fn an_integer_range_accepts_both_bounds_and_rejects_either_side() {
-    let spec = reading_spec(vec![(ArgSpec::option("--limit", "N").range(1, 10), true)]);
+    let spec = reading_spec(
+        vec![(ArgSpec::option("--limit", "N").range(1, 10), true)],
+        Vec::new(),
+    );
     for good in ["1", "10"] {
         let invocation = invocation_of(&spec, &["demo", "--limit", good]);
         assert_eq!(
@@ -1669,15 +1717,18 @@ fn an_integer_range_accepts_both_bounds_and_rejects_either_side() {
 
 #[test]
 fn key_values_split_at_the_first_equals() {
-    let spec = reading_spec(vec![
-        (ArgSpec::option("--pair", "KEY=VALUE").key_value(), true),
-        (
-            ArgSpec::option("--extra", "KEY=VALUE")
-                .key_value()
-                .repeatable(),
-            false,
-        ),
-    ]);
+    let spec = reading_spec(
+        vec![
+            (ArgSpec::option("--pair", "KEY=VALUE").key_value(), true),
+            (
+                ArgSpec::option("--extra", "KEY=VALUE")
+                    .key_value()
+                    .repeatable(),
+                false,
+            ),
+        ],
+        Vec::new(),
+    );
     for (raw, key, value) in [("a=b=c", "a", "b=c"), ("a=", "a", "")] {
         let invocation = invocation_of(&spec, &["demo", "--pair", raw]);
         assert_eq!(invocation.key_value("pair").unwrap(), (key, value));
@@ -1704,60 +1755,59 @@ fn key_values_split_at_the_first_equals() {
 }
 
 #[test]
-fn sources_are_classified_without_being_read() {
-    let spec = reading_spec(vec![
-        (
-            ArgSpec::option("--token", "SOURCE").sources(SourceSet::config()),
-            true,
-        ),
-        (
-            ArgSpec::option("--extra", "SOURCE")
-                .sources(SourceSet::config())
-                .repeatable(),
-            false,
-        ),
-    ]);
-    let classify = |raw: &str| {
-        invocation_of(&spec, &["demo", "--token", raw])
+fn sources_are_named_by_their_option_and_stay_unread() {
+    let spec = reading_spec(
+        Vec::new(),
+        vec![
+            (
+                SourcedArg::new(
+                    "--token",
+                    [
+                        SourceChannel::Argv,
+                        SourceChannel::Env,
+                        SourceChannel::File,
+                        SourceChannel::Fd,
+                    ],
+                ),
+                true,
+            ),
+            (
+                SourcedArg::new("--extra", [SourceChannel::Argv, SourceChannel::Env]).repeatable(),
+                false,
+            ),
+        ],
+    );
+    let named = |option: &str, value: &str| {
+        invocation_of(&spec, &["demo", option, value])
             .source("token")
             .unwrap()
-            .clone()
     };
     assert_eq!(
-        classify("literal:env:X"),
+        named("--token", "env:X"),
         ValueSource::Literal("env:X".to_string())
     );
-    assert_eq!(classify("env:NAME"), ValueSource::Env("NAME".to_string()));
-    let ValueSource::File {
-        path,
-        dot_path,
-        format,
-    } = classify("file:/p#k")
-    else {
-        panic!("file:/p#k must classify as a file");
-    };
-    assert_eq!(path, std::path::PathBuf::from("/p"));
-    assert_eq!(dot_path, "k");
-    assert_eq!(format, None);
+    assert_eq!(
+        named("--token-env", "NAME"),
+        ValueSource::Env("NAME".to_string())
+    );
+    assert_eq!(
+        named("--token-file", "/p#k"),
+        ValueSource::File(std::path::PathBuf::from("/p#k"))
+    );
+    assert_eq!(named("--token-file", "-"), ValueSource::Stdin);
+    assert_eq!(named("--token-fd", "3"), ValueSource::Fd(3));
+    assert!(spec.resolve_from(["demo", "--token-fd", "2"]).is_err());
 
-    // Classification is syntax only: what does not exist fails at the read.
-    let missing_env = classify("env:AFDATA_TEST_SURELY_UNSET_VARIABLE");
-    assert!(missing_env.read().is_err());
-    let missing_file = classify("file:/afdata-test-surely-missing/p#k");
-    assert!(missing_file.read().is_err());
-    assert!(missing_file.read().is_err());
+    // What does not exist fails at the read, not at argv.
+    assert!(
+        named("--token-env", "AFDATA_TEST_SURELY_UNSET_VARIABLE")
+            .read()
+            .is_err()
+    );
 
     let invocation = invocation_of(
         &spec,
-        &[
-            "demo",
-            "--token",
-            "x",
-            "--extra",
-            "env:A",
-            "--extra",
-            "literal:b",
-        ],
+        &["demo", "--token", "x", "--extra-env", "A", "--extra", "b"],
     );
     assert_eq!(
         invocation.sources("extra").unwrap(),
@@ -1770,19 +1820,6 @@ fn sources_are_classified_without_being_read() {
         invocation.optional_source("extra").unwrap_err().problem,
         InvocationReadProblem::WrongType
     );
-}
-
-#[test]
-fn a_literal_value_never_appears_in_a_read_error() {
-    let spec = reading_spec(vec![(
-        ArgSpec::option("--token", "SOURCE").sources(SourceSet::config()),
-        true,
-    )]);
-    let invocation = invocation_of(&spec, &["demo", "--token", "literal:hunter2-value"]);
-    let error = invocation.text("token").unwrap_err();
-    assert_eq!(error.problem, InvocationReadProblem::WrongType);
-    assert!(!error.to_string().contains("hunter2"), "{error}");
-    assert!(!format!("{error:?}").contains("hunter2"), "{error:?}");
 }
 
 #[test]

@@ -30,8 +30,6 @@ block behind the on-by-default `cli` feature, which are still part of the
 shared cross-language contract — that still counts as found.
 """
 
-from __future__ import annotations
-
 import ast
 import json
 import re
@@ -54,7 +52,7 @@ def fail(messages: list[str]) -> None:
 def default_features() -> set[str]:
     """The features Cargo.toml turns on by default."""
     text = (ROOT / "Cargo.toml").read_text()
-    m = re.search(r"^default\s*=\s*\[(.*?)\]", text, re.M | re.S)
+    m = re.search(r"^default\s*=\s*\[(.*?)\]", text, re.MULTILINE | re.DOTALL)
     return set(re.findall(r'"([^"]+)"', m.group(1))) if m else set()
 
 
@@ -169,7 +167,9 @@ def rust_members(type_name: str) -> set[str]:
     own surface. `document/` is out of scope for the manifest.
     """
     members: set[str] = set()
-    header = re.compile(r"^impl(?:<[^>]*>)?\s+" + re.escape(type_name) + r"(?:<.*>)?\s*\{$")
+    header = re.compile(
+        r"^impl(?:<[^>]*>)?\s+" + re.escape(type_name) + r"(?:<.*>)?\s*\{$"
+    )
     for path in sorted((ROOT / "rust" / "src").glob("*.rs")):
         inside = False
         for line in path.read_text().splitlines():
@@ -193,7 +193,9 @@ def python_members(type_name: str) -> set[str]:
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef) and node.name == type_name:
                 for item in node.body:
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("_"):
+                    if isinstance(
+                        item, (ast.FunctionDef, ast.AsyncFunctionDef)
+                    ) and not item.name.startswith("_"):
                         members.add(item.name)
     return members
 
@@ -205,7 +207,11 @@ def typescript_members(type_name: str) -> set[str]:
         if path.name.endswith(".test.ts"):
             continue
         text = path.read_text()
-        m = re.search(r"^export class " + re.escape(type_name) + r"\b[^\n]*\{\n(.*?)^\}\n", text, re.M | re.S)
+        m = re.search(
+            r"^export class " + re.escape(type_name) + r"\b[^\n]*\{\n(.*?)^\}\n",
+            text,
+            re.MULTILINE | re.DOTALL,
+        )
         if not m:
             continue
         for line in m.group(1).splitlines():
@@ -218,7 +224,9 @@ def typescript_members(type_name: str) -> set[str]:
 def go_members(type_name: str) -> set[str]:
     """Exported methods of a type."""
     members: set[str] = set()
-    pattern = re.compile(r"^func \(\w+ \*?" + re.escape(type_name) + r"\) ([A-Z]\w*)\(", re.M)
+    pattern = re.compile(
+        r"^func \(\w+ \*?" + re.escape(type_name) + r"\) ([A-Z]\w*)\(", re.MULTILINE
+    )
     for path in sorted((ROOT / "go").glob("*.go")):
         if path.name.endswith("_test.go"):
             continue

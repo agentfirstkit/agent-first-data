@@ -313,8 +313,7 @@ fn redact_query(query: &str, context: &RedactionContext, depth: usize) -> String
             // Form-decode the name (`+` → space, percent-decode) for the check.
             let (name, value) = url::form_urlencoded::parse(segment.as_bytes())
                 .next()
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .unwrap_or_default();
+                .map_or_default(|(k, v)| (k.into_owned(), v.into_owned()));
             if context.is_secret_key(&name) {
                 return format!("{raw_key}={REDACTED_MARKER}");
             }
