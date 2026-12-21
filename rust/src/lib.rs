@@ -34,6 +34,11 @@
 //!   edits and typed [`document::Document::decode`]; [`document::DocumentFile`]
 //!   adds capped reads, safe first creation, atomic commits, and
 //!   [`document::DocumentFile::edit_and_validate`].
+//! - Secrets in memory (Rust only): [`secret::SecretString`] holds a credential
+//!   that cannot be printed, serialized, or compared in variable time and is
+//!   wiped on drop; [`secret::serialize_exposed`] is its explicit exit into a
+//!   payload. The `_secret` field-name suffix keeps the same value out of
+//!   rendered output in every language.
 //! - (feature `skill`): [`skill::validate_skill`] / [`skill::validate_skill_named`] — strict
 //!   Agent Skills `SKILL.md` front-matter validation
 //! - (feature `skill-admin`): [`skill::run_skill_admin`] — install/uninstall/status a spore's
@@ -70,14 +75,13 @@ pub use schema::{Schema, SchemaRegistry, SchemaViolation};
 #[cfg(feature = "cli")]
 pub use schema::{run_validate_cli, validate_cli_command};
 
-mod secret;
-pub use secret::SecretString;
+pub mod secret;
 
 /// Reading a value from the source the caller chose — an environment variable,
 /// a file, a stream, a terminal prompt — and the policy that separates a
 /// printable value from a credential. Which sources a command offers is
 /// declared with [`SourcedArg`]; what may be done with the result is carried by
-/// the return type, [`value_source::SecretString`].
+/// the return type, [`secret::SecretString`].
 #[cfg(feature = "cli")]
 pub mod value_source;
 

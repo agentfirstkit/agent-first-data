@@ -507,8 +507,10 @@ piped in.
 The registry judges a source's spelling and does not read it. The application
 reads it only when its command needs the value. In the Rust reference,
 `ValueSource::read()` returns a `String`; `read_secret()` returns a
-`SecretString` whose `Debug` and `Display` are `***` and whose value is
-available only through the explicit `expose_secret()` boundary. Files are capped
+`secret::SecretString` whose `Debug` and `Display` are `***`, whose value is
+available only through the explicit `expose_secret()` boundary, and whose
+buffer is zeroed on drop. A failed read zeroes the bytes it received before
+reporting the error. Files are capped
 at 16 MiB; stdin and descriptors are capped at the caller's budget, or 1 MiB for
 a secret, as is a prompt. Empty strings are values, not missing sources. The
 AFDATA Rust adapter refuses a `prompt` channel unless the operand ends in

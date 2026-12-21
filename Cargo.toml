@@ -1,6 +1,6 @@
 [package]
 name = "agent-first-data"
-version = "0.43.0"
+version = "0.44.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Self-describing data and structured CLI contracts for AI agents — field-name suffixes for units and secrets, the afdata CLI for rendering, validation, path guards, and reading or editing structured documents (JSON, TOML, YAML, dotenv, INI, Markdown), plus libraries for Rust, Go, Python, TypeScript, and Bash."
@@ -113,6 +113,10 @@ plist = { version = "1", default-features = false, optional = true }
 
 jsonschema = { version = "0.66", default-features = false, optional = true }
 schemars = { version = "1.2", default-features = false, optional = true }
+# `SecretString` wipes its buffer on drop and compares in constant time. Both
+# are part of the type's contract, so neither is optional.
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+subtle = { version = "2", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Canonical cross-SDK API surface for the shared AFDATA contract (protocol builders/reader, output, redaction, CLI primitives, core types). The closed-world CliSpec compiler and help-v2 are the only lifecycle/help contract; the Rust reference ships first. Skill administration, tracing, stream redirection, and the whole `document` module are Rust-only and outside this manifest, so the checked count is the shared contract, not the crate's full public surface. A null entry means that language has no required top-level export for the group; the note records the idiomatic equivalent or the deliberate contract gap. Reverse export checks still reject undeclared public symbols. Validated by scripts/validate_api_surface.py, wired into scripts/test.sh's static phase.",
+  "description": "Canonical cross-SDK API surface for the shared AFDATA contract (protocol builders/reader, output, redaction, CLI primitives, core types). The closed-world CliSpec compiler and help-v2 are the only lifecycle/help contract; the Rust reference ships first. Skill administration, tracing, stream redirection, and the whole `document` and `secret` modules are Rust-only and outside this manifest, so the checked count is the shared contract, not the crate's full public surface. A null entry means that language has no required top-level export for the group; the note records the idiomatic equivalent or the deliberate contract gap. Reverse export checks still reject undeclared public symbols. Validated by scripts/validate_api_surface.py, wired into scripts/test.sh's static phase.",
   "groups": [
     {
       "id": "allowed_character_set",
@@ -1208,15 +1208,6 @@
       "typescript": null,
       "go": null,
       "note": "Rust reference classified value source, read through the value_source module."
-    },
-    {
-      "id": "secret_string",
-      "kind": "type",
-      "rust": "SecretString",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust credential holder whose Debug and Display redact; exported at the root so it exists without the cli feature."
     },
     {
       "id": "source_error",

@@ -4,6 +4,7 @@ use crate::document::{DocumentError, DocumentResult};
 use std::fs::{File, OpenOptions};
 use std::io::Read as _;
 use std::path::Path;
+use zeroize::Zeroize as _;
 
 pub(super) fn open_read_handle(path: &Path, symlink_policy: SymlinkPolicy) -> DocumentResult<File> {
     let mut options = OpenOptions::new();
@@ -122,12 +123,15 @@ pub(super) fn read_capped_contents(
     max_bytes: u64,
 ) -> DocumentResult<String> {
     let bytes = read_capped_bytes(file, path, max_bytes)?;
-    String::from_utf8(bytes).map_err(|error| DocumentError::IoError {
-        detail: format!(
-            "read `{}`: document is not UTF-8 (valid through byte {})",
-            path.display(),
-            error.utf8_error().valid_up_to()
-        ),
+    String::from_utf8(bytes).map_err(|error| {
+        let valid_up_to = error.utf8_error().valid_up_to();
+        error.into_bytes().zeroize();
+        DocumentError::IoError {
+            detail: format!(
+                "read `{}`: document is not UTF-8 (valid through byte {valid_up_to})",
+                path.display(),
+            ),
+        }
     })
 }
 
@@ -139,13 +143,18 @@ pub(super) fn read_capped_bytes(
     let read_limit = max_bytes.saturating_add(1);
     // A budget is a ceiling, not an allocation hint: small configuration files
     // must not allocate a megabyte merely because that much would be allowed.
+    //
+    // Bytes a failed read received are wiped before the error is reported: a
+    // capped read also serves credential files.
     let mut bytes = Vec::new();
-    file.take(read_limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| DocumentError::IoError {
+    if let Err(error) = file.take(read_limit).read_to_end(&mut bytes) {
+        bytes.zeroize();
+        return Err(DocumentError::IoError {
             detail: format!("read `{}`: {error}", path.display()),
-        })?;
+        });
+    }
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        bytes.zeroize();
         return Err(DocumentError::TooLarge {
             path: path.display().to_string(),
             max_bytes,

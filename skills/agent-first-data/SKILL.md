@@ -71,6 +71,9 @@ protocol fields, or help fields.
 - For closed-world CLIs, register every legal invocation shape.
 - When using Rust sourced arguments, declare the accepted sources, classify
   them before domain I/O, and read credentials through `read_secret()`.
+- In Rust, hold a credential in `secret::SecretString`, never `String`; reach
+  its text only through `expose_secret()` or `serialize_exposed`, and compare
+  it with `ct_eq`.
 - Use one protocol envelope shape across CLI, HTTP, MCP, SSE, and logs when
   claiming AFDATA protocol compatibility.
 - Before renaming a public API, wire, database, or persistent field, explain

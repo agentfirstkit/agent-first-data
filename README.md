@@ -88,6 +88,17 @@ history, `/proc`, or third-party logs, so keep secrets out of argv. The full
 rules, including scoped policies and deliberate reveals, are in the
 [specification](spec/agent-first-data.md).
 
+The suffix governs output. In Rust, `secret::SecretString` governs the value
+while the process holds it: it cannot be printed or serialized by accident,
+compares in constant time, and is wiped on drop. The two work together:
+`token_secret: SecretString`. Go, Python and TypeScript strings can be neither
+wiped nor kept from printing, so those libraries offer no such type and the
+suffix is their whole protection.
+
+`SecretString` reads only a string. In YAML an unquoted `pin_secret: 0123` is
+an integer before the field sees it, so it is rejected rather than turned into
+`123`; quote numeric-looking secrets: `pin_secret: "0123"`.
+
 ## Deleting files: say what the path is for
 
 An agent writes a lot of Bash, and a deletion is where a wrong guess cannot be

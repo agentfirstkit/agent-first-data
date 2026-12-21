@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agent-first-data"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "jiff",
  "jsonschema",
@@ -15,6 +15,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "toml",
  "toml_edit",
@@ -23,6 +24,7 @@ dependencies = [
  "unicode-general-category",
  "unicode-normalization",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -949,6 +951,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "subtle"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1380,6 +1388,12 @@ dependencies = [
  "syn 3.0.10",
  "synstructure",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zerotrie"

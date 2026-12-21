@@ -11,8 +11,9 @@
 //!
 //! - [`ValueSource::read`] answers a [`String`].
 //! - [`ValueSource::read_secret`] answers a
-//!   [`SecretString`](crate::value_source::SecretString), which cannot be
-//!   printed, logged, or serialized without saying `expose_secret` out loud.
+//!   [`SecretString`](crate::secret::SecretString), which cannot be
+//!   printed, logged, or serialized without calling `expose_secret` or
+//!   `serialize_exposed`.
 //!
 //! Every source yields UTF-8 text verbatim. Selecting a value inside a document
 //! is the document layer's job, not a source's. Every read is capped: an
@@ -20,6 +21,8 @@
 //! what the bytes turn out to be.
 
 use crate::cli_spec::{SourceError, ValueSource};
+use crate::secret::SecretString;
+use zeroize::Zeroize as _;
 
 /// 16 MiB read limit for file-backed value sources, and the CLI's default
 /// document budget.
@@ -30,10 +33,6 @@ pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STREAM_BYTES: usize = 1024 * 1024;
 
 type Result<T> = std::result::Result<T, SourceError>;
-
-// ── SecretString ────────────────────────────────────────────────────────────
-
-pub use crate::SecretString;
 
 impl ValueSource {
     /// Read the value.
@@ -51,6 +50,12 @@ impl ValueSource {
     ///
     /// The result cannot be printed without [`SecretString::expose_secret`],
     /// and streams and prompts keep a 1 MiB bound.
+    ///
+    /// A read that fails after bytes arrived — over the cap, not UTF-8 —
+    /// zeroes them before reporting the error. What the read cannot reach
+    /// stays outside that promise: the process environment a variable is
+    /// copied from, the argument vector a literal came from, and an earlier
+    /// allocation left behind when a growing read buffer was reallocated.
     pub fn read_secret(&self) -> Result<SecretString> {
         read_with(self, MAX_FILE_BYTES, MAX_STREAM_BYTES as u64).map(SecretString::new)
     }
@@ -85,11 +90,22 @@ fn read_with(source: &ValueSource, max_bytes: u64, stream_bytes: u64) -> Result<
         ValueSource::Prompt => read_prompt(),
     }?;
     if value.len() as u64 > max_bytes {
+        let mut value = value;
+        value.zeroize();
         return Err(SourceError::too_large(format!(
             "source value exceeds {max_bytes} bytes"
         )));
     }
     Ok(value)
+}
+
+/// Bytes a failed read received are wiped before the error is reported: the
+/// same read serves [`ValueSource::read_secret`].
+fn utf8_or_wipe(bytes: Vec<u8>, message: impl FnOnce() -> SourceError) -> Result<String> {
+    String::from_utf8(bytes).map_err(|error| {
+        error.into_bytes().zeroize();
+        message()
+    })
 }
 
 /// Verbatim, including any trailing newline: a value may legitimately end in
@@ -102,17 +118,24 @@ fn read_stream_with_limit<R: std::io::Read>(
 ) -> Result<String> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    reader
+    if let Err(error) = reader
         .take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|error| SourceError::unreadable(format!("read from {source}: {error}")))?;
+    {
+        bytes.zeroize();
+        return Err(SourceError::unreadable(format!(
+            "read from {source}: {error}"
+        )));
+    }
     if bytes.len() as u64 > max_bytes {
+        bytes.zeroize();
         return Err(SourceError::too_large(format!(
             "{source} exceeds {max_bytes} bytes"
         )));
     }
-    String::from_utf8(bytes)
-        .map_err(|_| SourceError::unreadable(format!("{source} must carry valid UTF-8")))
+    utf8_or_wipe(bytes, || {
+        SourceError::unreadable(format!("{source} must carry valid UTF-8"))
+    })
 }
 
 #[cfg(unix)]
@@ -356,19 +379,28 @@ fn read_console_line(console: &std::fs::File) -> Result<String> {
             std::ptr::null_mut(),
         )
     };
-    if status == 0 {
-        return Err(SourceError::unreadable(format!(
+    let text = if status == 0 {
+        Err(SourceError::unreadable(format!(
             "read from the console: {}",
             std::io::Error::last_os_error()
-        )));
-    }
-    let units = buffer
-        .get(..units_read as usize)
-        .ok_or_else(|| SourceError::unreadable("the console reported reading past its buffer"))?;
-    let text = String::from_utf16(units)
-        .map_err(|_| SourceError::unreadable("the console answered malformed UTF-16"))?;
+        )))
+    } else {
+        buffer
+            .get(..units_read as usize)
+            .ok_or_else(|| SourceError::unreadable("the console reported reading past its buffer"))
+            .and_then(|units| {
+                String::from_utf16(units)
+                    .map_err(|_| SourceError::unreadable("the console answered malformed UTF-16"))
+            })
+    };
+    // The UTF-16 units are a copy of the answer; so is the decoded text once
+    // the line reader has produced its own.
+    buffer.zeroize();
+    let mut text = text?;
     // The same cap and the same line ending handling as every other prompt.
-    read_prompt_line(std::io::Cursor::new(text.as_bytes()))
+    let value = read_prompt_line(std::io::Cursor::new(text.as_bytes()));
+    text.zeroize();
+    value
 }
 
 /// Turn echo off on `tty`, returning the settings to put back.
@@ -447,6 +479,7 @@ fn read_terminal_line<R: std::io::Read>(
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => {
+                line.zeroize();
                 return Err(SourceError::unreadable(format!(
                     "read from the terminal: {error}"
                 )));
@@ -468,7 +501,10 @@ fn read_terminal_line<R: std::io::Read>(
             // One character: its continuation bytes, then its first byte.
             while line.pop().is_some_and(|last| last & 0xc0 == 0x80) {}
         } else if byte == kill {
-            line.clear();
+            // Wiped rather than cleared: a buffer that stays this one's
+            // capacity is wiped again when the value drops, but bytes a
+            // later push overwrites only partially would linger here.
+            line.zeroize();
         } else if line.len() < MAX_STREAM_BYTES {
             line.push(byte);
         } else {
@@ -476,12 +512,14 @@ fn read_terminal_line<R: std::io::Read>(
         }
     }
     if too_long {
+        line.zeroize();
         return Err(SourceError::unreadable(format!(
             "prompt exceeds {MAX_STREAM_BYTES} bytes"
         )));
     }
-    String::from_utf8(line)
-        .map_err(|_| SourceError::unreadable("the terminal answer must be valid UTF-8"))
+    utf8_or_wipe(line, || {
+        SourceError::unreadable("the terminal answer must be valid UTF-8")
+    })
 }
 
 /// The terminal an interrupt has to put back, and how it was.
@@ -573,24 +611,33 @@ fn read_prompt_line<R: std::io::BufRead>(reader: R) -> Result<String> {
     // allocation even when the terminal never sends a newline.
     let mut limited = reader.take((MAX_STREAM_BYTES + 2) as u64);
     let mut value = String::new();
-    let read = limited
-        .read_line(&mut value)
-        .map_err(|error| SourceError::unreadable(format!("read from the terminal: {error}")))?;
+    let read = match limited.read_line(&mut value) {
+        Ok(read) => read,
+        Err(error) => {
+            value.zeroize();
+            return Err(SourceError::unreadable(format!(
+                "read from the terminal: {error}"
+            )));
+        }
+    };
     if read == 0 {
         return Err(SourceError::unreadable(
             "the terminal closed before a value was entered",
         ));
     }
-    let value = match value.strip_suffix('\n') {
-        Some(line) => line.trim_suffix('\r'),
-        None => &value,
+    // Truncated in place rather than copied, so the answer has one buffer.
+    let ending = match value.strip_suffix('\n') {
+        Some(line) => value.len() - line.trim_suffix('\r').len(),
+        None => 0,
     };
+    value.truncate(value.len() - ending);
     if value.len() > MAX_STREAM_BYTES {
+        value.zeroize();
         return Err(SourceError::unreadable(format!(
             "prompt exceeds {MAX_STREAM_BYTES} bytes"
         )));
     }
-    Ok(value.to_string())
+    Ok(value)
 }
 
 /// Puts terminal echo back however the read ended, including on a panic.
@@ -837,30 +884,6 @@ mod tests {
             .expect_err("unset");
         assert_eq!(error.code(), "value_source_unreadable");
         assert!(error.message().contains(ABSENT), "{error}");
-    }
-
-    /// Including through `{:?}`, which is how a secret reaches a log nobody
-    /// meant to write.
-    #[test]
-    fn a_secret_string_cannot_be_printed_by_accident() {
-        let secret = SecretString::new("s3cret");
-        assert_eq!(format!("{secret}"), "***");
-        assert_eq!(format!("{secret:?}"), "***");
-        assert!(!format!("{secret:?} {secret}").contains("s3cret"));
-        assert_eq!(secret.expose_secret(), "s3cret");
-        // Held inside something else, it stays redacted there too.
-        #[derive(Debug)]
-        struct Config {
-            #[allow(dead_code)]
-            token_secret: SecretString,
-        }
-        let printed = format!(
-            "{:?}",
-            Config {
-                token_secret: secret
-            }
-        );
-        assert!(!printed.contains("s3cret"), "{printed}");
     }
 
     #[test]

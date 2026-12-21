@@ -10,3 +10,7 @@
 /python/.venv/
 __pycache__/
 *.pyc
+
+# The spore LICENSE, copied into each package by the release build
+/typescript/LICENSE
+/python/LICENSE

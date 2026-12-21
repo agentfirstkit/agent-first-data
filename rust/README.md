@@ -105,13 +105,44 @@ channel (`--x`, `--x-env`, `--x-file`, `--x-fd`, `--x-prompt`), and
 `Combination::group` makes them exclusive. The invocation hands over a
 `ValueSource` (`invocation.source(id)`); nothing has been read yet. Call
 `ValueSource::read()` for an ordinary value or `read_secret()` for a credential
-when it is needed. The latter returns
-`agent_first_data::value_source::SecretString`; its `Debug` and `Display`
-render `***`, and only `expose_secret()` reveals it at the boundary that needs
-it. Files must be regular files. Ordinary reads are capped at 16 MiB and keep
-trailing whitespace; `read_secret()` and terminal prompts are capped at 1 MiB.
+when it is needed. The latter returns a `SecretString` (below). Files must be
+regular files. Ordinary reads are capped at 16 MiB and keep trailing
+whitespace; `read_secret()` and terminal prompts are capped at 1 MiB.
 
 Canonical flags are `--stdout-file` and `--stderr-file`. They redirect the corresponding stream to an append-only file; stdout keeps the selected AFDATA output format, and stderr keeps native diagnostics such as panics and backtraces.
+
+## Secrets in memory
+
+`agent_first_data::secret::SecretString` holds a credential for as long as the
+process does. It is available without any Cargo feature. The `_secret` field
+suffix keeps a value out of rendered output; this type covers what the process
+does with it in between. Use both: `token_secret: SecretString`.
+
+- **Printing.** `Debug` and `Display` render `***`. `expose_secret()` is the
+  only way to the text; call it at the boundary that needs it.
+- **Reading in.** It implements `Deserialize` and accepts only a string. A
+  value of another type is rejected as `a non-string value` without quoting
+  it, so `{"pin_secret": 12345}` does not put the PIN in an error. In YAML an
+  unquoted `pin_secret: 0123` arrives as an integer and is rejected too, so
+  quote numeric-looking secrets (`pin_secret: "0123"`). Use
+  `Option<SecretString>` for an optional field.
+- **Sending out.** It does not implement `Serialize`. A payload that carries
+  the text says so on the field:
+  `#[serde(serialize_with = "agent_first_data::secret::serialize_exposed")]`.
+  The same function accepts `SecretString`, `&SecretString`,
+  `Option<SecretString>` and `Option<&SecretString>`.
+- **Comparing.** There is no `==`. `ct_eq` compares two values in time that
+  does not depend on where they differ; their length is not hidden. Compare
+  passwords through a password hashing function, never directly.
+- **Dropping.** The buffer the value owns is zeroed on drop, and every clone is
+  zeroed separately. Copies made before the value was constructed (a request
+  body, an environment block) and buffers a format keeps while deserializing
+  are outside its reach.
+- With the `schemars` feature it has the JSON Schema of a string.
+
+Go, Python and TypeScript have no counterpart: their strings can be neither
+wiped nor kept from printing, so there the `_secret` suffix is the whole
+protection.
 
 ## Behavior Notes
 
