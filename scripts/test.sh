@@ -499,7 +499,17 @@ run_e2e() {
   afdata_log info "Closed reader is success in every SDK"
   AFDATA_PYTOOL="$PYTOOL" afdata_call "$ROOTPATH/tests/closed_reader_e2e.sh"
   afdata_log info "Bash authoring kit"
+  # The tests start every script with the first bash on PATH. The kit promises
+  # Bash 3.2, which macOS keeps in /bin behind a newer one, so run both.
   bash "$ROOTPATH/tests/bash_e2e.sh"
+  local oldest="${OLDEST_BASH:-/bin/bash}" shim
+  # shellcheck disable=SC2016
+  if [ "$("$oldest" -c 'echo "$BASH_VERSION"')" != "$(bash -c 'echo "$BASH_VERSION"')" ]; then
+    afdata_mktemp -d shim
+    ln -s "$oldest" "$shim/bash"
+    afdata_log info "Bash authoring kit on the oldest Bash"
+    PATH="$shim:$PATH" bash "$ROOTPATH/tests/bash_e2e.sh"
+  fi
   afdata_log info "Help formats describe one surface"
   afdata_call "$SCRIPT_DIR/validate_help_formats_agree.sh" "$AFDATA_BIN"
 }

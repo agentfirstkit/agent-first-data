@@ -698,6 +698,29 @@ for declaration in "missing" "count" "mode" "token" ""; do
   esac
 done
 
+# Every helper that takes a slice of its arguments keeps the words apart under
+# any IFS of the script. Bash 3.2 joins them when IFS has no space in it.
+printf '{"a":"1","b":"2 3"}' > "$TEST_TMP/slices.json"
+# shellcheck disable=SC2016
+sliced="$(SLICE_FILE="$TEST_TMP/slices.json" AFDATA_BIN="$AFDATA_BIN" AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=stdout bash -c '
+  set -euo pipefail
+  source "$1"
+  shift
+  IFS=,
+  afdata_args_begin "slices.sh [OPTIONS]"
+  afdata_args_enum color --color COLOR "Color" red red green blue
+  afdata_args_list name --name NAME "Name"
+  afdata_args_parse "$@"
+  afdata_log info "log" --field a --text=1 --field b --text=2
+  afdata_progress "progress" --field a --text=1 --field b --text=2
+  afdata_into rows values "$SLICE_FILE" /a /b
+  [ "${#rows[@]}" -eq 2 ]
+  afdata_result --json "{\"color\":\"$color\",\"name_count\":${#name[@]}}" --trace "{}"
+' bash "$ROOTPATH/bash/afdata.sh" --color blue --name "a b" --name c)" \
+  || fail "a helper joined its arguments under IFS=,"
+grep -q '"color":"blue","name_count":2' <<<"$sliced" || fail "sliced arguments gave: $sliced"
+[ "$(grep -c '"a":"1","b":"2"' <<<"$sliced")" -eq 2 ] || fail "event fields were joined: $sliced"
+
 # A source's variable holds the value, wherever the caller kept it. IFS is the
 # script's own business and must not change how the declaration is read.
 # shellcheck disable=SC2016

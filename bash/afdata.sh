@@ -194,12 +194,17 @@ _afdata_is_value_option() {
   return 1
 }
 
+# Bash 3.2 joins the words of a slice such as "${@:3}" when IFS has no space in
+# it. IFS belongs to the script that loaded this kit, so every function that
+# takes a slice sets its own.
+
 # What follows a helper's own arguments is nothing, or starts with an option.
 _afdata_options_valid() {
   [ "$#" -eq 0 ] || _afdata_is_event_option "$1"
 }
 
 afdata_log() {
+  local IFS=' '
   local usage="usage: afdata_log <debug|info|warn|error> <MESSAGE> [--field <NAME> <VALUE>]... [EMIT OPTION]..."
   if [ "$#" -lt 2 ] || [ -z "$2" ] || ! _afdata_options_valid "${@:3}"; then
     _afdata_function_error \
@@ -224,6 +229,7 @@ afdata_log() {
 # Emit one progress event. How far the work is goes in fields that name what
 # they count, such as `--field done_bytes --json="$n"`.
 afdata_progress() {
+  local IFS=' '
   if [ "$#" -lt 1 ] || [ -z "$1" ] || ! _afdata_options_valid "${@:2}"; then
     _afdata_function_error \
       "afdata_progress requires a nonempty MESSAGE, then only emit options such as --field" \
@@ -238,6 +244,7 @@ afdata_progress() {
 # Emit an event whose payload is one value: KIND, then a MESSAGE or one typed
 # value, with the options of `afdata emit`.
 _afdata_value_event() {
+  local IFS=' '
   local kind="$1" name="afdata_$1" child=false under="" take
   local value=() options=()
   shift
@@ -396,6 +403,7 @@ afdata_into() {
   local _afdata_internal_array="$1"
   local _afdata_internal_verb="$2"
   local _afdata_internal_tmp _afdata_internal_status=0 _afdata_internal_item
+  local IFS=' '
   shift 2
   eval "$_afdata_internal_array=()"
   _afdata_internal_tmp="$(mktemp)" || return 1
@@ -1139,6 +1147,7 @@ afdata_args_source() {
     return 2
   fi
   local _afdata_internal_channel _afdata_internal_channels=" "
+  local IFS=' '
   for _afdata_internal_channel in "${@:5}"; do
     case "$_afdata_internal_channel" in
       argv | env | file | fd | prompt) ;;
@@ -1170,6 +1179,7 @@ afdata_args_enum() {
     return 2
   fi
   local _afdata_internal_choice _afdata_internal_choices="" _afdata_internal_known=false
+  local IFS=' '
   [ -n "$5" ] || _afdata_internal_known=true
   for _afdata_internal_choice in "${@:6}"; do
     if [ -z "$_afdata_internal_choice" ]; then
@@ -1716,6 +1726,7 @@ afdata_args_parse() {
   # application variable with that name on Bash 3.2 (which lacks namerefs).
   local _afdata_internal_field _afdata_internal_count _afdata_internal_id _afdata_internal_arity
   local _afdata_internal_value
+  local IFS=' '
   _AFDATA_ARGS_PHASE=parsed
   _afdata_args_resolve "$@" || exit $?
   if [ "${_AFDATA_ARGS_OUTCOME[0]}" = text ]; then
