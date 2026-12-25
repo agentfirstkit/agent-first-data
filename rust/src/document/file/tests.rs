@@ -213,6 +213,7 @@ fn create_atomic_applies_requested_private_mode() {
     assert_eq!(mode, 0o640);
 }
 
+#[cfg(unix)]
 #[test]
 fn create_atomic_rejects_invalid_permission_bits_before_writing() {
     let dir = tempfile::tempdir().unwrap();

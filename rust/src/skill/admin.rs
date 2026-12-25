@@ -311,7 +311,7 @@ pub enum SkillErrorKind {
     Refused(Vec<SkillRefusal>),
     /// A target could not be read or changed. The code is the one this failure
     /// has everywhere else.
-    File(FileError),
+    File(Box<FileError>),
 }
 
 impl SkillErrorKind {
@@ -350,7 +350,7 @@ impl std::fmt::Display for SkillError {
 impl std::error::Error for SkillError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.kind {
-            SkillErrorKind::File(error) => Some(error),
+            SkillErrorKind::File(error) => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -366,7 +366,7 @@ impl From<FileError> for SkillError {
             error.hint()
         };
         let (message, hint) = (error.to_string(), hint.map(str::to_owned));
-        Self::new(SkillErrorKind::File(error), message, hint)
+        Self::new(SkillErrorKind::File(Box::new(error)), message, hint)
     }
 }
 
@@ -376,7 +376,7 @@ impl From<FileError> for SkillError {
 impl From<&SkillError> for ErrorBuilder {
     fn from(error: &SkillError) -> Self {
         let builder = match &error.kind {
-            SkillErrorKind::File(file) => Self::from(file),
+            SkillErrorKind::File(file) => Self::from(file.as_ref()),
             // What was found on disk may change; the others are settled.
             SkillErrorKind::Refused(refusals) => json_error(error.kind.code(), &error.message)
                 .field("refusals", serde_json::json!(refusals)),

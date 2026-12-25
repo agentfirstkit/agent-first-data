@@ -149,7 +149,7 @@ mod exclusive {
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn call(from: &CString, to: &CString) -> i64 {
+    fn call(from: &CString, to: &CString) -> libc::c_long {
         // The system call itself: not every libc wraps it.
         // SAFETY: both paths are NUL-terminated and outlive the call, and the
         // other arguments are the ones renameat2(2) documents.
@@ -162,7 +162,6 @@ mod exclusive {
                 to.as_ptr(),
                 libc::RENAME_NOREPLACE,
             )
-            .into()
         }
     }
 }

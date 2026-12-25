@@ -170,6 +170,25 @@ check_doc_afdata_here_string_loops() {
   fi
 }
 
+# Lint the code this host never compiles. Each CI leg lints its own platform, so
+# only a local run needs the others; without this a platform error is first seen
+# after the push.
+lint_other_platforms() {
+  [ -z "${CI:-}" ] || return 0
+  local host installed target
+  host="$(rustc --print host-tuple)"
+  installed="$(rustup target list --installed)"
+  for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin; do
+    [ "$target" != "$host" ] || continue
+    if ! grep -qxF "$target" <<<"$installed"; then
+      afdata_error rust_target_missing "a platform this crate ships for cannot be checked here" \
+        "run \`rustup target add $target\`" --field target --text="$target" || return 1
+    fi
+    afdata_log info "Rust clippy for another platform" --field target --text="$target"
+    (cd "$ROOTPATH" && afdata_run cargo clippy --quiet --all-targets --all-features --target "$target" -- -D warnings)
+  done
+}
+
 run_static() {
   (cd "$ROOTPATH" && afdata_run python3 scripts/generate_slug_table.py --check)
   afdata_log info "Rust (fmt + clippy)"
@@ -181,6 +200,7 @@ run_static() {
   # The other half — the core not reaching back into AFDATA — is
   # validate_cli_core_boundary.sh.
   (cd "$ROOTPATH" && afdata_run cargo clippy --quiet --no-default-features -- -D warnings)
+  lint_other_platforms
   afdata_log info "Bash (syntax + ShellCheck)"
   # The kit advertises Bash 3.2+, so check it against the oldest bash present
   # rather than whichever one is first on PATH. On macOS /bin/bash is 3.2 while
