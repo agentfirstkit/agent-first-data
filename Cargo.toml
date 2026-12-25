@@ -1,6 +1,6 @@
 [package]
 name = "agent-first-data"
-version = "0.45.0"
+version = "0.45.1"
 edition = "2024"
 rust-version = "1.100"
 description = "Self-describing data and structured CLI contracts for AI agents — field-name suffixes for units and secrets, the afdata CLI for rendering, validation, path guards, and reading or editing structured documents (JSON, TOML, YAML, dotenv, INI, Markdown), plus libraries for Rust, Go, Python, TypeScript, and Bash."
@@ -112,7 +112,7 @@ pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 # XML reader this crate uses itself: its own reading accepts a file that ends
 # early, drops an entity it does not know, and names no line.
 plist = { version = "1", default-features = false, optional = true }
-quick-xml = { version = "0.42", default-features = false, optional = true }
+quick-xml = { version = "0.43", default-features = false, optional = true }
 
 jsonschema = { version = "0.67", default-features = false, optional = true }
 schemars = { version = "1.2", default-features = false, optional = true }

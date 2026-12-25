@@ -75,6 +75,12 @@ jobs:
         shell: bash
         run: ./scripts/test.sh all
 
+      # Not part of `all`, which must leave nothing in a developer's trash.
+      - name: Trash command of macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: ./scripts/test.sh trash
+
   # The floor is the Python macOS ships, so that interpreter itself runs the
   # suite: a newer one accepts syntax and library calls the floor does not.
   python-floor:

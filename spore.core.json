@@ -2,7 +2,7 @@
   "$schema": "https://cmn.dev/schemas/v1/spore-core.json",
   "id": "agent-first-data",
   "name": "Agent-First Data",
-  "version": "0.45.0",
+  "version": "0.45.1",
   "domain": "agentfirstkit.com",
   "key": "ed25519.BwbSzqdDYyMN1pPW5snRk3afrJAovHn8aueMvDpfNKVw",
   "synopsis": "Self-describing data and structured CLI contracts for AI agents — field-name suffixes for units and secrets, the afdata CLI for rendering, validation, path guards, and reading or editing structured documents (JSON, TOML, YAML, dotenv, INI, Markdown), plus libraries for Rust, Go, Python, TypeScript, and Bash.",
@@ -13,12 +13,11 @@
   ],
   "license": "MIT",
   "mutations": [
-    "Added afdata file and text commands that copy, rename, remove, trash and replace exactly as stated or fail",
-    "Added afdata edit to change several values in one atomic write",
-    "Refused written values that contradict their field name's suffix",
-    "Added the data event kind for output that arrives in pieces, and JSON Lines input",
-    "Judged every Bash script's command line against one registry with afdata cli resolve",
-    "Limited lint to what names declare and made Plain output original keys with JSON values"
+    "Reported a file the macOS trash took as trashed instead of failing",
+    "Kept JSON Pointers intact in Git Bash that reports itself as cygwin",
+    "Kept Bash kit arguments apart on Bash 3.2 under any IFS",
+    "Linked the Linux binaries statically, so one file runs on every distribution; archives are now named linux-musl",
+    "Boxed the FileError inside the Rust SkillErrorKind::File variant, which code that builds or moves out of it must adapt to"
   ],
   "bonds": [],
   "tree": {

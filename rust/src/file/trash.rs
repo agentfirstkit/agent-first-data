@@ -88,7 +88,9 @@ fn send(path: &Path) -> Result<(), FileError> {
     const ENTRY_POINTS: [&[&str]; 3] = [&["trash"], &["gio", "trash"], &["trash-put"]];
     for words in ENTRY_POINTS {
         let mut command = Command::new(words[0]);
-        command.args(&words[1..]).arg("--").arg(path);
+        // No `--`: the `trash` of macOS takes it for a file name. A checked path is absolute,
+        // so it never reads as an option.
+        command.args(&words[1..]).arg(path);
         let Some(output) = run(path, &mut command)? else {
             continue;
         };

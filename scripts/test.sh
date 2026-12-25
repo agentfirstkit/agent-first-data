@@ -60,13 +60,13 @@ source /dev/stdin <<<"$_AFDATA_BASH_SOURCE"
 unset _AFDATA_BASH_SOURCE
 
 afdata_args_begin "scripts/test.sh [MODE]"
-afdata_args_positional mode MODE "static, go, unit, e2e, bench, or all (the default)" optional
+afdata_args_positional mode MODE "static, go, unit, e2e, bench, trash (macOS; leaves a file in the trash), or all (the default)" optional
 afdata_args_parse "$@"
 mode="${mode:-all}"
 case "$mode" in
-  static | go | unit | e2e | bench | all) ;;
+  static | go | unit | e2e | bench | trash | all) ;;
   *)
-    afdata_error invalid_test_mode "MODE must be static, go, unit, e2e, bench, or all" || exit 2
+    afdata_error invalid_test_mode "MODE must be static, go, unit, e2e, bench, trash, or all" || exit 2
     ;;
 esac
 
@@ -178,7 +178,7 @@ lint_other_platforms() {
   local host installed target
   host="$(rustc --print host-tuple)"
   installed="$(rustup target list --installed)"
-  for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin; do
+  for target in x86_64-unknown-linux-musl x86_64-pc-windows-msvc aarch64-apple-darwin; do
     [ "$target" != "$host" ] || continue
     if ! grep -qxF "$target" <<<"$installed"; then
       afdata_error rust_target_missing "a platform this crate ships for cannot be checked here" \
@@ -542,6 +542,12 @@ case "$mode" in
     ;;
   bench)
     run_bench
+    ;;
+  trash)
+    if [ "$(uname -s)" != Darwin ]; then
+      afdata_error trash_test_unsupported "The trash test needs the trash command of macOS" || exit 2
+    fi
+    (cd "$ROOTPATH" && afdata_run cargo test --test cli_file trash_reaches_the_macos_trash -- --ignored --exact)
     ;;
   all)
     run_static

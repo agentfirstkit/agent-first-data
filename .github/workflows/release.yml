@@ -27,10 +27,10 @@ jobs:
             target: x86_64-apple-darwin
             archive: tar
           - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
             archive: tar
           - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
             archive: tar
           - os: windows-2025
             target: x86_64-pc-windows-msvc
@@ -80,6 +80,11 @@ jobs:
             ARCHIVE="afdata-${TAG}-${TARGET}.tar.gz"
             tar -czf "$ARCHIVE" -C "$BIN_DIR" afdata
           fi
+          # A musl build is one file for every distribution only while nothing in it
+          # needs the loader of the machine that built it.
+          case "$TARGET" in
+          *-linux-*) file "$BIN_DIR/afdata" | grep -qE "static(ally|-pie) linked" ;;
+          esac
           "$BIN_DIR/afdata" --version | grep -q "\"version\":\"${TAG#v}\""
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           # Take the digest and write the line, rather than letting each

@@ -59,8 +59,9 @@ afdata_cli() {
   # With FILE first, only that operand needs translation. `text` is the same:
   # the text itself may begin with `/`. Keep other native commands (including
   # `file`, whose operands are all paths) on their normal argument conversion.
+  # Git Bash calls itself either name, depending on its version.
   case "$OSTYPE" in
-    msys*)
+    msys*|cygwin*)
       case "${1:-}" in
         add|count|edit|get|has|keys|paths|read|set|type|unset|value|values)
           local verb="$1" file="${2:-}"
@@ -1626,7 +1627,7 @@ _afdata_args_resolve() {
   fi
   if [ -n "$_afdata_internal_operand" ]; then
     case "$OSTYPE" in
-      msys*) _afdata_internal_operand="$(cygpath -m -- "$_afdata_internal_operand")" ;;
+      msys*|cygwin*) _afdata_internal_operand="$(cygpath -m -- "$_afdata_internal_operand")" ;;
     esac
   fi
   _AFDATA_ARGS_OUTCOME=()

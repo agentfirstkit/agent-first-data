@@ -223,21 +223,27 @@ afdata_cli shell bash > "$TEST_TMP/kit.sh"
 cat > "$TEST_TMP/msys-argv" <<'STUB'
 #!/usr/bin/env bash
 source "${0%/*}/kit.sh"
-OSTYPE=msys
+OSTYPE="$1"
+shift
 AFDATA_BIN="${0%/*}/argv-probe"
 unset MSYS2_ARG_CONV_EXCL
 "$@"
 STUB
-for msys_verb in emit lint render object array; do
-  actual="$(bash "$TEST_TMP/msys-argv" afdata_cli "$msys_verb" x --foreign-at /rows -- --foreign-at /kept)"
-  [ "$actual" = "--foreign-at=|$msys_verb|x|--foreign-at=/rows|--|--foreign-at|/kept|" ] \
-    || fail "afdata_cli $msys_verb left a pointer to Git Bash: $actual"
+# Git Bash calls itself either name, depending on its version.
+for git_bash in msys cygwin; do
+  for msys_verb in emit lint render object array; do
+    actual="$(bash "$TEST_TMP/msys-argv" "$git_bash" afdata_cli "$msys_verb" x --foreign-at /rows -- --foreign-at /kept)"
+    [ "$actual" = "--foreign-at=|$msys_verb|x|--foreign-at=/rows|--|--foreign-at|/kept|" ] \
+      || fail "afdata_cli $msys_verb left a pointer to $git_bash: $actual"
+  done
+  actual="$(bash "$TEST_TMP/msys-argv" "$git_bash" afdata_cli value file.json /name)"
+  [ "$actual" = "*|value|file.json|/name|" ] || fail "afdata_cli value left a pointer to $git_bash: $actual"
+  actual="$(bash "$TEST_TMP/msys-argv" "$git_bash" afdata_log info hi --foreign-at /rows)"
+  case "$actual" in
+    *"|--foreign-at=/rows|"*) ;;
+    *) fail "afdata_log left a pointer to $git_bash: $actual" ;;
+  esac
 done
-actual="$(bash "$TEST_TMP/msys-argv" afdata_log info hi --foreign-at /rows)"
-case "$actual" in
-  *"|--foreign-at=/rows|"*) ;;
-  *) fail "afdata_log left a pointer to Git Bash: $actual" ;;
-esac
 
 actual="$(afdata_data --text=--json --trace '{"page":1}')"
 [ "$actual" = '{"data":"--json","kind":"data","trace":{"page":1}}' ] || fail "afdata_data --text emitted $actual"
@@ -742,7 +748,7 @@ sourced() {
 }
 printf 'line one\nline two\n' > "$TEST_TMP/body.txt"
 body_file="$TEST_TMP/body.txt"
-case "$OSTYPE" in msys*) body_file="$(cygpath -m "$body_file")" ;; esac
+case "$OSTYPE" in msys*|cygwin*) body_file="$(cygpath -m "$body_file")" ;; esac
 actual="$(sourced)"; [ "$actual" = "||false" ] || fail "absent sources are not empty: $actual"
 actual="$(sourced --token-secret-env SOURCE_TOKEN --body 'a  b' --verbose)"
 [ "$actual" = "token-canary|a  b|true" ] || fail "sources gave '$actual'"
@@ -1992,7 +1998,7 @@ printf '%s' '{"names":["a","b\nc",""],"obj":{"x":1,"y":2},"empty":[]}' > "$into_
 # The test driver normally disables MSYS conversion. Exercise the kit with
 # normal Git Bash defaults and a POSIX filename in the same invocation.
 case "$OSTYPE" in
-  msys*)
+  msys*|cygwin*)
     (
       unset MSYS2_ARG_CONV_EXCL
       posix_input="$(cygpath -u "$into_doc")"

@@ -615,8 +615,8 @@ fn a_partly_removed_directory_says_so_and_can_be_finished() {
 }
 
 /// The entry point is a stub on PATH: what is tested is which one is called,
-/// with what, and how its answer is read. A desktop's own trash is not this
-/// crate's to test, and nothing here may fill it.
+/// with what, and how its answer is read. That the system's own command takes
+/// what it is given is `trash_reaches_the_macos_trash`.
 #[cfg(unix)]
 #[test]
 fn trash_calls_the_first_entry_point_there_is_and_believes_only_the_result() {
@@ -648,7 +648,7 @@ fn trash_calls_the_first_entry_point_there_is_and_believes_only_the_result() {
     assert_eq!(result["result"]["code"], "file_trashed");
     assert_eq!(result["result"]["changed"], true);
     let victim = fs::canonicalize(dir.temp.path()).unwrap().join("victim");
-    assert_eq!(dir.text("log"), format!("-- {} ", victim.display()));
+    assert_eq!(dir.text("log"), format!("{} ", victim.display()));
 
     // Nothing there: nothing is called.
     fs::remove_file(dir.at("log")).unwrap();
@@ -659,7 +659,7 @@ fn trash_calls_the_first_entry_point_there_is_and_believes_only_the_result() {
     dir.write("victim", "x");
     stub("gio", take);
     assert!(trash().status.success());
-    assert!(dir.text("log").starts_with("trash -- "));
+    assert_eq!(dir.text("log"), format!("trash {} ", victim.display()));
 
     dir.write("victim", "x");
     stub("trash", "exit 0");
@@ -670,6 +670,25 @@ fn trash_calls_the_first_entry_point_there_is_and_believes_only_the_result() {
     assert_eq!(dir.text("victim"), "x");
     stub("trash", "/bin/rm victim; exit 3");
     code(1, "trash_incomplete");
+}
+
+/// A stub takes whatever it is given; the system's own command need not.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "leaves a file in the trash of whoever runs it; run through scripts/test.sh trash"]
+fn trash_reaches_the_macos_trash() {
+    let dir = Dir::new();
+    dir.write("afdata-trash-test", "x");
+    let output = dir
+        .command(&["file", "trash", "afdata-trash-test"])
+        .env("PATH", "/usr/bin")
+        .output()
+        .unwrap();
+    let result: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+    assert_eq!(result["result"]["code"], "file_trashed");
+    assert_eq!(result["result"]["changed"], true);
+    assert!(dir.names().is_empty());
 }
 
 #[cfg(windows)]
