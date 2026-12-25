@@ -3,15 +3,17 @@
 //! `paths`).
 
 use super::{
-    CommandError, DocumentOptions, checked_path, encode, file_argument, finish_raw,
-    holds_protected, output_format, requested, usage_stop,
+    CommandError, DocumentOptions, REVEAL, at_document_path, checked_path, encode, file_argument,
+    finish_raw, holds_protected, output_format, requested,
 };
 use crate::arguments::{optional_string, repeated_strings};
+use crate::input::{named_input, read_document};
+use agent_first_data::cli::{CliStop, ProcessEmitter, ResolvedInvocation};
 use agent_first_data::document::{
     Addressing, DocumentError, Format as DocumentFormat, PathStep, Value as DocumentValue,
     ValueType, children, join_path, locate_with_route, parse_path, value_from_type,
 };
-use agent_first_data::{CliStop, ProcessEmitter, Redactor, ResolvedInvocation};
+use agent_first_data::{Names, Redactor};
 use std::path::PathBuf;
 
 pub(crate) enum Read {
@@ -28,7 +30,7 @@ pub(crate) enum Read {
         each: Option<String>,
         fallback: Option<String>,
         missing_ok: bool,
-        null_separated: bool,
+        nul_separated: bool,
     },
     Has,
     Type,
@@ -38,7 +40,7 @@ pub(crate) enum Read {
     Children {
         full_paths: bool,
         missing_ok: bool,
-        null_separated: bool,
+        nul_separated: bool,
     },
 }
 
@@ -65,7 +67,7 @@ pub(crate) fn bind(invocation: &ResolvedInvocation) -> Result<ReadCommand, CliSt
     let path = if invocation.action_id() != "values" && invocation.declares("path") {
         invocation
             .optional_text("path")?
-            .map(checked_path)
+            .map(|path| checked_path("PATH", path))
             .transpose()?
     } else {
         None
@@ -74,13 +76,13 @@ pub(crate) fn bind(invocation: &ResolvedInvocation) -> Result<ReadCommand, CliSt
         "get" => Read::Get,
         "read" => Read::Document {
             to: output_format(invocation)?,
-            fallback: if invocation.declares("default") {
+            fallback: if invocation.declares("default_json") {
                 invocation
-                    .optional_json_text("default")?
+                    .optional_json_text("default_json")?
                     .map(|text| {
                         value_from_type(ValueType::Json, Some(text)).map_err(|_| {
                             CliStop::invalid_argument(
-                                "--default must contain valid JSON",
+                                "--default-json must contain valid JSON",
                                 "run `afdata read --help`",
                             )
                         })
@@ -95,21 +97,24 @@ pub(crate) fn bind(invocation: &ResolvedInvocation) -> Result<ReadCommand, CliSt
         },
         "values" => {
             let checked = |paths: Vec<String>| -> Result<Vec<String>, CliStop> {
-                paths.iter().map(|path| checked_path(path)).collect()
+                paths
+                    .iter()
+                    .map(|path| checked_path("PATH", path))
+                    .collect()
             };
             Read::Values {
                 paths: checked(repeated_strings(invocation, "path")?)?,
                 each: if invocation.declares("each") {
                     invocation
                         .optional_text("each")?
-                        .map(checked_path)
+                        .map(|path| checked_path("--each", path))
                         .transpose()?
                 } else {
                     None
                 },
                 fallback: fallback_text(invocation)?,
                 missing_ok: flag(invocation, "missing_ok")?,
-                null_separated: flag(invocation, "null")?,
+                nul_separated: flag(invocation, "nul")?,
             }
         }
         "has" => Read::Has,
@@ -120,7 +125,7 @@ pub(crate) fn bind(invocation: &ResolvedInvocation) -> Result<ReadCommand, CliSt
         action => Read::Children {
             full_paths: action == "paths",
             missing_ok: flag(invocation, "missing_ok")?,
-            null_separated: flag(invocation, "null")?,
+            nul_separated: flag(invocation, "nul")?,
         },
     };
     let fallback_for_root = match &read {
@@ -135,8 +140,9 @@ pub(crate) fn bind(invocation: &ResolvedInvocation) -> Result<ReadCommand, CliSt
         Read::Get | Read::Has | Read::Type => false,
     };
     if fallback_for_root {
-        return Err(usage_stop(
+        return Err(CliStop::invalid_argument(
             "the document root is never missing, so it takes no fallback",
+            "name a PATH, or leave the fallback out",
         ));
     }
     let options = DocumentOptions::from_invocation(invocation)?;
@@ -190,12 +196,10 @@ fn secret_refused(path: &str, what: &str) -> CommandError {
         format!("path `{path}`")
     };
     CommandError::runtime("document_secret_redacted", format!("{subject} {what}"))
+        .field("path", path)
 }
 
 impl Reading<'_> {
-    /// The value at `path` with its route. A protected name on the route is
-    /// refused here, before existence is answered, so a structural question
-    /// cannot probe a secret subtree.
     /// Whether `path` goes strictly below a protected value that is there.
     fn lies_beneath_secret(&self, path: &str) -> Result<bool, CommandError> {
         let segments = parse_path(path)?;
@@ -213,16 +217,38 @@ impl Reading<'_> {
         Ok(false)
     }
 
+    /// The value at `path` with its route.
+    ///
+    /// A secret's name and whether it is set are public, as `get` and `keys`
+    /// show them. What it holds is not: its content, its type, and anything
+    /// beneath it, present or absent. A null secret is an absent one and
+    /// protects nothing.
     fn locate(
         &self,
         path: &str,
         reveal: bool,
     ) -> Result<(Vec<PathStep>, Result<&DocumentValue, DocumentError>), CommandError> {
-        let (route, found) = locate_with_route(&self.root, path, self.addressing)?;
-        if !reveal && self.redactor.is_secret_path(&route) {
+        let (route, found) = self.place(path, reveal)?;
+        if !reveal
+            && found.as_ref().is_ok_and(|value| !value.is_null())
+            && self.redactor.is_secret_path(&route)
+        {
             return Err(secret_refused(path, "names a secret"));
         }
         Ok((route, found))
+    }
+
+    /// [`locate`](Self::locate) for a question the public half answers: only a
+    /// path beneath a secret is refused.
+    fn place(
+        &self,
+        path: &str,
+        reveal: bool,
+    ) -> Result<(Vec<PathStep>, Result<&DocumentValue, DocumentError>), CommandError> {
+        if !reveal && self.lies_beneath_secret(path)? {
+            return Err(secret_refused(path, "lies beneath a secret"));
+        }
+        Ok(locate_with_route(&self.root, path, self.addressing)?)
     }
 
     /// [`locate`](Self::locate) for a read that `--reveal-secret` can lift.
@@ -232,13 +258,9 @@ impl Reading<'_> {
     ) -> Result<(Vec<PathStep>, Result<&DocumentValue, DocumentError>), CommandError> {
         self.locate(path, self.reveal_secret)
             .map_err(|error| match error {
-                CommandError::Runtime {
-                    code: code @ "document_secret_redacted",
-                    message,
-                } => CommandError::Runtime {
-                    code,
-                    message: format!("{message}; pass --reveal-secret"),
-                },
+                CommandError::Runtime(ref stated) if stated.code == "document_secret_redacted" => {
+                    error.hint(REVEAL)
+                }
                 other => other,
             })
     }
@@ -248,16 +270,18 @@ impl Reading<'_> {
     fn child_names(
         &self,
         path: &str,
+        route: &[PathStep],
         value: &DocumentValue,
         reveal: bool,
     ) -> Result<Vec<String>, CommandError> {
         let names = children(&self.root, path, self.addressing)?;
         if !reveal
             && matches!(value, DocumentValue::Array(_))
-            && let Some(field) = self.identity_field(path)?
+            && let Some(identity) = self.addressing.identity_at(&parse_path(path)?, route)
         {
             let protected = names.iter().any(|name| {
-                let mut route = vec![PathStep::Element, PathStep::Field(field.to_owned())];
+                let mut route = route.to_vec();
+                route.extend([PathStep::Element, PathStep::Field(identity.field.clone())]);
                 let name = DocumentValue::String(name.clone());
                 holds_protected(&self.redactor, &mut route, &name)
             });
@@ -271,17 +295,6 @@ impl Reading<'_> {
         Ok(names)
     }
 
-    /// The declared identity field of the array at `path`.
-    fn identity_field(&self, path: &str) -> Result<Option<&str>, CommandError> {
-        let segments = parse_path(path)?;
-        Ok(self
-            .addressing
-            .identities
-            .iter()
-            .find(|identity| parse_path(identity.at).is_ok_and(|at| at == segments))
-            .map(|identity| identity.field))
-    }
-
     fn deliver(
         &self,
         route: &mut Vec<PathStep>,
@@ -289,10 +302,7 @@ impl Reading<'_> {
         path: &str,
     ) -> Result<(), CommandError> {
         if !self.reveal_secret && holds_protected(&self.redactor, route, value) {
-            return Err(secret_refused(
-                path,
-                "holds protected data; pass --reveal-secret",
-            ));
+            return Err(secret_refused(path, "holds protected data").hint(REVEAL));
         }
         Ok(())
     }
@@ -306,8 +316,10 @@ impl Reading<'_> {
                 None => {
                     return Err(CommandError::runtime(
                         "document_null_value",
-                        format!("path `{path}` is null; pass --default-text to replace it"),
-                    ));
+                        format!("path `{path}` is null"),
+                    )
+                    .field("path", path)
+                    .hint("pass --default-text TEXT to replace it"));
                 }
             },
             Ok(value) => value,
@@ -321,11 +333,11 @@ impl Reading<'_> {
         if matches!(value, DocumentValue::Array(_) | DocumentValue::Object(_)) {
             return Err(CommandError::runtime(
                 "document_not_scalar",
-                format!(
-                    "path `{path}` is a collection, not a scalar; list its children with `keys` \
-                     or read it whole with `read`"
-                ),
-            ));
+                format!("path `{path}` is a collection, not a scalar"),
+            )
+            .field("path", path)
+            .field("actual_kind", value.kind_name())
+            .hint("list its children with `keys` or read it whole with `read`"));
         }
         self.deliver(&mut route, value, path)?;
         scalar_bytes(value, path)
@@ -352,44 +364,35 @@ fn scalar_bytes(value: &DocumentValue, path: &str) -> Result<Vec<u8>, CommandErr
     Ok(text.into_bytes())
 }
 
-fn kind(value: &DocumentValue) -> &'static str {
-    match value {
-        DocumentValue::Object(_) => "object",
-        DocumentValue::Array(_) => "array",
-        DocumentValue::String(_) => "string",
-        DocumentValue::Integer(_)
-        | DocumentValue::Unsigned(_)
-        | DocumentValue::Float(_)
-        | DocumentValue::Number(_) => "number",
-        DocumentValue::Bool(_) => "boolean",
-        DocumentValue::Null => "null",
-    }
-}
-
-/// Records framed by newline or NUL. A record that would split is refused
-/// before any byte is written.
-fn frame(records: &[(String, Vec<u8>)], null_separated: bool) -> Result<Vec<u8>, CommandError> {
-    let separator = if null_separated { 0 } else { b'\n' };
+/// Records framed by newline or NUL, each with the path it was read at, which
+/// `subject` puts in words. One that would split is refused before any byte is
+/// written, and so is a NUL on a line, which a shell reader loses.
+fn frame(
+    records: &[(String, Vec<u8>)],
+    nul_separated: bool,
+    subject: impl Fn(&str) -> String,
+) -> Result<Vec<u8>, CommandError> {
+    let separator = if nul_separated { 0 } else { b'\n' };
     let mut out = Vec::new();
     for (path, bytes) in records {
-        if bytes.contains(&separator) {
-            return Err(if null_separated {
-                CommandError::runtime(
-                    "document_unframeable_value",
-                    format!("path `{path}` holds a NUL byte, which --null output cannot frame"),
-                )
-            } else {
-                CommandError::runtime(
-                    "document_multiline_value",
-                    format!(
-                        "path `{path}` holds a newline, which one-per-line output cannot frame; \
-                         pass --null"
-                    ),
-                )
-            });
-        }
-        out.extend_from_slice(bytes);
-        out.push(separator);
+        let (held, hint) = if bytes.contains(&0) {
+            (
+                "a NUL byte, which neither lines nor --nul can frame",
+                "read it as JSON with `get` or `read`",
+            )
+        } else if bytes.contains(&separator) {
+            ("a newline, which lines cannot frame", "pass --nul")
+        } else {
+            out.extend_from_slice(bytes);
+            out.push(separator);
+            continue;
+        };
+        return Err(CommandError::runtime(
+            "document_unframeable",
+            format!("{} holds {held}", subject(path)),
+        )
+        .field("path", path)
+        .hint(hint));
     }
     Ok(out)
 }
@@ -402,33 +405,35 @@ impl ReadCommand {
             read,
             options,
         } = self;
-        let (root, format) = match options.read(&file) {
+        let input = named_input(&file);
+        let document = match read_document(&input, options.input_format, options.max_bytes) {
             Ok(document) => document,
-            Err(error) => return finish_raw(Err(error.into()), &options, emitter),
+            Err(error) => return error.finish(Some(&input), emitter),
         };
-        let identities = options.identities();
+        let format = document.format();
         let reading = Reading {
-            root,
+            root: document.value().clone(),
             format,
-            addressing: options.addressing(format, &identities),
+            addressing: options.addressing(format),
             redactor: options.redactor(),
             reveal_secret: options.reveal_secret,
         };
         if matches!(read, Read::Get) {
-            emitter.set_options(options.output_options());
+            // The value arrives redacted by its own names. The rest of the
+            // envelope is afdata's, which the caller's declarations are not
+            // about.
+            emitter.set_redactor(
+                Redactor::new()
+                    .names(Names::new().foreign_at(
+                        ["result", "value"].map(|key| PathStep::Field(key.to_owned())),
+                    )),
+            );
             return match get(&reading, path.as_deref()) {
-                // The document form keeps YAML's non-finite numbers for the
-                // output formats that can say them.
-                Ok(payload) => match emitter.finish_document_result(payload) {
-                    Ok(code) => code,
-                    Err(error) => {
-                        CommandError::from(at_document_path(error, path.as_deref())).finish(emitter)
-                    }
-                },
-                Err(error) => error.finish(emitter),
+                Ok(payload) => emitter.finish_result(payload),
+                Err(error) => error.finish(Some(&input), emitter),
             };
         }
-        finish_raw(raw(&reading, path.as_deref(), read), &options, emitter)
+        finish_raw(raw(&reading, path.as_deref(), read), Some(&input), emitter)
     }
 }
 
@@ -449,50 +454,37 @@ fn require_container(path: &str, value: &DocumentValue) -> Result<(), CommandErr
     Err(CommandError::runtime(
         "document_not_container",
         format!(
-            "{subject} is a scalar ({}), which has no children; read it with `value`",
+            "{subject} is a scalar ({}), which has no children",
             value.kind_name()
         ),
-    ))
-}
-
-/// `get` reports a place in its envelope; name the place in the document.
-fn at_document_path(error: DocumentError, path: Option<&str>) -> DocumentError {
-    match error {
-        DocumentError::NonFiniteNumber { path: inner } => DocumentError::NonFiniteNumber {
-            path: format!(
-                "{}{}",
-                path.unwrap_or(""),
-                inner.strip_prefix("/value").unwrap_or(&inner)
-            ),
-        },
-        error => error,
-    }
+    )
+    .field("path", path)
+    .field("actual_kind", value.kind_name())
+    .hint("read it with `value`"))
 }
 
 /// The addressed value, redacted, with where it came from.
-fn get(reading: &Reading<'_>, path: Option<&str>) -> Result<DocumentValue, CommandError> {
-    let mut payload = std::collections::BTreeMap::new();
-    let text = |text: &str| DocumentValue::String(text.to_owned());
-    payload.insert("code".to_owned(), text("document"));
-    payload.insert("format".to_owned(), text(reading.format.cli_name()));
+fn get(reading: &Reading<'_>, path: Option<&str>) -> Result<serde_json::Value, CommandError> {
     let value = match path {
         Some(path) => {
-            payload.insert("path".to_owned(), text(path));
-            if reading.lies_beneath_secret(path)? {
-                // Present or not, typed or not: everything beneath a secret is
-                // answered alike.
-                text("***")
-            } else {
-                let (route, found) = locate_with_route(&reading.root, path, reading.addressing)?;
-                // A selected value loses its public field names under the
-                // envelope. Apply the original route before moving the node.
-                found?.redacted_at(&route, &reading.redactor)?
-            }
+            // A selected value is judged by the names on its way too.
+            let (route, found) = reading.place(path, false)?;
+            found?.redacted_at(&route, &reading.redactor)?
         }
-        None => reading.root.clone(),
+        None => reading.root.redacted_at(&[], &reading.redactor)?,
     };
-    payload.insert("value".to_owned(), value);
-    Ok(DocumentValue::Object(payload))
+    // Redacted first: a masked number is no longer one that JSON cannot hold.
+    let value = serde_json::Value::try_from(value)
+        .map_err(|error| at_document_path(error, path.unwrap_or("")))?;
+    let mut payload = serde_json::json!({
+        "code": "document",
+        "format": reading.format.cli_name(),
+        "value": value,
+    });
+    if let Some(path) = path {
+        payload["path"] = path.into();
+    }
+    Ok(payload)
 }
 
 fn raw(reading: &Reading<'_>, path: Option<&str>, read: Read) -> Result<Vec<u8>, CommandError> {
@@ -510,7 +502,7 @@ fn raw(reading: &Reading<'_>, path: Option<&str>, read: Read) -> Result<Vec<u8>,
                 (Err(error), Some(fallback)) if error.is_address_miss() => fallback,
                 (Err(error), _) => return Err(error.into()),
             };
-            encode(value, to)
+            encode(value, to, at)
         }
         Read::Value { fallback } => reading.scalar(at, fallback.as_deref()),
         Read::Values {
@@ -518,23 +510,25 @@ fn raw(reading: &Reading<'_>, path: Option<&str>, read: Read) -> Result<Vec<u8>,
             each,
             fallback,
             missing_ok,
-            null_separated,
+            nul_separated,
         } => {
             let targets = match each {
                 None => paths,
                 Some(each) => {
-                    let (_, found) = reading.disclosing(&each)?;
+                    let (route, found) = reading.disclosing(&each)?;
                     match found {
                         Err(error) if missing_ok && error.is_address_miss() => Vec::new(),
                         Ok(DocumentValue::Null) if missing_ok => Vec::new(),
                         Err(error) => return Err(error.into()),
                         Ok(value) => {
                             require_container(&each, value)?;
-                            let names = reading.child_names(&each, value, reading.reveal_secret)?;
+                            let names =
+                                reading.child_names(&each, &route, value, reading.reveal_secret)?;
                             let mut targets = Vec::with_capacity(paths.len() * names.len());
-                            for path in &paths {
-                                for name in &names {
-                                    targets.push(format!("{each}{}{path}", join_path(&[name])));
+                            for name in &names {
+                                let child = format!("{each}{}", join_path(&[name]));
+                                for path in &paths {
+                                    targets.push(format!("{child}{path}"));
                                 }
                             }
                             targets
@@ -549,10 +543,10 @@ fn raw(reading: &Reading<'_>, path: Option<&str>, read: Read) -> Result<Vec<u8>,
                     Ok((path, bytes))
                 })
                 .collect::<Result<Vec<_>, CommandError>>()?;
-            frame(&records, null_separated)
+            frame(&records, nul_separated, |path| format!("path `{path}`"))
         }
         Read::Has => {
-            let (_, found) = reading.locate(at, false)?;
+            let (_, found) = reading.place(at, false)?;
             match found {
                 Ok(_) => Ok(b"true".to_vec()),
                 Err(error) if error.is_address_miss() => Ok(b"false".to_vec()),
@@ -561,7 +555,7 @@ fn raw(reading: &Reading<'_>, path: Option<&str>, read: Read) -> Result<Vec<u8>,
         }
         Read::Type => {
             let (_, found) = reading.locate(at, false)?;
-            Ok(kind(found?).as_bytes().to_vec())
+            Ok(found?.kind_name().as_bytes().to_vec())
         }
         Read::Count { missing_ok } => {
             let (_, found) = reading.locate(at, false)?;
@@ -569,41 +563,26 @@ fn raw(reading: &Reading<'_>, path: Option<&str>, read: Read) -> Result<Vec<u8>,
                 Err(error) if missing_ok && error.is_address_miss() => Ok(b"0".to_vec()),
                 Ok(DocumentValue::Null) if missing_ok => Ok(b"0".to_vec()),
                 Err(error) => Err(error.into()),
-                Ok(value) if require_container(at, value).is_ok() => {
-                    Ok(children(&reading.root, at, reading.addressing)?
-                        .len()
-                        .to_string()
-                        .into_bytes())
+                Ok(value) => {
+                    require_container(at, value)?;
+                    let children = children(&reading.root, at, reading.addressing)?;
+                    Ok(children.len().to_string().into_bytes())
                 }
-                Ok(value) => require_container(at, value).map(|()| Vec::new()),
             }
         }
         Read::Children {
             full_paths,
             missing_ok,
-            null_separated,
+            nul_separated,
         } => {
-            let (_, found) = reading.locate(at, false)?;
-            match found {
+            let (route, found) = reading.locate(at, false)?;
+            let value = match found {
                 Err(error) if missing_ok && error.is_address_miss() => return Ok(Vec::new()),
                 Ok(DocumentValue::Null) if missing_ok => return Ok(Vec::new()),
-                Err(error) => return Err(error.into()),
-                Ok(value) => require_container(at, value)?,
-            }
-            // Validates the address before it is joined with a child name.
-            parse_path(at)?;
-            let (_, found) = reading.locate(at, false)?;
-            let names = reading.child_names(at, found?, false)?;
-            let unframeable = || {
-                CommandError::runtime(
-                    "document_unframeable_name",
-                    "a child name cannot be framed by the selected separator; use --null",
-                )
+                found => found?,
             };
-            // A NUL truncates a line in a shell reader, so neither framing takes one.
-            if names.iter().any(|name| name.contains('\0')) {
-                return Err(unframeable());
-            }
+            require_container(at, value)?;
+            let names = reading.child_names(at, &route, value, false)?;
             let records: Vec<(String, Vec<u8>)> = names
                 .into_iter()
                 .map(|name| {
@@ -615,7 +594,10 @@ fn raw(reading: &Reading<'_>, path: Option<&str>, read: Read) -> Result<Vec<u8>,
                     (at.to_string(), line.into_bytes())
                 })
                 .collect();
-            frame(&records, null_separated).map_err(|_| unframeable())
+            frame(&records, nul_separated, |path| match path {
+                "" => "a child name of the document root".to_owned(),
+                path => format!("a child name of `{path}`"),
+            })
         }
     }
 }

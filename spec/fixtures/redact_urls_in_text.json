@@ -22,14 +22,6 @@
     "expected": "api_key_secret=visible and user:pw@host/db stay untouched"
   },
   {
-    "name": "off policy leaves embedded url untouched",
-    "input": "see https://u:pw@h/?token_secret=abc",
-    "options": {
-      "policy": "Off"
-    },
-    "expected": "see https://u:pw@h/?token_secret=abc"
-  },
-  {
     "name": "quoted and angle-delimited urls",
     "input": "open \"https://u:pw@one/\" or <https://u:pw@two/>",
     "options": {},

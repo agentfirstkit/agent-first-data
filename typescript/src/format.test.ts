@@ -8,20 +8,19 @@ import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  jsonData,
   jsonError,
   jsonProgress,
   jsonLog,
   jsonResult,
-  EventBuildError,
   validateProtocolEvent,
   validateProtocolStream,
+  Violation,
+  ProtocolStreamInvalid,
+  type Redactor,
   redactedValue,
   redactedValueAt,
   isSecretPath,
-  RedactionPolicy,
-  PlainStyle,
-  type OutputOptions,
-  outputOptionsForPolicy,
   redactArgv,
   redactUrlSecrets,
   redactUrlsInText,
@@ -53,7 +52,7 @@ describe("arbitrary JSON extension names", () => {
     for (const builder of [
       jsonError("failed", "failed").field("__proto__", extension.__proto__),
       jsonError("failed", "failed").fields(extension),
-      jsonError("failed", "failed").extend(extension),
+      jsonError("failed", "failed").fields(new Map(Object.entries(extension))),
     ]) {
       const event = builder.build();
       const rendered = render(event, "json");
@@ -82,7 +81,7 @@ describe("builder contract fixtures", () => {
         case "bulk_non_object": builder.fields(1); break;
         case "reserved_field": builder.field("code", "other"); break;
         case "non_object_trace": builder.trace(1 as unknown as Record<string, JsonValue>); break;
-        case "serialization_failure": {
+        case "unsupported_value": {
           const circular: Record<string, unknown> = {};
           circular.self = circular;
           builder.field("bad", circular as unknown as JsonValue);
@@ -96,29 +95,28 @@ describe("builder contract fixtures", () => {
         event = builder.build();
         built = true;
       } catch (error) {
-        assert.ok(error instanceof EventBuildError);
+        assert.ok(error instanceof Violation);
+        assert.deepEqual([error.ruleId, error.pointer], tc.violation);
       }
       assert.equal(built, tc.should_build);
       if (built && tc.hint_present !== undefined) {
         const payload = event!.toJSON() as Record<string, JsonValue>;
         assert.equal("hint" in (payload.error as Record<string, JsonValue>), tc.hint_present);
       }
+      if (built && tc.rendered_contains !== undefined) {
+        assert.ok(render(event!, "json").includes(tc.rendered_contains));
+      }
     });
   }
 });
 
-function redactionOptions(tc: any): {
-  policy?: RedactionPolicy;
-  secretNames?: readonly string[];
-  urlNames?: readonly string[];
-  revealNames?: readonly string[];
-} {
+function redactionOptions(tc: any): Redactor {
   const opts = tc.options ?? {};
   return {
-    policy: opts.policy as RedactionPolicy | undefined,
     secretNames: opts.secret_names ?? [],
     urlNames: opts.url_names ?? [],
-    revealNames: opts.reveal_names ?? [],
+    revealAt: opts.reveal_at ?? [],
+    ...(opts.foreign ? { foreignAt: opts.foreign } : {}),
   };
 }
 
@@ -147,17 +145,7 @@ describe("redact_urls_in_text fixtures", () => {
 describe("redact_argv fixtures", () => {
   for (const tc of load("redact_argv.json")) {
     it(tc.name, () => {
-      const { revealNames, ...options } = redactionOptions(tc);
-      if (tc.requires === "redactor_reveal_names") {
-        // redactArgv declares no reveal option, but an untyped JavaScript
-        // caller can hand it the same options bag it gives redactedValue.
-        // The reveal list in that bag must not reveal argv.
-        const bag = { ...options, revealNames } as Parameters<typeof redactArgv>[1];
-        assert.deepEqual(redactArgv(tc.input, bag), tc.expected);
-        return;
-      }
-      assert.deepEqual(revealNames, [], "a reveal_names case must declare requires");
-      assert.deepEqual(redactArgv(tc.input, options), tc.expected);
+      assert.deepEqual(redactArgv(tc.input, redactionOptions(tc)), tc.expected);
     });
   }
 });
@@ -188,21 +176,17 @@ describe("redaction options fixtures", () => {
   for (const tc of load("redaction_options.json")) {
     it(tc.name, () => {
       const options = redactionOptions(tc);
-      const outputOptions: OutputOptions = {
-        redaction: options,
-        style: PlainStyle.Readable,
-      };
       const got = redactedValue(tc.input, options);
       assert.deepEqual(got, tc.expected, "value mismatch");
 
-      const gotJson = JSON.parse(render(tc.input as JsonValue, "json", outputOptions));
+      const gotJson = JSON.parse(render(tc.input as JsonValue, "json", options));
       assert.deepEqual(gotJson, tc.expected, "json mismatch");
 
       if (tc.expected_yaml !== undefined) {
-        assert.equal(render(tc.input as JsonValue, "yaml", outputOptions), tc.expected_yaml, "yaml mismatch");
+        assert.equal(render(tc.input as JsonValue, "yaml", options), tc.expected_yaml, "yaml mismatch");
       }
       if (tc.expected_plain !== undefined) {
-        assert.equal(render(tc.input as JsonValue, "plain", outputOptions), tc.expected_plain, "plain mismatch");
+        assert.equal(render(tc.input as JsonValue, "plain", options), tc.expected_plain, "plain mismatch");
       }
     });
   }
@@ -213,12 +197,11 @@ describe("security fixtures", () => {
   for (const tc of fixture.redaction_cases) {
     it(`redaction/${tc.name}`, () => {
       const options = redactionOptions(tc);
-      const outputOptions: OutputOptions = { redaction: options, style: PlainStyle.Readable };
       assert.deepEqual(redactedValue(tc.input, options), tc.expected);
       for (const output of [
-        render(tc.input as JsonValue, "json", outputOptions),
-        render(tc.input as JsonValue, "yaml", outputOptions),
-        render(tc.input as JsonValue, "plain", outputOptions),
+        render(tc.input as JsonValue, "json", options),
+        render(tc.input as JsonValue, "yaml", options),
+        render(tc.input as JsonValue, "plain", options),
       ]) {
         for (const needle of tc.must_contain) {
           assert.ok(output.includes(needle), `output missing ${JSON.stringify(needle)}: ${output}`);
@@ -270,9 +253,9 @@ describe("url fragment redaction", () => {
   });
 });
 
-// --- One policy meaning across value, argv, url ---
+// --- Redaction across value, argv, url ---
 
-describe("redaction policy across value, argv and url", () => {
+describe("redaction across value, argv and url", () => {
   const scopedValue = () => ({
     result: { api_key_secret: "sk-result" },
     trace: { api_key_secret: "sk-trace" },
@@ -280,99 +263,111 @@ describe("redaction policy across value, argv and url", () => {
   const argv = () => ["tool", "--api-key-secret=sk-live"];
   const url = "https://u:pw@h/cb?token_secret=abc";
 
-  it("All redacts every path", () => {
-    const policy = RedactionPolicy.All;
-    assert.deepEqual(redactedValue(scopedValue(), { policy }), {
+  it("redacts every path", () => {
+    assert.deepEqual(redactedValue(scopedValue()), {
       result: { api_key_secret: "***" },
       trace: { api_key_secret: "***" },
     });
-    assert.deepEqual(redactArgv(argv(), { policy }), ["tool", "--api-key-secret=***"]);
-    assert.equal(redactUrlSecrets(url, { policy }), "https://u:***@h/cb?token_secret=***");
+    assert.deepEqual(redactArgv(argv()), ["tool", "--api-key-secret=***"]);
+    assert.equal(redactUrlSecrets(url), "https://u:***@h/cb?token_secret=***");
   });
 
-  it("TraceOnly scopes a value but redacts argv and url in full", () => {
-    const policy = RedactionPolicy.TraceOnly;
-    // Scoped input: only the `trace` half is scrubbed.
-    assert.deepEqual(redactedValue(scopedValue(), { policy }), {
+  it("foreign regions apply to values and never to argv or a bare url", () => {
+    const options = { foreignAt: [["result"]] };
+    assert.deepEqual(redactedValue(scopedValue(), options), {
       result: { api_key_secret: "sk-result" },
       trace: { api_key_secret: "***" },
     });
-    // Unscoped input: a command line and a bare URL have no non-`trace` half to
-    // leave alone, so they are redacted like `All`.
-    assert.deepEqual(redactArgv(argv(), { policy }), ["tool", "--api-key-secret=***"]);
-    assert.equal(redactUrlSecrets(url, { policy }), "https://u:***@h/cb?token_secret=***");
-  });
-
-  it("Off disables every path", () => {
-    const policy = RedactionPolicy.Off;
-    assert.deepEqual(redactedValue(scopedValue(), { policy }), scopedValue());
-    assert.deepEqual(redactArgv(argv(), { policy }), argv());
-    assert.equal(redactUrlSecrets(url, { policy }), url);
-  });
-
-  it("an omitted policy redacts a url like All", () => {
-    assert.equal(redactUrlSecrets(url), redactUrlSecrets(url, { policy: RedactionPolicy.All }));
+    // An untyped caller can hand these helpers the bag it gives redactedValue.
+    assert.deepEqual(redactArgv(argv(), options as Parameters<typeof redactArgv>[1]), ["tool", "--api-key-secret=***"]);
+    assert.equal(
+      redactUrlSecrets(url, { foreignAt: [[]] } as Parameters<typeof redactUrlSecrets>[1]),
+      "https://u:***@h/cb?token_secret=***",
+    );
   });
 });
 
-// --- `_secret` stripping follows redaction ---
+// --- Redaction routes ---
 
-function plain(value: JsonValue, policy: RedactionPolicy): string {
-  return render(value, "plain", outputOptionsForPolicy(policy));
-}
-
-describe("plain _secret stripping follows redaction", () => {
-  it("strips the suffix once the value is redacted", () => {
-    assert.equal(plain({ api_key_secret: "sk-live-xxx" }, RedactionPolicy.All), "api_key=***");
-  });
-
-  it("keeps the suffix when redaction is off", () => {
-    // Stripping here would hand a live credential to a reader under a name that
-    // no longer says it is one.
+describe("redaction routes", () => {
+  it("plain keeps every key and leaves a foreign region unredacted", () => {
     assert.equal(
-      plain({ api_key_secret: "sk-live-xxx" }, RedactionPolicy.Off),
-      "api_key_secret=sk-live-xxx",
-    );
-    assert.equal(
-      plain({ API_KEY_SECRET: "sk-live-xxx" }, RedactionPolicy.Off),
-      "API_KEY_SECRET=sk-live-xxx",
-    );
-  });
-
-  it("keeps the suffix outside trace under TraceOnly", () => {
-    assert.equal(
-      plain(
-        { api_key_secret: "sk-live-xxx", trace: { request_secret: "top-secret" } },
-        RedactionPolicy.TraceOnly,
+      render(
+        { row: { api_key_secret: "sk-live-xxx", age_ms: 7 }, trace: { request_secret: "top-secret" } },
+        "plain",
+        { foreignAt: [["row"]] },
       ),
-      "api_key_secret=sk-live-xxx trace.request=***",
+      'row.age_ms=7 row.api_key_secret="sk-live-xxx" trace.request_secret="***"',
     );
   });
 
-  it("keeps the suffix on an unredacted subtree", () => {
-    assert.equal(
-      plain({ db_secret: { password: "hunter2" } }, RedactionPolicy.Off),
-      "db_secret.password=hunter2",
-    );
-    assert.equal(plain({ db_secret: { password: "hunter2" } }, RedactionPolicy.All), "db=***");
+  it("reads the route to a region, its own key included", () => {
+    const redaction = { foreignAt: [["a_secret", "rows"], ["link_url"], ["list", null, "raw"]] };
+    const value = {
+      a_secret: { rows: 1 },
+      link_url: { key_secret: "https://u:p@h/", size_ms: 1 },
+      list: [{ raw: { k_secret: "kept" }, k_secret: "hidden" }],
+    };
+    assert.deepEqual(redactedValue(value, redaction), {
+      a_secret: "***",
+      link_url: { key_secret: "https://u:***@h/", size_ms: 1 },
+      list: [{ raw: { k_secret: "kept" }, k_secret: "***" }],
+    });
   });
 
-  it("an unstripped secret key does not collide with its stem", () => {
-    // Keeping the suffix also means no collision to fall back from: both fields
-    // keep their own name and value.
-    assert.equal(
-      plain({ api_key: "public", api_key_secret: "sk-live-xxx" }, RedactionPolicy.Off),
-      "api_key=public api_key_secret=sk-live-xxx",
-    );
+  it("a routed node equals the same node in the redacted whole", () => {
+    const document: JsonValue = {
+      name: "console",
+      endpoint_url: "https://reviewer:pw@h/?token_secret=t&page=2",
+      mirror_url: ["https://u:pw@a/", { nested: "https://u:pw@b/", key_secret: "k", plain: "mailto:x@y.z" }],
+      vault_secret: { inner: { leaf: "x" }, list: [1, 2], gone: null },
+      absent_secret: null,
+      api_token: "configured-name",
+      servers: [{ name: "api_secret", port: 1, password_secret: "p", hook_url: "https://u:pw@d/" }],
+      trace: { session_secret: "s", callback_url: "https://u:pw@c/", step: 3 },
+      shown_secret: "visible",
+    };
+    const regions = [
+      ["nowhere", null],
+      ["trace"],
+      ["servers", null],
+      ["vault_secret", "inner"],
+      ["mirror_url"],
+      ["mirror_url", null],
+      [],
+    ];
+    const compare = (options: Redactor, raw: any, shown: any, route: (string | null)[]) => {
+      assert.deepEqual(redactedValueAt(route, raw, options), shown, JSON.stringify(route));
+      if (raw === null || typeof raw !== "object") return;
+      for (const [key, child] of Object.entries(raw)) {
+        const step = Array.isArray(raw) ? null : key;
+        compare(options, child, shown === "***" ? shown : shown[key], [...route, step]);
+      }
+    };
+    for (const region of regions) {
+      const options = { secretNames: ["api_token"], revealAt: [["shown_secret"], ["servers", null, "password_secret"]], foreignAt: [region] };
+      compare(options, document, redactedValue(document, options), []);
+    }
+  });
+
+  it("cuts deep data inside a foreign region too, and never throws", () => {
+    let deep: JsonValue = "leaf";
+    for (let i = 0; i < 100_000; i++) deep = { next: deep };
+    const redaction = { foreignAt: [["rows"]] };
+    assert.ok(JSON.stringify(redactedValue({ rows: deep }, redaction)).includes("<afdata:max-depth>"));
+    for (const format of ["json", "yaml", "plain"] as const) {
+      assert.ok(render({ rows: deep }, format, redaction).includes("<afdata:max-depth>"));
+    }
+    const route = ["rows", ...Array<string>(300).fill("next")];
+    assert.equal(redactedValueAt(route, "leaf", { foreignAt: [["rows"]] }), "<afdata:max-depth>");
   });
 });
 
 // --- Protocol fixtures ---
-// Fixture protocol.json uses trace: {} by default for all builders.
 // Result, progress, and log builders receive their complete payload; only the
 // error builder owns protocol fields.
 // Test cases use "args" vocabulary: "result" (payload), "code"+"message" (error),
-// "hint" (→ .hint()), "retryable" (bool → .retryableIf()), "fields" (→ .fields()),
+// "hint" (→ .hint()), "retryable" (bool → .retryable()), "fields" (→ .fields()),
 // "trace" (→ .trace()), and complete progress/log payloads.
 // All builder results are deep-compared against fixture "expected".
 
@@ -391,11 +386,20 @@ describe("protocol fixtures", () => {
         case "error": result = jsonError(args.code, args.message).build().toJSON(); break;
         case "error_trace": result = jsonError(args.code, args.message).trace(args.trace).build().toJSON(); break;
         case "error_hint": result = jsonError(args.code, args.message).hint(args.hint).build().toJSON(); break;
-        case "error_retryable": result = jsonError(args.code, args.message).retryableIf(args.retryable).build().toJSON(); break;
+        case "error_retryable": result = jsonError(args.code, args.message).retryable(args.retryable).build().toJSON(); break;
         case "error_extension_fields": {
           const builder = jsonError(args.code, args.message);
           if (args.fields) {
             builder.fields(args.fields);
+          }
+          result = builder.build().toJSON();
+          break;
+        }
+        case "data":
+        case "data_trace": {
+          const builder = jsonData(args.data);
+          if (args.trace) {
+            builder.trace(args.trace);
           }
           result = builder.build().toJSON();
           break;
@@ -429,21 +433,50 @@ describe("protocol stream fixtures", () => {
   for (const tc of load("protocol_streams.json")) {
     it(tc.name, () => {
       if (tc.valid) {
-        assert.doesNotThrow(() => validateProtocolStream(tc.events, false));
+        assert.doesNotThrow(() => validateProtocolStream(tc.events));
       } else {
-        assert.throws(() => validateProtocolStream(tc.events, false));
+        assert.throws(() => validateProtocolStream(tc.events));
       }
     });
   }
 });
 
-describe("protocol strict fixtures", () => {
-  for (const tc of load("protocol_strict.json")) {
+describe("protocol violation fixtures", () => {
+  for (const tc of load("protocol_violations.json")) {
     it(tc.name, () => {
-      if (tc.valid) assert.doesNotThrow(() => validateProtocolStream(tc.events));
-      else assert.throws(() => validateProtocolStream(tc.events));
+      let found: [string, string, string][] = [];
+      try {
+        validateProtocolStream(tc.events);
+      } catch (e) {
+        assert.ok(e instanceof ProtocolStreamInvalid);
+        assert.equal(e.name, "ProtocolStreamInvalid");
+        found = e.violations.map((v) => [v.ruleId, v.pointer, v.message]);
+      }
+      assert.deepEqual(found, tc.violations);
+      tc.events.forEach((event: unknown, index: number) => {
+        const prefix = `/${index}`;
+        const expected = tc.violations.find(
+          ([rule, pointer]: [string, string]) => !rule.startsWith("stream_") && pointer.startsWith(prefix),
+        );
+        let alone: [string, string, string] | undefined;
+        try {
+          validateProtocolEvent(event);
+        } catch (e) {
+          assert.ok(e instanceof Violation);
+          assert.equal(e.name, "Violation");
+          alone = [e.ruleId, `${prefix}${e.pointer}`, e.message];
+        }
+        assert.deepEqual(alone, expected);
+      });
     });
   }
+
+  it("names the first unexpected field in code point order", () => {
+    assert.throws(
+      () => validateProtocolEvent({ kind: "result", result: 1, "\u{10000}": 1, "\uffff": 1 }),
+      { ruleId: "unexpected_field", pointer: "/\uffff" },
+    );
+  });
 });
 
 // --- decodeProtocolEvent ---
@@ -459,11 +492,11 @@ describe("decodeProtocolEvent", () => {
     const decoded = decodeProtocolEvent(render(event, "json"));
     assert.equal(decoded.kind, "result");
     assert.deepEqual((decoded as { result: unknown }).result, { hash: "abc" });
-    assert.deepEqual(decoded.trace, {});
+    assert.equal(decoded.trace, undefined);
   });
 
   it("decodes an error event with extension fields", () => {
-    const event = jsonError("not_found", "missing").hint("check the id").field("id", "abc").retryable().build();
+    const event = jsonError("not_found", "missing").hint("check the id").field("id", "abc").retryable(true).build();
     const decoded = decodeProtocolEvent(render(event, "json"));
     assert.equal(decoded.kind, "error");
     if (decoded.kind !== "error") throw new Error("expected error");
@@ -472,6 +505,14 @@ describe("decodeProtocolEvent", () => {
     assert.equal(decoded.retryable, true);
     assert.equal(decoded.hint, "check the id");
     assert.deepEqual(decoded.fields, { id: "abc" });
+  });
+
+  it("decodes a data event", () => {
+    const event = jsonData(["a", null]).trace({ page: 2 }).build();
+    const decoded = decodeProtocolEvent(render(event, "json"));
+    assert.ok(decoded.kind === "data");
+    assert.deepEqual(decoded.data, ["a", null]);
+    assert.equal(String(decoded.trace?.page), "2");
   });
 
   it("decodes a progress event", () => {
@@ -488,19 +529,30 @@ describe("decodeProtocolEvent", () => {
     assert.deepEqual((decoded as { log: unknown }).log, { level: "warn", message: "slow query" });
   });
 
-  it("timestampNow stamps log and progress payloads without touching the caller's object", () => {
-    const before = Date.now();
-    const source = { message: "m", timestamp_epoch_ms: 1 };
-    const log = jsonLog(source).timestampNow().build().valueOf();
-    const progress = jsonProgress({ message: "m" }).timestampNow().build().valueOf();
-    const after = Date.now();
-    for (const [event, key] of [[log, "log"], [progress, "progress"]] as const) {
-      const payload = event[key] as { message: string; timestamp_epoch_ms: number };
-      assert.ok(payload.timestamp_epoch_ms >= before && payload.timestamp_epoch_ms <= after);
-      assert.equal(payload.message, "m");
+  it("every builder stamps the trace and leaves the payload", () => {
+    const builders = [
+      ["result", jsonResult(["custom", 1])],
+      ["data", jsonData(["custom", 1])],
+      ["progress", jsonProgress(["custom", 1])],
+      ["log", jsonLog(["custom", 1])],
+      ["error", jsonError("failed", "m")],
+    ] as const;
+    for (const [kind, builder] of builders) {
+      const before = Date.now();
+      const event: Record<string, JsonValue> = builder.timestampNow().build().toJSON();
+      const after = Date.now();
+      const stamped = (event.trace as { timestamp_epoch_ms: number }).timestamp_epoch_ms;
+      assert.ok(stamped >= before && stamped <= after, kind);
+      assert.deepEqual(event[kind], kind === "error" ? { code: "failed", message: "m" } : ["custom", 1]);
     }
-    assert.equal(source.timestamp_epoch_ms, 1);
-    assert.deepEqual((jsonLog(["custom", 1]).timestampNow().build().valueOf() as { log: unknown }).log, ["custom", 1]);
+  });
+
+  it("takes a timestamp and a trace in either order, without touching the caller's object", () => {
+    const trace = { duration_ms: 3, timestamp_epoch_ms: 1 };
+    const expected = { duration_ms: 3, timestamp_epoch_ms: 5 };
+    assert.deepEqual(jsonLog("m").timestampEpochMs(5).trace(trace).build().toJSON().trace, expected);
+    assert.deepEqual(jsonLog("m").trace(trace).timestampEpochMs(5).build().toJSON().trace, expected);
+    assert.equal(trace.timestamp_epoch_ms, 1);
   });
 
   it("throws EventDecodeError on invalid JSON", () => {
@@ -521,7 +573,7 @@ describe("decodeProtocolEvent", () => {
 // --- Number literal fidelity (shared spec/fixtures/number_fidelity.json) ---
 //
 // Regression guard for decodeProtocolEvent's lossless-json parse path and
-// canonicalJsonString/yamlScalar/plainScalar's LosslessNumber handling in
+// canonicalJsonString/yamlScalar/compactJson's LosslessNumber handling in
 // format.ts (the main cross-language gap this phase closes: plain
 // JSON.parse forces every number through float64, corrupting digits).
 
@@ -546,23 +598,20 @@ describe("number fidelity fixtures", () => {
     });
   }
 
-  it("does not regress ordinary (non-exotic) decoded numbers in plain output", () => {
-    // decodeProtocolEvent wraps every number, including small ordinary ones;
-    // tryProcessField must normalize back to a native number for Plain's
-    // suffix arithmetic or this would silently stop formatting duration_ms
-    // etc. for any decoded event (see format.ts's tryProcessField comment).
+  it("renders ordinary decoded numbers as numbers in plain output", () => {
+    // decodeProtocolEvent wraps every number, including small ordinary ones.
     const decoded = decodeProtocolEvent(
       JSON.stringify({ kind: "result", result: { duration_ms: 42, size_bytes: 5242880, cpu_percent: 85.5 }, trace: {} }),
     );
     const plain = render((decoded as { result: JsonValue }).result, "plain");
-    assert.equal(plain, "cpu=85.5% duration=42ms size=5.0MiB");
+    assert.equal(plain, "cpu_percent=85.5 duration_ms=42 size_bytes=5242880");
   });
 
   it("renders native bigint exactly and large native numbers as the floats they are", () => {
     assert.equal(render({ amount: 9_007_199_254_740_993n }, "json"), '{"amount":9007199254740993}');
     assert.equal(
       render({ adjustment_usd_cents: -9_223_372_036_854_775_808n }, "plain"),
-      "adjustment=-$92233720368547758.08",
+      "adjustment_usd_cents=-9223372036854775808",
     );
     assert.equal(
       render({ fee_jpy: 1_000_000_000_000_000_000_000n }, "plain"),
@@ -581,7 +630,12 @@ describe("protocol decode fixtures", () => {
       if (tc.valid) {
         assert.doesNotThrow(() => decodeProtocolEvent(tc.input_line));
       } else {
-        assert.throws(() => decodeProtocolEvent(tc.input_line), EventDecodeError);
+        assert.throws(() => decodeProtocolEvent(tc.input_line), (error: unknown) => {
+          assert.ok(error instanceof EventDecodeError);
+          const broken = error.violation && [error.violation.ruleId, error.violation.pointer];
+          assert.deepEqual(broken, tc.violation);
+          return true;
+        });
       }
       if (tc.expected_result_json !== undefined) {
         const decoded = decodeProtocolEvent(tc.input_line);
@@ -601,69 +655,88 @@ it("error builder ignores reserved extension fields", () => {
 
   // Attempting to write reserved fields should accumulate errors
   // but not throw until build() is called
-  assert.throws(() => event.build(), /cannot write reserved error field/);
+  assert.throws(() => event.build(), /extension field "code" is reserved/);
 });
 
-// --- JsonErrorBuilder is the only builder whose build() can throw ---
+// --- ErrorBuilder is the only builder whose build() can throw ---
 
-it("jsonError with empty code throws EventBuildError only at build()", () => {
+it("jsonError with empty code throws a Violation only at build()", () => {
   const builder = jsonError("", "message");
   assert.throws(() => builder.build(), (err: unknown) => {
-    assert.ok(err instanceof EventBuildError);
-    assert.match((err as EventBuildError).message, /code must be a non-empty string/);
+    assert.ok(err instanceof Violation);
+    assert.match(err.message, /code must be a non-empty string/);
     return true;
   });
 });
 
-it("jsonError with empty message throws EventBuildError only at build()", () => {
+it("jsonError with empty message throws a Violation only at build()", () => {
   const builder = jsonError("code", "");
   assert.throws(() => builder.build(), (err: unknown) => {
-    assert.ok(err instanceof EventBuildError);
-    assert.match((err as EventBuildError).message, /message must be a non-empty string/);
+    assert.ok(err instanceof Violation);
+    assert.match(err.message, /message must be a non-empty string/);
     return true;
   });
 });
 
-it("jsonResult/jsonProgress/jsonLog build() never throws, even with a non-object trace", () => {
-  const badTrace = "not-an-object" as unknown as Record<string, JsonValue>;
-  assert.doesNotThrow(() => jsonResult({ ok: true }).trace(badTrace).build());
-  assert.doesNotThrow(() => jsonProgress({ current: 1 }).trace(badTrace).build());
-  assert.doesNotThrow(() => jsonLog({ level: "info", message: "hi" }).trace(badTrace).build());
+describe("trace accepts only an object", () => {
+  const bad: unknown[] = ["text", 1, true, null, [], new Date(0), new Set(), new Map([["a", 1]])];
+  const builders = () => [jsonResult({ ok: true }), jsonData([1]), jsonProgress({ current: 1 }), jsonLog({ level: "info" })];
+
+  it("is refused by result, data, progress and log builders where it is passed", () => {
+    for (const value of bad) {
+      for (const builder of builders()) {
+        assert.throws(() => builder.trace(value as Record<string, JsonValue>), Violation);
+      }
+    }
+  });
+
+  it("is refused by the error builder at build()", () => {
+    for (const value of bad) {
+      const builder = jsonError("code", "message").trace(value as Record<string, JsonValue>);
+      assert.throws(() => builder.build(), /trace must be a JSON object/);
+    }
+  });
+
+  it("leaves an unset or empty trace out of the envelope", () => {
+    for (const builder of builders()) {
+      const event = builder.trace(undefined).trace({}).build().toJSON() as Record<string, JsonValue>;
+      assert.equal("trace" in event, false);
+    }
+  });
+});
+
+it("a builder value of the wrong type is refused, not converted or dropped", () => {
+  const text = "false" as unknown as boolean;
+  assert.throws(() => jsonError("code", "message").retryable(text).build(), { ruleId: "error_retryable_invalid" });
+  const zero = 0 as unknown as string;
+  assert.throws(() => jsonError("code", "message").hint(zero).build(), { ruleId: "error_hint_invalid" });
+});
+
+it("retryable(false) overrides an earlier retryable(true)", () => {
+  const event = jsonError("code", "message").retryable(true).retryable(false).build();
+  assert.equal(render(event, "json"), '{"kind":"error","error":{"code":"code","message":"message","retryable":false}}');
+  // What a decoded error does not say can be handed on as it is.
+  const kept = jsonError("code", "message").retryable(true).retryable(null).build();
+  assert.equal(render(kept, "json"), '{"kind":"error","error":{"code":"code","message":"message","retryable":true}}');
+  const unsaid = jsonError("code", "message").retryable(undefined).build();
+  assert.equal(render(unsaid, "json"), '{"kind":"error","error":{"code":"code","message":"message"}}');
+});
+
+it("error fields reject values that do not serialize to an object", () => {
+  for (const value of [null, 1, "x", [], new Date(0), new Set(), new Map([[true, 1]])]) {
+    assert.throws(() => jsonError("code", "message").fields(value).build(), /fields must be a JSON object/);
+  }
+});
+
+it("a hint left null, undefined or empty stays unset", () => {
+  const event = jsonError("code", "message").hint("kept").hint(null).hint(undefined).hint("").build();
+  assert.equal((event.toJSON() as { error: { hint: string } }).error.hint, "kept");
 });
 
 // --- Helper fixtures ---
 
 describe("helper fixtures", () => {
   for (const tc of load("helpers.json")) {
-    if (tc.name === "format_bytes_human") {
-      for (const [input, expected] of tc.cases) {
-        it(`bytes ${input} → ${expected}`, () => {
-          const plain = render({ size_bytes: input }, "plain");
-          assert.ok(plain.includes(`size=${expected}`), `got ${plain}`);
-        });
-      }
-    }
-    if (tc.name === "format_with_commas") {
-      for (const [input, expected] of tc.cases) {
-        it(`commas ${input} → ${expected}`, () => {
-          const plain = render({ price_jpy: input }, "plain");
-          assert.ok(plain.includes(`price=\u00a5${expected}`), `got ${plain}`);
-        });
-      }
-    }
-    if (tc.name === "extract_currency_code") {
-      for (const [input, expected] of tc.cases) {
-        it(`currency code ${input}`, () => {
-          // Test via render(..., "plain"): valid codes strip key, null keeps it
-          const plain = render({ [input]: 100 }, "plain");
-          if (expected === null) {
-            assert.ok(plain.includes(`${input}=100`), `got ${plain}`);
-          } else {
-            assert.ok(!plain.includes(`${input}=`), `expected key stripped, got ${plain}`);
-          }
-        });
-      }
-    }
     if (tc.name === "normalize_utc_offset") {
       for (const [input, expected] of tc.cases) {
         it(`normalizeUtcOffset ${JSON.stringify(input)} → ${expected}`, () => {
@@ -726,11 +799,8 @@ describe("output format fixtures", () => {
 });
 
 describe("output options", () => {
-  it("raw yaml keeps suffix keys and structure", () => {
-    const options: OutputOptions = {
-      redaction: { policy: RedactionPolicy.TraceOnly },
-      style: PlainStyle.Raw,
-    };
+  it("yaml keeps suffix keys and structure", () => {
+    const options: Redactor = { foreignAt: [["rows"]] };
     const out = render({
       code: "result",
       rows: [{ api_key_secret: "sk-live-1", duration_ms: 42 }],
@@ -741,35 +811,6 @@ describe("output options", () => {
     assert.ok(out.includes('api_key_secret: "sk-live-1"'));
     assert.ok(out.includes("duration_ms: 42"));
     assert.ok(out.includes('request_secret: "***"'));
-    assert.ok(!out.includes('duration: "42ms"'));
-  });
-
-  it("raw plain keeps suffix keys and redacts trace", () => {
-    const options: OutputOptions = {
-      redaction: { policy: RedactionPolicy.TraceOnly },
-      style: PlainStyle.Raw,
-    };
-    const out = render({
-      duration_ms: 42,
-      trace: { request_secret: "top-secret" },
-    } as JsonValue, "plain", options);
-
-    assert.ok(out.includes("duration_ms=42"));
-    assert.ok(out.includes("trace.request_secret=***"));
-    assert.ok(!out.includes("duration=42ms"));
-  });
-
-  it("yaml ignores output style: Readable and Raw render identically", () => {
-    // Unlike `plain`, YAML renders identically regardless of `PlainStyle`: it
-    // is always structure-preserving.
-    const value = { duration_ms: 42, name: "alice" } as JsonValue;
-    const baseRedaction = { policy: RedactionPolicy.Off };
-    const readable = render(value, "yaml", { redaction: baseRedaction, style: PlainStyle.Readable });
-    const raw = render(value, "yaml", { redaction: baseRedaction, style: PlainStyle.Raw });
-
-    assert.equal(readable, raw);
-    assert.ok(readable.includes("duration_ms: 42"));
-    assert.ok(!readable.includes("42ms"));
   });
 
   it("yaml stream of records has stable separator framing", () => {
@@ -810,12 +851,12 @@ describe("json safety", () => {
     assert.equal(parsedMeta["self"], "<unsupported:circular>");
   });
 
-  it("render json with TraceOnly keeps result secrets", () => {
+  it("render json keeps secrets named inside a foreign region", () => {
     const out = render({
       kind: "result",
       result: { api_key_secret: "sk-live-123" },
       trace: { request_secret: "top-secret" },
-    } as unknown as JsonValue, "json", outputOptionsForPolicy(RedactionPolicy.TraceOnly));
+    } as unknown as JsonValue, "json", { foreignAt: [["result"]] });
     const parsed = JSON.parse(out) as Record<string, unknown>;
     const parsedResult = parsed["result"] as Record<string, unknown>;
     const parsedTrace = parsed["trace"] as Record<string, unknown>;
@@ -823,8 +864,8 @@ describe("json safety", () => {
     assert.equal(parsedResult["api_key_secret"], "sk-live-123");
   });
 
-  it("render json with Off keeps all secrets", () => {
-    const out = render({ api_key_secret: "sk-live-123" } as unknown as JsonValue, "json", outputOptionsForPolicy(RedactionPolicy.Off));
+  it("render json keeps every secret name when the whole value is foreign", () => {
+    const out = render({ api_key_secret: "sk-live-123" } as unknown as JsonValue, "json", { foreignAt: [[]] });
     const parsed = JSON.parse(out) as Record<string, unknown>;
     assert.equal(parsed["api_key_secret"], "sk-live-123");
   });
@@ -859,13 +900,13 @@ describe("native number rendering", () => {
     // literals, which never went through it.
     const value = { neg_zero: -0, wait_s: -0 };
     assert.equal(render(value, "yaml"), "---\nneg_zero: -0\nwait_s: -0");
-    assert.equal(render(value, "plain"), "neg_zero=-0 wait=-0s");
+    assert.equal(render(value, "plain"), "neg_zero=-0 wait_s=-0");
   });
 });
 
 it("redacts a selected node by structural route", () => {
-  const options = { policy: RedactionPolicy.TraceOnly };
   for (const tc of load("redacted_value_at.json")) {
+    const options = redactionOptions(tc);
     assert.deepEqual(redactedValueAt(tc.path, tc.input, options), tc.expected);
     assert.equal(isSecretPath(tc.path, options), tc.secret);
   }

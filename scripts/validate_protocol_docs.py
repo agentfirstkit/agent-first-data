@@ -57,6 +57,7 @@ def sourced_documented_events() -> list[tuple[str, dict]]:
                 if isinstance(value, dict) and value.get("kind") in {
                     "result",
                     "error",
+                    "data",
                     "progress",
                     "log",
                 }:
@@ -74,7 +75,7 @@ def sourced_documented_events() -> list[tuple[str, dict]]:
     return events
 
 
-HELP_SCHEMA = ROOT / "spec" / "cli-help-v2.schema.json"
+HELP_SCHEMA = ROOT / "spec" / "cli-help-v3.schema.json"
 
 
 # Every keyword this checker understands, assertions and annotations alike.
@@ -157,7 +158,7 @@ def check_against_schema(value, schema, root: dict, where: str) -> list[str]:
     Implements `$ref`, boolean schemas, `type`, `const`, `enum`, `required`,
     `properties`, `additionalProperties`, `minProperties`, `items`, `minItems`,
     `uniqueItems`, `minLength`, `pattern`, `minimum`, and the `oneOf` / `allOf`
-    / `if`-`then`-`else` combinators — everything `cli-help-v2` and
+    / `if`-`then`-`else` combinators — everything `cli-help-v3` and
     `protocol-v1` use, and nothing else (see `KNOWN_KEYWORDS`).
 
     Not a full JSON Schema implementation. It exists to catch a documented
@@ -345,9 +346,9 @@ def main() -> int:
         )
         return 1
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".json", encoding="utf-8"
+        mode="w", suffix=".jsonl", encoding="utf-8"
     ) as handle:
-        json.dump(events, handle)
+        handle.writelines(f"{json.dumps(event)}\n" for event in events)
         handle.flush()
         result = subprocess.run(
             [
@@ -359,8 +360,8 @@ def main() -> int:
                 "--",
                 "validate",
                 handle.name,
-                "--strict",
-                "--per-event",
+                "--contract",
+                "event",
             ],
             cwd=ROOT,
             check=False,
@@ -369,11 +370,11 @@ def main() -> int:
         return result.returncode
     helps, problems = check_help_events(events)
     if problems:
-        print("documented help events do not match cli-help-v2:", file=sys.stderr)
+        print("documented help events do not match cli-help-v3:", file=sys.stderr)
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         return 1
-    print(f"protocol docs ok: {len(events)} strict events, {helps} against cli-help-v2")
+    print(f"protocol docs ok: {len(events)} events, {helps} against cli-help-v3")
     return 0
 
 

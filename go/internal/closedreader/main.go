@@ -1,7 +1,8 @@
-// Command closedreader is the Go closed-reader probe: write a large raw payload
-// to the process stdout, then finish with an error event and the intended exit
-// code 3. tests/closed_reader_e2e.sh pipes it into `head -c 10` and expects
-// exit 0: a reader that stopped reading is not a failure of the command.
+// Command closedreader is the Go closed-reader probe, run by
+// tests/closed_reader_e2e.sh. Without an argument it writes a large raw payload
+// to the process stdout, then finishes with an error event and the intended
+// exit code 3. With "diagnostics" it sends progress to stderr first, then one
+// data event to stdout, then the same ending.
 package main
 
 import (
@@ -12,8 +13,14 @@ import (
 )
 
 func main() {
-	emitter := afdata.NewCliEmitterFromOutputTo(afdata.OutputToSplit, afdata.OutputFormatJson)
-	_ = emitter.WriteRaw(bytes.Repeat([]byte("x"), 2*1024*1024))
+	emitter := afdata.NewCliEmitterFromOutputTo(afdata.OutputToSplit, afdata.OutputFormatJSON)
+	if len(os.Args) > 1 && os.Args[1] == "diagnostics" {
+		_ = emitter.EmitProgress("one")
+		_ = emitter.EmitProgress("two")
+		_ = emitter.EmitData("kept")
+	} else {
+		_ = emitter.WriteRaw(bytes.Repeat([]byte("x"), 2*1024*1024))
+	}
 	event, err := afdata.NewJSONError("probe", "intended failure").Build()
 	if err != nil {
 		os.Exit(1)

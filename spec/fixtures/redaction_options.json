@@ -1,11 +1,19 @@
 [
   {
-    "name": "trace only masks the trace field when explicitly secret",
+    "name": "names inside a foreign region declare nothing in any format",
+    "input": {"wait_ms":5,"page":{"rows":{"age_ms":7,"home_url":"https://u:p@h/","token_secret":"t"}}},
+    "options": {"foreign":[["page","rows"]]},
+    "expected": {"wait_ms":5,"page":{"rows":{"age_ms":7,"home_url":"https://u:p@h/","token_secret":"t"}}},
+    "expected_yaml": "---\npage:\n  rows:\n    age_ms: 7\n    home_url: \"https://u:p@h/\"\n    token_secret: \"t\"\nwait_ms: 5",
+    "expected_plain": "page.rows.age_ms=7 page.rows.home_url=\"https://u:p@h/\" page.rows.token_secret=\"t\" wait_ms=5"
+  },
+  {
+    "name": "a foreign region is left as written beside a masked field",
     "input": {"result":{"token_secret":"visible-by-policy"},"trace":{"a":1}},
-    "options": {"policy":"TraceOnly","secret_names":["trace"]},
+    "options": {"foreign":[["result"]],"secret_names":["trace"]},
     "expected": {"result":{"token_secret":"visible-by-policy"},"trace":"***"},
     "expected_yaml": "---\nresult:\n  token_secret: \"visible-by-policy\"\ntrace: \"***\"",
-    "expected_plain": "result.token_secret=visible-by-policy trace=***"
+    "expected_plain": "result.token_secret=\"visible-by-policy\" trace=\"***\""
   },
   {
     "name": "legacy api_key scalar",
@@ -23,7 +31,7 @@
       "name": "test"
     },
     "expected_yaml": "---\napi_key: \"***\"\nname: \"test\"",
-    "expected_plain": "api_key=*** name=test"
+    "expected_plain": "api_key=\"***\" name=\"test\""
   },
   {
     "name": "exact header names",
@@ -83,7 +91,7 @@
     }
   },
   {
-    "name": "trace only with secret names",
+    "name": "secret names are not read inside a foreign region",
     "input": {
       "result": {
         "api_key": "sk-result"
@@ -94,7 +102,7 @@
       }
     },
     "options": {
-      "policy": "TraceOnly",
+      "foreign": [["result"]],
       "secret_names": [
         "api_key"
       ]
@@ -110,13 +118,13 @@
     }
   },
   {
-    "name": "none disables suffix and list",
+    "name": "a foreign root leaves suffixed and listed names as written",
     "input": {
       "api_key": "sk-123",
       "api_key_secret": "sk-456"
     },
     "options": {
-      "policy": "Off",
+      "foreign": [[]],
       "secret_names": [
         "api_key"
       ]
@@ -195,19 +203,19 @@
     }
   },
   {
-    "name": "none policy leaves url-suffixed field untouched",
+    "name": "a foreign root leaves a url-suffixed field as written",
     "input": {
       "final_url": "https://h/cb?code_secret=abc"
     },
     "options": {
-      "policy": "Off"
+      "foreign": [[]]
     },
     "expected": {
       "final_url": "https://h/cb?code_secret=abc"
     }
   },
   {
-    "name": "trace only redacts secret subtree",
+    "name": "a secret subtree inside a foreign region is left as written",
     "input": {
       "result": {
         "db_secret": {
@@ -221,7 +229,7 @@
       }
     },
     "options": {
-      "policy": "TraceOnly"
+      "foreign": [["result"]]
     },
     "expected": {
       "result": {
@@ -235,13 +243,13 @@
     }
   },
   {
-    "name": "url-suffixed field trims before scrubbing",
+    "name": "whitespace around a url is kept while the url is scrubbed",
     "input": {
       "final_url": "https://u:p@h/cb?code_secret=abc "
     },
     "options": {},
     "expected": {
-      "final_url": "https://u:***@h/cb?code_secret=***"
+      "final_url": "https://u:***@h/cb?code_secret=*** "
     }
   },
   {
@@ -308,12 +316,12 @@
     }
   },
   {
-    "name": "off disables legacy url names",
+    "name": "a foreign root leaves listed url names as written",
     "input": {
       "url": "https://u:pw@h/?token_secret=one"
     },
     "options": {
-      "policy": "Off",
+      "foreign": [[]],
       "url_names": [
         "url"
       ]
@@ -326,7 +334,7 @@
     "name": "custom URL name uses the same Unicode whitespace rule",
     "input": {"endpoint": [" /cb?page=2 ", "https://example.test/path\u00a0", "https://example.test/a\u3000b"]},
     "options": {"url_names": ["endpoint"]},
-    "expected": {"endpoint": ["/cb?page=2", "https://example.test/path", "***"]}
+    "expected": {"endpoint": [" /cb?page=2 ", "https://example.test/path\u00a0", "***"]}
   },
   {
     "name": "reveal keeps nested credentials and URL parameters protected",
@@ -341,7 +349,7 @@
     "options": {
       "secret_names": ["access"],
       "url_names": ["endpoint"],
-      "reveal_names": ["delivery_secret", "access", "endpoint"]
+      "reveal_at": [["delivery_secret"], ["delivery_secret", "access"], ["delivery_secret", "endpoint"]]
     },
     "expected": {
       "delivery_secret": {
@@ -353,21 +361,45 @@
     }
   },
   {
+    "name": "reveal belongs to one place and not to the name",
+    "input": {
+      "handoff_secret": "shown",
+      "reply": {"handoff_secret": "hidden"},
+      "vault_secret": {"handoff_secret": "hidden"},
+      "items": [{"key_secret": "shown"}, {"key_secret": "shown", "more": {"key_secret": "hidden"}}],
+      "0": {"key_secret": "hidden"}
+    },
+    "options": {
+      "reveal_at": [
+        [],
+        ["handoff_secret"],
+        ["vault_secret", "handoff_secret"],
+        ["items", null, "key_secret"],
+        ["nowhere", "key_secret"]
+      ]
+    },
+    "expected": {
+      "handoff_secret": "shown",
+      "reply": {"handoff_secret": "***"},
+      "vault_secret": "***",
+      "items": [{"key_secret": "shown"}, {"key_secret": "shown", "more": {"key_secret": "***"}}],
+      "0": {"key_secret": "***"}
+    }
+  },
+  {
     "name": "selected delivery stays revealed through rendering",
     "input": {
       "handoff_secret": "shown",
       "other_secret": "hidden"
     },
     "options": {
-      "reveal_names": [
-        "handoff_secret"
-      ]
+      "reveal_at": [["handoff_secret"]]
     },
     "expected": {
       "handoff_secret": "shown",
       "other_secret": "***"
     },
     "expected_yaml": "---\nhandoff_secret: \"shown\"\nother_secret: \"***\"",
-    "expected_plain": "handoff_secret=shown other=***"
+    "expected_plain": "handoff_secret=\"shown\" other_secret=\"***\""
   }
 ]

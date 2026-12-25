@@ -4,11 +4,8 @@
 # Checks: the registry's shape, that no suffix record carries a banned key,
 # that every suffix appears in the formal spec and the Skill text, that the
 # Skill frontmatter holds exactly `name` and `description`, and that every
-# suffix is exercised by a key in the shared fixtures.
-#
-# Structured files are read with afdata. Fixture keys are collected from the
-# fixture text (a quoted token followed by a colon): a string value never
-# produces one, because its inner quotes are escaped.
+# suffix has a case in the shared suffix_match.json fixture. Each language's
+# tests hold its own tables to the registry.
 #
 # Usage: validate_registry.sh
 set -euo pipefail
@@ -21,16 +18,15 @@ ROOTPATH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 afdata_args_begin "validate_registry.sh [OPTIONS]"
 afdata_args_parse "$@"
 
-REGISTRY="$ROOTPATH/spec/suffix-registry-v1.json"
+REGISTRY="$ROOTPATH/spec/suffix-registry-v2.json"
 SPEC="$ROOTPATH/spec/agent-first-data.md"
 SKILL_DIR="$ROOTPATH/skills/agent-first-data"
 SKILL="$SKILL_DIR/SKILL.md"
 FIXTURES="$ROOTPATH/spec/fixtures"
 
-REQUIRED_TOP_LEVEL="\$id schema_version name description safe_integer suffixes"
-REQUIRED_SUFFIX_KEYS="suffix category json_types unit formatting redaction constraints"
-BANNED_KEYS="deprecated legacy old_marker protocol_version"
-ALLOWED_JSON_TYPES=" any null boolean integer number string array object "
+REQUIRED_TOP_LEVEL="\$id name description safe_integer matching currencies values suffixes"
+REQUIRED_SUFFIX_KEYS="suffix category value"
+BANNED_KEYS="deprecated legacy old_marker protocol_version schema_version"
 
 fail() {
   afdata_error registry_invalid "registry validation failed: $1" || exit 1
@@ -75,17 +71,18 @@ done
 [ -z "$banned_hits" ] || fail "banned key present: ${banned_hits%$'\n'}"
 
 scalars=()
-afdata_into scalars values "$REGISTRY" /schema_version /safe_integer/minimum /safe_integer/maximum \
-  || fail "cannot read schema_version or safe_integer"
-version="${scalars[0]}"
-safe_min="${scalars[1]}"
-safe_max="${scalars[2]}"
-[ "$version" = "1" ] || fail "schema_version must be 1"
+afdata_into scalars values "$REGISTRY" /safe_integer/minimum /safe_integer/maximum \
+  || fail "cannot read safe_integer"
+safe_min="${scalars[0]}"
+safe_max="${scalars[1]}"
 safe_count="$(afdata_cli count "$REGISTRY" /safe_integer)" || fail "cannot read safe_integer"
 { [ "$safe_min" = "-9007199254740991" ] && [ "$safe_max" = "9007199254740991" ] &&
   [ "$safe_count" = "2" ]; } || fail "safe_integer must be ±(2^53-1)"
 
-indexes=() types=()
+value_types=()
+afdata_into value_types keys "$REGISTRY" /values || fail "values must be an object"
+
+indexes=()
 afdata_into indexes paths "$REGISTRY" /suffixes || fail "suffixes must be a non-empty list"
 [ "${#indexes[@]}" -gt 0 ] || fail "suffixes must be a non-empty list"
 suffixes_json="$(raw_value /suffixes)"
@@ -103,21 +100,11 @@ for path in "${indexes[@]}"; do
   fi
   SUFFIXES+=("$suffix")
 
-  case "$(raw_value "$path/json_types")" in '['*) : ;; *) fail "$suffix: json_types must be a non-empty list" ;; esac
-  afdata_into types values "$REGISTRY" "" --each "$path/json_types" || fail "$suffix: json_types must be a non-empty list"
-  [ "${#types[@]}" -gt 0 ] || fail "$suffix: json_types must be a non-empty list"
-  for type in "${types[@]}"; do
-    case "$ALLOWED_JSON_TYPES" in *" $type "*) : ;; *) fail "$suffix: unknown json_types $type" ;; esac
-  done
-
-  require_keys "$path/formatting" "$suffix: formatting" "strip_key plain_yaml"
-  case "$(raw_value "$path/formatting/strip_key")" in
-    true|false) : ;;
-    *) fail "$suffix: formatting.strip_key must be boolean" ;;
+  value_type="$(afdata_cli value "$REGISTRY" "$path/value")" || fail "$suffix: value must be a string"
+  in_list "$value_type" "${value_types[*]:-}" || fail "$suffix: value $value_type is not described in values"
+  case "$suffix" in
+    *'{code}'*) require_keys "$path" "$suffix" code_sets ;;
   esac
-
-  require_keys "$path/redaction" "$suffix: redaction" "mode"
-  case "$(raw_value "$path/constraints")" in '{'*) : ;; *) fail "$suffix: constraints must be an object" ;; esac
 done
 
 # --- references in the spec and the Skill text -----------------------------
@@ -134,44 +121,17 @@ while IFS= read -r ref; do
 done < <(find "$SKILL_DIR/references" -maxdepth 1 -type f \( -name '*.md' -o -name '*.json' \) | LC_ALL=C sort)
 
 for suffix in "${SUFFIXES[@]}"; do
-  case "$suffix" in
-    *'{'*)
-      literal="${suffix//\{code\}/usd}"
-      if ! grep -qF -- "$literal" "$SPEC" && ! grep -qF -- "$literal" <<<"$skill_text"; then
-        fail "pattern suffix $suffix has no concrete reference in spec or skill"
-      fi
-      ;;
-    *)
-      grep -qF -- "$suffix" "$SPEC" || fail "$suffix missing from formal spec"
-      grep -qF -- "$suffix" <<<"$skill_text" || fail "$suffix missing from Skill text"
-      ;;
-  esac
+  grep -qF -- "\`$suffix\`" "$SPEC" || fail "$suffix missing from formal spec"
+  grep -qF -- "\`$suffix\`" <<<"$skill_text" || fail "$suffix missing from Skill text"
 done
 
 # --- fixture coverage ------------------------------------------------------
 
-fixture_keys="$(cat "$FIXTURES"/*.json | grep -oE '"[^"\\]*"[[:space:]]*:' | sed -E 's/^"([^"]*)".*/\1/' | LC_ALL=C sort -u)"
-[ -n "$fixture_keys" ] || fail "no keys found in shared fixtures"
-
+matched=()
+afdata_into matched values "$FIXTURES/suffix_match.json" /suffix --each "" --default-text "" ||
+  fail "cannot read suffix_match.json"
 for suffix in "${SUFFIXES[@]}"; do
-  case "$suffix" in
-    *'{'*)
-      word="${suffix##*_}"
-      excluded=""
-      for other in "${SUFFIXES[@]}"; do
-        case "$other" in *'{'*) continue ;; esac
-        case "$other" in *_*) [ "${other##*_}" = "$word" ] && excluded="$excluded${excluded:+|}$other" ;; esac
-      done
-      candidates="$(printf '%s\n' "$fixture_keys" | grep -E "_[A-Za-z]{3,4}_${word}\$" || :)"
-      if [ -n "$excluded" ] && [ -n "$candidates" ]; then
-        candidates="$(printf '%s\n' "$candidates" | grep -vE "(${excluded})\$" || :)"
-      fi
-      [ -n "$candidates" ] || fail "pattern suffix $suffix missing from shared fixtures"
-      ;;
-    *)
-      grep -qE -- "${suffix}\$" <<<"$fixture_keys" || fail "$suffix missing from shared fixtures"
-      ;;
-  esac
+  in_list "$suffix" "${matched[*]:-}" || fail "$suffix has no case in suffix_match.json"
 done
 
 afdata_result "registry ok: ${#SUFFIXES[@]} suffix records"

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const dir = dirname(fileURLToPath(import.meta.url));
 
 // Ad-hoc stderr is forbidden in runtime sources. The one sanctioned exception is
-// the CliEmitter's own diagnostic sink: in finite mode `error`/`progress`/`log`
+// the CliEmitter's own diagnostic sink: a split emitter's `error`/`progress`/`log`
 // envelopes flow to stderr *through the emitter*, and those lines carry the
 // `stderr-sink` marker comment. Bypassing the emitter with a stray stderr write
 // still fails, and `console.error` is never sanctioned.

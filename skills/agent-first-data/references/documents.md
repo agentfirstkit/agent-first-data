@@ -14,6 +14,7 @@ Edits preserve unrelated comments, order, quoting, anchors, and body text.
 - [Read safely](#read-safely)
 - [Write values](#write-values)
 - [Secrets](#secrets)
+- [Names declare types on write](#names-declare-types-on-write)
 - [Building JSON in a shell](#building-json-in-a-shell)
 - [Arrays whose elements have identities](#arrays-whose-elements-have-identities)
 - [Markdown](#markdown)
@@ -26,9 +27,9 @@ Edits preserve unrelated comments, order, quoting, anchors, and body text.
 | Need | Command |
 |---|---|
 | A document or subtree as an AFDATA result event, secrets masked | `get FILE [PATH]` |
-| A document or subtree as a new document | `read FILE [PATH] [--to FORMAT] [--default JSON]` |
+| A document or subtree as a new document | `read FILE [PATH] [--to FORMAT] [--default-json JSON]` |
 | One scalar for shell use | `value FILE PATH [--default-text TEXT]` |
-| Many scalars from one parse | `values FILE PATH... [--each PARENT] [--null] [--missing-ok] [--default-text TEXT]` |
+| Many scalars from one parse | `values FILE PATH... [--each PARENT] [--nul] [--missing-ok] [--default-text TEXT]` |
 | Presence, type, number of children | `has FILE PATH`, `type FILE [PATH]`, `count FILE [PATH] [--missing-ok]` |
 | Children as literal names, or as reusable paths | `keys FILE [PATH]`, `paths FILE [PATH]` |
 | Build a path from free text | `path -- SEGMENT...` |
@@ -36,6 +37,7 @@ Edits preserve unrelated comments, order, quoting, anchors, and body text.
 | Write one value, creating missing object parents | `set FILE PATH ITEM [--replace]` |
 | Append one element to an existing array | `add FILE PATH ITEM` |
 | Delete one value | `unset FILE PATH` |
+| Make several changes in one atomic write | `edit FILE --set PATH VALUE --add PATH VALUE --unset PATH` |
 
 Run `afdata <command> --help` for the exact arguments. Reads accept `-` for
 stdin and parse it as JSON unless `--input-format` says otherwise. Edits take a
@@ -83,7 +85,7 @@ cannot capture an error as data:
 port="$(afdata value config.toml /server/port --default-text 8080)"
 ```
 
-`$(...)` strips trailing newlines. Use `values --null` or `read` when they are
+`$(...)` strips trailing newlines. Use `values --nul` or `read` when they are
 data.
 
 ### Presence, type and cardinality
@@ -105,7 +107,7 @@ Fallbacks cover only absence and null:
 
 | Command | Fallback | Effect |
 |---|---|---|
-| `read PATH` | `--default JSON` | writes that JSON value |
+| `read PATH` | `--default-json JSON` | writes that JSON value |
 | `value`, `values` | `--default-text TEXT` | writes that text |
 | `count PATH` | `--missing-ok` | `0` |
 | `keys PATH`, `paths PATH`, `values --each PARENT` | `--missing-ok` | no records |
@@ -117,37 +119,40 @@ and is never replaced.
 
 `--max-input-bytes` (16 MiB by default) bounds everything one command reads:
 documents, item files, descriptors and streams together. Only regular files are
-accepted as files. Exceeding it is `document_too_large`.
+accepted as files. Exceeding it is `input_too_large`.
 
 ### Iteration
 
-`--each PARENT` reads the given paths relative to every child of `PARENT`, in
-child order. Paths are grouped by path, then by child:
+`--each PARENT` reads the given paths relative to every child of `PARENT`. The
+output is one record per child, in child order, holding its values in the order
+the paths were given:
 
 ```bash
 afdata values Cargo.toml /name /path --each /bin --default-text ''
 ```
 
-`values` without `--null` emits one line per value and fails with
-`document_multiline_value` when a value holds a newline. `keys` and `paths`
-likewise need `--null` for a name holding a newline.
+`values` without `--nul` emits one line per value and fails with
+`document_unframeable` when a value holds a newline. `keys` and `paths`
+likewise need `--nul` for a name holding a newline. A NUL fits neither form;
+read such a value alone with `value`.
 
-Never assign a column to a variable and feed a loop with `<<<`: trailing empty
-values disappear and an empty result still runs once. In a script that sources
-the kit, read each column into an array with `afdata_into`:
+Read all the fields of a record from one call, one `read` per path. Write the
+output to a file first, so that a failed read reaches `set -e`:
 
 ```bash
-afdata_into names values config.json /name --each /items
-afdata_into emails values config.json /email --each /items --default-text ''
-i=0
-while [ "$i" -lt "${#names[@]}" ]; do
-  printf '%s %s\n' "${names[$i]}" "${emails[$i]}"
-  i=$((i + 1))
-done
+afdata_mktemp tmp
+afdata_cli values config.json /name /email --each /items --default-text '' > "$tmp"
+while IFS= read -r name && IFS= read -r email; do
+  printf '%s %s\n' "$name" "$email"
+done < "$tmp"
 ```
 
-Without the kit, write each column to a file and redirect the files into the
-loop, so that a failed read reaches `set -e`.
+`--default-text` keeps a record whole when a child lacks a field. Without the
+kit, use `afdata` and a file from `mktemp`. For a single path, `afdata_into`
+fills an array: `afdata_into names values config.json /name --each /items`.
+
+Never assign the output to a variable and feed a loop with `<<<`: trailing empty
+values disappear and an empty result still runs once.
 
 ## Write values
 
@@ -159,7 +164,8 @@ Every value is an **item**, and each way of supplying one is its own option.
 | `--json JSON` | one JSON value of any type |
 | `--text-file FILE`, `--json-file FILE` | the same from a file, `-` for stdin |
 | `--text-fd N`, `--json-fd N` | the same from an inherited descriptor, 3 and up |
-| `--text-env NAME`, `--text-prompt` | a secret string; `set` only |
+| `--text-env VAR`, `--json-env VAR` | the same from an environment variable |
+| `--text-prompt` | a secret string asked for on the terminal, for a secret field only; `set`, `add`, `edit`, `object` |
 
 ```bash
 afdata set config.toml /server/port --json 8080
@@ -179,25 +185,50 @@ Text from a file or stream is taken exactly, a trailing newline included.
 - `unset` of something already absent succeeds. So does writing the value that
   is already there. Both report `"changed": false` and leave the file alone.
 
-The result event is `document_set`, `document_added` or `document_unset` with
-`format`, `file`, `path` and `changed`.
+When several changes belong together, make them with one `edit`, never a row of
+`set` calls: they are written atomically, or not at all when one is refused.
 
-Format limits: TOML has no null, and its arrays of tables are edited element by
-element. dotenv and INI hold strings only. Appending to a YAML flow sequence is
-refused; rewrite it as a block sequence. Markdown structure and property lists
+```bash
+afdata edit config.toml --set /server/port --json 443 --set /server/name --text web --add /features --text fast --unset /server/legacy
+```
+
+Each `--set PATH` and `--add PATH` takes the value right after it; there is no
+bare `TEXT` here.
+Edits run in command-line order, each on what the ones before it left.
+
+The result event is `document_set`, `document_added` or `document_unset` with
+`format`, `file`, `path` and `changed`, or `document_edited` with `paths` in
+place of `path`.
+
+Format limits: TOML has no null, and an element of its arrays of tables is always
+an object. dotenv and INI hold strings only. An edit
+inside a YAML flow collection (`tags: [a, b]`) stays in flow style. Markdown structure and property lists
 are read-only.
 
 ## Secrets
 
-A value is protected when a field on its path is named `*_secret`, or is named
-by `--secret-name FIELD` (repeatable), or is a URL that carries credentials.
+A value is protected when a field on its path is named `*_secret`, or when it is
+a `*_url` that redaction changes: one with a credential, or one that does not
+read as a single URL. Every command that redacts takes these, each
+repeatable, for a document whose names do not say so:
+
+- `--secret-name FIELD` treats an exact name like `*_secret`.
+- `--url-name FIELD` treats an exact name like `*_url`.
+- `--foreign-at PATH` marks a region whose names were chosen elsewhere (a JSON
+  Schema's `/properties`, query rows). Its names protect nothing; `-` stands for
+  every array element. Prefer it to `--reveal-secret`, which turns protection
+  off for everything selected.
 
 | Command | Protected data |
 |---|---|
-| `get` | masked; any path beneath a secret answers the mask, present or not |
+| `get` | masked; a path beneath a secret is refused, present or not |
 | `read`, `value`, `values` | the whole command is refused unless `--reveal-secret` |
-| `has`, `type`, `count`, `keys`, `paths` | refused for anything beneath a secret |
-| `object`, `array` | protected data from an external source is refused unless `--reveal-secret`; literals are yours |
+| `has` | answers for a secret; refused for anything beneath one |
+| `type`, `count`, `keys`, `paths` | refused for a secret and anything beneath it |
+| `object`, `array` | protected data read from elsewhere is refused unless `--reveal-secret`; a literal is always refused |
+
+A `null` secret is unset and hides nothing. To ask whether a credential is
+configured, use `has` and `value --default-text`, not `--reveal-secret`.
 
 Write a secret without putting it in argv:
 
@@ -207,9 +238,24 @@ afdata set config.json /api_key_secret --text-env API_KEY
 printf %s "$token" | afdata set config.json /api_key_secret --text-file -
 ```
 
-A literal secret in argv is `document_secret_argv`. Protected sources write only
-into protected fields; name the field with `--secret-name` when its name does
+A literal secret in argv is `document_secret_argv` in every command that writes
+a document. `emit` masks it instead, because an event is printed redacted. `--text-prompt` writes only
+into a protected field; name the field with `--secret-name` when its name does
 not already say so.
+
+## Names declare types on write
+
+`set`, `add`, `edit`, `object` and `array` refuse a value that does not fit the
+suffix of its name, as `lint` would report it: `document_suffix_mismatch`, exit 2,
+nothing written. A bare TEXT is a string, so write a number with `--json`:
+
+```bash
+afdata set app.toml /timeout_ms --json 5000
+```
+
+If the document's names were chosen elsewhere, so that `contact_us` is a text and
+not a duration, mark them with `--foreign-at PATH`, or `--foreign-at ''` for the
+whole document. That also stops its `_secret` names from protecting anything.
 
 ## Building JSON in a shell
 
@@ -249,10 +295,22 @@ declare the array and the field together, once per array:
 afdata value config.json /identities/me/email --id-at /identities --id-field name
 ```
 
+Where the way to an array crosses another, `-` in `--id-at` is every element, as
+in `--foreign-at`. One declaration then covers the members of all groups, however
+PATH names the group:
+
+```bash
+afdata value config.json /groups/0/members/me/email --id-at /groups/-/members --id-field name
+```
+
+At an object `-` is an ordinary key, and in PATH it is never a wildcard. Two
+declarations that could name the same array are a usage error.
+
 At a declared array the segment is that exact identifier and never an index.
-Elements must carry the field as a string, and identifiers must be unique:
-otherwise the command fails (`document_identity_invalid`,
-`document_ambiguous_match`) rather than choosing one. A missing identifier is
+Elements must carry the field as a string or as an integer within ±(2^53−1),
+which a path spells in decimal, and identifiers must be unique: otherwise the
+command fails (`document_identity_invalid`, `document_ambiguous_match`) rather
+than choosing one. `7` and `"7"` are the same identifier. A missing one is
 `document_identity_not_found`. `add` refuses an identifier already in use
 (`document_identity_exists`).
 
@@ -366,7 +424,7 @@ afdata value README.md /h1/0/h2/suffixes/text --input-format markdown  # a secti
 ```
 
 Matching several elements is `document_ambiguous_match`, which reports the
-candidate indices without copying document text into an error — pick a word
+candidate `indices` without copying document text into an error — pick a word
 that separates. Matching none is `document_identity_not_found`.
 
 **Line numbers are 1-based, inclusive, and count `\n`** — the same lines `sed`,
@@ -401,6 +459,17 @@ and GFM-looking table rows are therefore paragraphs, not magically skipped
 decoration. If your layout says the first paragraph is a synopsis, enforce that
 badge/table syntax does not occupy that position.
 
+## JSON Lines
+
+A `.jsonl` or `.ndjson` file, or stdin with `--input-format jsonl`, is the array
+of its records: `/0` is the first, and blank lines are not records. It is
+**read-only**. Read a saved event stream this way instead of looping over lines:
+
+```bash
+afdata values events.jsonl /kind --each ''        # one kind per record
+afdata value events.jsonl /0/data/id              # one value of the first record
+```
+
 ## Property lists
 
 `.plist` files are detected from the extension; `-` reads stdin with
@@ -422,7 +491,9 @@ with `document_unsupported_operation`. Values map one to one:
 
 XML and binary property lists (`bplist` magic) are both read, with the same
 value mapping. A binary plist read as another format fails with
-`document_parse_failed` and a message pointing at `--input-format plist`.
+`document_parse_failed` and a hint naming `--input-format plist`. An XML one
+that ends early or refers to a value by `IDREF` is refused with its line. Of two
+equal keys in a `dict` the last counts, as macOS reads it.
 
 ## Mutation safety and errors
 
@@ -435,32 +506,58 @@ the committed state before retrying. Saves are last-writer-wins: if two handles
 edit the same file, the later save replaces the earlier one. Callers must
 serialize concurrent edits themselves.
 
-Branch on stable `error.code`, not message text. Common runtime codes include:
+Branch on stable `error.code`, not message text, and take the details from
+fields: `path` is the JSON Pointer the failure is about, and `index`, `indices`,
+`length`, `identifier`, `id_field`, `segment`, `expected_kind` and
+`actual_kind` are there where the case has them. Common runtime codes include:
 
 - `document_path_not_found`, `document_identity_not_found`
-- `document_type_mismatch`: the path runs through a non-container
+- `document_type_mismatch`: the path runs through a non-container, or `add`
+  found something other than an array
 - `document_null_value`
-- `document_invalid_path`: the address is malformed; the file is fine
+- `document_invalid_path`: the address does not fit the array it meets, such as
+  `/items/00`; text that is no JSON Pointer is the usage error below
 - `document_identity_invalid`, `document_identity_exists`,
   `document_identity_changed`, `document_ambiguous_match`
 - `document_not_scalar`, `document_not_container`
 - `document_secret_redacted`, `document_secret_argv`
-- `document_multiline_value`, `document_unframeable_value`,
-  `document_unframeable_name`
+- `document_suffix_mismatch`: the value does not fit what its name declares
+- `document_unframeable`: a value or a child name holds a newline or a NUL that
+  the chosen record separator cannot carry
 - `document_non_finite_number`
-- `document_unrepresentable`: the target format cannot hold the value exactly
-- `document_unsupported_operation`: the format or layout cannot express the
-  edit; change the command, path or format
-- `document_format_unknown`: the extension named no format; pass
-  `--input-format`
+- `document_unrepresentable`: the target, named in `format`, cannot hold the
+  value exactly
+- `document_unsupported_operation`: the format or layout, named in `format`,
+  cannot express the `operation`; change the command, path or format
+- `document_format_unknown`: the file is there, and its extension names no
+  format; pass `--input-format`
 - `document_parse_failed`: the file is malformed
 - `document_source_refused`: the file parses and afdata declines to answer
   about it, such as Markdown holding a bare `\r`
-- `document_commit_uncertain`: the new file is in place but its durability is
-  unconfirmed; read it before retrying, above all before repeating an `add`
 - `document_shared_node`, `document_write_would_corrupt`
-- `document_too_large`, `document_io_failed`, `document_empty`,
-  `document_target_exists`
+- `document_empty`: there is nothing to parse
+- `document_kind_change`: a `set` would replace a container or change a value's
+  type without being told to; exits 2
+
+What goes wrong with a file has the same code in every command that touches one,
+and the path in `file`:
+
+- `file_io_failed`: the system refused; `reason` says why in one word, such as
+  `not_found` or `permission_denied`
+- `file_unsupported_operation`: `reason` is `directory`, `symlink`,
+  `special_file` or `hard_linked` when the path is not one plain file, and names
+  the refused step otherwise, such as `cross_volume`
+- `file_target_exists`: `target_kind` says what is there
+- `file_remove_incomplete`: some of a directory is gone and the rest is not;
+  removing it again continues
+- `guard_*`: a location that may not be changed; `argument_id` says which
+  argument named it, `root` the `--under` root it is outside of, and
+  `link_target` where a link leads
+- `file_commit_uncertain`: the new file is in place but its durability is
+  unconfirmed; read it before retrying, above all before repeating an `add`
+- `input_too_large`, with the limit in `max_bytes`, and `input_not_utf8`, with
+  the length of the valid text before the first bad byte in `valid_bytes`: these
+  two also cover stdin and descriptors, which `source` then names
 
 `document_shared_node` means a YAML edit would change more keys than the one
 named, because the bytes are shared: the path runs through an alias, sits inside
@@ -469,7 +566,7 @@ a `<<` merge (`unset` cannot remove one; `set` writes an entry of its own that
 overrides it). Write the alias site itself to give it a value of its own, then
 edit.
 
-`document_target_exists` is the expected no-clobber result from
+`file_target_exists` is the expected no-clobber result from
 `create_atomic`; decide explicitly whether the existing file wins or a
 subsequent call may opt into replacement.
 
@@ -496,9 +593,12 @@ unchanged. Treat it as a bug in the tool, not as something to retry.
 No error message quotes document content: a parse failure reports the format
 and position, a type mismatch reports the path and the type it found.
 
-A usage error exits 2: `document_usage_error` when the arguments parse but a
-value is unusable, a `cli_*` code when they match no registered command shape,
-in which case nothing was read. Other document failures exit 1.
+A usage error exits 2: `cli_invalid_argument_value` when a value is unusable, a
+path that is no JSON Pointer included, and another `cli_*` code when the
+arguments match no registered command shape, in which case nothing was read.
+`document_kind_change`, `document_secret_argv` and `document_suffix_mismatch`
+exit 2 as well: the value given has to change, and nothing was written. Other
+failures exit 1.
 
 ## Exit criteria
 

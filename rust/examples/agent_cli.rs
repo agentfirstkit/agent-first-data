@@ -5,15 +5,16 @@
 //! `cargo run --example agent_cli -- echo hello --dry-run`
 //! `cargo run --example agent_cli -- ping --host example.com`
 
-use agent_first_data::{
-    ArgSpec, CliHandler, CliMain, CliSpec, CliStop, Combination, CommandSpec, OutputSpec,
-    ProcessEmitter, ResolvedInvocation, json_result,
+use agent_first_data::cli::{
+    ArgSpec, BuiltCliSpec, CliHandler, CliMain, CliSpec, CliSpecError, CliStop, Combination,
+    CommandSpec, OutputSpec, ProcessEmitter, ResolvedInvocation,
 };
+use agent_first_data::json_result;
 use serde_json::{Value, json};
 use std::process::ExitCode;
 
 fn output() -> OutputSpec {
-    OutputSpec::protocol_finite(
+    OutputSpec::protocol(
         ["json", "yaml", "plain"],
         ["split", "stdout", "stderr"],
         "json",
@@ -21,7 +22,7 @@ fn output() -> OutputSpec {
     )
 }
 
-fn cli_spec() -> Result<agent_first_data::BuiltCliSpec, agent_first_data::CliSpecError> {
+fn cli_spec() -> Result<BuiltCliSpec, CliSpecError> {
     CliSpec::new("agent-cli", env!("CARGO_PKG_VERSION"))
         .about("Canonical closed-world AFDATA CLI example")
         .lifecycle_output(output())
@@ -117,7 +118,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_first_data::CliOutcome;
+    use agent_first_data::cli::{CliErrorRule, CliOutcome};
 
     #[test]
     fn help_comes_from_registered_combinations() {
@@ -159,6 +160,6 @@ mod tests {
         let error = cli
             .resolve_from(["agent-cli", "ping", "--host", "example.com", "--dry-run"])
             .unwrap_err();
-        assert_eq!(error.rule, agent_first_data::CliErrorRule::UnknownArgument);
+        assert_eq!(error.rule, CliErrorRule::UnknownArgument);
     }
 }

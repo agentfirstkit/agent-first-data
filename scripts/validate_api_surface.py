@@ -1,33 +1,24 @@
 #!/usr/bin/env python3
 """Cross-check the shared AFDATA API surface across all four SDKs.
 
-Reads spec/api-surface.json (the canonical cross-language symbol manifest)
-and diffs it against each SDK's real exports:
+Reads spec/api-surface.json and diffs it against each SDK's real exports, in
+both directions:
 
-- A manifest entry naming a symbol that doesn't actually exist in that
-  language's exports is a regression (something got deleted/renamed without
-  updating the manifest, or vice versa).
-- A real exported symbol that isn't declared anywhere in the manifest is an
-  undeclared addition (either add it to the manifest deliberately, alongside
-  its equivalents in the other three languages, or it's an internal helper
-  that shouldn't be exported).
+- A name in the manifest that the language does not export is stale: something
+  was deleted or renamed without updating the manifest, or vice versa.
+- An export the manifest does not name is undeclared: add it to `groups` beside
+  its equivalents in the other languages, or to `language_only` when it is
+  deliberately one language's own, or do not export it.
 
-A group of kind "type" may carry `members`: its method set, checked in both
-directions per language (see check_members). That is what keeps a convenience
-emitter or a builder step from existing in three SDKs and quietly missing from
-the fourth.
+`groups` is the shared contract, so a group must name a symbol in more than one
+language. A group of kind "type" may carry `members`, the operations of the
+type, checked the same two ways per language (see check_members). That is what
+keeps a convenience emitter or a builder step from existing in three SDKs and
+quietly missing from the fourth.
 
-Scope: the shared contract surface (protocol builders/reader, output,
-redaction, CLI primitives, and core types) plus explicit Rust-only entries for
-the reference `CliSpec` compiler. Skill admin, tracing, and stream redirection
-remain feature-gated Rust implementation utilities.
-
-A Rust `pub use` block directly preceded by `#[cfg(feature = "...")]` is
-"feature-gated": it's never required to have a manifest entry (the reverse
-"undeclared" check ignores it), but if the manifest *does* declare one of its
-names — as it does for `CliEmitter`/`cli_parse_output` and the rest of the
-block behind the on-by-default `cli` feature, which are still part of the
-shared cross-language contract — that still counts as found.
+A Rust `pub use` block directly preceded by a `#[cfg(feature = "...")]` that is
+not on by default is feature-gated: it needs no manifest entry, but one that
+names it still counts as found.
 """
 
 import ast
@@ -84,43 +75,52 @@ def extract_rust() -> tuple[set[str], set[str]]:
     "...")]`) only backs the forward "manifest name must exist" direction —
     it's exempt from the reverse "must be declared" direction, so most
     Rust-only optional-feature symbols never need a manifest entry.
+
+    Rust groups in modules what the other SDKs export flat, so the crate root
+    and the modules in `RUST_MODULES` are read as one surface.
     """
-    text = (ROOT / "rust" / "src" / "lib.rs").read_text()
+    source = ROOT / "rust" / "src"
+    root = (source / "lib.rs").read_text()
+    defaults = default_features()
+    always, gated = rust_exports(root, defaults)
+    for module in RUST_MODULES:
+        m = re.search(rf"^(?:(#\[cfg\(.*\)\])\n)?pub mod {module};", root, re.MULTILINE)
+        if not m:
+            fail([f"rust/src/lib.rs has no public module `{module}`"])
+        path = source / f"{module}.rs"
+        if not path.exists():
+            path = source / module / "mod.rs"
+        module_always, module_gated = rust_exports(path.read_text(), defaults)
+        if is_optional_cfg(m.group(1) or "", defaults):
+            gated |= module_always | module_gated
+        else:
+            always |= module_always
+            gated |= module_gated
+    return always, gated
+
+
+# The public Rust modules whose items the manifest covers. The others
+# (`document`, `skill`, `secret`, ...) are capabilities it does not describe.
+RUST_MODULES = ("cli", "lint", "schema", "slug")
+
+
+def rust_exports(text: str, defaults: set[str]) -> tuple[set[str], set[str]]:
+    """The re-exports and own public items of one file, as `(always, gated)`."""
     always: set[str] = set()
     gated: set[str] = set()
-    defaults = default_features()
-    lines = text.splitlines()
-    i = 0
-    prev_nonblank = ""
-    while i < len(lines):
-        line = lines[i]
-        stripped = line.strip()
-        m = re.match(r"pub use (\w+)::\{", stripped)
-        if m:
-            block = [stripped]
-            while "};" not in block[-1] and "}" not in block[-1].split("::", 1)[-1]:
-                i += 1
-                block.append(lines[i].strip())
-                if "}" in lines[i]:
-                    break
-            full = " ".join(block)
-            inner = full.split("{", 1)[1].rsplit("}", 1)[0]
-            target = gated if is_optional_cfg(prev_nonblank, defaults) else always
-            for ident in inner.split(","):
-                ident = ident.strip()
-                if ident:
-                    target.add(ident)
-        else:
-            # Single-item re-export without braces: `pub use path::name;`
-            # (rustfmt collapses one-item brace lists to this form, so the
-            # brace matcher above never sees them).
-            m_single = re.match(r"pub use (?:\w+::)+(\w+);", stripped)
-            if m_single:
-                target = gated if is_optional_cfg(prev_nonblank, defaults) else always
-                target.add(m_single.group(1))
-        if stripped:
-            prev_nonblank = stripped
-        i += 1
+    exports = re.compile(
+        r"^(?P<cfg>#\[cfg\(.*\)\]\n)?"
+        r"(?:#\[.*\]\n|///.*\n)*"
+        r"pub (?:"
+        r"use (?:\w+::)+(?:\{(?P<many>[^}]*)\}|(?P<one>\w+));"
+        r"|(?:const |unsafe )*(?:struct|enum|trait|type|fn|const) (?P<item>\w+)"
+        r")",
+        re.MULTILINE,
+    )
+    for m in exports.finditer(text):
+        target = gated if is_optional_cfg(m.group("cfg") or "", defaults) else always
+        names = m.group("many") or m.group("one") or m.group("item")
+        target.update(name.strip() for name in names.split(",") if name.strip())
     return always, gated
 
 
@@ -186,12 +186,16 @@ def rust_members(type_name: str) -> set[str]:
 
 
 def python_members(type_name: str) -> set[str]:
-    """Public methods of a class (dunders and `_private` names excluded)."""
+    """Public methods of a class, inherited ones included (dunders and
+    `_private` names excluded)."""
     members: set[str] = set()
     for path in sorted((ROOT / "python" / "agent_first_data").glob("*.py")):
         tree = ast.parse(path.read_text())
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef) and node.name == type_name:
+                for base in node.bases:
+                    if isinstance(base, ast.Name):
+                        members |= python_members(base.id)
                 for item in node.body:
                     if isinstance(
                         item, (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -201,20 +205,25 @@ def python_members(type_name: str) -> set[str]:
 
 
 def typescript_members(type_name: str) -> set[str]:
-    """Public methods of an exported class (`private` members and the constructor excluded)."""
+    """Public methods of a class, inherited ones included (`private` and
+    `protected` members and the constructor excluded)."""
     members: set[str] = set()
     for path in sorted((ROOT / "typescript" / "src").glob("*.ts")):
         if path.name.endswith(".test.ts"):
             continue
         text = path.read_text()
         m = re.search(
-            r"^export class " + re.escape(type_name) + r"\b[^\n]*\{\n(.*?)^\}\n",
+            r"^(?:export )?(?:abstract )?class "
+            + re.escape(type_name)
+            + r"\b(?: extends (\w+))?[^\n]*\{\n(.*?)^\}\n",
             text,
             re.MULTILINE | re.DOTALL,
         )
         if not m:
             continue
-        for line in m.group(1).splitlines():
+        if m.group(1):
+            members |= typescript_members(m.group(1))
+        for line in m.group(2).splitlines():
             mm = re.match(r"  (?:static )?(?:get )?([a-z]\w*)\s*[(<]", line)
             if mm and mm.group(1) != "constructor":
                 members.add(mm.group(1))
@@ -243,35 +252,35 @@ MEMBER_EXTRACTORS = {
 
 
 def check_members(group: dict, real: dict[str, set[str]]) -> list[str]:
-    """Check the method set of a type group, in both directions, per language.
+    """Check the operations of a type group, in both directions, per language.
 
-    A member naming a method that does not exist is stale; a public method the
-    manifest does not declare is an undeclared addition. A Go member may also
-    name a free constructor (`NewX`), which must be a real top-level export.
+    A member naming something that does not exist is stale; a public method the
+    manifest does not declare is an undeclared addition. A member is a method
+    of the type or a free function the language exports in its place, which is
+    the only form a language without the type can have.
     """
     failures: list[str] = []
     gid = group["id"]
     for lang in LANGUAGES:
         type_name = group.get(lang)
-        if type_name is None:
-            continue
-        actual = MEMBER_EXTRACTORS[lang](type_name)
-        declared: set[str] = set()
-        free_constructors: set[str] = set()
+        actual = MEMBER_EXTRACTORS[lang](type_name) if type_name else set()
+        only = set(group.get("language_only", {}).get(lang, []))
+        for name in sorted(only - actual):
+            failures.append(
+                f"{lang}: '{gid}' language_only names '{name}', which is not a public "
+                f"method of {type_name}"
+            )
+        declared = set(only)
         for member in group["members"]:
             name = member.get(lang)
             if name is None:
                 continue
             declared.add(name)
-            if name in actual:
-                continue
-            if lang == "go" and name in real["go"]:
-                free_constructors.add(name)
-                continue
-            failures.append(
-                f"{lang}: '{gid}' member '{member['id']}' names '{name}', which is not a "
-                f"public method of {type_name}"
-            )
+            if name not in actual and name not in real[lang]:
+                failures.append(
+                    f"{lang}: '{gid}' member '{member['id']}' names '{name}', which is "
+                    f"neither a public method of {type_name} nor an exported function"
+                )
         undeclared = sorted(actual - declared)
         if undeclared:
             failures.append(
@@ -301,6 +310,12 @@ def main() -> int:
 
     for group in groups:
         gid = group["id"]
+        if group["kind"] not in ("type", "fn"):
+            failures.append(f"'{gid}' has unknown kind '{group['kind']}'")
+        if sum(group.get(lang) is not None for lang in LANGUAGES) < 2:
+            failures.append(
+                f"'{gid}' names a symbol in one language only; it belongs in language_only"
+            )
         for lang in LANGUAGES:
             name = group.get(lang)
             if name is None:
@@ -311,21 +326,34 @@ def main() -> int:
                     f"{lang}: manifest entry '{gid}' names '{name}', which is not "
                     f"in the SDK's actual exports (renamed, deleted, or manifest is stale)"
                 )
-
-    for group in groups:
         if "members" in group:
             failures.extend(check_members(group, real))
-            # A Go member that names a free constructor is declared by that.
+            # A free function that stands for a member is declared by it.
             for member in group["members"]:
-                if member.get("go") in real["go"]:
-                    declared["go"].add(member["go"])
+                for lang in LANGUAGES:
+                    if member.get(lang) in real[lang]:
+                        declared[lang].add(member[lang])
+
+    for lang, names in manifest["language_only"].items():
+        for name in names:
+            if name in declared[lang]:
+                failures.append(
+                    f"{lang}: '{name}' is both shared and in language_only"
+                )
+            elif name not in real[lang] and name not in gated[lang]:
+                failures.append(
+                    f"{lang}: language_only names '{name}', which is not exported"
+                )
+        declared[lang].update(names)
+
     for lang in LANGUAGES:
         undeclared = sorted(real[lang] - declared[lang])
         if undeclared:
             failures.append(
                 f"{lang}: exported but not in spec/api-surface.json: {', '.join(undeclared)} "
-                f"(add deliberately alongside its equivalents in the other languages, "
-                f"or it should not be public)"
+                f"(add it to groups alongside its equivalents in the other languages, "
+                f"to language_only if it is deliberately one language's own, or do not "
+                f"export it)"
             )
 
     if failures:

@@ -22,70 +22,11 @@
 //! This file is the *declaration* only: nothing here opens a file, and nothing
 //! here knows what a secret is. Reading a source, and the policy that separates
 //! a printable value from a credential, is
-//! [`crate::value_source`](../value_source/index.html)'s.
+//! `crate::value_source`'s.
 
 use super::{ArgGroup, ArgSpec, ArgValueType};
 use serde::{Deserialize, Serialize};
-use std::fmt;
 use std::path::PathBuf;
-
-/// A value that could not be obtained.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourceError {
-    code: &'static str,
-    message: String,
-}
-
-impl SourceError {
-    /// Stable machine-readable code: `value_source_invalid` for a source that
-    /// cannot be used as named, `value_source_unreadable` for one that could not
-    /// be read, `value_source_too_large` for one over the caller's byte limit.
-    #[must_use]
-    pub const fn code(&self) -> &'static str {
-        self.code
-    }
-
-    #[must_use]
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-
-    /// A source that cannot be used as named.
-    #[must_use]
-    pub fn invalid(message: impl Into<String>) -> Self {
-        Self {
-            code: "value_source_invalid",
-            message: message.into(),
-        }
-    }
-
-    /// A source holding more bytes than the caller allows.
-    #[must_use]
-    pub fn too_large(message: impl Into<String>) -> Self {
-        Self {
-            code: "value_source_too_large",
-            message: message.into(),
-        }
-    }
-
-    /// A source whose value could not be obtained. Raised by whoever does the
-    /// reading: [`crate::value_source`], or a host for a channel of its own.
-    #[must_use]
-    pub fn unreadable(message: impl Into<String>) -> Self {
-        Self {
-            code: "value_source_unreadable",
-            message: message.into(),
-        }
-    }
-}
-
-impl fmt::Display for SourceError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for SourceError {}
 
 /// One way of supplying an operand. Each is a separate option.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -128,7 +69,7 @@ pub struct SourceBinding {
 /// One logical operand and the channels it is offered through.
 ///
 /// ```
-/// # use agent_first_data::{SourceChannel, SourcedArg};
+/// # use agent_first_data::cli::{SourceChannel, SourcedArg};
 /// let token = SourcedArg::new("--token-secret", [SourceChannel::Env, SourceChannel::File])
 ///     .about("Bearer token");
 /// assert_eq!(token.args().len(), 2);
@@ -140,7 +81,6 @@ pub struct SourcedArg {
     about: Option<String>,
     value_name: Option<String>,
     repeatable: bool,
-    sensitive: bool,
 }
 
 impl SourcedArg {
@@ -161,16 +101,7 @@ impl SourcedArg {
             about: None,
             value_name: None,
             repeatable: false,
-            sensitive: false,
         }
-    }
-
-    /// The value is secret. Marks the direct option, the one channel whose
-    /// argv word is the value itself; the others name where it is.
-    #[must_use]
-    pub fn sensitive(mut self) -> Self {
-        self.sensitive = true;
-        self
     }
 
     /// What the value is. Stated once; each channel says only how it arrives.
@@ -209,11 +140,7 @@ impl SourcedArg {
             .map(|&channel| {
                 let long = format!("{}{}", self.long, channel.suffix());
                 let (mut argument, how) = match channel {
-                    SourceChannel::Argv => {
-                        let mut direct = ArgSpec::option(long, value_name);
-                        direct.sensitive = self.sensitive;
-                        (direct, None)
-                    }
+                    SourceChannel::Argv => (ArgSpec::option(long, value_name), None),
                     SourceChannel::Env => (
                         ArgSpec::option(long, "VAR"),
                         Some("from an environment variable"),
@@ -223,7 +150,7 @@ impl SourcedArg {
                         Some("from a file, or - for stdin"),
                     ),
                     SourceChannel::Fd => (
-                        ArgSpec::option_i64(long, "N").range(3, i64::from(i32::MAX)),
+                        ArgSpec::option(long, "N").integer_in(3..=i64::from(i32::MAX)),
                         Some("from an inherited file descriptor"),
                     ),
                     SourceChannel::Prompt => (
@@ -274,30 +201,39 @@ pub enum ValueSource {
 impl ValueSource {
     /// The source a channel option names. `text` is absent only for the flag
     /// channel. A parser outside the registry uses this so both read one
-    /// option spelling the same way.
-    pub fn from_channel(channel: SourceChannel, text: Option<&str>) -> Result<Self, SourceError> {
+    /// option spelling the same way. The error is what the channel requires of
+    /// `text`: a mistake in the argument, like any other value it refuses.
+    pub fn from_channel(channel: SourceChannel, text: Option<&str>) -> Result<Self, &'static str> {
         let text = text.unwrap_or_default();
         Ok(match channel {
             SourceChannel::Argv => Self::Literal(text.to_string()),
             SourceChannel::Env => {
                 if text.is_empty() || text.contains(['=', '\0']) {
-                    return Err(SourceError::invalid(
-                        "an environment variable name must be nonempty, without `=`",
-                    ));
+                    return Err("an environment variable name must be nonempty, without `=`");
                 }
                 Self::Env(text.to_string())
             }
             SourceChannel::File => match text {
-                "" => return Err(SourceError::invalid("a file path must not be empty")),
+                "" => return Err("a file path must not be empty"),
                 "-" => Self::Stdin,
                 path => Self::File(PathBuf::from(path)),
             },
             SourceChannel::Fd => Self::Fd(
                 text.parse()
-                    .map_err(|_| SourceError::invalid("a descriptor must be a number >= 3"))?,
+                    .map_err(|_| "a descriptor must be a number >= 3")?,
             ),
             SourceChannel::Prompt => Self::Prompt,
         })
+    }
+
+    /// The member that names this source in an event: `file` with the path as
+    /// given, or `source` with [`describe`](Self::describe).
+    #[must_use]
+    pub fn event_field(&self) -> (&'static str, String) {
+        match self {
+            Self::File(path) => ("file", path.display().to_string()),
+            source => ("source", source.describe()),
+        }
     }
 
     /// How this source is named where a result, a log, or an error may be read

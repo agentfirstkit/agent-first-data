@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end checks for the closed-world afdata CLI."""
 
+import functools
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,10 +16,43 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from validate_protocol_docs import check_help_events
 
 
-def run_afdata(args: Sequence[str], stdin: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["cargo", "run", "--quiet", "--bin", "afdata", "--", *args],
+# The programs under test, each built once and copied here. Every build of
+# afdata lands on the same path in target/, whatever its features, so running it
+# from there would leave a reduced afdata behind for whoever looks next.
+PROGRAMS = tempfile.TemporaryDirectory(prefix="afdata-e2e-")
+
+
+@functools.lru_cache(maxsize=None)
+def program(name: str, *build: str) -> str:
+    """Build with the given cargo arguments and return the path of a copy."""
+    built = subprocess.run(
+        ["cargo", "build", "--message-format", "json-render-diagnostics", *build],
         cwd=ROOT,
+        text=True,
+        stdout=subprocess.PIPE,
+        check=True,
+    )
+    executables = [
+        message["executable"]
+        for message in map(json.loads, built.stdout.splitlines())
+        if message.get("executable") and message["target"]["name"] == name
+    ]
+    directory = tempfile.mkdtemp(dir=PROGRAMS.name)
+    return shutil.copy(executables[-1], directory)
+
+
+def run_program(
+    executable: str,
+    args: Sequence[str],
+    *,
+    stdin: str | None = None,
+    cwd: Path = ROOT,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [executable, *args],
+        cwd=cwd,
+        env=env,
         text=True,
         input=stdin,
         capture_output=True,
@@ -26,15 +61,12 @@ def run_afdata(args: Sequence[str], stdin: str) -> subprocess.CompletedProcess[s
     )
 
 
+def run_afdata(args: Sequence[str], stdin: str) -> subprocess.CompletedProcess[str]:
+    return run_program(program("afdata", "--bin", "afdata"), args, stdin=stdin)
+
+
 def run_rust_example(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["cargo", "run", "--quiet", "--example", "agent_cli", "--", *args],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        timeout=60,
-        check=False,
-    )
+    return run_program(program("agent_cli", "--example", "agent_cli"), args)
 
 
 def run_afdata_skill(
@@ -43,64 +75,17 @@ def run_afdata_skill(
     cwd: Path = ROOT,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    manifest = str(ROOT / "Cargo.toml")
-    return subprocess.run(
-        [
-            "cargo",
-            "run",
-            "--quiet",
-            "--manifest-path",
-            manifest,
-            "--features",
-            "skill-admin",
-            "--bin",
-            "afdata",
-            "--",
-            *args,
-        ],
-        cwd=cwd,
-        env=env,
-        text=True,
-        capture_output=True,
-        timeout=60,
-        check=False,
-    )
+    return run_program(program("afdata", "--bin", "afdata"), args, cwd=cwd, env=env)
 
 
 def run_afdata_minimal(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
     """Run the afdata binary built with only the core CLI (default features off)."""
-    return subprocess.run(
-        [
-            "cargo",
-            "run",
-            "--quiet",
-            "--no-default-features",
-            "--features",
-            "cli",
-            "--bin",
-            "afdata",
-            "--",
-            *args,
-        ],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        timeout=120,
-        check=False,
-    )
+    minimal = ("--no-default-features", "--features", "cli,schema-validate")
+    return run_program(program("afdata", *minimal, "--bin", "afdata"), args)
 
 
 def parse_events(stdout: str) -> list[dict[str, object]]:
-    # `go run` appends its own "exit status N" line to stderr when the program
-    # exits non-zero. That is a go-run wrapper artifact, not part of the
-    # program's AFDATA output, so drop it before parsing. (Rust/afdata use
-    # `cargo run --quiet`, which suppresses the equivalent trailer.)
-    lines = [
-        line
-        for line in stdout.splitlines()
-        if line.strip() and not line.strip().startswith("exit status ")
-    ]
-    return [json.loads(line) for line in lines]
+    return [json.loads(line) for line in stdout.splitlines() if line.strip()]
 
 
 def terminal_events(proc: subprocess.CompletedProcess[str]) -> list[dict[str, object]]:
@@ -111,18 +96,19 @@ def terminal_events(proc: subprocess.CompletedProcess[str]) -> list[dict[str, ob
     return parse_events(proc.stdout if proc.returncode == 0 else proc.stderr)
 
 
-def validate_help_v2_event(event: dict[str, object]) -> dict[str, object]:
+def validate_help_v3_event(event: dict[str, object]) -> dict[str, object]:
     checked, problems = check_help_events([event])
     assert checked == 1 and not problems, problems
-    assert set(event) == {"kind", "result", "trace"}, event
+    assert set(event) == {"kind", "result"}, event
     assert event["kind"] == "result", event
-    assert event["trace"] == {}, event
     result = event["result"]
     assert isinstance(result, dict) and set(result) == {"code", "help"}, event
     assert result["code"] == "help", event
     help_model = result["help"]
     assert isinstance(help_model, dict), event
-    assert help_model.get("schema") == "cli-help-v2", event
+    assert help_model.get("$schema") == (
+        "https://agentfirstkit.com/spec/agent-first-data/cli-help-v3.schema.json#/$defs/help"
+    ), event
     assert isinstance(help_model.get("command_path"), str), event
     about = help_model.get("about")
     assert about is None or (
@@ -144,10 +130,10 @@ def validate_help_v2_event(event: dict[str, object]) -> dict[str, object]:
     return help_model
 
 
-def assert_rust_example_uses_help_v2() -> None:
+def assert_rust_example_uses_help_v3() -> None:
     help_proc = run_rust_example(("echo", "--help"))
     assert help_proc.returncode == 0, help_proc.stderr
-    help_model = validate_help_v2_event(json.loads(help_proc.stdout))
+    help_model = validate_help_v3_event(json.loads(help_proc.stdout))
     assert [shape["id"] for shape in help_model["shapes"]] == ["echo"]
     assert help_model["shapes"][0]["usage"].startswith("agent-cli echo <MESSAGE>")
 
@@ -181,8 +167,13 @@ def assert_rust_example_uses_help_v2() -> None:
         assert "agent-cli echo --help" in error["hint"], error
 
 
+LINES = ("--input-format", "jsonl")
+VALIDATE_EVENT = ("validate", "-", "--contract", "event", *LINES)
+VALIDATE_STREAM = ("validate", "-", "--contract", "event-stream", *LINES)
+
+
 def assert_afdata_validate() -> None:
-    proc = run_afdata(("validate", "-"), '{"kind":"result","result":{"ok":true}}\n')
+    proc = run_afdata(VALIDATE_STREAM, '{"kind":"result","result":{"ok":true}}\n')
     assert proc.returncode == 0, (
         f"afdata validate failed: stderr={proc.stderr!r}, stdout={proc.stdout!r}"
     )
@@ -191,33 +182,35 @@ def assert_afdata_validate() -> None:
     assert events[0]["kind"] == "result", (
         f"afdata validate did not emit result: {events[0]!r}"
     )
-    assert events[0]["trace"] == {}, (
-        f"afdata validate result is not strict: {events[0]!r}"
-    )
-    assert events[0]["result"] == {"ok": True, "findings": []}
+    assert events[0]["result"] == {"code": "validation_passed", "source": "stdin"}
 
 
-def assert_afdata_validate_strict_event() -> None:
-    valid = '{"kind":"log","log":{"event":"startup"},"trace":{}}\n'
-    proc = run_afdata(("validate", "-", "--strict", "--per-event"), valid)
-    assert proc.returncode == 0, (
-        f"strict event failed: stderr={proc.stderr!r}, stdout={proc.stdout!r}"
-    )
+def assert_afdata_validate_retryable() -> None:
+    # An error may leave the question open, or answer it with a boolean.
+    for error in (
+        {"code": "failed", "message": "Failed"},
+        {"code": "failed", "message": "Failed", "retryable": True},
+    ):
+        event = json.dumps({"kind": "error", "error": error})
+        proc = run_afdata(VALIDATE_EVENT, event)
+        assert proc.returncode == 0, (
+            f"valid error refused: stderr={proc.stderr!r}, stdout={proc.stdout!r}"
+        )
+        assert terminal_events(proc)[0]["kind"] == "result", proc.stdout
+
+    invalid = '{"kind":"error","error":{"code":"failed","message":"Failed","retryable":null}}\n'
+    proc = run_afdata(VALIDATE_EVENT, invalid)
+    assert proc.returncode == 1, "validate accepted a null retryable"
     events = terminal_events(proc)
-    assert events[0]["kind"] == "result", f"strict event result missing: {events!r}"
-
-    invalid = '{"kind":"log","log":{"event":"startup"}}\n'
-    proc = run_afdata(("validate", "-", "--strict", "--per-event"), invalid)
-    assert proc.returncode != 0, "strict event accepted an event without trace"
-    events = terminal_events(proc)
-    assert events[0]["kind"] == "error", f"strict event error missing: {events!r}"
-    assert events[0]["trace"] == {}, f"strict event error is not strict: {events[0]!r}"
-    (finding,) = events[0]["error"]["findings"]
-    assert finding["severity"] == "error" and finding["pointer"] == "/trace", finding
+    assert events[0]["kind"] == "error", f"validation error missing: {events!r}"
+    assert events[0]["error"]["code"] == "validation_failed", events
+    (finding,) = events[0]["error"]["violations"]
+    assert set(finding) == {"rule_id", "pointer", "message"}, finding
+    assert finding["pointer"] == "/0/error/retryable", finding
 
 
 def assert_afdata_validate_stream_error() -> None:
-    proc = run_afdata(("validate", "-"), '{"kind":"log","log":{"event":"startup"}}\n')
+    proc = run_afdata(VALIDATE_STREAM, '{"kind":"log","log":{"event":"startup"}}\n')
     assert proc.returncode != 0, (
         "afdata validate accepted a stream without terminal event"
     )
@@ -231,45 +224,39 @@ def assert_afdata_validate_stream_error() -> None:
 
 
 def assert_afdata_lint_report() -> None:
-    for payload, violations, advisories in (
-        ({"build": "8165"}, [], []),
-        ({"rows": "1,200"}, [], ["/rows"]),
-        ({"size_bytes": -1}, ["/size_bytes"], []),
-        ({"size_bytes": "8 MB"}, ["/size_bytes"], ["/size_bytes"]),
+    for payload, violations in (
+        ({"build": "8165"}, []),
+        ({"rows": "1,200", "timeout": 5, "tokens": ["sk"]}, []),
+        ({"size_bytes": -1}, ["/size_bytes"]),
+        ({"rows": "1,200", "size_bytes": "8 MB"}, ["/size_bytes"]),
     ):
-        for flags in ((), ("--violations-only",)):
-            proc = run_afdata(("lint", *flags, "-"), json.dumps(payload))
-            assert proc.returncode == int(bool(violations)), (proc.stdout, proc.stderr)
-            assert not (proc.stdout if violations else proc.stderr)
-            event = json.loads(proc.stderr if violations else proc.stdout)
-            kind = "error" if violations else "result"
-            assert event["kind"] == kind and event["trace"] == {}, event
-            report = event[kind]
-            if violations:
-                assert report["code"] == "lint_failed" and report["retryable"] is False
-            else:
-                assert report["ok"] is True
-            assert "findings" not in report
-            for group, expected in (
-                ("violations", violations),
-                ("advisories", [] if flags else advisories),
-            ):
-                assert [item["pointer"] for item in report[group]] == expected, report
-                assert all(
-                    set(item) == {"rule_id", "pointer", "message"}
-                    for item in report[group]
-                )
+        proc = run_afdata(("lint", "-"), json.dumps(payload))
+        assert proc.returncode == int(bool(violations)), (proc.stdout, proc.stderr)
+        assert not (proc.stdout if violations else proc.stderr)
+        event = json.loads(proc.stderr if violations else proc.stdout)
+        if not violations:
+            assert event == {"kind": "result", "result": {"code": "lint_passed", "source": "stdin"}}
+            continue
+        assert event["kind"] == "error" and "trace" not in event, event
+        report = event["error"]
+        assert set(report) == {
+            "code",
+            "message",
+            "hint",
+            "retryable",
+            "source",
+            "violations",
+        }
+        assert report["code"] == "lint_failed" and report["retryable"] is False
+        assert [item["pointer"] for item in report["violations"]] == violations, report
+        assert all(
+            set(item) == {"rule_id", "pointer", "message"} for item in report["violations"]
+        )
 
     for args in (("lint", "--help"), ("--docs",)):
         help_text = run_afdata(args, "")
         assert help_text.returncode == 0
-        for flag in ("--violations-only", "--schema-document"):
-            assert flag in help_text.stdout
-        assert "--min-severity" not in help_text.stdout
-
-    old = run_afdata(("lint", "--min-severity", "error", "missing.json"), "")
-    assert old.returncode == 2 and not old.stdout
-    assert json.loads(old.stderr)["error"]["code"] == "cli_unknown_argument"
+        assert "--schema-document" in help_text.stdout
 
 
 def assert_afdata_lint_schema_secret() -> None:
@@ -294,7 +281,7 @@ def assert_afdata_lint_schema_secret() -> None:
     )
 
 
-def assert_afdata_lint_schema_literals_and_advisories() -> None:
+def assert_afdata_lint_schema_literals() -> None:
     properties = {
         "build": {"type": "string", "const": "8165"},
         "seen_epoch_ns": {"type": "string", "example": "1707868800000000000"},
@@ -307,11 +294,7 @@ def assert_afdata_lint_schema_literals_and_advisories() -> None:
     proc = run_afdata(("lint", "--schema-document", "-"), json.dumps({"properties": properties}))
     assert proc.returncode == 0, proc.stderr
     result = terminal_events(proc)[0]["result"]
-    assert result["violations"] == [], result
-    assert {(item["rule_id"], item["pointer"]) for item in result["advisories"]} == {
-        ("missing_suffix", "/properties/timeout"),
-        ("missing_suffix", "/properties/api_key"),
-    }, result
+    assert result == {"code": "lint_passed", "source": "stdin"}, result
     for keyword, value, suffix in (
         ("const", "sk-live-123", ""),
         ("enum", ["sk-live-123"], "/0"),
@@ -333,7 +316,7 @@ def assert_afdata_lint_schema_literals_and_advisories() -> None:
         },
     }
     proc = run_afdata(
-        ("lint", "--schema-document", "--violations-only", "-"),
+        ("lint", "--schema-document", "-"),
         json.dumps({"properties": literals}),
     )
     assert proc.returncode == 1, proc
@@ -447,9 +430,9 @@ def assert_afdata_lint_numeric_and_url() -> None:
         # Durations must be numeric, not unit-in-value strings.
         '{"timeout_s":"30"}\n',
         '{"retry_after_ms":"100ms"}\n',
-        # Minor-unit currency amounts must be integers.
+        # Currency amounts must be integers, and a string one must be canonical.
         '{"price_usd_cents":12.5}\n',
-        '{"fee_jpy":"100"}\n',
+        '{"fee_jpy":"1,500"}\n',
         # A _url must be a single URL: no internal whitespace, no bare credentials.
         '{"callback_url":"https://example.com/a b"}\n',
         '{"db_url":"user:pass@host:5432/db"}\n',
@@ -506,7 +489,7 @@ def assert_afdata_lint_null_suffix_exempt() -> None:
     assert events[0]["kind"] == "result", (
         f"afdata lint did not pass null suffix-typed fields: {events!r}"
     )
-    assert events[0]["result"] == {"ok": True, "violations": [], "advisories": []}, (
+    assert events[0]["result"] == {"code": "lint_passed", "source": "stdin"}, (
         f"unexpected findings for null fields: {events[0]!r}"
     )
 
@@ -529,7 +512,7 @@ def assert_afdata_lint_null_suffix_exempt_nested() -> None:
     assert events[0]["kind"] == "result", (
         f"afdata lint did not pass nested null suffix-typed fields: {events!r}"
     )
-    assert events[0]["result"] == {"ok": True, "violations": [], "advisories": []}, (
+    assert events[0]["result"] == {"code": "lint_passed", "source": "stdin"}, (
         f"unexpected findings for nested null fields: {events[0]!r}"
     )
 
@@ -540,8 +523,10 @@ def assert_afdata_lint_suffix_type_regressions() -> None:
     for payload in (
         '{"count_epoch_s":"abc"}\n',
         '{"size_bytes":-1}\n',
-        # A bare number, not the required decimal integer string.
-        '{"x_epoch_ns":123}\n',
+        # Not the canonical spelling of an integer.
+        '{"x_epoch_ns":"007"}\n',
+        # A measurement has no string spelling.
+        '{"timeout_ms":"5000"}\n',
         '{"when_rfc3339":"not-a-date"}\n',
     ):
         proc = run_afdata(("lint", "-"), payload)
@@ -556,7 +541,8 @@ def assert_afdata_lint_suffix_type_regressions() -> None:
     # Valid present values must still pass.
     ok = run_afdata(
         ("lint", "-"),
-        '{"cached_epoch_s":1707868800,"id_epoch_ns":"1707868800000000000"}\n',
+        '{"cached_epoch_s":1707868800,"id_epoch_ns":"1707868800000000000",'
+        '"since_boot_epoch_ns":123,"size_bytes":"18446744073709551615"}\n',
     )
     assert ok.returncode == 0, (
         f"afdata lint rejected valid present suffix-typed values: {ok.stdout!r}"
@@ -600,7 +586,7 @@ def assert_afdata_lint_suffix_arrays() -> None:
     # A plain collection name carries no element contract, so nested arrays
     # under it are data, not a suffix violation.
     unsuffixed_proc = run_afdata(
-        ("lint", "--violations-only", "-"),
+        ("lint", "-"),
         '{"rows":[["a","b"]],"edits":[["first","/form/name","submitted"]]}\n',
     )
     assert unsuffixed_proc.returncode == 0, (
@@ -615,7 +601,7 @@ def assert_afdata_lint_suffix_arrays() -> None:
         ('{"latency_ms":{"p50":1}}\n', "/latency_ms"),
     ]
     for payload, expected_pointer in bad_cases:
-        proc = run_afdata(("lint", "--violations-only", "-"), payload)
+        proc = run_afdata(("lint", "-"), payload)
         assert proc.returncode != 0, (
             f"expected lint failure for {payload!r}: {proc.stdout!r}"
         )
@@ -653,7 +639,7 @@ def assert_afdata_lint_suffix_arrays() -> None:
         '{"retry_delays_ms":[100,2500]}\n',
     )
     assert plain_render.returncode == 0, plain_render.stderr
-    assert plain_render.stdout.strip() == "retry_delays_ms=100,2500", (
+    assert plain_render.stdout.strip() == "retry_delays_ms=[100,2500]", (
         plain_render.stdout
     )
 
@@ -688,17 +674,6 @@ def assert_afdata_lint_text_formats() -> None:
             f"expected lint failure for {payload!r}: {proc.stdout!r}"
         )
 
-    dotenv_missing = run_afdata(
-        ("lint", "--input-format", "dotenv", "-"),
-        "TIMEOUT=5000\n",
-    )
-    assert dotenv_missing.returncode == 0, dotenv_missing.stdout
-    missing_findings = terminal_events(dotenv_missing)[0]["result"]["advisories"]
-    assert any(
-        f["rule_id"] == "missing_suffix" and f["pointer"] == "/TIMEOUT"
-        for f in missing_findings
-    ), missing_findings
-
     ini_ok = run_afdata(
         ("lint", "--input-format", "ini", "-"),
         "[s]\ntimeout_ms=5000\n",
@@ -719,165 +694,6 @@ def assert_afdata_lint_text_formats() -> None:
     assert json_bad.returncode != 0, json_bad.stdout
 
 
-def assert_afdata_lint_plural_missing_suffix() -> None:
-    advisory_cases = [
-        ('{"tokens":["sk-live"]}\n', "/tokens"),
-        ('{"passwords":["p"]}\n', "/passwords"),
-        ('{"api_keys":["k"]}\n', "/api_keys"),
-        ('{"timeouts":[5]}\n', "/timeouts"),
-        ('{"retry_delays":[100,200]}\n', "/retry_delays"),
-        ('{"created_at":[1700000000]}\n', "/created_at"),
-        ('{"timeouts":5}\n', "/timeouts"),
-    ]
-    for payload, expected_pointer in advisory_cases:
-        proc = run_afdata(("lint", "-"), payload)
-        assert proc.returncode == 0, (
-            f"expected advisory exit 0 for {payload!r}: {proc.stdout!r}"
-        )
-        findings = terminal_events(proc)[0]["result"]["advisories"]
-        assert len(findings) == 1, findings
-        assert findings[0]["rule_id"] == "missing_suffix", findings
-        assert terminal_events(proc)[0]["result"]["ok"] is True
-        assert findings[0]["pointer"] == expected_pointer, findings
-
-        err_only = run_afdata(("lint", "--violations-only", "-"), payload)
-        assert err_only.returncode == 0, err_only.stdout
-        assert terminal_events(err_only)[0]["result"] == {
-            "ok": True,
-            "violations": [],
-            "advisories": [],
-        }, err_only.stdout
-
-    ok_cases = [
-        '{"tokens":1500}\n',
-        '{"max_tokens":4096}\n',
-        '{"tokens":[]}\n',
-        '{"tokens":[{"id":1}]}\n',
-        '{"tokens_secret":["sk-live"]}\n',
-        '{"retry_delays_ms":[100]}\n',
-    ]
-    for payload in ok_cases:
-        proc = run_afdata(("lint", "-"), payload)
-        assert proc.returncode == 0, proc.stdout
-        assert terminal_events(proc)[0]["result"] == {
-            "ok": True,
-            "violations": [],
-            "advisories": [],
-        }, f"unexpected findings for {payload!r}: {proc.stdout!r}"
-
-
-def assert_afdata_lint_formatted_quantities() -> None:
-    samples = [
-        "1,200",
-        "1.200",
-        "1 200",
-        "1\u00a0200",
-        "1\u202f200",
-        "8 MB",
-        "3.8 kB",
-        "512 bytes",
-        "23 °C",
-        "38%",
-        "12 ms",
-        "1.5 s",
-        "12 EUR",
-        "3m",
-        "1h 2m",
-        "2d 4h",
-        "00:03:12",
-        "—",
-        "-",
-        "n/a",
-        "N/A",
-        "none",
-        "7",
-        "-3",
-    ]
-    payload = json.dumps(
-        {
-            "tables": [{"rows": sample} for sample in samples],
-            "total_size": "8 MB",
-            "age": "3m",
-            "live_rows": "1,200",
-            "row_count": "1,200",
-            "build_count": "1,200",
-            "summary": "3 tables · 1 view",
-            **{
-                f"item_{key}": "7"
-                for key in (
-                    "version",
-                    "build",
-                    "id",
-                    "code",
-                    "zip",
-                    "postcode",
-                    "phone",
-                    "sku",
-                    "label",
-                    "name",
-                    "title",
-                    "sqlstate",
-                )
-            },
-            "itemId": "7",
-            "build": "12345",
-            "itemBuild": "7",
-            "elapsed_clock_rfc3339_time": "00:03:12",
-            "seen_epoch_ns": "7",
-            "amount_sats": "7",
-            "price_msats": "7",
-        }
-    )
-    proc = run_afdata(("lint", "-"), payload)
-    assert proc.returncode == 0, proc.stdout
-    findings = terminal_events(proc)[0]["result"]["advisories"]
-    assert {f["pointer"] for f in findings} == {
-        *(f"/tables/{index}/rows" for index in range(len(samples))),
-        "/total_size",
-        "/age",
-        "/live_rows",
-        "/row_count",
-        "/build_count",
-    }, findings
-    assert all(f["rule_id"] == "formatted_quantity_string" for f in findings), findings
-    errors_only = run_afdata(("lint", "--violations-only", "-"), payload)
-    assert errors_only.returncode == 0, errors_only.stdout
-    assert terminal_events(errors_only)[0]["result"] == {
-        "ok": True,
-        "violations": [],
-        "advisories": [],
-    }, errors_only.stdout
-
-    invalid = run_afdata(
-        ("lint", "-"),
-        json.dumps(
-            {
-                "total_bytes": "8 MB",
-                "age_s": "3m",
-                "last_vacuum_epoch_ms": "2026-11-01",
-                "ratio_percent": "38%",
-            }
-        ),
-    )
-    assert invalid.returncode != 0, invalid.stdout
-    event = terminal_events(invalid)[0]["error"]
-    bytes_advice = next(
-        item for item in event["advisories"] if item["pointer"] == "/total_bytes"
-    )
-    assert bytes_advice["message"] == "If this is a quantity, send integer bytes.", (
-        bytes_advice
-    )
-    findings = terminal_events(invalid)[0]["error"]["violations"]
-    assert {
-        f["pointer"] for f in findings if f["rule_id"] == "suffix_type_mismatch"
-    } == {
-        "/total_bytes",
-        "/age_s",
-        "/last_vacuum_epoch_ms",
-        "/ratio_percent",
-    }, findings
-
-
 def assert_afdata_cli_capabilities() -> None:
     ver = run_afdata(("--version", "--output", "json"), "")
     assert ver.returncode == 0, f"afdata --version --output json failed: {ver.stderr!r}"
@@ -889,18 +705,18 @@ def assert_afdata_cli_capabilities() -> None:
         f"afdata --help failed: {default_help.stderr!r}"
     )
     help_event = json.loads(default_help.stdout)
-    help_model = validate_help_v2_event(help_event)
+    help_model = validate_help_v3_event(help_event)
     assert help_model["command_path"] == "afdata", help_model
     assert "arguments" not in help_model, help_model
     assert len(default_help.stdout.encode()) < 2000, (
         f"root discovery help is too large: {len(default_help.stdout.encode())} bytes"
     )
     validated_help = run_afdata(
-        ("validate", "-", "--strict", "--per-event"),
+        VALIDATE_EVENT,
         default_help.stdout,
     )
     assert validated_help.returncode == 0, (
-        f"default help is not a strict protocol event: {validated_help.stderr!r}"
+        f"default help is not a protocol event: {validated_help.stderr!r}"
     )
     plain = run_afdata(("--help", "--output", "plain"), "")
     assert plain.returncode == 0, (
@@ -909,16 +725,16 @@ def assert_afdata_cli_capabilities() -> None:
     assert "more:" in plain.stdout, plain.stdout[:160]
 
     recursive_json = run_afdata(("--help", "--recursive"), "")
-    assert recursive_json.returncode == 2, "--recursive must not survive help-v2"
+    assert recursive_json.returncode == 2, "--recursive must not survive help-v3"
     assert json.loads(recursive_json.stderr)["error"]["code"] == "cli_unknown_argument"
 
     md = run_afdata(("--help", "--output", "markdown"), "")
-    assert md.returncode == 2, "help-v2 must not retain Markdown export"
+    assert md.returncode == 2, "help-v3 must not retain Markdown export"
     assert json.loads(md.stderr)["error"]["code"] == "cli_invalid_argument_value"
 
     scoped = run_afdata(("set", "--help"), "")
     assert scoped.returncode == 0, f"afdata set --help failed: {scoped.stderr!r}"
-    scoped_help = validate_help_v2_event(json.loads(scoped.stdout))
+    scoped_help = validate_help_v3_event(json.loads(scoped.stdout))
     assert scoped_help["command_path"] == "afdata set", scoped_help
     # One shape: every spelling of the one value is a choice inside it.
     (shape,) = scoped_help["shapes"]
@@ -931,6 +747,7 @@ def assert_afdata_cli_capabilities() -> None:
         "--text-fd",
         "--json-fd",
         "--text-env",
+        "--json-env",
         "--text-prompt",
         "--replace",
         "--id-at",
@@ -1019,7 +836,7 @@ def assert_afdata_cli_capabilities() -> None:
     )
 
     # A value the registry accepted but the command cannot use is still an
-    # invalid argument value. `cli-spec-v1` has no "non-empty string" type, so
+    # invalid argument value. `cli-spec-v2` has no "non-empty string" type, so
     # this one is decided a layer later — but a caller branches on `error.code`,
     # and the layer that noticed is not something it should have to know. The
     # generic `cli_error` stays available to CLIs with no registry to name a
@@ -1069,7 +886,7 @@ def assert_afdata_values_reach_only_their_own_channels() -> None:
         found = run_afdata(("value", str(path), "/rows/01/port", *identity), "")
         assert found.stdout == "80", found
         refused = run_afdata(
-            ("read", str(path), "/server/port", "--default", "1"), ""
+            ("read", str(path), "/server/port", "--default-json", "1"), ""
         )
         assert refused.returncode == 1 and not refused.stdout, refused
         names = run_afdata(
@@ -1095,14 +912,22 @@ def assert_afdata_render_redacts() -> None:
 
 
 def assert_afdata_render_routes_values_to_stderr() -> None:
-    for text, expected in (
+    for input_format, text, expected in (
         (
+            "json",
             '{"answer":42,"api_key_secret":"sk-live"}\n',
             [{"answer": 42, "api_key_secret": "***"}],
         ),
-        ('{"answer":42}\n{"answer":43}\n', [{"answer": 42}, {"answer": 43}]),
+        (
+            "jsonl",
+            '{"answer":42}\n{"answer":43}\n',
+            [{"answer": 42}, {"answer": 43}],
+        ),
     ):
-        proc = run_afdata(("render", "-", "--output-to", "stderr"), text)
+        proc = run_afdata(
+            ("render", "-", "--input-format", input_format, "--output-to", "stderr"),
+            text,
+        )
         assert proc.returncode == 0, (
             f"afdata render failed: stderr={proc.stderr!r}, stdout={proc.stdout!r}"
         )
@@ -1111,15 +936,17 @@ def assert_afdata_render_routes_values_to_stderr() -> None:
         )
         values = [json.loads(line) for line in proc.stderr.splitlines()]
         assert values == expected, f"render changed routed values: {values!r}"
-        assert proc.stderr.endswith("\n") == (len(expected) > 1), proc.stderr
+        assert proc.stderr.endswith("\n") == (input_format == "jsonl"), proc.stderr
 
 
 def assert_afdata_parse_error() -> None:
-    proc = run_afdata(("render", "-"), '{"ok":true}\nnot-json\n')
+    proc = run_afdata(
+        ("render", "-", "--input-format", "jsonl"), '{"ok":true}\nnot-json\n'
+    )
     assert proc.returncode != 0, "afdata render accepted invalid JSONL"
     events = terminal_events(proc)
     assert events[0]["kind"] == "error", f"afdata parse error missing: {events!r}"
-    assert events[0]["error"]["code"] == "jsonl_parse_failed", (
+    assert events[0]["error"]["code"] == "document_parse_failed", (
         f"wrong parse code: {events[0]!r}"
     )
 
@@ -1143,9 +970,10 @@ def assert_afdata_skill_validate_relative_paths() -> None:
             link = directory / "linked.md"
             link.symlink_to(skill)
             proc = run_afdata_skill(("skill", "validate", str(link)), cwd=directory)
-            assert terminal_events(proc)[0]["error"]["code"] == "document_io_failed", (
-                proc
-            )
+            assert (
+                terminal_events(proc)[0]["error"]["code"]
+                == "file_unsupported_operation"
+            ), proc
 
 
 def assert_afdata_lint_url_field_whitespace() -> None:
@@ -1153,10 +981,10 @@ def assert_afdata_lint_url_field_whitespace() -> None:
         "relative_url": " /cb?page=2 ",
         "absolute_url": "https://example.test/path\u00a0",
     }
-    good = run_afdata(("lint", "--violations-only", "-"), json.dumps(data))
+    good = run_afdata(("lint", "-"), json.dumps(data))
     assert good.returncode == 0, good
     data["invalid_url"] = "https://example.test/a\u3000b"
-    bad = run_afdata(("lint", "--violations-only", "-"), json.dumps(data))
+    bad = run_afdata(("lint", "-"), json.dumps(data))
     violations = terminal_events(bad)[0]["error"]["violations"]
     assert [(v["rule_id"], v["pointer"]) for v in violations] == [
         ("suffix_type_mismatch", "/invalid_url")
@@ -1177,7 +1005,8 @@ def assert_afdata_reads_regular_files_under_the_byte_limit() -> None:
             for special in (os.devnull, str(fifo)):
                 proc = run_afdata(("lint", "--input-format", "json", special), "")
                 assert (
-                    terminal_events(proc)[0]["error"]["code"] == "document_io_failed"
+                    terminal_events(proc)[0]["error"]["code"]
+                    == "file_unsupported_operation"
                 ), proc
 
 
@@ -1273,7 +1102,7 @@ def assert_afdata_skill_error_includes_partial_report() -> None:
     )
 
 
-def assert_afdata_skill_empty_home_is_a_usage_error() -> None:
+def assert_afdata_skill_empty_home_is_refused() -> None:
     # An empty HOME used to resolve to the current directory, so a personal
     # install landed under it. Cargo and rustup keep their own
     # resolved homes so the build itself still finds them.
@@ -1285,11 +1114,11 @@ def assert_afdata_skill_empty_home_is_a_usage_error() -> None:
         proc = run_afdata_skill(("skill", "install"), cwd=Path(tmp), env=env)
         leaked = sorted(p.name for p in Path(tmp).iterdir())
     assert leaked == [], f"empty HOME installed into the current directory: {leaked!r}"
-    assert proc.returncode == 2, (
+    assert proc.returncode == 1, (
         f"empty HOME exit: {proc.returncode}, stderr={proc.stderr!r}"
     )
     events = terminal_events(proc)
-    assert events[0]["error"]["code"] == "skill_usage_error", (
+    assert events[0]["error"]["code"] == "skill_home_not_found", (
         f"wrong empty-HOME code: {events!r}"
     )
 
@@ -1312,15 +1141,15 @@ def assert_afdata_skill_help_is_feature_gated() -> None:
 
 
 def main() -> None:
-    assert_rust_example_uses_help_v2()
+    assert_rust_example_uses_help_v3()
     print("[e2e] Rust CliSpec example: ok")
     for check in (
         assert_afdata_validate,
-        assert_afdata_validate_strict_event,
+        assert_afdata_validate_retryable,
         assert_afdata_validate_stream_error,
         assert_afdata_lint_report,
         assert_afdata_lint_schema_secret,
-        assert_afdata_lint_schema_literals_and_advisories,
+        assert_afdata_lint_schema_literals,
         assert_afdata_lint_schema_suffix_types,
         assert_afdata_lint_bcp47,
         assert_afdata_lint_strict_strings,
@@ -1330,8 +1159,6 @@ def main() -> None:
         assert_afdata_lint_suffix_type_regressions,
         assert_afdata_lint_suffix_arrays,
         assert_afdata_lint_text_formats,
-        assert_afdata_lint_plural_missing_suffix,
-        assert_afdata_lint_formatted_quantities,
         assert_afdata_cli_capabilities,
         assert_afdata_emit_result_carries_the_value,
         assert_afdata_values_reach_only_their_own_channels,
@@ -1344,7 +1171,7 @@ def main() -> None:
         assert_afdata_skill_status_feature,
         assert_afdata_skill_custom_directory_lifecycle,
         assert_afdata_skill_error_includes_partial_report,
-        assert_afdata_skill_empty_home_is_a_usage_error,
+        assert_afdata_skill_empty_home_is_refused,
         assert_afdata_skill_help_is_feature_gated,
     ):
         check()

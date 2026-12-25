@@ -10,41 +10,41 @@ import (
 )
 
 // ═══════════════════════════════════════════
-// CliParseOutput
+// ParseOutputFormat
 // ═══════════════════════════════════════════
 
-func TestCliParseOutput_AllFormats(t *testing.T) {
+func TestParseOutputFormat_AllFormats(t *testing.T) {
 	cases := []struct {
 		in   string
 		want OutputFormat
 	}{
-		{"json", OutputFormatJson},
-		{"yaml", OutputFormatYaml},
+		{"json", OutputFormatJSON},
+		{"yaml", OutputFormatYAML},
 		{"plain", OutputFormatPlain},
 	}
 	for _, c := range cases {
-		got, err := CliParseOutput(c.in)
+		got, err := ParseOutputFormat(c.in)
 		if err != nil {
-			t.Errorf("CliParseOutput(%q): unexpected error: %v", c.in, err)
+			t.Errorf("ParseOutputFormat(%q): unexpected error: %v", c.in, err)
 		}
 		if got != c.want {
-			t.Errorf("CliParseOutput(%q) = %q, want %q", c.in, got, c.want)
+			t.Errorf("ParseOutputFormat(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }
 
-func TestCliParseOutput_RejectsUnknown(t *testing.T) {
+func TestParseOutputFormat_RejectsUnknown(t *testing.T) {
 	for _, s := range []string{"xml", "JSON", "YAML", ""} {
-		_, err := CliParseOutput(s)
+		_, err := ParseOutputFormat(s)
 		if err == nil {
-			t.Errorf("CliParseOutput(%q): expected error, got nil", s)
+			t.Errorf("ParseOutputFormat(%q): expected error, got nil", s)
 		}
 	}
 }
 
-func TestCliParseOutput_ErrorOmitsValue(t *testing.T) {
+func TestParseOutputFormat_ErrorOmitsValue(t *testing.T) {
 	canary := "canary-output-secret"
-	_, err := CliParseOutput(canary)
+	_, err := ParseOutputFormat(canary)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -58,42 +58,42 @@ func TestCliParseOutput_ErrorOmitsValue(t *testing.T) {
 }
 
 // ═══════════════════════════════════════════
-// CliParseLogFilters
+// NewLogFilters
 // ═══════════════════════════════════════════
 
-func TestCliParseLogFilters_TrimsAndLowercases(t *testing.T) {
-	got := CliParseLogFilters([]string{"  Query  ", "ERROR"})
+func TestNewLogFilters_TrimsAndLowercases(t *testing.T) {
+	got := NewLogFilters([]string{"  Query  ", "ERROR"})
 	want := []string{"query", "error"}
 	if !sliceEq(got.Values(), want) {
 		t.Errorf("got %v, want %v", got.Values(), want)
 	}
 }
 
-func TestCliParseLogFilters_Deduplicates(t *testing.T) {
-	got := CliParseLogFilters([]string{"query", "error", "Query", "query"})
+func TestNewLogFilters_Deduplicates(t *testing.T) {
+	got := NewLogFilters([]string{"query", "error", "Query", "query"})
 	want := []string{"query", "error"}
 	if !sliceEq(got.Values(), want) {
 		t.Errorf("got %v, want %v", got.Values(), want)
 	}
 }
 
-func TestCliParseLogFilters_RemovesEmpty(t *testing.T) {
-	got := CliParseLogFilters([]string{"", "query", "  "})
+func TestNewLogFilters_RemovesEmpty(t *testing.T) {
+	got := NewLogFilters([]string{"", "query", "  "})
 	want := []string{"query"}
 	if !sliceEq(got.Values(), want) {
 		t.Errorf("got %v, want %v", got.Values(), want)
 	}
 }
 
-func TestCliParseLogFilters_EmptySlice(t *testing.T) {
-	got := CliParseLogFilters([]string{})
+func TestNewLogFilters_EmptySlice(t *testing.T) {
+	got := NewLogFilters([]string{})
 	if !got.IsEmpty() {
 		t.Errorf("expected empty, got %v", got.Values())
 	}
 }
 
-func TestCliParseLogFilters_PreservesOrder(t *testing.T) {
-	got := CliParseLogFilters([]string{"startup", "request", "retry"})
+func TestNewLogFilters_PreservesOrder(t *testing.T) {
+	got := NewLogFilters([]string{"startup", "request", "retry"})
 	want := []string{"startup", "request", "retry"}
 	if !sliceEq(got.Values(), want) {
 		t.Errorf("got %v, want %v", got.Values(), want)
@@ -126,8 +126,8 @@ func TestBuildCliError_RequiredFields(t *testing.T) {
 	if _, ok := v["retryable"]; ok {
 		t.Errorf("unexpected retryable = %v", v["retryable"])
 	}
-	if trace, ok := v["trace"].(map[string]any); !ok || len(trace) != 0 {
-		t.Errorf("trace = %v, want empty object", v["trace"])
+	if trace, ok := v["trace"]; ok {
+		t.Errorf("unexpected trace = %v", trace)
 	}
 }
 
@@ -152,7 +152,7 @@ func TestBuildCliError_WithoutHintHasNoHintKey(t *testing.T) {
 func TestBuildCliError_IsValidJson(t *testing.T) {
 	event := BuildCliError("oops", "")
 	v := event.Value()
-	s := Render(v, OutputFormatJson, OutputOptions{})
+	s := Render(v, OutputFormatJSON, Redactor{})
 	if s == "" {
 		t.Error("OutputJson returned empty string")
 	}
@@ -176,7 +176,7 @@ func TestBuildCliError_EmptyMessageUsesPlaceholder(t *testing.T) {
 func TestCliOutput_DispatchesJson(t *testing.T) {
 	event := NewJSONResult(map[string]any{"size_bytes": int64(1024)}).Build()
 	v := event.Value()
-	out := Render(v, OutputFormatJson, OutputOptions{})
+	out := Render(v, OutputFormatJSON, Redactor{})
 	if !contains(out, "size_bytes") {
 		t.Errorf("json output should preserve raw keys, got: %s", out)
 	}
@@ -188,7 +188,7 @@ func TestCliOutput_DispatchesJson(t *testing.T) {
 func TestCliOutput_DispatchesYaml(t *testing.T) {
 	event := NewJSONResult(map[string]any{"size_bytes": int64(1024)}).Build()
 	v := event.Value()
-	out := Render(v, OutputFormatYaml, OutputOptions{})
+	out := Render(v, OutputFormatYAML, Redactor{})
 	if !contains(out, "---") {
 		t.Errorf("yaml output should start with ---, got: %s", out)
 	}
@@ -200,20 +200,9 @@ func TestCliOutput_DispatchesYaml(t *testing.T) {
 func TestCliOutput_DispatchesPlain(t *testing.T) {
 	event := NewJSONResult(map[string]any{"ok": true}).Build()
 	v := event.Value()
-	out := Render(v, OutputFormatPlain, OutputOptions{})
-	if !contains(out, "kind=result") {
-		t.Errorf("plain output should be logfmt, got: %s", out)
-	}
-}
-
-func TestCliOutputWithOptions_DispatchesRawYaml(t *testing.T) {
-	v := map[string]any{"size_bytes": int64(1024)}
-	out := Render(v, OutputFormatYaml, OutputOptions{Style: PlainStyleRaw})
-	if !contains(out, "size_bytes: 1024") {
-		t.Errorf("raw yaml output should preserve suffix key, got: %s", out)
-	}
-	if contains(out, "size:") {
-		t.Errorf("raw yaml output should not strip suffix, got: %s", out)
+	out := Render(v, OutputFormatPlain, Redactor{})
+	if !contains(out, `kind="result"`) {
+		t.Errorf("plain output should be path=value pairs, got: %s", out)
 	}
 }
 
@@ -223,7 +212,7 @@ func TestCliOutputWithOptions_DispatchesRawYaml(t *testing.T) {
 
 func TestCliEmitterWritesEventsAndTracksTerminal(t *testing.T) {
 	var buf bytes.Buffer
-	emitter := NewCliEmitterStream(&buf, OutputFormatJson)
+	emitter := NewCliEmitterMerged(&buf, OutputFormatJSON)
 	logEvent := NewJSONLog(map[string]any{"level": "info", "message": "startup"}).Build()
 	if err := emitter.Emit(logEvent); err != nil {
 		t.Fatalf("log emit: %v", err)
@@ -248,7 +237,7 @@ func TestCliEmitterFramingAllFormats(t *testing.T) {
 	}{
 		{
 			name:   "json",
-			format: OutputFormatJson,
+			format: OutputFormatJSON,
 			check: func(t *testing.T, out string) {
 				lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
 				if len(lines) != 2 {
@@ -267,14 +256,14 @@ func TestCliEmitterFramingAllFormats(t *testing.T) {
 			format: OutputFormatPlain,
 			check: func(t *testing.T, out string) {
 				lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
-				if len(lines) != 2 || !strings.HasPrefix(lines[0], "kind=log") || !strings.HasPrefix(lines[1], "kind=result") {
+				if len(lines) != 2 || !strings.HasPrefix(lines[0], `kind="log"`) || !strings.HasPrefix(lines[1], `kind="result"`) {
 					t.Fatalf("plain should frame one display event per line: %q", out)
 				}
 			},
 		},
 		{
 			name:   "yaml",
-			format: OutputFormatYaml,
+			format: OutputFormatYAML,
 			check: func(t *testing.T, out string) {
 				if strings.Count(out, "---") != 2 {
 					t.Fatalf("yaml should frame every event with a document boundary: %q", out)
@@ -285,7 +274,7 @@ func TestCliEmitterFramingAllFormats(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			emitter := NewCliEmitterStream(&buf, tc.format)
+			emitter := NewCliEmitterMerged(&buf, tc.format)
 			if err := emitter.Emit(logEvent); err != nil {
 				t.Fatalf("emit: %v", err)
 			}
@@ -299,7 +288,7 @@ func TestCliEmitterFramingAllFormats(t *testing.T) {
 
 func TestCliEmitterRejectsDuplicateTerminal(t *testing.T) {
 	var buf bytes.Buffer
-	emitter := NewCliEmitterStream(&buf, OutputFormatJson)
+	emitter := NewCliEmitterMerged(&buf, OutputFormatJSON)
 	resultEvent := NewJSONResult(map[string]any{"rows": 2}).Build()
 	if err := emitter.Emit(resultEvent); err != nil {
 		t.Fatalf("result emit: %v", err)
@@ -313,7 +302,7 @@ func TestCliEmitterRejectsDuplicateTerminal(t *testing.T) {
 
 func TestCliEmitterRejectsNonTerminalAfterTerminal(t *testing.T) {
 	var buf bytes.Buffer
-	emitter := NewCliEmitterStream(&buf, OutputFormatJson)
+	emitter := NewCliEmitterMerged(&buf, OutputFormatJSON)
 	resultEvent := NewJSONResult(map[string]any{"rows": 2}).Build()
 	if err := emitter.Emit(resultEvent); err != nil {
 		t.Fatalf("result emit: %v", err)
@@ -325,6 +314,24 @@ func TestCliEmitterRejectsNonTerminalAfterTerminal(t *testing.T) {
 	}
 }
 
+func TestCliEmitterNamesTheRuleARefusedEventBreaks(t *testing.T) {
+	emitter := NewCliEmitterMerged(&bytes.Buffer{}, OutputFormatJSON)
+	check := func(err error, rule string) {
+		t.Helper()
+		var violation *Violation
+		if !errors.As(err, &violation) || violation.RuleID != rule {
+			t.Errorf("err = %v, want rule %s", err, rule)
+		}
+	}
+	check(emitter.EmitValidatedValue(map[string]any{"kind": "result"}), "payload_missing")
+	if err := emitter.EmitResult(1); err != nil {
+		t.Fatal(err)
+	}
+	check(emitter.EmitResult(1), "stream_duplicate_terminal")
+	check(emitter.EmitData(1), "stream_non_terminal_after_terminal")
+	check(emitter.WriteRaw([]byte("x")), "stream_non_terminal_after_terminal")
+}
+
 type failingWriter struct{}
 
 func (failingWriter) Write(_ []byte) (int, error) {
@@ -332,7 +339,7 @@ func (failingWriter) Write(_ []byte) (int, error) {
 }
 
 func TestCliEmitterReturnsWriterErrors(t *testing.T) {
-	emitter := NewCliEmitterStream(failingWriter{}, OutputFormatJson)
+	emitter := NewCliEmitterMerged(failingWriter{}, OutputFormatJSON)
 	event := NewJSONResult(map[string]any{"rows": 2}).Build()
 	err := emitter.Emit(event)
 	if err == nil || !contains(err.Error(), "failed to write") {
@@ -341,7 +348,7 @@ func TestCliEmitterReturnsWriterErrors(t *testing.T) {
 }
 
 func TestCliEmitterTerminalEventThatFailedToWriteStillEndsTheCommand(t *testing.T) {
-	emitter := NewCliEmitterStream(failingWriter{}, OutputFormatJson)
+	emitter := NewCliEmitterMerged(failingWriter{}, OutputFormatJSON)
 	event := NewJSONResult(map[string]any{"rows": 2}).Build()
 	if err := emitter.Emit(event); err == nil {
 		t.Fatal("first write must fail")
@@ -396,11 +403,72 @@ func TestParseOutputTo_RejectsUnknown(t *testing.T) {
 // CliEmitter two-mode routing
 // ═══════════════════════════════════════════
 
-// Finite one-shot mode splits by kind: result → the primary (stdout) sink,
-// while error/progress/log → the diagnostic (stderr) sink.
-func TestCliEmitterFiniteSplitsResultToPrimary(t *testing.T) {
+// A split emitter sends data and result to the output writer, in order, and
+// error/progress/log to the diagnostic writer.
+func TestCliEmitterSplitRoutesDataAndResultToOutput(t *testing.T) {
 	var out, diag bytes.Buffer
-	emitter := NewCliEmitterFinite(&out, &diag, OutputFormatJson)
+	emitter := NewCliEmitterSplit(&out, &diag, OutputFormatJSON)
+	for _, err := range []error{
+		emitter.EmitProgress("working"),
+		emitter.EmitData(map[string]any{"id": 1}),
+		emitter.EmitLog(LogLevelInfo, "note"),
+		emitter.EmitData(map[string]any{"id": 2}),
+		emitter.EmitResult(map[string]any{"rows": 2}),
+	} {
+		if err != nil {
+			t.Fatalf("emit: %v", err)
+		}
+	}
+	wantOut := `{"data":{"id":1},"kind":"data"}` + "\n" +
+		`{"data":{"id":2},"kind":"data"}` + "\n" +
+		`{"kind":"result","result":{"rows":2}}` + "\n"
+	if out.String() != wantOut {
+		t.Fatalf("output = %q, want %q", out.String(), wantOut)
+	}
+	lines := strings.Split(strings.TrimSpace(diag.String()), "\n")
+	if len(lines) != 2 || !contains(lines[0], `"kind":"progress"`) || !contains(lines[1], `"kind":"log"`) {
+		t.Fatalf("diagnostic = %q", diag.String())
+	}
+}
+
+func TestCliEmitterMergedKeepsDataInOrder(t *testing.T) {
+	var buf bytes.Buffer
+	emitter := NewCliEmitterMerged(&buf, OutputFormatJSON)
+	for _, err := range []error{
+		emitter.EmitProgress("working"),
+		emitter.EmitData([]any{1}),
+		emitter.EmitError("boom", "it failed"),
+	} {
+		if err != nil {
+			t.Fatalf("emit: %v", err)
+		}
+	}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 3 || !contains(lines[0], `"kind":"progress"`) || !contains(lines[1], `"kind":"data"`) || !contains(lines[2], `"kind":"error"`) {
+		t.Fatalf("merged = %q", buf.String())
+	}
+}
+
+func TestCliEmitterRefusesDataAfterTerminal(t *testing.T) {
+	var buf bytes.Buffer
+	emitter := NewCliEmitterMerged(&buf, OutputFormatJSON)
+	if err := emitter.EmitResult(map[string]any{}); err != nil {
+		t.Fatalf("result emit: %v", err)
+	}
+	written := buf.String()
+	err := emitter.EmitData(1)
+	if err == nil || !contains(err.Error(), "after terminal") {
+		t.Fatalf("data after terminal: err = %v", err)
+	}
+	if buf.String() != written {
+		t.Fatalf("refused event was written: %q", buf.String())
+	}
+}
+
+// Progress, log and result route by kind in a split emitter.
+func TestCliEmitterSplitsResultToOutput(t *testing.T) {
+	var out, diag bytes.Buffer
+	emitter := NewCliEmitterSplit(&out, &diag, OutputFormatJSON)
 
 	if err := emitter.EmitProgress("working"); err != nil {
 		t.Fatalf("progress emit: %v", err)
@@ -426,12 +494,12 @@ func TestCliEmitterFiniteSplitsResultToPrimary(t *testing.T) {
 	}
 }
 
-// In finite mode an error is a diagnostic (routing follows kind, not exit code),
-// so it goes to the diagnostic sink, keeping the primary (stdout) sink free of
-// anything a pipe could mistake for a successful payload.
-func TestCliEmitterFiniteRoutesErrorToDiagnostic(t *testing.T) {
+// A split emitter treats an error as a diagnostic (routing follows kind, not
+// exit code), keeping the output writer free of anything a pipe could mistake
+// for output.
+func TestCliEmitterSplitRoutesErrorToDiagnostic(t *testing.T) {
 	var out, diag bytes.Buffer
-	emitter := NewCliEmitterFinite(&out, &diag, OutputFormatJson)
+	emitter := NewCliEmitterSplit(&out, &diag, OutputFormatJSON)
 
 	if err := emitter.EmitError("boom", "it failed"); err != nil {
 		t.Fatalf("error emit: %v", err)
@@ -444,11 +512,11 @@ func TestCliEmitterFiniteRoutesErrorToDiagnostic(t *testing.T) {
 	}
 }
 
-// Event-stream (unified) mode collapses every event, including error, onto the
-// single writer so a consumer reading one ordered stream sees them all.
-func TestCliEmitterStreamUnifiesAllEvents(t *testing.T) {
+// A merged emitter puts every event, including error, on the single writer so a
+// consumer reading one ordered stream sees them all.
+func TestCliEmitterMergedUnifiesAllEvents(t *testing.T) {
 	var buf bytes.Buffer
-	emitter := NewCliEmitterStream(&buf, OutputFormatJson)
+	emitter := NewCliEmitterMerged(&buf, OutputFormatJSON)
 
 	if err := emitter.EmitProgress("working"); err != nil {
 		t.Fatalf("progress emit: %v", err)
@@ -463,7 +531,7 @@ func TestCliEmitterStreamUnifiesAllEvents(t *testing.T) {
 	out := buf.String()
 	for _, want := range []string{"\"kind\":\"progress\"", "\"kind\":\"log\"", "\"kind\":\"error\""} {
 		if !contains(out, want) {
-			t.Fatalf("stream mode must keep %s on the single writer, got: %q", want, out)
+			t.Fatalf("merged emitter must keep %s on the single writer, got: %q", want, out)
 		}
 	}
 	if lines := strings.Count(strings.TrimSpace(out), "\n") + 1; lines != 3 {
@@ -471,17 +539,17 @@ func TestCliEmitterStreamUnifiesAllEvents(t *testing.T) {
 	}
 }
 
-// The from-selector constructor picks the shape: split → finite (a diagnostic
-// sink is wired), stdout/stderr → stream (a single writer, no diagnostic sink).
+// The from-selector constructor picks the shape: split wires a diagnostic
+// writer; stdout/stderr merge onto a single writer.
 func TestNewCliEmitterFromOutputToShape(t *testing.T) {
-	if e := NewCliEmitterFromOutputTo(OutputToSplit, OutputFormatJson); e.diagnostic == nil {
-		t.Error("OutputToSplit must produce a finite emitter with a diagnostic sink")
+	if e := NewCliEmitterFromOutputTo(OutputToSplit, OutputFormatJSON); e.diagnostic == nil {
+		t.Error("OutputToSplit must produce a split emitter with a diagnostic sink")
 	}
-	if e := NewCliEmitterFromOutputTo(OutputToStdout, OutputFormatJson); e.diagnostic != nil {
-		t.Error("OutputToStdout must produce a stream emitter with no diagnostic sink")
+	if e := NewCliEmitterFromOutputTo(OutputToStdout, OutputFormatJSON); e.diagnostic != nil {
+		t.Error("OutputToStdout must produce a merged emitter with no diagnostic sink")
 	}
-	if e := NewCliEmitterFromOutputTo(OutputToStderr, OutputFormatJson); e.diagnostic != nil {
-		t.Error("OutputToStderr must produce a stream emitter with no diagnostic sink")
+	if e := NewCliEmitterFromOutputTo(OutputToStderr, OutputFormatJSON); e.diagnostic != nil {
+		t.Error("OutputToStderr must produce a merged emitter with no diagnostic sink")
 	}
 }
 
@@ -491,7 +559,7 @@ func TestNewCliEmitterFromOutputToShape(t *testing.T) {
 
 func TestCliEmitterFinishSuccessReturnsSuccessCode(t *testing.T) {
 	var buf bytes.Buffer
-	emitter := NewCliEmitterStream(&buf, OutputFormatJson)
+	emitter := NewCliEmitterMerged(&buf, OutputFormatJSON)
 	errEvent, _ := NewJSONError("cancelled", "operation cancelled").Build()
 	if code := emitter.Finish(errEvent, 1); code != 1 {
 		t.Fatalf("Finish success code = %d, want 1", code)
@@ -503,7 +571,7 @@ func TestCliEmitterFinishSuccessReturnsSuccessCode(t *testing.T) {
 
 func TestCliEmitterFinishResultWritesResultAndReturnsZero(t *testing.T) {
 	var out, diag bytes.Buffer
-	emitter := NewCliEmitterFinite(&out, &diag, OutputFormatJson)
+	emitter := NewCliEmitterSplit(&out, &diag, OutputFormatJSON)
 	if code := emitter.FinishResult(map[string]any{"rows": 3}); code != 0 {
 		t.Fatalf("FinishResult code = %d, want 0", code)
 	}
@@ -519,7 +587,7 @@ func TestCliEmitterFinishResultWritesResultAndReturnsZero(t *testing.T) {
 // with its hint intact, and Finish returns the caller's exit code.
 func TestCliEmitterFinishRichErrorToDiagnostic(t *testing.T) {
 	var out, diag bytes.Buffer
-	emitter := NewCliEmitterFinite(&out, &diag, OutputFormatJson)
+	emitter := NewCliEmitterSplit(&out, &diag, OutputFormatJSON)
 	event, err := NewJSONError("cancelled", "operation cancelled").
 		Hint("retry later").
 		Trace(map[string]any{"duration_ms": 0}).
@@ -544,13 +612,41 @@ type epipeWriter struct{}
 func (epipeWriter) Write(_ []byte) (int, error) { return 0, syscall.EPIPE }
 
 func TestCliEmitterFinishBrokenPipeReturnsZero(t *testing.T) {
-	// A broken pipe (reader hung up) collapses any success code to 0.
-	if code := NewCliEmitterStream(epipeWriter{}, OutputFormatJson).FinishResult(map[string]any{"ok": true}); code != 0 {
+	// A reader that stopped reading the output is success.
+	if code := NewCliEmitterMerged(epipeWriter{}, OutputFormatJSON).FinishResult(map[string]any{"ok": true}); code != 0 {
 		t.Fatalf("broken pipe FinishResult code = %d, want 0", code)
 	}
+	// An error nobody reads is still an error.
 	errEvent, _ := NewJSONError("boom", "it failed").Build()
-	if code := NewCliEmitterStream(epipeWriter{}, OutputFormatJson).Finish(errEvent, 7); code != 0 {
-		t.Fatalf("broken pipe Finish code = %d, want 0", code)
+	if code := NewCliEmitterMerged(epipeWriter{}, OutputFormatJSON).Finish(errEvent, 7); code != 7 {
+		t.Fatalf("broken pipe Finish code = %d, want 7", code)
+	}
+}
+
+func TestCliEmitterClosedDiagnosticReaderCostsNeitherOutputNorOutcome(t *testing.T) {
+	var out bytes.Buffer
+	emitter := NewCliEmitterSplit(&out, epipeWriter{}, OutputFormatJSON)
+	if err := emitter.EmitProgress("one"); err != nil {
+		t.Fatalf("a progress event nobody reads is dropped, got %v", err)
+	}
+	if code := emitter.FinishResult(map[string]any{"rows": 2}); code != 0 || out.Len() == 0 {
+		t.Fatalf("code = %d, output %q; want 0 and the result", code, out.String())
+	}
+
+	errEvent, _ := NewJSONError("boom", "it failed").Build()
+	emitter = NewCliEmitterSplit(&bytes.Buffer{}, epipeWriter{}, OutputFormatJSON)
+	if code := emitter.Finish(errEvent, 3); code != 3 {
+		t.Fatalf("code = %d, want 3", code)
+	}
+
+	// Any other failure is reported by the exit code, after the output.
+	out.Reset()
+	emitter = NewCliEmitterSplit(&out, failingWriter{}, OutputFormatJSON)
+	if err := emitter.EmitProgress("one"); err == nil {
+		t.Fatal("a failed diagnostic write must be returned")
+	}
+	if code := emitter.FinishResult(map[string]any{"rows": 2}); code != 4 || out.Len() == 0 {
+		t.Fatalf("code = %d, output %q; want 4 and the result", code, out.String())
 	}
 }
 
@@ -567,10 +663,10 @@ func assertOutputWriteFailedReport(t *testing.T, sink *bytes.Buffer) {
 }
 
 func TestCliEmitterFinishOtherWriteFailureReturnsFour(t *testing.T) {
-	// failingWriter returns a non-EPIPE error, so Finish maps it to 4 and, in
-	// event-stream mode, reports it on the process's stderr.
+	// failingWriter returns a non-EPIPE error, so Finish maps it to 4 and, for
+	// a merged emitter, reports it on the process's stderr.
 	var stderr bytes.Buffer
-	emitter := NewCliEmitterStream(failingWriter{}, OutputFormatJson)
+	emitter := NewCliEmitterMerged(failingWriter{}, OutputFormatJSON)
 	emitter.processStderr = &stderr
 	if code := emitter.FinishResult(map[string]any{"ok": true}); code != 4 {
 		t.Fatalf("other write failure code = %d, want 4", code)
@@ -580,7 +676,7 @@ func TestCliEmitterFinishOtherWriteFailureReturnsFour(t *testing.T) {
 
 func TestCliEmitterFinishReportsAnUnwritableResultOnTheDiagnosticSink(t *testing.T) {
 	var diag bytes.Buffer
-	emitter := NewCliEmitterFinite(failingWriter{}, &diag, OutputFormatJson)
+	emitter := NewCliEmitterSplit(failingWriter{}, &diag, OutputFormatJSON)
 	if code := emitter.FinishResult(map[string]any{"rows": 2}); code != 4 {
 		t.Fatalf("code = %d, want 4", code)
 	}
@@ -588,7 +684,7 @@ func TestCliEmitterFinishReportsAnUnwritableResultOnTheDiagnosticSink(t *testing
 
 	// A closed reader stays silent success.
 	diag.Reset()
-	if code := NewCliEmitterFinite(epipeWriter{}, &diag, OutputFormatJson).FinishResult(map[string]any{}); code != 0 {
+	if code := NewCliEmitterSplit(epipeWriter{}, &diag, OutputFormatJSON).FinishResult(map[string]any{}); code != 0 {
 		t.Fatalf("broken pipe code = %d, want 0", code)
 	}
 	if diag.Len() != 0 {
@@ -599,18 +695,31 @@ func TestCliEmitterFinishReportsAnUnwritableResultOnTheDiagnosticSink(t *testing
 func TestCliEmitterFinishRefusedEventReturnsOne(t *testing.T) {
 	// An event the emitter refuses is the command's failure, not output's.
 	var out bytes.Buffer
-	emitter := NewCliEmitterStream(&out, OutputFormatJson)
+	emitter := NewCliEmitterMerged(&out, OutputFormatJSON)
 	if code := emitter.FinishResult(map[string]any{}); code != 0 {
 		t.Fatalf("first terminal code = %d, want 0", code)
 	}
 	if code := emitter.FinishResult(map[string]any{}); code != 1 {
 		t.Fatalf("second terminal code = %d, want 1", code)
 	}
-	strict := NewCliEmitterStream(&out, OutputFormatJson).WithStrictProtocol()
-	untraced, _ := NewJSONError("failed", "Failed").Build()
-	delete(untraced.Value(), "trace")
-	if code := strict.Finish(untraced, 2); code != 1 {
+	malformed, _ := NewJSONError("failed", "Failed").Build()
+	delete(malformed.Value()["error"].(map[string]any), "code")
+	if code := NewCliEmitterMerged(&out, OutputFormatJSON).Finish(malformed, 2); code != 1 {
 		t.Fatalf("protocol violation code = %d, want 1", code)
+	}
+}
+
+func TestEmitValidatedValueRefusesWhatIsNotAnEvent(t *testing.T) {
+	var out bytes.Buffer
+	emitter := NewCliEmitterMerged(&out, OutputFormatJSON)
+	for _, value := range []any{nil, 1, map[string]any{"kind": "ready"}} {
+		var violation *Violation
+		if err := emitter.EmitValidatedValue(value); !errors.As(err, &violation) {
+			t.Errorf("EmitValidatedValue(%v) = %v, want a *Violation", value, err)
+		}
+	}
+	if out.Len() != 0 {
+		t.Errorf("a refused value was written: %q", out.String())
 	}
 }
 
@@ -639,8 +748,8 @@ func TestBuildCliVersion_StandardShape(t *testing.T) {
 	if result["build"] != "abc1234" {
 		t.Errorf("build = %v", result["build"])
 	}
-	if trace, ok := v["trace"].(map[string]any); !ok || len(trace) != 0 {
-		t.Errorf("trace = %v, want empty object", v["trace"])
+	if trace, ok := v["trace"]; ok {
+		t.Errorf("unexpected trace = %v", trace)
 	}
 }
 
@@ -658,24 +767,6 @@ func TestBuildCliVersion_OmitsAbsentDisplayNameAndBuild(t *testing.T) {
 	}
 	if _, ok := result["build"]; ok {
 		t.Errorf("expected no build key, got %v", result["build"])
-	}
-}
-
-func TestCliRenderVersion_Json(t *testing.T) {
-	out := CliRenderVersion("agent-cli", "Agent CLI Example", "1.2.3", "abc1234", OutputFormatJson)
-	var parsed map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &parsed); err != nil {
-		t.Fatalf("version json must parse: %v (%q)", err, out)
-	}
-	result := parsed["result"].(map[string]any)
-	if parsed["kind"] != "result" || result["code"] != "version" {
-		t.Errorf("json version wrong shape: %s", out)
-	}
-	if result["name"] != "agent-cli" || result["version"] != "1.2.3" {
-		t.Errorf("json version missing name/version: %s", out)
-	}
-	if result["display_name"] != "Agent CLI Example" || result["build"] != "abc1234" {
-		t.Errorf("json version missing display_name/build: %s", out)
 	}
 }
 
@@ -709,7 +800,7 @@ func contains(s, sub string) bool {
 
 func TestCliEmitterWriteRawIsUnchangedAndRecordsFailure(t *testing.T) {
 	var out, diag bytes.Buffer
-	emitter := NewCliEmitterFinite(&out, &diag, OutputFormatJson)
+	emitter := NewCliEmitterSplit(&out, &diag, OutputFormatJSON)
 	if err := emitter.WriteRaw([]byte("# docs\n")); err != nil {
 		t.Fatalf("WriteRaw: %v", err)
 	}
@@ -721,7 +812,7 @@ func TestCliEmitterWriteRawIsUnchangedAndRecordsFailure(t *testing.T) {
 	}
 
 	diag.Reset()
-	broken := NewCliEmitterFinite(epipeWriter{}, &diag, OutputFormatJson)
+	broken := NewCliEmitterSplit(epipeWriter{}, &diag, OutputFormatJSON)
 	if err := broken.WriteRaw([]byte("x")); err == nil {
 		t.Fatal("WriteRaw must return the write failure")
 	}
@@ -729,7 +820,7 @@ func TestCliEmitterWriteRawIsUnchangedAndRecordsFailure(t *testing.T) {
 		t.Fatalf("broken pipe raw write: code=%d diag=%q, want silent 0", code, diag.String())
 	}
 
-	failed := NewCliEmitterFinite(failingWriter{}, &diag, OutputFormatJson)
+	failed := NewCliEmitterSplit(failingWriter{}, &diag, OutputFormatJSON)
 	_ = failed.WriteRaw([]byte("x"))
 	if code := failed.ExitCode(0); code != 4 {
 		t.Fatalf("other raw write failure code = %d, want 4", code)

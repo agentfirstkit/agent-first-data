@@ -2,12 +2,20 @@
   {
     "name": "empty_code_is_rejected",
     "action": "empty_code",
-    "should_build": false
+    "should_build": false,
+    "violation": [
+      "error_code_invalid",
+      "/error/code"
+    ]
   },
   {
     "name": "empty_message_is_rejected",
     "action": "empty_message",
-    "should_build": false
+    "should_build": false,
+    "violation": [
+      "error_message_invalid",
+      "/error/message"
+    ]
   },
   {
     "name": "empty_hint_is_ignored",
@@ -18,21 +26,34 @@
   {
     "name": "bulk_non_object_is_rejected",
     "action": "bulk_non_object",
-    "should_build": false
+    "should_build": false,
+    "violation": [
+      "error_not_object",
+      "/error"
+    ]
   },
   {
     "name": "reserved_extension_field_is_rejected",
     "action": "reserved_field",
-    "should_build": false
+    "should_build": false,
+    "violation": [
+      "error_field_reserved",
+      "/error/code"
+    ]
   },
   {
     "name": "non_object_trace_is_rejected",
     "action": "non_object_trace",
-    "should_build": false
+    "should_build": false,
+    "violation": [
+      "trace_not_object",
+      "/trace"
+    ]
   },
   {
-    "name": "serialization_failure_is_reported_at_build",
-    "action": "serialization_failure",
-    "should_build": false
+    "name": "value_without_a_json_form_does_not_lose_the_error",
+    "action": "unsupported_value",
+    "should_build": true,
+    "rendered_contains": "<unsupported:"
   }
 ]

@@ -5,7 +5,6 @@
 #![cfg(all(
     unix,
     feature = "cli",
-    feature = "libc",
     feature = "toml",
     feature = "yaml",
     feature = "plist",
@@ -103,7 +102,7 @@ fn a_symlink_is_read_through_and_never_edited() {
     assert_eq!(run(dir.path(), &["value", "link.json", "/a"]).stdout, b"1");
     for edit in EDITS {
         let output = run(dir.path(), &on(edit, "link.json"));
-        refused(&output, "document_unsupported_operation", edit[0]);
+        refused(&output, "file_unsupported_operation", edit[0]);
     }
     assert!(dir.path().join("link.json").is_symlink());
     assert_eq!(
@@ -193,8 +192,8 @@ fn permissions_decide_what_an_edit_can_do() {
     set_mode(&path, 0o600);
     // Root ignores permission bits, so only an ordinary user sees refusals.
     if !root {
-        refused(&denied, "document_io_failed", "read-only directory");
-        refused(&unreadable, "document_io_failed", "unreadable file");
+        refused(&denied, "file_io_failed", "read-only directory");
+        refused(&unreadable, "file_io_failed", "unreadable file");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), DOC);
     }
     assert_eq!(names(dir.path()), ["d.json"]);
@@ -216,7 +215,7 @@ fn a_commit_that_cannot_be_confirmed_is_not_reported_as_unwritten() {
         assert_eq!(unsafe { libc::geteuid() }, 0, "only root reads mode 0300");
         return;
     }
-    refused(&output, "document_commit_uncertain", "set");
+    refused(&output, "file_commit_uncertain", "set");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "{\"a\":2,\"list\":[1]}"
@@ -267,11 +266,10 @@ fn input_that_is_not_utf8_is_refused_on_every_channel() {
         &["read", "bad", "--input-format", "json"],
     ] {
         let output = run(dir.path(), args);
-        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
-        assert!(output.stdout.is_empty(), "{args:?}");
+        refused(&output, "input_not_utf8", args[0]);
     }
     let output = fed(dir.path(), &["array", "--text-file", "-"], &[0xff]);
-    refused(&output, "value_source_unreadable", "stdin");
+    refused(&output, "input_not_utf8", "stdin");
     let output = command(
         dir.path(),
         &["set", "d.json", "/k_secret", "--text-env", "V"],
@@ -279,7 +277,7 @@ fn input_that_is_not_utf8_is_refused_on_every_channel() {
     .env("V", std::ffi::OsStr::from_bytes(&[0xff]))
     .output()
     .unwrap();
-    refused(&output, "value_source_unreadable", "environment");
+    refused(&output, "input_not_utf8", "environment");
 }
 
 #[test]
@@ -358,22 +356,65 @@ fn a_schema_never_reaches_the_network() {
 }
 
 #[test]
-fn a_stream_that_is_empty_broken_or_cut_short_renders_nothing() {
+fn a_stream_that_is_broken_or_cut_short_renders_nothing() {
     let dir = tempfile::tempdir().unwrap();
     for (input, code) in [
-        ("", "json_parse_failed"),
-        ("{\"a\":1}\nnot json\n", "jsonl_parse_failed"),
-        ("{\"a\":1}\n{\"a\":", "jsonl_parse_failed"),
+        ("{\"a\":1}\nnot json\n", "document_parse_failed"),
+        ("{\"a\":1}\n{\"a\":", "document_parse_failed"),
     ] {
         for command in ["render", "validate"] {
-            let output = fed(dir.path(), &[command, "-"], input.as_bytes());
+            let mut args = vec![command, "-", "--input-format", "jsonl"];
+            if command == "validate" {
+                args.extend(["--contract", "event-stream"]);
+            }
+            let output = fed(dir.path(), &args, input.as_bytes());
             refused(&output, code, command);
         }
     }
     let after_terminal = "{\"kind\":\"result\",\"result\":1,\"trace\":{}}\n\
                           {\"kind\":\"result\",\"result\":2,\"trace\":{}}\n";
-    let output = fed(dir.path(), &["validate", "-"], after_terminal.as_bytes());
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let args = [
+        "validate",
+        "-",
+        "--contract",
+        "event-stream",
+        "--input-format",
+        "jsonl",
+    ];
+    let output = fed(dir.path(), &args, after_terminal.as_bytes());
+    refused(&output, "validation_failed", "after the terminal event");
+}
+
+#[test]
+fn a_stream_without_records_is_empty_and_only_a_contract_can_miss_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let jsonl = ["-", "--input-format", "jsonl"];
+    for input in [&b""[..], b"\n \n"] {
+        let rendered = fed(dir.path(), &[&["render"], &jsonl[..]].concat(), input);
+        assert!(rendered.status.success(), "{rendered:?}");
+        assert!(rendered.stdout.is_empty(), "{rendered:?}");
+        let counted = fed(dir.path(), &[&["count"], &jsonl[..]].concat(), input);
+        assert_eq!(counted.stdout, b"0");
+        for check in [&["lint"][..], &["validate", "--contract", "event"]] {
+            let checked = fed(dir.path(), &[check, &jsonl[..]].concat(), input);
+            assert!(checked.status.success(), "{check:?}: {checked:?}");
+        }
+        let stream = ["validate", "--contract", "event-stream"];
+        let output = fed(dir.path(), &[&stream[..], &jsonl].concat(), input);
+        refused(&output, "validation_failed", "no terminal event");
+        assert_eq!(
+            event(&output)["error"]["violations"][0]["rule_id"],
+            "stream_missing_terminal"
+        );
+        // One document is not a stream: nothing at all is no JSON value.
+        let output = fed(dir.path(), &["lint", "-"], input);
+        let code = if input.is_empty() {
+            "document_empty"
+        } else {
+            "document_parse_failed"
+        };
+        refused(&output, code, "no document");
+    }
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! `set --text-prompt` on a real pseudo-terminal: what reaches the file, and
 //! the state the terminal is left in however the question ends.
 
-#![cfg(all(unix, feature = "cli", feature = "libc"))]
+#![cfg(all(unix, feature = "cli"))]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
 use std::fs::File;
@@ -78,6 +78,13 @@ fn ask(keys: &[u8]) -> Asked {
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         command.pre_exec(move || {
+            // A test runner started in the background hands down these two
+            // ignored, and an ignored signal stays ignored by design.
+            for signal in [libc::SIGINT, libc::SIGQUIT] {
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
             if libc::setsid() < 0 || libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }

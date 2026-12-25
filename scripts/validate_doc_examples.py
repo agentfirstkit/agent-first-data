@@ -27,7 +27,6 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCES = [
     ROOT / "README.md",
     ROOT / "docs/bash.md",
-    ROOT / "docs/protocol-v1.md",
     ROOT / "docs/transport-mappings.md",
     ROOT / "skills/agent-first-data/SKILL.md",
     ROOT / "skills/agent-first-data/references/bash.md",

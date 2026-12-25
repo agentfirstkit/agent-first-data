@@ -3,18 +3,19 @@
 //! [`crate::cli_spec`] decides whether an invocation is legal and what it
 //! resolved to. It deliberately knows nothing about how AFDATA expresses that
 //! decision. This module is the only place where the two meet: it turns a
-//! resolved outcome into a protocol event and owns AFDATA's `_secret` naming
-//! convention.
+//! resolved outcome into a protocol event and holds arguments to AFDATA's
+//! naming conventions.
 
 use crate::cli_spec::SourceChannel;
 use crate::cli_spec::{
-    ArgValueType, BoundCliSpec, BoundOutcome, BuiltCliSpec, CliError, CliErrorRule, CliSpec,
-    CliSpecError, InvocationReadError, OutputPlan, ResolvedHelp, ResolvedInvocation,
-    ResolvedVersion,
+    ArgSpec, ArgValueType, BoundCliSpec, BoundOutcome, BuiltCliSpec, CliError, CliErrorRule,
+    CliSpec, CliSpecError, CliValue, InvocationReadError, OutputPlan, ResolvedHelp,
+    ResolvedInvocation, ResolvedVersion, ValueContract,
 };
 use crate::protocol::{Event, json_error, json_result};
 
-/// Standard terminal diagnostic for an output sink that could not be installed.
+/// Standard terminal diagnostic for an output sink that could not be installed
+/// for a reason that is not about its file.
 pub fn cli_output_setup_failed_event(detail: &str) -> Event {
     json_error(
         "output_setup_failed",
@@ -62,6 +63,7 @@ impl CliStop {
     pub fn invalid_argument(message: &str, hint: &str) -> Self {
         let event = json_error(CliErrorRule::InvalidArgumentValue.code(), message)
             .hint(hint)
+            .retryable(false)
             .build()
             .unwrap_or_else(|_| cli_invocation_invalid_event("could not construct usage error"));
         Self::new(event, 2)
@@ -119,13 +121,14 @@ type CheckHook<'a, C> =
 /// its [`CliError`] code; a [`check`](Self::check) or a handler may stop with a
 /// [`CliStop`]. All of those happen before a sink is opened and are reported as
 /// strict JSON on stderr, so a refused call never creates a redirect file.
-/// Then the sinks are installed (`output_setup_failed` if they cannot be, or if
+/// Then the sinks are installed (the file's own error, or `output_setup_failed`, if they cannot be, or if
 /// this build has no `stream-redirect` and one was asked for), and help,
 /// version and docs are answered. A run calls `execute` with the handler's
 /// command, the invocation and an emitter built from the plan; that emitter
 /// is the only route to stdout and stderr, raw bytes included. Whatever
 /// `execute` returns is settled against what the emitter wrote: a closed reader
-/// is exit 0, any other failed write exit 4 with `output_write_failed`.
+/// of the output is exit 0, any other failed write exit 4 with
+/// `output_write_failed`.
 pub struct CliMain<'a, C> {
     bound: Result<BoundCliSpec<Result<C, CliStop>>, CliStop>,
     check: Option<CheckHook<'a, C>>,
@@ -183,7 +186,7 @@ impl<'a, C> CliMain<'a, C> {
             Err(error) => Err(startup_stop(
                 "cli_spec_invalid",
                 &error.to_string(),
-                "fix the program's cli-spec-v1 registry",
+                "fix the program's cli-spec-v2 registry",
             )),
             Ok(cli) => cli.bind_actions(actions(&cli)).map_err(|error| {
                 startup_stop(
@@ -216,7 +219,7 @@ impl<'a, C> CliMain<'a, C> {
     /// Answer `--version` with this event instead of [`cli_version_event`]:
     /// for a program whose version identity has more to it than the registry
     /// carries, such as the protocol versions it speaks. Build it from
-    /// [`crate::build_cli_version`]'s fields so the standard ones stay.
+    /// [`crate::cli::build_cli_version`]'s fields so the standard ones stay.
     #[must_use]
     pub fn version(mut self, event: impl FnOnce(&ResolvedVersion) -> Event + 'a) -> Self {
         self.version = Some(Box::new(event));
@@ -336,22 +339,26 @@ type InstalledSinks = Option<crate::stream_redirect::InstalledStreamRedirect>;
 type InstalledSinks = ();
 
 fn prepare_sinks(plan: &OutputPlan) -> Result<InstalledSinks, std::process::ExitCode> {
-    install_sinks(plan).map_err(|detail| {
-        stop_before_output(CliStop::new(cli_output_setup_failed_event(&detail), 1))
-    })
+    install_sinks(plan).map_err(|event| stop_before_output(CliStop::new(*event, 1)))
 }
 
 #[cfg(feature = "stream-redirect")]
-fn install_sinks(plan: &OutputPlan) -> Result<InstalledSinks, String> {
-    crate::stream_redirect::install_from_plan(plan).map_err(|error| error.to_string())
+fn install_sinks(plan: &OutputPlan) -> Result<InstalledSinks, Box<Event>> {
+    crate::stream_redirect::install_from_plan(plan).map_err(|error| {
+        Box::new(
+            crate::ErrorBuilder::from(&error)
+                .build()
+                .unwrap_or_else(|_| cli_output_setup_failed_event(&error.to_string())),
+        )
+    })
 }
 
 #[cfg(not(feature = "stream-redirect"))]
-fn install_sinks(plan: &OutputPlan) -> Result<InstalledSinks, String> {
+fn install_sinks(plan: &OutputPlan) -> Result<InstalledSinks, Box<Event>> {
     if plan.stdout_file().is_some() || plan.stderr_file().is_some() {
-        return Err(
-            "this build has no stream-redirect support, so file sinks are unavailable".to_string(),
-        );
+        return Err(Box::new(cli_output_setup_failed_event(
+            "this build has no stream-redirect support, so file sinks are unavailable",
+        )));
     }
     Ok(())
 }
@@ -364,58 +371,121 @@ fn startup_stop(code: &str, message: &str, hint: &str) -> CliStop {
     CliStop::new(event, 1)
 }
 
-/// Nothing has been opened yet, so the report is strict JSON on stderr
+/// Nothing has been opened yet, so the report is JSON on stderr
 /// whatever the argv asked for: a refused call has no output plan to honor.
 fn stop_before_output(stop: CliStop) -> std::process::ExitCode {
     let (event, code) = stop.into_parts();
-    let mut emitter =
-        crate::cli::CliEmitter::from_output_to(crate::OutputTo::Stderr, crate::OutputFormat::Json)
-            .with_strict_protocol();
+    let mut emitter = crate::cli::CliEmitter::from_output_to(
+        crate::cli::OutputTo::Stderr,
+        crate::OutputFormat::Json,
+    );
     std::process::ExitCode::from(emitter.finish(event, code))
+}
+
+/// The JSON type an argument's value has when a program writes it down. `None`
+/// for a flag, which carries no value, and for JSON, which may be any type.
+fn declared_json_type(argument: &ArgSpec) -> Option<&'static str> {
+    match argument.value_type {
+        ArgValueType::Flag | ArgValueType::Json => None,
+        ArgValueType::Integer { .. } if argument.value_type.is_wide_integer() => Some("string"),
+        ArgValueType::Integer { .. } => Some("integer"),
+        ArgValueType::Number { .. } => Some("number"),
+        ArgValueType::String { .. } | ArgValueType::Enum { .. } => Some("string"),
+    }
+}
+
+/// What an argument's name requires of `value`, when it is not that already.
+///
+/// A sourced operand is text whatever channel it arrives through, so its text
+/// stands for the type its name declares, as a dotenv value does.
+fn unmet_by_argument_name(argument: &ArgSpec, value: &CliValue) -> Option<String> {
+    use serde_json::Value;
+    let value = match argument.value_type.written(value.clone()) {
+        CliValue::Bool(_) => return None,
+        CliValue::String(text) => Value::from(text),
+        CliValue::Integer(number) => Value::from(number),
+        CliValue::Number(number) => Value::from(number),
+        CliValue::Json(text) => serde_json::from_str(&text).ok()?,
+        CliValue::List(values) => {
+            return values
+                .iter()
+                .find_map(|value| unmet_by_argument_name(argument, value));
+        }
+    };
+    crate::lint::unmet_by_name(&argument.argument_id, &value, argument.source.is_some())
+}
+
+/// A value of the kind an argument's name declares, for synthetic argv. `None`
+/// where any value of the argument's type will do.
+fn example_by_argument_name(argument: &ArgSpec) -> Option<String> {
+    use crate::suffix::ValueType;
+    let text = match crate::suffix::declared_value(&argument.argument_id)? {
+        ValueType::Any => return None,
+        ValueType::Number | ValueType::Integer | ValueType::NonNegativeInteger => "1",
+        ValueType::Rfc3339 => "2026-01-02T03:04:05Z",
+        ValueType::Rfc3339Date => "2026-01-02",
+        ValueType::Rfc3339Time => "03:04:05",
+        ValueType::Bcp47 => "en",
+        ValueType::Slug => "value",
+        ValueType::UtcOffset => "UTC",
+        ValueType::Url => "https://example.com/",
+    };
+    match argument.value_type {
+        ArgValueType::String { .. } | ArgValueType::Number { range: None } => Some(text.to_owned()),
+        ArgValueType::Json if text == "1" => Some(text.to_owned()),
+        ArgValueType::Json => Some(format!("\"{text}\"")),
+        // The registry's own members and bounds are held to the name already.
+        ArgValueType::Flag
+        | ArgValueType::Integer { .. }
+        | ArgValueType::Number { .. }
+        | ArgValueType::Enum { .. } => None,
+    }
 }
 
 /// Build a registry under AFDATA's naming conventions.
 ///
-/// `ArgSpec::sensitive` is not an independent switch. AFDATA already decides
-/// what a secret is by the `_secret` suffix, and the same convention drives
-/// config keys, log fields, and redaction. Deriving the bit from the argument
-/// id keeps one source of truth: an argument cannot be sensitive to the parser
-/// while staying invisible to redaction downstream. Marking a differently named
-/// argument sensitive is the reverse mistake, so it fails the build instead of
-/// silently diverging.
+/// An argument's name declares its value the way a field's does. A type no
+/// value of which fits the suffix fails the build — `--timeout-ms` read as free
+/// text — and a value that does not fit is a usage error before the command
+/// runs.
+///
+/// An argument whose name ends in `_secret` is secret, and nothing else makes
+/// it so: the same name decides for config keys, log fields, and
+/// [`redact_argv`](crate::redact_argv), so what the parser keeps out of help
+/// and errors is exactly what redaction hides.
 pub fn build_afdata_cli(mut spec: CliSpec) -> Result<BuiltCliSpec, CliSpecError> {
+    let redactor = crate::Redactor::new();
     for argument in spec.shared_arguments.iter_mut().chain(
         spec.commands
             .iter_mut()
             .flat_map(|command| &mut command.arguments),
     ) {
-        let suffixed = argument.argument_id.ends_with("_secret");
-        let is_flag = matches!(argument.value_type, ArgValueType::Flag);
-        if argument.sensitive && !suffixed {
-            return Err(CliSpecError {
-                rule: "sensitive_without_secret_suffix",
-                message: format!(
-                    "argument `{}` is marked sensitive; rename it to `{}_secret` so AFDATA \
-                     redaction covers it too",
-                    argument.argument_id, argument.argument_id
-                ),
-            });
-        }
-        if argument.sensitive && is_flag {
-            return Err(CliSpecError {
-                rule: "sensitive_flag",
-                message: format!(
-                    "flag `{}` is marked sensitive, but a flag carries no value to redact",
-                    argument.argument_id
-                ),
-            });
-        }
         // A flag has no value, so `_secret` in its name says what the flag
         // is *about* — `--reveal-secret` asks to reveal one, it does not
-        // carry one. Marking it would put the sensitive bit on something
-        // that structurally cannot leak, which reads as a real credential
-        // to anything downstream that trusts the bit.
-        argument.sensitive = suffixed && !is_flag;
+        // carry one.
+        argument.sensitive = redactor.is_secret_name(&argument.argument_id)
+            && !matches!(argument.value_type, ArgValueType::Flag);
+
+        if argument.source.is_none()
+            && let Some(ty) = declared_json_type(argument)
+            && let Some(admitted) = crate::lint::type_excluded_by_name(&argument.argument_id, ty)
+        {
+            return Err(CliSpecError {
+                rule: "value_type_contradicts_name",
+                message: format!(
+                    "argument `{}` takes {}, but its name declares {admitted}; change the value \
+                     type, or rename the argument",
+                    argument.argument_id,
+                    match ty {
+                        "integer" => "an integer",
+                        "number" => "a number",
+                        _ if argument.value_type.is_wide_integer() =>
+                            "an integer too wide for a JSON number",
+                        _ => "text",
+                    }
+                ),
+            });
+        }
 
         // A prompt suppresses terminal echo and blocks until a person
         // types — the first only means something for a secret, and the
@@ -423,7 +493,7 @@ pub fn build_afdata_cli(mut spec: CliSpec) -> Result<BuiltCliSpec, CliSpecError>
         // channel is available exactly where it earns its cost.
         if let Some(binding) = &argument.source
             && binding.channel == SourceChannel::Prompt
-            && !binding.operand.ends_with("_secret")
+            && !redactor.is_secret_name(&binding.operand)
         {
             return Err(CliSpecError {
                 rule: "prompt_source_without_secret",
@@ -437,15 +507,18 @@ pub fn build_afdata_cli(mut spec: CliSpec) -> Result<BuiltCliSpec, CliSpecError>
         }
     }
     let mut cli = spec.build()?;
-    let redactor = crate::Redactor::new();
+    cli.hold_values_to(ValueContract {
+        unmet: unmet_by_argument_name,
+        example: example_by_argument_name,
+    })?;
     cli.hide_help_defaults(|argument| {
         redactor.is_url_name(&argument.argument_id)
-            || redactor.is_url_name(&crate::cli_spec::argument_key(argument).replace('-', "_"))
+            || redactor.is_url_name(&crate::cli_spec::argument_key(argument))
     });
     Ok(cli)
 }
 
-/// Wrap a resolved help response in a `cli-help-v2` result event.
+/// Wrap a resolved help response in a `cli-help-v3` result event.
 pub fn cli_help_event(help: &ResolvedHelp) -> Event {
     json_result(serde_json::json!({
         "code": "help",
@@ -456,7 +529,7 @@ pub fn cli_help_event(help: &ResolvedHelp) -> Event {
 
 /// Wrap a resolved version response in a protocol result event.
 ///
-/// This delegates to [`crate::build_cli_version`] rather than assembling its
+/// This delegates to [`crate::cli::build_cli_version`] rather than assembling its
 /// own payload. There is one version shape — `{code, name, version}` plus
 /// `display_name`/`build` when the registry carries them — and it is the same
 /// one the Go, Python, and TypeScript SDKs emit.
@@ -485,7 +558,7 @@ const CLI_ERRORS_PROSE: &str = include_str!("cli_reference/cli-errors.md");
 
 /// Render an offline Markdown reference for a whole registry.
 ///
-/// help-v2 is deliberately lossy: it answers "how do I call this" one command
+/// help-v3 is deliberately lossy: it answers "how do I call this" one command
 /// at a time, in as few tokens as possible. A reference manual wants the
 /// opposite, so it is a separate capability rather than a format on the
 /// discovery path — the agent's `--help` never grows a documentation mode, and
@@ -525,7 +598,7 @@ pub fn render_cli_reference(cli: &BuiltCliSpec) -> String {
         out.push_str(&format!("{about}\n\n"));
     }
     out.push_str(&format!(
-        "`{name}` is compiled from a closed `cli-spec-v1` registry: one source for argv parsing, \
+        "`{name}` is compiled from a closed `cli-spec-v2` registry: one source for argv parsing, \
          typed invocation values, which parameter combinations are legal, output contracts, and \
          help. An invocation runs only when it matches exactly one registered combination.\n\n"
     ));
@@ -548,10 +621,12 @@ pub fn render_cli_reference(cli: &BuiltCliSpec) -> String {
         "| `--help` | every command | Every legal shape of that command, complete, plus its \
          subcommands. JSON by default; `--output plain` for a terminal. |\n",
     );
-    out.push_str(&format!(
-        "| `--version` | {name} only | Name, version, and build identity as one protocol result. \
-         |\n"
-    ));
+    if spec.version.is_some() {
+        out.push_str(&format!(
+            "| `--version` | {name} only | Name, version, and build identity as one protocol \
+             result. |\n"
+        ));
+    }
     out.push_str(&format!(
         "| `--docs` | {name} only | This document, rendered from the registry. |\n"
     ));
@@ -606,14 +681,12 @@ pub fn render_cli_reference(cli: &BuiltCliSpec) -> String {
             out.push_str(&format!("{about}\n\n"));
         }
 
-        let catalog = cli.help_catalog(command, false);
-        let model = catalog.model;
+        let model = cli.help_model(command, false);
         let output_varies = command
             .combinations
             .windows(2)
             .any(|pair| describe_output(&pair[0].output) != describe_output(&pair[1].output));
-        let shapes = model.shapes.iter().zip(&catalog.shape_defaults);
-        for ((shape, defaults), combination) in shapes.zip(&command.combinations) {
+        for (shape, combination) in model.shapes.iter().zip(&command.combinations) {
             if model.shapes.len() > 1 {
                 let differs = shape.about.as_deref().unwrap_or_default();
                 out.push_str(&format!("#### `{}` — {differs}\n\n", shape.id));
@@ -627,7 +700,7 @@ pub fn render_cli_reference(cli: &BuiltCliSpec) -> String {
                     describe_output(&combination.output)
                 ));
             }
-            render_reference_defaults(&mut out, defaults);
+            render_reference_defaults(&mut out, &shape.defaults);
         }
 
         if !output_varies {
@@ -689,7 +762,7 @@ pub fn render_cli_reference(cli: &BuiltCliSpec) -> String {
         .collect();
     declared_exit_codes.push((
         4,
-        "Output could not be written (`output_write_failed`); a closed reader is success.",
+        "Output could not be written (`output_write_failed`); a reader that stops reading the output is success.",
     ));
     declared_exit_codes.sort_by_key(|(code, _)| *code);
     for (code, meaning) in declared_exit_codes {
@@ -831,10 +904,17 @@ fn render_file_sinks(file_sinks: &[String]) -> String {
 /// The event never carries raw argument values; `message` names the offending
 /// argument, and `hint` says what to run next.
 pub fn cli_error_event(error: &CliError) -> Event {
-    let builder = json_error(error.rule.code(), &error.message).hint(&error.hint);
+    let builder = json_error(error.rule.code(), &error.message)
+        .hint(error.hint.as_str())
+        .retryable(false);
+    let builder = match error.position {
+        Some(position) => builder.field("argument_position", position.into()),
+        None => builder,
+    };
     match builder.build() {
         Ok(event) => event,
         Err(_) => json_error("cli_error", "failed to build CLI error")
+            .retryable(false)
             .build()
             .unwrap_or_else(|_| {
                 // All literals above are valid; this branch is unreachable
@@ -863,10 +943,12 @@ pub fn cli_error_event(error: &CliError) -> Event {
 /// application still owns the exit.
 pub fn cli_invocation_invalid_event(detail: &str) -> Event {
     let builder = json_error("cli_invocation_invalid", detail)
-        .hint("this is a defect in the program, not in the command; report it");
+        .hint("this is a defect in the program, not in the command; report it")
+        .retryable(false);
     match builder.build() {
         Ok(event) => event,
         Err(_) => json_error("cli_invocation_invalid", "invocation cannot be dispatched")
+            .retryable(false)
             .build()
             .unwrap_or_else(|_| {
                 // The literals above are valid, so this is unreachable; it
@@ -883,7 +965,21 @@ mod tests {
     use crate::cli_spec::{ArgSpec, CliOutcome, Combination, CommandSpec, OutputSpec};
 
     fn output() -> OutputSpec {
-        OutputSpec::protocol_finite(["json"], ["split"], "json", "split")
+        OutputSpec::protocol(["json"], ["split"], "json", "split")
+    }
+
+    /// As `spec_with`, for an argument whose default stands in when it is left
+    /// out.
+    fn optional_spec_with(argument: ArgSpec) -> CliSpec {
+        let id = argument.argument_id.clone();
+        CliSpec::new("demo", "1").command(
+            CommandSpec::root().arg(argument).combination(
+                Combination::new("only")
+                    .action("only")
+                    .optional([id])
+                    .output(output()),
+            ),
+        )
     }
 
     fn spec_with(argument: ArgSpec) -> CliSpec {
@@ -969,8 +1065,16 @@ mod tests {
             .command(
                 CommandSpec::root()
                     .arg(ArgSpec::option("--text", "TEXT").default(literal))
-                    .arg(ArgSpec::option_enum("--mode", ["first", "second"]).default("first"))
-                    .arg(ArgSpec::option_enum("--backup-url", [url]).default(url))
+                    .arg(
+                        ArgSpec::option("--mode", "VALUE")
+                            .one_of(["first", "second"])
+                            .default("first"),
+                    )
+                    .arg(
+                        ArgSpec::option("--backup-url", "URL")
+                            .one_of([url])
+                            .default(url),
+                    )
                     .combination(
                         Combination::new("first")
                             .about("First invocation")
@@ -984,12 +1088,7 @@ mod tests {
                             .about("Second invocation")
                             .action("second")
                             .fixed("mode", "second")
-                            .output(OutputSpec::protocol_finite(
-                                ["plain"],
-                                ["split"],
-                                "plain",
-                                "split",
-                            )),
+                            .output(OutputSpec::protocol(["plain"], ["split"], "plain", "split")),
                     ),
             );
         let built = build_afdata_cli(spec).expect("registry builds");
@@ -999,26 +1098,33 @@ mod tests {
         let model = serde_json::to_value(help.model()).unwrap();
         assert_eq!(
             model["defaults"],
-            serde_json::json!({"--mode": "first", "--output-to": "split", "--text": literal})
+            serde_json::json!({"--output-to": "split"})
         );
-        let first_about = model["shapes"][0]["about"].as_str().unwrap();
-        let second_about = model["shapes"][1]["about"].as_str().unwrap();
-        assert!(
-            first_about.contains("--mode=first, --output=json, --text="),
-            "{first_about}"
+        assert_eq!(model["shapes"][0]["about"], "First invocation");
+        assert_eq!(
+            model["shapes"][0]["defaults"],
+            serde_json::json!({"--mode": "first", "--output": "json", "--text": literal})
         );
-        assert!(
-            first_about.contains(&format!("{literal:?}")),
-            "{first_about}"
+        assert_eq!(model["shapes"][1]["about"], "Second invocation");
+        assert_eq!(
+            model["shapes"][1]["defaults"],
+            serde_json::json!({"--output": "plain"})
         );
-        assert!(second_about.contains("--output=plain"), "{second_about}");
-        assert!(!second_about.contains("--mode=first"), "{second_about}");
         assert!(model["notes"]["--text"].is_null());
         assert!(!model.to_string().contains("url-canary"), "{model}");
 
         let plain = help.plain();
-        assert!(plain.contains(first_about), "{plain}");
-        assert!(plain.contains(second_about), "{plain}");
+        assert!(
+            plain.contains(&format!(
+                "  defaults: --mode=first --output=json --text={literal:?}\n"
+            )),
+            "{plain}"
+        );
+        assert!(plain.contains("  defaults: --output=plain\n"), "{plain}");
+        assert!(
+            plain.ends_with("\ndefaults: --output-to=split\n"),
+            "{plain}"
+        );
         assert!(!plain.contains("url-canary"), "{plain}");
 
         let reference = render_cli_reference(&built);
@@ -1097,6 +1203,88 @@ mod tests {
         assert!(build_afdata_cli(sourced_spec(&token)).is_ok());
     }
 
+    /// An argument's name declares its value the way a field's name does.
+    #[test]
+    fn a_type_that_contradicts_the_name_fails_the_build() {
+        for argument in [
+            ArgSpec::option("--timeout-ms", "MS"),
+            ArgSpec::option("--release-slug", "SLUG").integer(),
+            ArgSpec::option("--at-rfc3339", "TIME").integer(),
+            // A wide integer is written as a string, which no duration is.
+            ArgSpec::option("--wait-ms", "MS").integer_in(0..=i64::MAX),
+        ] {
+            let name = argument.argument_id.clone();
+            let error = build_afdata_cli(spec_with(argument)).expect_err(&name);
+            assert_eq!(error.rule, "value_type_contradicts_name", "{name}");
+            assert!(error.message.contains(&name), "{}", error.message);
+        }
+        for argument in [
+            ArgSpec::option("--timeout-ms", "MS")
+                .integer()
+                .default_integer(5),
+            ArgSpec::option("--since-epoch-ns", "NS")
+                .integer_in(0..=i64::MAX)
+                .default_integer(0),
+            // A size may be written as the decimal text of an integer.
+            ArgSpec::option("--size-bytes", "BYTES").default("5"),
+            ArgSpec::option("--release-slug", "SLUG").default("spring"),
+            // Neither a bare word nor a plural is a suffix.
+            ArgSpec::option("--url", "URL").default("not a url"),
+            ArgSpec::option("--urls", "URLS").default("not a url"),
+        ] {
+            let name = argument.argument_id.clone();
+            build_afdata_cli(optional_spec_with(argument)).expect(&name);
+        }
+    }
+
+    #[test]
+    fn a_declared_value_that_contradicts_the_name_fails_the_build() {
+        for argument in [
+            ArgSpec::option("--release-slug", "SLUG").default("a/b"),
+            ArgSpec::option("--day-rfc3339-date", "DAY").default("tomorrow"),
+            ArgSpec::option("--size-bytes", "BYTES")
+                .integer()
+                .default_integer(-1),
+            ArgSpec::option("--mode-slug", "SLUG").one_of(["ok", "a/b"]),
+        ] {
+            let name = argument.argument_id.clone();
+            let error = build_afdata_cli(optional_spec_with(argument)).expect_err(&name);
+            assert_eq!(error.rule, "value_contradicts_name", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_passed_value_that_contradicts_the_name_is_a_usage_error() {
+        let built = build_afdata_cli(spec_with(ArgSpec::option("--release-slug", "SLUG"))).unwrap();
+        assert!(
+            built
+                .resolve_from(["demo", "--release-slug", "spring"])
+                .is_ok()
+        );
+        let error = built
+            .resolve_from(["demo", "--release-slug", "a/b"])
+            .unwrap_err();
+        assert_eq!(
+            cli_error_event(&error).as_value()["error"]["code"],
+            "cli_invalid_argument_value"
+        );
+    }
+
+    /// Past 2^53 a JSON reader that keeps numbers as doubles gets another one.
+    #[test]
+    fn an_integer_is_one_every_json_reader_keeps() {
+        let built = build_afdata_cli(spec_with(ArgSpec::option("--count", "N").integer())).unwrap();
+        for (text, accepted) in [
+            ("9007199254740991", true),
+            ("-9007199254740991", true),
+            ("9007199254740992", false),
+            ("-9007199254740992", false),
+        ] {
+            let outcome = built.resolve_from(["demo", &format!("--count={text}")]);
+            assert_eq!(outcome.is_ok(), accepted, "{text}");
+        }
+    }
+
     #[test]
     fn secret_suffix_drives_the_sensitive_bit() {
         let built = build_afdata_cli(spec_with(ArgSpec::option("--dsn-secret", "DSN"))).unwrap();
@@ -1104,11 +1292,16 @@ mod tests {
         assert!(argument.sensitive);
     }
 
+    /// `redact_argv` sees only the spelling, so a secret id behind another long
+    /// name would reach a log in the clear.
     #[test]
-    fn sensitive_without_the_suffix_fails_the_build() {
-        let error = build_afdata_cli(spec_with(ArgSpec::option("--token", "TOKEN").sensitive()))
-            .unwrap_err();
-        assert_eq!(error.rule, "sensitive_without_secret_suffix");
+    fn a_secret_argument_is_spelled_as_its_id_too() {
+        let argument = ArgSpec {
+            argument_id: "token_secret".to_owned(),
+            ..ArgSpec::option("--token", "TOKEN")
+        };
+        let error = build_afdata_cli(spec_with(argument)).unwrap_err();
+        assert_eq!(error.rule, "invalid_long_argument");
     }
 
     #[test]
@@ -1143,8 +1336,19 @@ mod tests {
                     "version": "1.2.3",
                     "build": "abc1234",
                 },
-                "trace": {},
             })
+        );
+    }
+
+    #[test]
+    fn a_number_under_an_integer_suffix_stays_portable() {
+        let built =
+            build_afdata_cli(spec_with(ArgSpec::option("--size-bytes", "N").number())).unwrap();
+        assert!(built.resolve_from(["demo", "--size-bytes", "3e3"]).is_ok());
+        assert!(
+            built
+                .resolve_from(["demo", "--size-bytes", "1e16"])
+                .is_err()
         );
     }
 
@@ -1198,8 +1402,8 @@ mod tests {
         // caller to debug their own arguments for a dispatch-table bug.
         assert!(serialized.contains("defect in the program"));
         assert!(
-            crate::validate_protocol_event(event.as_value(), true).is_ok(),
-            "the helper must emit a strict event: {serialized}"
+            crate::validate_protocol_event(event.as_value()).is_ok(),
+            "the helper must emit a valid event: {serialized}"
         );
     }
 
@@ -1217,13 +1421,6 @@ mod tests {
             .find(|argument| argument.argument_id == "reveal_secret")
             .expect("the flag is registered");
         assert!(!argument.sensitive, "a flag has no value to redact");
-    }
-
-    #[test]
-    fn marking_a_flag_sensitive_is_a_contradiction() {
-        let error = build_afdata_cli(spec_with(ArgSpec::flag("--reveal-secret").sensitive()))
-            .expect_err("a sensitive flag must not build");
-        assert_eq!(error.rule, "sensitive_flag");
     }
 
     #[test]

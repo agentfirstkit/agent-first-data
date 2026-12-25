@@ -25,6 +25,414 @@ use std::fs::File;
 use std::io::{Seek as _, Write as _};
 use std::process::{Command, Stdio};
 
+/// A registry as a program outside Rust would hold it: no version, one secret,
+/// one conflict, one command that writes raw bytes.
+const REGISTRY: &str = r#"{"$schema":"https://agentfirstkit.com/spec/agent-first-data/cli-spec-v2.schema.json","name":"console",
+"lifecycle_output":{"kind":"protocol","formats":["json","plain"],
+ "destinations":["split","stderr"],"default_format":"json","default_destination":"split"},
+"commands":[
+ {"command_path":[],"arguments":[],"combinations":[]},
+ {"command_path":["send"],"about":"Send files","arguments":[
+  {"argument_id":"file","syntax":{"kind":"positional","index":0},"value_type":{"kind":"string"},"value_name":"FILE","repeatable":true},
+  {"argument_id":"retries","syntax":{"kind":"long","name":"--retries"},"value_type":{"kind":"integer"},"value_name":"N","default":2},
+  {"argument_id":"token_secret","syntax":{"kind":"long","name":"--token-secret"},"value_type":{"kind":"string"},"value_name":"TOKEN"},
+  {"argument_id":"dry_run","syntax":{"kind":"long","name":"--dry-run"},"value_type":{"kind":"flag"}},
+  {"argument_id":"all","syntax":{"kind":"long","name":"--all"},"value_type":{"kind":"flag"}}],
+ "combinations":[
+  {"combination_id":"send","action_id":"send","about":"Send named files","required":["file"],
+   "optional":["retries","token_secret","dry_run"],
+   "output":{"kind":"protocol","formats":["json","plain"],"destinations":["split","stderr"],
+    "default_format":"json","default_destination":"split"}},
+  {"combination_id":"send-all","action_id":"send","about":"Send everything","required":["all"],
+   "optional":["retries"],"output":{"kind":"raw"}}]}]}"#;
+
+#[test]
+fn cli_resolve_judges_argv_against_a_serialized_registry() {
+    let refused = |name, argv, exit, error| Case {
+        name,
+        argv,
+        exit,
+        error,
+        ..CASE
+    };
+    run_table(&[
+        Case {
+            name: "resolve answers with values, defaults, order, and output",
+            argv: &[
+                "cli",
+                "resolve",
+                "--spec",
+                REGISTRY,
+                "--",
+                "send",
+                "a",
+                "--token-secret=-s",
+                "b",
+                "--output",
+                "plain",
+            ],
+            stdout: "{\"action_id\":\"send\",\"argument_order\":[\"file\",\"token_secret\",\"file\"],\
+                     \"combination_id\":\"send\",\"command_path\":[\"send\"],\"outcome\":\"run\",\
+                     \"output\":{\"destination\":\"split\",\"format\":\"plain\",\"stderr_file\":null,\
+                     \"stdout_file\":null},\"values\":{\"dry_run\":false,\"file\":[\"a\",\"b\"],\
+                     \"retries\":2,\"token_secret\":\"-s\"}}\n",
+            ..CASE
+        },
+        Case {
+            name: "resolve frames every argument of the command for a shell",
+            argv: &[
+                "cli",
+                "resolve",
+                "--spec-file",
+                "-",
+                "--nul",
+                "--",
+                "send",
+                "a\nb",
+                "--dry-run",
+                "",
+            ],
+            stdin: REGISTRY,
+            stdout: "run\0json\0split\0send\x003\0file\0dry_run\0file\0\
+                     file\0many\x002\0a\nb\0\0retries\0one\x001\x002\0token_secret\0one\x000\0\
+                     dry_run\0one\x001\0true\0all\0one\x001\0false\0",
+            ..CASE
+        },
+        Case {
+            name: "raw output has no format or destination",
+            argv: &[
+                "cli", "resolve", "--spec", REGISTRY, "--nul", "--", "send", "--all",
+            ],
+            stdout: "run\0\0\0send\x001\0all\0\
+                     file\0many\x000\0retries\0one\x001\x002\0token_secret\0one\x000\0\
+                     dry_run\0one\x001\0false\0all\0one\x001\0true\0",
+            ..CASE
+        },
+        Case {
+            name: "resolve returns the help text to print",
+            argv: &[
+                "cli", "resolve", "--spec", REGISTRY, "--nul", "--", "--help", "--output", "plain",
+            ],
+            stdout: "text\0plain\0split\0\nmore:    console send --help\n\0",
+            ..CASE
+        },
+        refused(
+            "a program without a version answers none",
+            &["cli", "resolve", "--spec", REGISTRY, "--", "--version"],
+            2,
+            "cli_unknown_argument",
+        ),
+        refused(
+            "the described program's usage error is the answer",
+            &[
+                "cli",
+                "resolve",
+                "--spec",
+                REGISTRY,
+                "--",
+                "send",
+                "a",
+                "--retries",
+                "x",
+            ],
+            2,
+            "cli_invalid_argument_value",
+        ),
+        refused(
+            "a registry that does not compile is not the caller's usage error",
+            &["cli", "resolve", "--spec", "{}", "--", "send"],
+            1,
+            "cli_spec_invalid",
+        ),
+        refused(
+            "a registry that cannot be read",
+            &["cli", "resolve", "--spec-file", "absent.json"],
+            1,
+            "file_io_failed",
+        ),
+    ]);
+}
+
+/// One operand, `token_secret`, offered through every channel a file test can
+/// drive, beside a list whose items may come from argv or a file.
+const SOURCED_REGISTRY: &str = r#"{"$schema":"https://agentfirstkit.com/spec/agent-first-data/cli-spec-v2.schema.json","name":"console",
+"lifecycle_output":{"kind":"raw"},"commands":[{"command_path":[],"arguments":[
+ {"argument_id":"token_secret_env","syntax":{"kind":"long","name":"--token-secret-env"},"value_type":{"kind":"string"},"value_name":"VAR","source":{"operand":"token_secret","channel":"env"}},
+ {"argument_id":"token_secret_file","syntax":{"kind":"long","name":"--token-secret-file"},"value_type":{"kind":"string"},"value_name":"PATH","source":{"operand":"token_secret","channel":"file"}},
+ {"argument_id":"token_secret_fd","syntax":{"kind":"long","name":"--token-secret-fd"},"value_type":{"kind":"integer","range":[3,99]},"value_name":"N","source":{"operand":"token_secret","channel":"fd"}},
+ {"argument_id":"note","syntax":{"kind":"long","name":"--note"},"value_type":{"kind":"string"},"value_name":"TEXT","repeatable":true,"source":{"operand":"note","channel":"argv"}},
+ {"argument_id":"note_file","syntax":{"kind":"long","name":"--note-file"},"value_type":{"kind":"string"},"value_name":"PATH","repeatable":true,"source":{"operand":"note","channel":"file"}}],
+"combinations":[{"combination_id":"run","action_id":"run",
+"optional":["token_secret_env","token_secret_file","token_secret_fd","note","note_file"],"groups":[
+ {"members":["token_secret_env","token_secret_file","token_secret_fd"]},
+ {"members":["note","note_file"],"repeatable":true}],"output":{"kind":"raw"}}]}]}"#;
+
+#[test]
+fn cli_resolve_reads_the_sources_a_registry_declares_when_asked() {
+    const READ: &[&str] = &[
+        "cli",
+        "resolve",
+        "--spec-file",
+        "spec.json",
+        "--read-sources",
+    ];
+    let call = |name, rest: &[&'static str], exit, stdout, error| {
+        let argv = [READ, rest].concat();
+        check(&Case {
+            name,
+            argv: argv.leak(),
+            stdin: "piped",
+            fd3: Some("inherited"),
+            env: &[("TOKEN", "from env"), ("EMPTY", "")],
+            files: &[
+                ("spec.json", SOURCED_REGISTRY),
+                ("note.txt", "a\nb\n"),
+                ("null.txt", "a\0b"),
+            ],
+            exit,
+            stdout,
+            error,
+            ..CASE
+        });
+    };
+    let token = "--token-secret-file=-";
+    for (name, option, stdout) in [
+        (
+            "env",
+            "--token-secret-env=TOKEN",
+            "run\0\0\0run\x001\0token_secret\0token_secret\0one\x001\0from env\0note\0many\x000\0",
+        ),
+        (
+            "empty env",
+            "--token-secret-env=EMPTY",
+            "run\0\0\0run\x001\0token_secret\0token_secret\0one\x001\0\0note\0many\x000\0",
+        ),
+        (
+            "stdin",
+            token,
+            "run\0\0\0run\x001\0token_secret\0token_secret\0one\x001\0piped\0note\0many\x000\0",
+        ),
+        (
+            "fd",
+            "--token-secret-fd=3",
+            "run\0\0\0run\x001\0token_secret\0token_secret\0one\x001\0inherited\0note\0many\x000\0",
+        ),
+    ] {
+        call(name, &["--nul", "--", option], 0, stdout, "");
+    }
+    call(
+        "a list keeps its order across channels",
+        &[
+            "--nul",
+            "--",
+            "--note",
+            "x",
+            "--note-file",
+            "note.txt",
+            "--note",
+            "y",
+        ],
+        0,
+        "run\0\0\0run\x003\0note\0note\0note\0token_secret\0one\x000\0\
+         note\0many\x003\0x\0a\nb\n\0y\0",
+        "",
+    );
+    call(
+        "JSON names the operand too",
+        &["--", "--note-file", "null.txt", "--note", "y"],
+        0,
+        "{\"action_id\":\"run\",\"argument_order\":[\"note\",\"note\"],\"combination_id\":\"run\",\
+         \"command_path\":[],\"outcome\":\"run\",\"output\":{\"destination\":null,\"format\":null,\
+         \"stderr_file\":null,\"stdout_file\":null},\"values\":{\"note\":[\"a\\u0000b\",\"y\"]}}\n",
+        "",
+    );
+    call(
+        "a NUL cannot be framed",
+        &["--nul", "--", "--note-file", "null.txt"],
+        1,
+        "",
+        "cli_unframeable",
+    );
+    call(
+        "an unset variable",
+        &["--nul", "--", "--token-secret-env", "ABSENT"],
+        1,
+        "",
+        "value_source_unreadable",
+    );
+    call(
+        "a missing file",
+        &["--nul", "--", "--token-secret-file", "absent"],
+        1,
+        "",
+        "file_io_failed",
+    );
+    call(
+        "nothing is read for a refused command line",
+        &["--nul", "--", token, "--token-secret-env", "ABSENT"],
+        2,
+        "",
+        CONFLICT,
+    );
+    // The registry already took stdin, so the operand has nothing to read.
+    check(&Case {
+        name: "stdin holds the registry",
+        argv: &[
+            "cli",
+            "resolve",
+            "--spec-file",
+            "-",
+            "--read-sources",
+            "--",
+            "--token-secret-file",
+            "-",
+        ],
+        stdin: SOURCED_REGISTRY,
+        exit: 2,
+        error: BAD_VALUE,
+        consumed: true,
+        ..CASE
+    });
+}
+
+/// `cli resolve` runs exactly the registries `validate` passes. A member the
+/// schema does not know is refused: ignored, `reqired` would require nothing.
+#[test]
+fn cli_resolve_refuses_a_registry_its_schema_does_not_describe() {
+    let refusal = |registry: &str, extra: &[&str], code: &str, exit| -> serde_json::Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_afdata"))
+            .args(["cli", "resolve", "--spec", registry])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{registry}: {output:?}");
+        assert!(output.stdout.is_empty(), "{registry}");
+        let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(event["error"]["code"], code, "{event}");
+        event["error"].clone()
+    };
+    let group = r#"{"members":["note","note_file"],"repeatable":true}"#;
+    assert!(SOURCED_REGISTRY.contains(group));
+    for (from, to, pointer) in [
+        (
+            group,
+            r#"{"members":["note","note_file"],"reqired":true}"#,
+            "/commands/0/combinations/0/groups/1/reqired",
+        ),
+        (
+            r#""range":[3,99]"#,
+            r#""rnge":[3,99]"#,
+            "/commands/0/arguments/2/value_type/rnge",
+        ),
+        (
+            r#""value_name":"VAR","#,
+            r#""value_name":"VAR","sensitive":true,"#,
+            "/commands/0/arguments/0/sensitive",
+        ),
+    ] {
+        let registry = SOURCED_REGISTRY.replacen(from, to, 1);
+        let error = refusal(&registry, &[], "cli_spec_invalid", 1);
+        let pointers: Vec<&str> = error["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|violation| violation["pointer"].as_str().unwrap())
+            .collect();
+        assert!(
+            pointers.iter().any(|found| pointer.starts_with(found)),
+            "{pointer}: {error}"
+        );
+    }
+    // Two values for one member leave no answer to which was meant, which the
+    // command line alone shows.
+    refusal(
+        &SOURCED_REGISTRY.replacen(r#""name":"console""#, r#""name":"a","name":"console""#, 1),
+        &[],
+        "cli_invalid_argument_value",
+        2,
+    );
+    let sink = SOURCED_REGISTRY.replacen(
+        r#""lifecycle_output":{"kind":"raw"}"#,
+        r#""lifecycle_output":{"kind":"raw","file_sinks":["stdout"]}"#,
+        1,
+    );
+    // The registry itself is sound: `validate` passes it.
+    let error = refusal(&sink, &["--nul"], "cli_unframeable", 1);
+    assert!(error["message"].as_str().unwrap().contains("file sink"));
+}
+
+/// The caller's preference is a default: a shape that does not offer it keeps
+/// its own, and a typed `--output` wins.
+#[test]
+fn cli_resolve_takes_the_callers_default_output() {
+    let plan = |argv: &[&str]| {
+        let mut all = vec!["cli", "resolve", "--spec", REGISTRY];
+        all.extend(argv);
+        let output = Command::new(env!("CARGO_BIN_EXE_afdata"))
+            .args(&all)
+            .output()
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let text = |field: &str| answer["output"][field].as_str().unwrap_or("").to_owned();
+        (text("format"), text("destination"))
+    };
+    let pair = |format: &str, destination: &str| (format.to_owned(), destination.to_owned());
+    let preferred = ["--default-output", "plain", "--default-output-to", "stderr"];
+    let with = |rest: &[&'static str]| plan(&[&preferred, rest].concat());
+    assert_eq!(with(&["--", "send", "a"]), pair("plain", "stderr"));
+    assert_eq!(
+        with(&["--", "send", "a", "--output", "json"]),
+        pair("json", "stderr")
+    );
+    assert_eq!(with(&["--", "send", "--all"]), pair("", ""));
+    let unoffered = ["--default-output", "yaml", "--default-output-to", "stdout"];
+    assert_eq!(
+        plan(&[&unoffered[..], &["--", "send", "a"]].concat()),
+        pair("json", "split")
+    );
+}
+
+#[test]
+fn an_unregistered_combination_says_what_kept_it_from_matching() {
+    let message = |argv: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_afdata"))
+            .args(argv)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{argv:?}");
+        let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(event["error"]["code"], "cli_unregistered_combination");
+        event["error"]["message"].as_str().unwrap().to_string()
+    };
+    let send = |argv: &[&str]| {
+        let mut all = vec!["cli", "resolve", "--spec", REGISTRY, "--", "send"];
+        all.extend(argv);
+        message(&all)
+    };
+    assert_eq!(
+        message(&["emit", "log", "info"]),
+        "missing required MESSAGE"
+    );
+    assert_eq!(
+        message(&["validate", "a.json"]),
+        "missing required --contract or --schema"
+    );
+    assert_eq!(send(&["--retries", "3"]), "missing required FILE or --all");
+    assert_eq!(
+        send(&["--all", "--dry-run"]),
+        "--dry-run cannot be used with --all"
+    );
+    let secret = send(&["--all", "--token-secret", "canary"]);
+    assert!(
+        secret.contains("--token-secret") && !secret.contains("canary"),
+        "{secret}"
+    );
+    assert_eq!(
+        message(&["value", "f", "/a", "--output", "json"]),
+        "--output is not accepted: success output is raw bytes"
+    );
+}
+
 struct Case {
     name: &'static str,
     argv: &'static [&'static str],
@@ -42,6 +450,9 @@ struct Case {
     after: &'static [(&'static str, &'static str)],
     /// Require stdin to be unread although the exit code is not 2.
     unread: bool,
+    /// Do not require stdin to be unread although the exit code is 2: the
+    /// refusal belongs to a command line that stdin itself describes.
+    consumed: bool,
 }
 
 const SAME_AS_STDIN: &str = "<stdin>";
@@ -58,6 +469,7 @@ const CASE: Case = Case {
     error: "",
     after: &[],
     unread: false,
+    consumed: false,
 };
 
 fn check(case: &Case) {
@@ -115,7 +527,7 @@ fn check(case: &Case) {
         assert_eq!(event["kind"], "error", "{name}: {stderr}");
         assert_eq!(event["error"]["code"], case.error, "{name}: {stderr}");
     }
-    if case.exit == 2 || case.unread {
+    if (case.exit == 2 && !case.consumed) || case.unread {
         assert_eq!(
             stdin.stream_position().unwrap(),
             0,
@@ -194,8 +606,8 @@ fn option_conflicts_are_refused_before_input() {
             CONFLICT,
         ),
         refused(
-            "strict belongs to event streams only",
-            &["validate", "-", "--schema", "d.json", "--strict"],
+            "neither a schema nor a contract",
+            &["validate", "-"],
             CONFLICT,
         ),
         refused(
@@ -263,9 +675,14 @@ fn option_conflicts_are_refused_before_input() {
             BAD_VALUE,
         ),
         refused(
-            "a protected source on an open command",
-            &["add", "d.json", "/list", "--text-env", "X"],
+            "a prompt where no name can make it a secret",
+            &["array", "--text-prompt"],
             UNKNOWN,
+        ),
+        refused(
+            "a prompt for a plain list",
+            &["add", "d.json", "/list", "--text-prompt"],
+            BAD_VALUE,
         ),
         refused(
             "a prompt beside another value",
@@ -292,7 +709,7 @@ fn option_conflicts_are_refused_before_input() {
         refused(
             "editing stdin",
             &["set", "-", "/a", "--json-file", "-"],
-            "document_usage_error",
+            BAD_VALUE,
         ),
         refused(
             "half of an identity declaration",
@@ -387,22 +804,22 @@ fn inert_arguments_are_refused() {
         ),
         refused(
             "a fallback with no PATH",
-            &["read", "-", "--default", "1"],
+            &["read", "-", "--default-json", "1"],
             CONFLICT,
         ),
         refused(
             "NUL framing on one value",
-            &["value", "-", "/a", "--null"],
+            &["value", "-", "/a", "--nul"],
             UNKNOWN,
         ),
     ]);
     run_table(&[
         Case {
             name: "the root takes no read default",
-            argv: &["read", "-", "", "--default", "1"],
+            argv: &["read", "-", "", "--default-json", "1"],
             stdin: "null",
             exit: 2,
-            error: "document_usage_error",
+            error: BAD_VALUE,
             ..CASE
         },
         Case {
@@ -410,7 +827,7 @@ fn inert_arguments_are_refused() {
             argv: &["value", "-", "", "--default-text", "x"],
             stdin: "null",
             exit: 2,
-            error: "document_usage_error",
+            error: BAD_VALUE,
             ..CASE
         },
         Case {
@@ -418,7 +835,7 @@ fn inert_arguments_are_refused() {
             argv: &["count", "-", "", "--missing-ok"],
             stdin: "null",
             exit: 2,
-            error: "document_usage_error",
+            error: BAD_VALUE,
             ..CASE
         },
     ]);
@@ -430,8 +847,8 @@ fn usage_errors_come_before_domain_errors() {
         Case {
             name: "a bad PATH before a missing file",
             argv: &["value", "absent.json", "a"],
-            exit: 1,
-            error: "document_invalid_path",
+            exit: 2,
+            error: BAD_VALUE,
             unread: true,
             ..CASE
         },
@@ -439,8 +856,8 @@ fn usage_errors_come_before_domain_errors() {
             name: "a bad PATH before stdin is read",
             argv: &["set", "absent.json", "a~2", "--json-file", "-"],
             stdin: "1",
-            exit: 1,
-            error: "document_invalid_path",
+            exit: 2,
+            error: BAD_VALUE,
             unread: true,
             ..CASE
         },
@@ -465,11 +882,11 @@ fn usage_errors_come_before_domain_errors() {
             ..CASE
         },
         Case {
-            name: "a protected source for a public field, before it is read",
-            argv: &["set", "d.json", "/a", "--text-env", "ABSENT"],
+            name: "a prompt for a public field, before anyone is asked",
+            argv: &["set", "d.json", "/a", "--text-prompt"],
             files: DOC,
             exit: 2,
-            error: "document_usage_error",
+            error: BAD_VALUE,
             ..CASE
         },
         Case {
@@ -494,8 +911,8 @@ fn usage_errors_come_before_domain_errors() {
                     "/a"
                 ),
             ],
-            exit: 1,
-            error: "document_invalid_path",
+            exit: 2,
+            error: BAD_VALUE,
             unread: true,
             ..CASE
         },
@@ -519,7 +936,7 @@ fn commands_and_their_framing() {
             "get wraps a redacted result",
             &["get", "-", "/n"],
             "{\"kind\":\"result\",\"result\":{\"code\":\"document\",\"format\":\"json\",\
-             \"path\":\"/n\",\"value\":null},\"trace\":{}}\n",
+             \"path\":\"/n\",\"value\":null}}\n",
         ),
         read(
             "read writes a bare document",
@@ -537,9 +954,9 @@ fn commands_and_their_framing() {
             "\n",
         ),
         read(
-            "values by path group then element order",
-            &["values", "-", "/id", "/v", "--each", "/rows", "--null"],
-            "01\0-\0\0a\nb\0",
+            "values by element order then path order",
+            &["values", "-", "/id", "/v", "--each", "/rows", "--nul"],
+            "01\0\0-\0a\nb\0",
         ),
         read("keys are literal names", &["keys", "-"], "n\nrows\n"),
         read(
@@ -591,7 +1008,7 @@ fn commands_and_their_framing() {
         ),
         Case {
             exit: 1,
-            error: "document_multiline_value",
+            error: "document_unframeable",
             ..read(
                 "a newline cannot be framed by newlines",
                 &["values", "-", "/rows/1/v"],
@@ -600,11 +1017,21 @@ fn commands_and_their_framing() {
         },
         Case {
             exit: 1,
-            error: "document_unframeable_value",
+            error: "document_unframeable",
             stdin: r#"{"z":"a\u0000b"}"#,
             ..read(
                 "a NUL cannot be framed by NUL",
-                &["values", "-", "/z", "--null"],
+                &["values", "-", "/z", "--nul"],
+                "",
+            )
+        },
+        Case {
+            exit: 1,
+            error: "document_unframeable",
+            stdin: r#"{"z":"a\u0000b"}"#,
+            ..read(
+                "a NUL on a line is lost in a shell",
+                &["values", "-", "/z"],
                 "",
             )
         },
@@ -667,13 +1094,13 @@ fn commands_and_their_framing() {
         Case {
             name: "emit result carries the value itself",
             argv: &["emit", "result", "--json", "null"],
-            stdout: "{\"kind\":\"result\",\"result\":null,\"trace\":{}}\n",
+            stdout: "{\"kind\":\"result\",\"result\":null}\n",
             ..CASE
         },
         Case {
             name: "emit result does not wrap text",
             argv: &["emit", "result", "hello"],
-            stdout: "{\"kind\":\"result\",\"result\":\"hello\",\"trace\":{}}\n",
+            stdout: "{\"kind\":\"result\",\"result\":\"hello\"}\n",
             ..CASE
         },
     ]);
@@ -698,13 +1125,13 @@ fn edits() {
             "bare text over a number",
             &["set", "d.json", "/a", "2"],
             2,
-            "document_usage_error",
+            "document_kind_change",
         ),
         refused(
             "a scalar over a container",
             &["set", "d.json", "/t", "--json", "2"],
             2,
-            "document_usage_error",
+            "document_kind_change",
         ),
         refused(
             "a null parent",
@@ -733,14 +1160,14 @@ fn edits() {
         refused(
             "set cannot assign the root",
             &["set", "d.json", "", "--json", "{}"],
-            1,
-            "document_invalid_argument",
+            2,
+            BAD_VALUE,
         ),
         refused(
             "add needs an array",
             &["add", "d.json", "/t", "1"],
             1,
-            "document_not_container",
+            "document_type_mismatch",
         ),
         refused(
             "add keeps identities unique",
@@ -793,7 +1220,7 @@ fn edits() {
         refused(
             "a secret may not arrive on argv",
             &["set", "d.json", "/api_secret", "hunter2"],
-            1,
+            2,
             "document_secret_argv",
         ),
         refused(
@@ -805,12 +1232,12 @@ fn edits() {
                 "--json",
                 "{\"api_secret\":\"hunter2\"}",
             ],
-            1,
+            2,
             "document_secret_argv",
         ),
         Case {
             stdout: "{\"kind\":\"result\",\"result\":{\"changed\":false,\"code\":\"document_set\",\
-                     \"file\":\"d.json\",\"format\":\"json\",\"path\":\"/a\"},\"trace\":{}}\n",
+                     \"file\":\"d.json\",\"format\":\"json\",\"path\":\"/a\"}}\n",
             files: BEFORE,
             name: "setting the same value changes nothing",
             argv: &["set", "d.json", "/a", "--json", "1"],
@@ -821,7 +1248,7 @@ fn edits() {
             argv: &["unset", "d.json", "/absent"],
             files: BEFORE,
             stdout: "{\"kind\":\"result\",\"result\":{\"changed\":false,\"code\":\"document_unset\",\
-                     \"file\":\"d.json\",\"format\":\"json\",\"path\":\"/absent\"},\"trace\":{}}\n",
+                     \"file\":\"d.json\",\"format\":\"json\",\"path\":\"/absent\"}}\n",
             ..CASE
         },
         refused(
@@ -832,7 +1259,7 @@ fn edits() {
         ),
     ]);
     const DONE: &str = "{\"kind\":\"result\",\"result\":{\"changed\":true,\"code\":\"document_set\",\
-                        \"file\":\"d.toml\",\"format\":\"toml\",\"path\":\"/s/x\"},\"trace\":{}}\n";
+                        \"file\":\"d.toml\",\"format\":\"toml\",\"path\":\"/s/x\"}}\n";
     run_table(&[
         Case {
             name: "set keeps unrelated source",
@@ -847,7 +1274,7 @@ fn edits() {
             argv: &["set", "d.toml", "/s/x", "--json", "1.5"],
             files: &[("d.toml", "[s]\nx = 1.5\n")],
             stdout: "{\"kind\":\"result\",\"result\":{\"changed\":false,\"code\":\"document_set\",\
-                     \"file\":\"d.toml\",\"format\":\"toml\",\"path\":\"/s/x\"},\"trace\":{}}\n",
+                     \"file\":\"d.toml\",\"format\":\"toml\",\"path\":\"/s/x\"}}\n",
             ..CASE
         },
         Case {
@@ -856,7 +1283,7 @@ fn edits() {
             env: &[("TOKEN", "hunter2")],
             files: &[("d.json", "{}")],
             stdout: "{\"kind\":\"result\",\"result\":{\"changed\":true,\"code\":\"document_set\",\
-                     \"file\":\"d.json\",\"format\":\"json\",\"path\":\"/api_secret\"},\"trace\":{}}\n",
+                     \"file\":\"d.json\",\"format\":\"json\",\"path\":\"/api_secret\"}}\n",
             after: &[("d.json", "{\"api_secret\": \"hunter2\"}")],
             ..CASE
         },
@@ -969,8 +1396,23 @@ fn disclosure() {
             ..CASE
         },
         Case {
-            name: "a literal is constructed as written",
+            name: "a constructed secret is not taken from argv",
             argv: &["object", "--field", "api_secret", "x"],
+            exit: 2,
+            error: "document_secret_argv",
+            ..CASE
+        },
+        Case {
+            name: "a constructed secret read from elsewhere is written as read",
+            argv: &[
+                "object",
+                "--reveal-secret",
+                "--field",
+                "api_secret",
+                "--text-file",
+                "-",
+            ],
+            stdin: "x",
             stdout: "{\"api_secret\":\"x\"}\n",
             ..CASE
         },
@@ -986,7 +1428,7 @@ fn disclosure() {
             name: "emit result is redacted",
             argv: &["emit", "result", "--json-file", "-"],
             stdin: r#"{"api_secret":"x"}"#,
-            stdout: "{\"kind\":\"result\",\"result\":{\"api_secret\":\"***\"},\"trace\":{}}\n",
+            stdout: "{\"kind\":\"result\",\"result\":{\"api_secret\":\"***\"}}\n",
             ..CASE
         },
     ]);
@@ -1003,6 +1445,8 @@ const MATRIX_DOC: &str = r#"{"nil":null,"empty":"","no":false,"zero":0,"obj":{},
 const MISSING: Answer = Err("document_path_not_found");
 const NO_IDENTITY: Answer = Err("document_identity_not_found");
 const THROUGH: Answer = Err("document_type_mismatch");
+/// Judged from argv alone, so a usage error.
+const NO_POINTER: Answer = Err(BAD_VALUE);
 const SYNTAX: Answer = Err("document_invalid_path");
 const DUPLICATE: Answer = Err("document_ambiguous_match");
 const NULL: Answer = Err("document_null_value");
@@ -1023,7 +1467,9 @@ const MATRIX: &[(&str, Answer, Answer, Answer, Answer, Answer)] = &[
     ),
     ("/nil/x", THROUGH, THROUGH, THROUGH, THROUGH, THROUGH),
     ("/zero/x", THROUGH, THROUGH, THROUGH, THROUGH, THROUGH),
-    ("/nil~2", SYNTAX, SYNTAX, SYNTAX, SYNTAX, SYNTAX),
+    (
+        "/nil~2", NO_POINTER, NO_POINTER, NO_POINTER, NO_POINTER, NO_POINTER,
+    ),
     ("/full/00", SYNTAX, SYNTAX, SYNTAX, SYNTAX, SYNTAX),
     ("/full/-", SYNTAX, SYNTAX, SYNTAX, SYNTAX, SYNTAX),
     (
@@ -1116,7 +1562,8 @@ fn addressing_matrix() {
             let got = if output.status.success() {
                 Ok(String::from_utf8(output.stdout).unwrap())
             } else {
-                assert_eq!(output.status.code(), Some(1), "{argv:?}");
+                let exit = if answer == NO_POINTER { 2 } else { 1 };
+                assert_eq!(output.status.code(), Some(exit), "{argv:?}");
                 assert!(output.stdout.is_empty(), "{argv:?}");
                 let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
                 Err(event["error"]["code"].as_str().unwrap().to_owned())
@@ -1151,17 +1598,17 @@ fn fallbacks() {
     run_table(&[
         ok(
             "read default for a miss",
-            &["read", "-", "/x", "--default", "[1]"],
+            &["read", "-", "/x", "--default-json", "[1]"],
             "[1]\n",
         ),
         ok(
             "read default for null",
-            &["read", "-", "/server", "--default", "2"],
+            &["read", "-", "/server", "--default-json", "2"],
             "2\n",
         ),
         ok(
             "false survives a default",
-            &["read", "-", "/f", "--default", "true"],
+            &["read", "-", "/f", "--default-json", "true"],
             "false\n",
         ),
         ok(
@@ -1217,7 +1664,7 @@ fn fallbacks() {
         ),
         no(
             "nor for read",
-            &["read", "-", "/server/port", "--default", "1"],
+            &["read", "-", "/server/port", "--default-json", "1"],
             "document_type_mismatch",
         ),
         no(
@@ -1449,7 +1896,7 @@ fn input_budget() {
             argv: &["array", "--text-file", "a", "--max-input-bytes", "1"],
             files: PARTS,
             exit: 1,
-            error: "document_too_large",
+            error: "input_too_large",
             ..CASE
         },
         Case {
@@ -1486,7 +1933,7 @@ fn input_budget() {
             ],
             files: PARTS,
             exit: 1,
-            error: "document_too_large",
+            error: "input_too_large",
             ..CASE
         },
         Case {
@@ -1503,7 +1950,7 @@ fn input_budget() {
             files: &[("d.json", "{\"a\":1}")],
             stdin: "22",
             exit: 1,
-            error: "document_too_large",
+            error: "input_too_large",
             ..CASE
         },
         Case {
@@ -1511,7 +1958,7 @@ fn input_budget() {
             argv: &["read", "-", "--max-input-bytes", "1"],
             stdin: "22",
             exit: 1,
-            error: "document_too_large",
+            error: "input_too_large",
             ..CASE
         },
         Case {
@@ -1520,7 +1967,7 @@ fn input_budget() {
             files: &[("s", "{}")],
             stdin: "{}",
             exit: 1,
-            error: "document_too_large",
+            error: "input_too_large",
             ..CASE
         },
         Case {
@@ -1605,4 +2052,55 @@ fn deep_nesting_is_refused_not_overflowed() {
         let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(event["kind"], "error", "{file}");
     }
+}
+
+/// A secret's name and whether it is set are public in every read; what it
+/// holds, its type included, is not.
+#[test]
+fn a_secrets_presence_is_public_and_its_content_is_not() {
+    const HELD: &str = r#"{"api_secret":"canary","unset_secret":null}"#;
+    let answered = |name, argv, stdout| Case {
+        name,
+        argv,
+        stdin: HELD,
+        stdout,
+        ..CASE
+    };
+    run_table(&[
+        answered("has a set secret", &["has", "-", "/api_secret"], "true"),
+        answered(
+            "has an unset secret",
+            &["has", "-", "/unset_secret"],
+            "true",
+        ),
+        answered(
+            "has a missing secret",
+            &["has", "-", "/gone_secret"],
+            "false",
+        ),
+        answered(
+            "type of an unset secret",
+            &["type", "-", "/unset_secret"],
+            "null",
+        ),
+        answered(
+            "an unset secret takes the default",
+            &["value", "-", "/unset_secret", "--default-text", "d"],
+            "d",
+        ),
+        answered(
+            "a missing secret takes the default",
+            &["value", "-", "/gone_secret", "--default-text", "d"],
+            "d",
+        ),
+        Case {
+            exit: 1,
+            error: "document_secret_redacted",
+            ..answered(
+                "a set secret does not",
+                &["value", "-", "/api_secret", "--default-text", "d"],
+                "",
+            )
+        },
+    ]);
 }

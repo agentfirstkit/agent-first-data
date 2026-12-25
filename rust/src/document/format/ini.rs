@@ -11,8 +11,8 @@
 //! and a section of the same name would both address the same top-level name, so
 //! a document containing both is a parse error.
 
-use super::keep_bom;
-use crate::document::{DocumentError, DocumentResult, Value};
+use super::{edit_below_header, newline_of};
+use crate::document::{DocumentError, DocumentResult, ParseError, Value};
 use std::collections::BTreeMap;
 
 const MAX_INI_VALUE_BYTES: usize = 1024 * 1024;
@@ -39,7 +39,6 @@ pub struct IniDocument<'a> {
 
 impl<'a> IniDocument<'a> {
     pub fn parse(source: &'a str) -> DocumentResult<Self> {
-        let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         let mut entries = Vec::new();
         let mut current: Option<&str> = None;
         let mut sections = BTreeMap::<&str, usize>::new();
@@ -163,11 +162,11 @@ pub fn load(content: &str) -> DocumentResult<Value> {
 
 pub fn save(value: &Value) -> DocumentResult<String> {
     let Value::Object(sections) = value else {
-        return Err(DocumentError::UnsupportedOperation {
-            format: "INI".to_string(),
-            operation: "save".to_string(),
-            detail: "INI requires a section object".to_string(),
-        });
+        return Err(DocumentError::unsupported(
+            "ini",
+            "save",
+            "INI requires a section object",
+        ));
     };
     let mut output = String::new();
     // Root entries first, and not by preference: a `key=value` written after a
@@ -189,22 +188,22 @@ pub fn save(value: &Value) -> DocumentResult<String> {
             if matches!(value, Value::String(_)) {
                 continue;
             }
-            return Err(DocumentError::UnsupportedOperation {
-                format: "INI".to_string(),
-                operation: "save".to_string(),
-                detail: format!("`{section}` must be a section object or a root string"),
-            });
+            return Err(DocumentError::unsupported(
+                "ini",
+                "save",
+                format!("`{section}` is neither a string nor an object of strings"),
+            ));
         };
         output.push('[');
         output.push_str(section);
         output.push_str("]\n");
         for (key, value) in entries {
             let Value::String(value) = value else {
-                return Err(DocumentError::UnsupportedOperation {
-                    format: "INI".to_string(),
-                    operation: "save".to_string(),
-                    detail: format!("entry `{section}.{key}` must remain a string"),
-                });
+                return Err(DocumentError::unsupported(
+                    "ini",
+                    "save",
+                    format!("entry `{key}` of section `{section}` is not a string"),
+                ));
             };
             output.push_str(key);
             output.push('=');
@@ -220,9 +219,6 @@ pub fn save(value: &Value) -> DocumentResult<String> {
 /// rewritten in place, and a missing one is added to its section (created when
 /// absent).
 pub(crate) fn set_preserving(content: &str, path: &str, value: &Value) -> DocumentResult<String> {
-    let Value::String(text) = value else {
-        return Err(unsupported("set", "INI values are strings"));
-    };
     let mut expected = load(content)?;
     crate::document::set_path(
         &mut expected,
@@ -230,10 +226,63 @@ pub(crate) fn set_preserving(content: &str, path: &str, value: &Value) -> Docume
         value,
         crate::document::Addressing::INDEX_ONLY,
     )?;
-    let output = keep_bom(content, |body| edit_entry(body, path, Some(text)))?;
+    let edited = match (value, crate::document::parse_path(path)?.as_slice()) {
+        (Value::String(text), _) => edit_entry(content, path, Some(text)),
+        (Value::Object(entries), [section]) => set_section(content, section, entries),
+        _ => Err(unsupported(
+            "set",
+            "an INI value is a string, and a section an object of strings",
+        )),
+    };
+    let output = match edited {
+        // `content` parsed above, so what does not parse is a name just written.
+        Err(DocumentError::Parse(_)) => return Err(unsupported("set", NO_QUOTING)),
+        edited => edited?,
+    };
     validate_round_trip(&output, &expected, "set")?;
     Ok(output)
 }
+
+/// Make a section hold `entries`, rewriting those it has in place and adding the
+/// section when it is absent.
+fn set_section(
+    content: &str,
+    section: &str,
+    entries: &BTreeMap<String, Value>,
+) -> DocumentResult<String> {
+    let document = IniDocument::parse(content)?;
+    if document.has_entry(ROOT, section) {
+        return Err(unsupported(
+            "set",
+            "an INI section cannot replace a root key of the same name",
+        ));
+    }
+    let path = |key: &str| crate::document::join_path(&[section, key]);
+    let mut output = content.to_string();
+    if !document.has_section(section) {
+        let newline = newline_of(content);
+        if !output.is_empty() {
+            ensure_terminated(&mut output, newline);
+            output.push_str(newline);
+        }
+        output.push_str(&format!("[{section}]{newline}"));
+    }
+    for entry in &document.entries {
+        if entry.section == section && !entries.contains_key(entry.key) {
+            output = edit_entry(&output, &path(entry.key), None)?;
+        }
+    }
+    for (key, value) in entries {
+        let Value::String(text) = value else {
+            return Err(unsupported("set", "a value in an INI section is a string"));
+        };
+        output = edit_entry(&output, &path(key), Some(text))?;
+    }
+    Ok(output)
+}
+
+const NO_QUOTING: &str = "INI has no quoting, so a name or value cannot hold a line break, begin or \
+                          end with a space, or look like another line of the file";
 
 /// INI has no quoting or escaping for structural delimiters or edge spaces.
 /// Refuse values the writer cannot express instead of silently changing their
@@ -242,25 +291,18 @@ fn validate_round_trip(output: &str, expected: &Value, operation: &str) -> Docum
     if load(output).is_ok_and(|parsed| &parsed == expected) {
         return Ok(());
     }
-    Err(unsupported(
-        operation,
-        "INI names and values must round-trip without changing structure or whitespace",
-    ))
+    Err(unsupported(operation, NO_QUOTING))
 }
 
 /// Remove an existing INI entry, or a whole section named by one segment,
 /// without rewriting the rest of the document.
 pub(crate) fn unset_preserving(content: &str, path: &str) -> DocumentResult<String> {
-    keep_bom(content, |body| unset_body(body, path))
-}
-
-fn unset_body(content: &str, path: &str) -> DocumentResult<String> {
     if let [name] = crate::document::parse_path(path)?.as_slice() {
-        let document = IniDocument::parse(content).map_err(|error| with_path(error, path))?;
+        let document = IniDocument::parse(content)?;
         // A read of `name` returns the section, so unset must remove it
         // rather than report a path that reads as present not found.
         if !document.has_entry(ROOT, name) && document.has_section(name) {
-            return Ok(remove_section(content, name));
+            return edit_below_header(content, |body| Ok(remove_section(body, name)));
         }
     }
     edit_entry(content, path, None)
@@ -288,20 +330,13 @@ fn remove_section(content: &str, name: &str) -> String {
 }
 
 fn section_lead(lines: &[&str], header: usize) -> usize {
-    let after_content = lines[..header].iter().rposition(|line| {
-        let text = line.trim();
-        !text.is_empty() && !text.starts_with([';', '#'])
-    });
-    match after_content {
-        Some(index) => index + 1,
-        // Only comments and blank lines precede the section, so the first of
-        // them opens the file. Those after the last blank line are about this
-        // section; those before it are the file's own header.
-        None => lines[..header]
-            .iter()
-            .rposition(|line| line.trim().is_empty())
-            .map_or(0, |index| index + 1),
-    }
+    lines[..header]
+        .iter()
+        .rposition(|line| {
+            let text = line.trim();
+            !text.is_empty() && !text.starts_with([';', '#'])
+        })
+        .map_or(0, |index| index + 1)
 }
 
 /// The section name a line declares, or `None` when it is not a header.
@@ -319,23 +354,28 @@ fn ensure_terminated(output: &mut String, newline: &str) {
 }
 
 fn edit_entry(content: &str, path: &str, replacement: Option<&str>) -> DocumentResult<String> {
+    edit_below_header(content, |body| edit_body(body, path, replacement))
+}
+
+fn edit_body(content: &str, path: &str, replacement: Option<&str>) -> DocumentResult<String> {
     let segments = crate::document::parse_path(path)?;
-    // One segment is a root entry, two are `section.key`. Deeper has no INI
+    // One segment is a root entry, two are an entry of a section. Deeper has no INI
     // spelling: a section cannot nest.
     let (section, key) = match segments.as_slice() {
         [key] => (ROOT.to_string(), key.clone()),
         [section, key] => (section.clone(), key.clone()),
-        _ => return Err(unsupported("edit", "INI paths must be key or section.key")),
+        _ => {
+            return Err(unsupported(
+                "edit",
+                "an INI path is `/key` or `/section/key`",
+            ));
+        }
     };
-    let document = IniDocument::parse(content).map_err(|error| with_path(error, path))?;
+    let document = IniDocument::parse(content)?;
     let section = &section;
     let key = &key;
     let found = document.has_entry(section, key);
-    let newline = if content.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let newline = newline_of(content);
     let lines: Vec<&str> = content.split_inclusive('\n').collect();
 
     if found {
@@ -470,28 +510,11 @@ fn edit_entry(content: &str, path: &str, replacement: Option<&str>) -> DocumentR
 }
 
 fn unsupported(operation: &str, detail: &str) -> DocumentError {
-    DocumentError::UnsupportedOperation {
-        format: "INI".to_string(),
-        operation: operation.to_string(),
-        detail: detail.to_string(),
-    }
+    DocumentError::unsupported("ini", operation, detail)
 }
 
-fn parse_error<T>(line: usize, column: usize, detail: &str) -> DocumentResult<T> {
-    Err(DocumentError::ParseError {
-        format: "INI Core v1".to_string(),
-        detail: format!("line {line}, column {column}: {detail}"),
-    })
-}
-
-fn with_path(error: DocumentError, path: &str) -> DocumentError {
-    match error {
-        DocumentError::ParseError { format, detail } => DocumentError::ParseError {
-            format,
-            detail: format!("path `{path}`: {detail}"),
-        },
-        other => other,
-    }
+fn parse_error<T>(line: usize, column: usize, reason: &'static str) -> DocumentResult<T> {
+    Err(ParseError::stated("INI", reason).at(line, column).into())
 }
 
 #[cfg(test)]

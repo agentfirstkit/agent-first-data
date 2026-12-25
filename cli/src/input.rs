@@ -1,24 +1,26 @@
-pub(crate) mod json;
-
-use crate::document::usage_stop;
-use crate::output::document_error_builder;
+use crate::document::CommandError;
+use crate::output::{build_error_event, document_error};
+use agent_first_data::Event;
+use agent_first_data::cli::{CliStop, ResolvedInvocation, ValueSource};
 use agent_first_data::document::{
-    Document, DocumentError, DocumentFile, Format as DocumentFormat, SymlinkPolicy,
-    Value as DocumentValue, read_capped_file,
+    Document, DocumentError, Format as DocumentFormat, OpenOptions, Records,
 };
-use agent_first_data::{CliStop, ErrorBuilder, ResolvedInvocation};
-use std::io::Read as _;
 use std::path::Path;
 
 /// The parsed `--input-format`, when the combination takes one.
 pub(super) fn read_input_format(
     invocation: &ResolvedInvocation,
 ) -> Result<Option<DocumentFormat>, CliStop> {
-    invocation
-        .optional_text("input_format")?
-        .map(parse_document_format)
-        .transpose()
-        .map_err(usage_stop)
+    let Some(name) = invocation.optional_text("input_format")? else {
+        return Ok(None);
+    };
+    match DocumentFormat::from_cli_name(name) {
+        Some(format) => Ok(Some(format)),
+        None => Err(CliStop::invalid_argument(
+            &format!("unsupported --input-format `{name}`"),
+            "run the command with --help",
+        )),
+    }
 }
 
 /// `--max-input-bytes`: the registry's range keeps it positive and its default
@@ -27,93 +29,76 @@ pub(super) fn read_max_bytes(invocation: &ResolvedInvocation) -> Result<u64, Cli
     Ok(invocation.integer::<u64>("max_input_bytes")?)
 }
 
-/// Read UTF-8 input from a file or explicit stdin under the same byte limit.
-pub(super) fn read_input_or_stdin(
+/// What an INPUT or FILE operand names: `-` is stdin.
+pub(super) fn named_input(input: &Path) -> ValueSource {
+    if input == Path::new("-") {
+        ValueSource::Stdin
+    } else {
+        ValueSource::File(input.to_path_buf())
+    }
+}
+
+/// The one rule for what format a document is in: what the caller said, then
+/// JSON for stdin, then the file's extension. Contents are never sampled.
+fn document_format(
+    input: &ValueSource,
+    explicit: Option<DocumentFormat>,
+) -> Result<DocumentFormat, DocumentError> {
+    match (explicit, input) {
+        (Some(format), _) => Ok(format),
+        (None, ValueSource::File(path)) => DocumentFormat::for_path(path),
+        (None, _) => Ok(DocumentFormat::Json),
+    }
+}
+
+/// Read and parse a whole document.
+pub(super) fn read_document(
+    input: &ValueSource,
+    explicit: Option<DocumentFormat>,
+    max_bytes: u64,
+) -> Result<Document, CommandError> {
+    // The file first: a name that leads nowhere has no format to ask about.
+    let bytes = input.read_bytes_capped(max_bytes)?;
+    let format = document_format(input, explicit)?;
+    Ok(Document::from_bytes(bytes, format, &input.describe())?)
+}
+
+/// Read every record of JSON Lines, or one document.
+pub(super) fn read_records(
     input: &Path,
+    explicit: Option<DocumentFormat>,
     max_bytes: u64,
-) -> Result<String, Box<ErrorBuilder>> {
-    read_text(input, max_bytes).map_err(|error| Box::new(document_error_builder(&error)))
+) -> Result<(Records, DocumentFormat), Box<Event>> {
+    let input = named_input(input);
+    let refused = |error: CommandError| Box::new(error.event(Some(&input)).0);
+    let document = match read_document(&input, explicit, max_bytes) {
+        Ok(document) => document,
+        // A record may be broken, or the format may be the wrong one.
+        Err(CommandError::Document(DocumentError::Parse(error))) if error.line.is_some() => {
+            let hint = match error.format {
+                "JSON" => {
+                    Some("provide one JSON value, or pass --input-format jsonl for one per line")
+                }
+                "JSON Lines" => Some(
+                    "JSON Lines holds one JSON value per line; pass --input-format json for one \
+                     document",
+                ),
+                _ => None,
+            };
+            let builder = document_error(&error.into(), Some(&input)).hint(hint);
+            return Err(Box::new(build_error_event(builder)));
+        }
+        Err(error) => return Err(refused(error)),
+    };
+    let records = Records::of(&document).map_err(|error| refused(error.into()))?;
+    Ok((records, document.format()))
 }
 
-/// [`read_input_or_stdin`] keeping the error, for a caller that judges it.
-pub(super) fn read_text(input: &Path, max_bytes: u64) -> Result<String, DocumentError> {
-    if input != Path::new("-") {
-        return read_capped_file(input, max_bytes, SymlinkPolicy::Follow);
+/// How a command opens a named file: `--input-format`, else the extension.
+pub(super) fn open_options(input_format: Option<DocumentFormat>, max_bytes: u64) -> OpenOptions {
+    let options = OpenOptions::new().max_bytes(max_bytes);
+    match input_format {
+        Some(format) => options.format(format),
+        None => options,
     }
-    String::from_utf8(read_stdin_capped(max_bytes)?).map_err(|error| DocumentError::IoError {
-        detail: format!("failed to read stdin: {error}"),
-    })
-}
-
-#[cfg(feature = "skill")]
-pub(super) fn read_cli_file(
-    path: &Path,
-    max_bytes: u64,
-    symlink_policy: SymlinkPolicy,
-) -> Result<String, Box<ErrorBuilder>> {
-    read_capped_file(path, max_bytes, symlink_policy)
-        .map_err(|error| Box::new(document_error_builder(&error)))
-}
-
-/// Refuse a file whose name says it is in a format this build has no reader
-/// for, rather than let a command that falls back to JSON misread it.
-pub(super) fn require_compiled_format(path: &Path) -> Result<(), DocumentError> {
-    match DocumentFormat::unavailable(path) {
-        Some(feature) => Err(DocumentError::UnsupportedOperation {
-            format: feature.to_string(),
-            operation: "open".to_string(),
-            detail: format!("requires Cargo feature `{feature}`"),
-        }),
-        None => Ok(()),
-    }
-}
-
-/// Parse an explicit `--input-format` value into a [`DocumentFormat`].
-fn parse_document_format(name: &str) -> Result<DocumentFormat, String> {
-    DocumentFormat::from_cli_name(name)
-        .ok_or_else(|| format!("unsupported --input-format `{name}`"))
-}
-
-/// Read stdin to EOF under the same byte budget a document file gets, so a
-/// stream cannot pull more into memory than `--max-input-bytes` allows.
-fn read_stdin_capped(max_bytes: u64) -> Result<Vec<u8>, DocumentError> {
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .lock()
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| DocumentError::IoError {
-            detail: format!("failed to read stdin: {error}"),
-        })?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(DocumentError::TooLarge {
-            path: "stdin".to_string(),
-            max_bytes,
-        });
-    }
-    Ok(bytes)
-}
-
-/// Resolve `(value, format)` for a document read command from `FILE`
-/// (`-` reads stdin). `-` defaults to JSON unless `input_format` overrides
-/// it; a real path's format is detected from its extension unless
-/// `input_format` overrides it.
-pub(super) fn read_document_input(
-    file: &Path,
-    input_format: Option<DocumentFormat>,
-    max_bytes: u64,
-) -> Result<(DocumentValue, DocumentFormat), DocumentError> {
-    if file == Path::new("-") {
-        let format = input_format.unwrap_or(DocumentFormat::Json);
-        let bytes = read_stdin_capped(max_bytes)?;
-        let doc = Document::from_reader(bytes.as_slice(), format).map_err(|err| match err {
-            DocumentError::EmptyInput { .. } => DocumentError::EmptyInput {
-                source: "stdin".to_string(),
-            },
-            other => other,
-        })?;
-        return Ok((doc.value().clone(), doc.format()));
-    }
-    let doc = DocumentFile::open_capped(file, input_format, max_bytes)?;
-    Ok((doc.value().clone(), doc.format()))
 }

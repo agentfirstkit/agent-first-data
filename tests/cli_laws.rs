@@ -207,7 +207,7 @@ fn listed_paths_and_keys_read_back() {
 
         let list = |command| {
             let output = run(
-                &[command, "-", &path, "--null"],
+                &[command, "-", &path, "--nul"],
                 document.as_bytes(),
                 dir.path(),
             );

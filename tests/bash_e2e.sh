@@ -23,6 +23,10 @@ fail() {
   exit 1
 }
 
+valid_stream() {
+  "$AFDATA_BIN" validate "$1" --contract event-stream --input-format jsonl >/dev/null
+}
+
 "$AFDATA_BIN" shell bash > "$TEST_TMP/exported.sh"
 cmp "$ROOTPATH/bash/afdata.sh" "$TEST_TMP/exported.sh" \
   || fail "afdata shell bash differs from bash/afdata.sh"
@@ -57,22 +61,16 @@ source "$ROOTPATH/bash/afdata.sh"
 export AFDATA_BIN
 export AFDATA_OUTPUT="json"
 export AFDATA_OUTPUT_TO="split"
-# This file tests top-level behavior, so it must start from a clean
-# event-ownership state even when launched inside an afdata_call subtree — as
-# the project test runner does, which exports _AFDATA_BASH_CHILD=1 into every
-# descendant. An inherited marker would demote afdata_result to an info log.
-# The afdata_call sections below re-establish it deliberately for the child.
-unset _AFDATA_BASH_CHILD
 
-actual="$(afdata_slug_generate 'Café Notes')"
-[ "$actual" = "café-notes" ] || fail "Bash slug helper generated a different segment"
-afdata_slug_validate "$actual"
-if afdata_slug_validate "nul.txt" 2>"$TEST_TMP/slug-error.json"; then
-  fail "Bash slug helper accepted a reserved segment"
+actual="$(afdata_cli slug generate -- 'Café Notes')"
+[ "$actual" = "café-notes" ] || fail "afdata_cli slug generate gave another segment: $actual"
+afdata_cli slug validate -- "$actual" >/dev/null || fail "afdata_cli slug validate refused $actual"
+if afdata_cli slug validate -- "nul.txt" >/dev/null 2>"$TEST_TMP/slug-error.json"; then
+  fail "afdata_cli slug validate accepted a reserved segment"
 fi
 actual="$(afdata_cli value "$TEST_TMP/slug-error.json" /error/code)"
-[ "$actual" = "invalid_portable_slug" ] || fail "Bash slug helper lost the structured error"
-[ "$AFDATA_BASH_API_VERSION" -eq 3 ] \
+[ "$actual" = "invalid_portable_slug" ] || fail "afdata_cli slug validate lost the structured error"
+[ "$AFDATA_BASH_API_VERSION" -eq 5 ] \
   || fail "unexpected Bash authoring API version"
 
 cat > "$TEST_TMP/config.toml" <<'TOML'
@@ -97,14 +95,40 @@ actual="$(printf '%s' "$structured_result" | afdata_cli value - /result/duration
   || fail "structured result lost its numeric value"
 printf '%s\n' "$structured_result" > "$TEST_TMP/structured.jsonl"
 afdata_cli lint "$TEST_TMP/structured.jsonl" > "$TEST_TMP/structured-lint.json"
-actual="$(afdata_cli value "$TEST_TMP/structured-lint.json" /result/ok)"; [ "$actual" = true ] \
+actual="$(afdata_cli value "$TEST_TMP/structured-lint.json" /result/code)"; [ "$actual" = lint_passed ] \
   || fail "structured result failed lint"
 case "$structured_result" in *hidden-canary*) fail "structured result leaked a secret" ;; esac
 _AFDATA_BASH_CHILD=1 afdata_result --json '{"duration_ms":12,"token_secret":"hidden-canary"}' \
   > "$TEST_TMP/child-json.stdout" 2> "$TEST_TMP/child-json.stderr"
 [ ! -s "$TEST_TMP/child-json.stdout" ] || fail "child emitted a terminal result"
 actual="$(afdata_cli value --input-format json "$TEST_TMP/child-json.stderr" /kind)"; [ "$actual" = log ] || fail "child result was not diagnostic"
+actual="$(afdata_cli value --input-format json "$TEST_TMP/child-json.stderr" /log/result/duration_ms)"; [ "$actual" = 12 ] \
+  || fail "child result lost its structure"
 case "$(cat "$TEST_TMP/child-json.stderr")" in *hidden-canary*) fail "child result leaked a secret" ;; esac
+
+# Data is part of the output: on stdout beside the result, and still data when
+# the script is another one's child.
+{
+  afdata_data --json '{"id":7,"token_secret":"hidden-canary"}'
+  _AFDATA_BASH_CHILD=1 afdata_data "second row"
+  afdata_progress "Reading" --field done_rows --json=2
+  afdata_result --json '{"count":2}'
+} > "$TEST_TMP/data.jsonl" 2> "$TEST_TMP/data.stderr"
+valid_stream "$TEST_TMP/data.jsonl" || fail "data and result were not a valid stream"
+actual="$(afdata_cli values "$TEST_TMP/data.jsonl" /kind --each '')"
+[ "$actual" = $'data\ndata\nresult' ] || fail "stdout carried '$actual'"
+actual="$(afdata_cli value "$TEST_TMP/data.jsonl" /0/data/id)"; [ "$actual" = 7 ] || fail "data lost its value"
+actual="$(afdata_cli value "$TEST_TMP/data.jsonl" /1/data)"; [ "$actual" = "second row" ] || fail "a data message changed"
+grep -q hidden-canary "$TEST_TMP/data.jsonl" && fail "data leaked a secret"
+actual="$(afdata_cli values "$TEST_TMP/data.stderr" --input-format jsonl /kind --each '')"
+[ "$actual" = progress ] || fail "stderr carried '$actual'"
+for bad_data in "" "--json"; do
+  data_status=0
+  afdata_data "$bad_data" > "$TEST_TMP/bad-data.jsonl" 2> "$TEST_TMP/bad-data.stderr" || data_status=$?
+  [ "$data_status" -eq 2 ] && [ ! -s "$TEST_TMP/bad-data.jsonl" ] || fail "afdata_data accepted '$bad_data'"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/bad-data.stderr" /error/code)"
+  [ "$actual" = cli_error ] || fail "afdata_data '$bad_data' gave error.code $actual"
+done
 
 json_error_status=0
 afdata_result --json '{"token_secret":"invalid-json-canary",' \
@@ -125,7 +149,7 @@ case "$(cat "$TEST_TMP/child-invalid.stderr")" in *child-invalid-canary*) fail "
 # A lone --json is a payload left out. Top level and child alike must answer
 # with the helper's own usage error, not one about an `emit` command the
 # caller never wrote.
-for child_mode in 0 1; do
+for child_mode in "" 1; do
   missing_json_status=0
   _AFDATA_BASH_CHILD="$child_mode" afdata_result --json \
     > "$TEST_TMP/missing-json.stdout" 2> "$TEST_TMP/missing-json.stderr" || missing_json_status=$?
@@ -133,8 +157,104 @@ for child_mode in 0 1; do
   [ ! -s "$TEST_TMP/missing-json.stdout" ] || fail "afdata_result --json (child=$child_mode) wrote to stdout"
   actual="$(afdata_cli value --input-format json "$TEST_TMP/missing-json.stderr" /error/message)"
   [ "$actual" \
-    = "afdata_result requires a nonempty MESSAGE or --json JSON" ] \
+    = "afdata_result requires a nonempty MESSAGE or one typed value such as --json JSON" ] \
     || fail "afdata_result --json (child=$child_mode) failed with someone else's error"
+done
+
+# A value event takes every typed spelling and option `emit` does. In a child
+# the value moves under `result`, and a foreign region moves with it.
+rows_json='{"api_secret":"hidden-canary","rows":[{"token_secret":"kept"}]}'
+rows_masked='{"api_secret":"***","rows":[{"token_secret":"kept"}]}'
+printf '%s' "$rows_json" > "$TEST_TMP/rows.json"
+for value_args in "--foreign-at /rows --json-file" "--foreign-at=/rows --json-file"; do
+  # shellcheck disable=SC2086
+  afdata_result $value_args "$TEST_TMP/rows.json" --trace '{"duration_ms":3}' > "$TEST_TMP/value.jsonl" \
+    || fail "afdata_result rejected $value_args"
+  actual="$(cat "$TEST_TMP/value.jsonl")"
+  [ "$actual" = '{"kind":"result","result":'"$rows_masked"',"trace":{"duration_ms":3}}' ] \
+    || fail "afdata_result $value_args emitted $actual"
+  # shellcheck disable=SC2086
+  _AFDATA_BASH_CHILD=1 afdata_result $value_args "$TEST_TMP/rows.json" --trace '{"duration_ms":3}' \
+    2> "$TEST_TMP/value.stderr" || fail "child afdata_result rejected $value_args"
+  actual="$(cat "$TEST_TMP/value.stderr")"
+  [ "$actual" = '{"kind":"log","log":{"level":"info","message":"child result","result":'"$rows_masked"'},"trace":{"duration_ms":3}}' ] \
+    || fail "child afdata_result $value_args emitted $actual"
+done
+# What `emit` takes, the event helpers pass on. Both lists come from its help, so
+# an option added there cannot be taken for a message here.
+emit_options=()
+for emit_kind in result data log progress error; do
+  afdata_cli emit "$emit_kind" --help > "$TEST_TMP/emit-help.json"
+  afdata_into emit_options keys "$TEST_TMP/emit-help.json" /result/help/notes
+  for emit_option in "${emit_options[@]}"; do
+    case "$emit_option" in
+      --output | --output-to | --stdout-file | --stderr-file) continue ;;
+      --text* | --json*)
+        _afdata_is_value_option "$emit_option" \
+          || fail "the event helpers do not know the value option $emit_option"
+        _afdata_is_value_option "$emit_option=x" \
+          || fail "the event helpers do not know the value option $emit_option=VALUE"
+        ;;
+      --*)
+        _afdata_is_event_option "$emit_option" \
+          || fail "the event helpers do not know the option $emit_option"
+        ;;
+    esac
+  done
+done
+export AFDATA_E2E_PAYLOAD='{"n":1}'
+for env_spelling in "--json-env=AFDATA_E2E_PAYLOAD" "--json-env AFDATA_E2E_PAYLOAD"; do
+  # shellcheck disable=SC2086 # one word or two is what is under test
+  actual="$(afdata_result $env_spelling)"
+  [ "$actual" = '{"kind":"result","result":{"n":1}}' ] \
+    || fail "afdata_result $env_spelling emitted $actual"
+done
+unset AFDATA_E2E_PAYLOAD
+
+# Git Bash rewrites an argument that looks like an absolute path, so a pointer
+# has to reach the CLI in a spelling the kit excludes. Which spelling it uses is
+# decided by $OSTYPE, so it is checked on every platform.
+cat > "$TEST_TMP/argv-probe" <<'STUB'
+#!/usr/bin/env bash
+printf '%s|' "${MSYS2_ARG_CONV_EXCL:-}" "$@"
+STUB
+chmod +x "$TEST_TMP/argv-probe"
+afdata_cli shell bash > "$TEST_TMP/kit.sh"
+cat > "$TEST_TMP/msys-argv" <<'STUB'
+#!/usr/bin/env bash
+source "${0%/*}/kit.sh"
+OSTYPE=msys
+AFDATA_BIN="${0%/*}/argv-probe"
+unset MSYS2_ARG_CONV_EXCL
+"$@"
+STUB
+for msys_verb in emit lint render object array; do
+  actual="$(bash "$TEST_TMP/msys-argv" afdata_cli "$msys_verb" x --foreign-at /rows -- --foreign-at /kept)"
+  [ "$actual" = "--foreign-at=|$msys_verb|x|--foreign-at=/rows|--|--foreign-at|/kept|" ] \
+    || fail "afdata_cli $msys_verb left a pointer to Git Bash: $actual"
+done
+actual="$(bash "$TEST_TMP/msys-argv" afdata_log info hi --foreign-at /rows)"
+case "$actual" in
+  *"|--foreign-at=/rows|"*) ;;
+  *) fail "afdata_log left a pointer to Git Bash: $actual" ;;
+esac
+
+actual="$(afdata_data --text=--json --trace '{"page":1}')"
+[ "$actual" = '{"data":"--json","kind":"data","trace":{"page":1}}' ] || fail "afdata_data --text emitted $actual"
+actual="$(afdata_result "done" --trace '{"duration_ms":3}')"
+[ "$actual" = '{"kind":"result","result":"done","trace":{"duration_ms":3}}' ] || fail "a message with a trace emitted $actual"
+actual="$(afdata_result "--no-x")"
+[ "$actual" = '{"kind":"result","result":"--no-x"}' ] || fail "a message starting with -- emitted $actual"
+for child_mode in "" 1; do
+  for value_args in "a b" "--trace {}" "--json 1 --json 2" "--json 1 --text"; do
+    value_status=0
+    # shellcheck disable=SC2086
+    _AFDATA_BASH_CHILD="$child_mode" afdata_result $value_args \
+      > "$TEST_TMP/value.jsonl" 2> "$TEST_TMP/value.stderr" || value_status=$?
+    actual="$(afdata_cli value --input-format json "$TEST_TMP/value.stderr" /error/code)"
+    [ "$value_status" -eq 2 ] && [ ! -s "$TEST_TMP/value.jsonl" ] && [ "$actual" = cli_error ] \
+      || fail "afdata_result $value_args (child=$child_mode) returned $value_status with $actual"
+  done
 done
 
 # Messages are forwarded as values, so one that starts with `-` is not read
@@ -154,6 +274,50 @@ actual="$(afdata_cli value --input-format json "$TEST_TMP/dash-error.stderr" /er
   || fail "afdata_error changed a message starting with -"
 actual="$(afdata_cli value --input-format json "$TEST_TMP/dash-error.stderr" /error/hint)"; [ "$actual" = "--no-x instead" ] \
   || fail "afdata_error changed a hint starting with -"
+
+# Each event helper takes typed payload members after its own arguments.
+afdata_log info "copied" --field target --text="-x" --field files --json=3 --field api_secret --text=field-canary \
+  2> "$TEST_TMP/fields.stderr" || fail "afdata_log rejected --field"
+actual="$(cat "$TEST_TMP/fields.stderr")"
+[ "$actual" = '{"kind":"log","log":{"api_secret":"***","files":3,"level":"info","message":"copied","target":"-x"}}' ] \
+  || fail "afdata_log emitted $actual"
+afdata_progress "copying" --field done_files --json=1 --field target --text=a 2> "$TEST_TMP/fields.stderr" || fail "afdata_progress rejected --field"
+actual="$(cat "$TEST_TMP/fields.stderr")"
+[ "$actual" = '{"kind":"progress","progress":{"done_files":1,"message":"copying","target":"a"}}' ] \
+  || fail "afdata_progress emitted $actual"
+field_status=0
+afdata_error copy_failed "copy failed" --field target --text=a 2> "$TEST_TMP/fields.stderr" || field_status=$?
+actual="$(cat "$TEST_TMP/fields.stderr")"
+[ "$field_status" -eq 1 ] \
+  && [ "$actual" = '{"error":{"code":"copy_failed","message":"copy failed","target":"a"},"kind":"error"}' ] \
+  || fail "afdata_error returned $field_status and emitted $actual"
+
+# The other options of `emit` pass through as well.
+afdata_log info "copied" --trace '{"duration_ms":3,"api_secret":"trace-canary"}' --field a --json=1 \
+  2> "$TEST_TMP/fields.stderr" || fail "afdata_log rejected --trace"
+actual="$(cat "$TEST_TMP/fields.stderr")"
+[ "$actual" = '{"kind":"log","log":{"a":1,"level":"info","message":"copied"},"trace":{"api_secret":"***","duration_ms":3}}' ] \
+  || fail "afdata_log --trace emitted $actual"
+afdata_progress "copying" --timestamp-now 2> "$TEST_TMP/fields.stderr" || fail "afdata_progress rejected --timestamp-now"
+actual="$(afdata_cli type --input-format json "$TEST_TMP/fields.stderr" /trace/timestamp_epoch_ms)"
+[ "$actual" = number ] || fail "--timestamp-now wrote a $actual"
+field_status=0
+afdata_error copy_failed "copy failed" --retryable=true 2> "$TEST_TMP/fields.stderr" || field_status=$?
+actual="$(cat "$TEST_TMP/fields.stderr")"
+[ "$field_status" -eq 1 ] \
+  && [ "$actual" = '{"error":{"code":"copy_failed","message":"copy failed","retryable":true},"kind":"error"}' ] \
+  || fail "afdata_error --retryable returned $field_status and emitted $actual"
+
+afdata_progress "-compiling" --field done_files --json=3 2> "$TEST_TMP/progress.stderr" || fail "afdata_progress failed"
+actual="$(cat "$TEST_TMP/progress.stderr")"
+[ "$actual" = '{"kind":"progress","progress":{"done_files":3,"message":"-compiling"}}' ] \
+  || fail "afdata_progress emitted $actual"
+for progress_args in "" "m x" "m 1 2"; do
+  progress_status=0
+  # shellcheck disable=SC2086
+  afdata_progress $progress_args > "$TEST_TMP/progress.stdout" 2>&1 || progress_status=$?
+  [ "$progress_status" -eq 2 ] || fail "afdata_progress '$progress_args' returned $progress_status, not 2"
+done
 
 afdata_log info "Building project" > "$TEST_TMP/log.stdout" 2> "$TEST_TMP/log.stderr"
 [ ! -s "$TEST_TMP/log.stdout" ] || fail "afdata_log wrote to stdout under split routing"
@@ -189,29 +353,35 @@ afdata_args_parse --config custom.toml --dry-run --output plain demo -- --locked
 [ "${AFDATA_ARGS_REST[0]}" = --locked ] || fail "first rest argument was not preserved"
 [ "${AFDATA_ARGS_REST[1]}" = feature-x ] || fail "second rest argument was not preserved"
 
+# The choice is this script's own; only afdata_call hands it on.
+# The child expands the single-quoted programs.
+# shellcheck disable=SC2016
 propagated_output="$(
-  unset AFDATA_OUTPUT AFDATA_OUTPUT_TO
+  export AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split
   afdata_args_begin "propagate.sh"
   afdata_args_parse --output plain --output-to stdout
-  bash -c 'printf "%s:%s" "$AFDATA_OUTPUT" "$AFDATA_OUTPUT_TO"'
+  bash -c 'printf "%s:%s," "${AFDATA_OUTPUT:-}" "${AFDATA_OUTPUT_TO:-}"'
+  afdata_call bash -c 'printf "%s:%s" "${AFDATA_OUTPUT:-}" "${AFDATA_OUTPUT_TO:-}"'
 )"
-[ "$propagated_output" = plain:stdout ] \
-  || fail "argument output routing was not exported to child commands"
+[ "$propagated_output" = :,plain:stdout ] \
+  || fail "output routing reached the wrong commands: $propagated_output"
 
-if AFDATA_BIN="$AFDATA_BIN" AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split bash -c '
+# Help is the help-v3 contract every closed-world CLI answers with, and it
+# never lets the script run on.
+AFDATA_BIN="$AFDATA_BIN" bash -c '
   set -euo pipefail
   source "$1"
   afdata_args_begin "demo.sh [OPTIONS]"
-  afdata_args_parse --help --output plain
-' bash "$ROOTPATH/bash/afdata.sh" > "$TEST_TMP/help-output.stdout" 2> "$TEST_TMP/help-output.stderr"; then
-  fail "--help with --output returned success"
-else
-  help_output_status=$?
-fi
-[ "$help_output_status" -eq 2 ] || fail "--help with --output did not return status 2"
-[ ! -s "$TEST_TMP/help-output.stdout" ] || fail "--help with --output wrote raw help to stdout"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/help-output.stderr" /error/code)"; [ "$actual" = cli_error ] \
-  || fail "--help with --output did not emit a structured error"
+  afdata_args_flag verbose --verbose "Say \"more\"	and \\ more"
+  afdata_args_parse --help --output json
+  printf "reached"
+' bash "$ROOTPATH/bash/afdata.sh" > "$TEST_TMP/help-output.stdout" 2> "$TEST_TMP/help-output.stderr" \
+  || fail "--help --output json failed"
+[ ! -s "$TEST_TMP/help-output.stderr" ] || fail "--help --output json wrote to stderr"
+afdata_cli validate "$TEST_TMP/help-output.stdout" --input-format json --contract cli-help >/dev/null \
+  || fail "--help --output json is not a help-v3 event"
+actual="$(afdata_cli value --input-format json "$TEST_TMP/help-output.stdout" /result/help/notes/--verbose)"
+[ "$actual" = 'Say "more"	and \ more' ] || fail "help changed a description: $actual"
 
 # An AFDATA Bash child contributes logs to its parent's stream, but only the
 # outermost script owns the unique terminal result.
@@ -229,7 +399,7 @@ AFDATA_OUTPUT_TO=stdout
   afdata_result "Parent complete"
 } > "$TEST_TMP/call.stream"
 AFDATA_OUTPUT_TO="split"
-afdata_cli validate "$TEST_TMP/call.stream" >/dev/null \
+valid_stream "$TEST_TMP/call.stream" \
   || fail "afdata_call did not produce a valid parent-owned event stream"
 [ "$(grep -c '"kind":"log"' "$TEST_TMP/call.stream")" -eq 2 ] \
   || fail "afdata_call did not keep child completion diagnostic"
@@ -239,6 +409,86 @@ grep -q '"message":"Child complete"' "$TEST_TMP/call.stream" \
   || fail "afdata_call discarded the child completion message"
 [ "${_AFDATA_BASH_CHILD:-0}" = 0 ] \
   || fail "afdata_call leaked its child marker into the caller"
+
+# Whose stream a script writes to is decided by how that script was started,
+# never by how the scripts above it were.
+nest="$TEST_TMP/nest"
+mkdir "$nest"
+cat > "$nest/leaf.sh" <<'LEAF'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$AFDATA_TEST_LIB"
+afdata_args_begin "leaf.sh"
+afdata_args_parse "$@"
+afdata_result --json '{"leaf":1}'
+LEAF
+cat > "$nest/middle.sh" <<'MIDDLE'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$AFDATA_TEST_LIB"
+afdata_args_begin "middle.sh"
+[ -z "${MIDDLE_RAW:-}" ] || afdata_args_raw_output
+afdata_args_parse "$@"
+bash "$NEST/leaf.sh" > "$NEST/captured"
+[ -n "${MIDDLE_RAW:-}" ] || afdata_result "middle done"
+MIDDLE
+# Hands over to another script before it has parsed anything, as a script that
+# groups others does.
+cat > "$nest/group.sh" <<'GROUP'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$AFDATA_TEST_LIB"
+exec bash "$NEST/$1.sh" "${@:2}"
+GROUP
+export AFDATA_TEST_LIB="$ROOTPATH/bash/afdata.sh" NEST="$nest"
+leaf_result='{"kind":"result","result":{"leaf":1}}'
+captures_leaf() {
+  local how="$1"
+  shift
+  : > "$nest/captured"
+  "$@" > "$nest/stdout" 2> "$nest/stderr" || fail "$how: middle.sh failed: $(cat "$nest/stderr")"
+  actual="$(cat "$nest/captured")"
+  [ "$actual" = "$leaf_result" ] || fail "$how: leaf.sh gave '$actual'"
+}
+captures_leaf "run directly" bash "$nest/middle.sh"
+captures_leaf "through afdata_call" afdata_call bash "$nest/middle.sh"
+captures_leaf "with --output yaml" bash "$nest/middle.sh" --output yaml
+captures_leaf "with --output-to stderr" bash "$nest/middle.sh" --output-to stderr
+captures_leaf "from a raw script" env MIDDLE_RAW=1 bash "$nest/middle.sh"
+captures_leaf "through a group" afdata_call bash "$nest/group.sh" middle
+captures_leaf "under the user's setting" env AFDATA_OUTPUT=yaml AFDATA_OUTPUT_TO=stderr \
+  bash "$nest/middle.sh"
+[ ! -s "$nest/stdout" ] || fail "the user's setting did not reach the outermost script"
+grep -q 'middle done' "$nest/stderr" || fail "the outermost script lost its own result"
+
+# What afdata_call starts takes part: it writes in the caller's format, to the
+# caller's destination, and its result is a log. So does what it becomes by exec.
+for called in "leaf" "group leaf"; do
+  read -ra called_words <<<"$called"
+  AFDATA_OUTPUT=yaml
+  AFDATA_OUTPUT_TO=stdout
+  afdata_call bash "$nest/${called_words[0]}.sh" ${called_words[1]+"${called_words[1]}"} \
+    > "$nest/stdout" 2> "$nest/stderr" || fail "afdata_call $called failed"
+  AFDATA_OUTPUT="json"
+  AFDATA_OUTPUT_TO="split"
+  [ ! -s "$nest/stderr" ] || fail "afdata_call $called left the caller's destination"
+  actual="$(afdata_cli value "$nest/stdout" --input-format yaml /kind)"
+  [ "$actual" = log ] || fail "afdata_call $called wrote a $actual event"
+  actual="$(afdata_cli value "$nest/stdout" --input-format yaml /log/result/leaf)"
+  [ "$actual" = 1 ] || fail "afdata_call $called lost the result's value"
+done
+# The script's own mark is not the one that hands a place over, even where its
+# process is number 1, as in a container.
+# shellcheck disable=SC2016
+actual="$(afdata_call bash -c 'source "$1"; printf "%s" "$_AFDATA_BASH_CHILD"' bash "$AFDATA_TEST_LIB")"
+case "$actual" in
+  "" | *[!0-9]*) ;;
+  *) fail "a called script marks its own process with a bare number: $actual" ;;
+esac
+[ -n "$actual" ] || fail "a called script lost its place"
+# afdata_run starts a program that writes for itself.
+actual="$(afdata_run bash "$nest/leaf.sh" 2>/dev/null)"
+[ "$actual" = "$leaf_result" ] || fail "afdata_run gave '$actual'"
 
 # A cooperating child's error remains the unique terminal event and its status
 # propagates unchanged; a parent must not recover and append a later result.
@@ -256,7 +506,7 @@ else
 fi
 AFDATA_OUTPUT_TO="split"
 [ "$call_failure_status" -eq 1 ] || fail "afdata_call changed the child error status"
-afdata_cli validate "$TEST_TMP/call-failure.stream" >/dev/null \
+valid_stream "$TEST_TMP/call-failure.stream" \
   || fail "afdata_call child failure was not a valid terminal stream"
 [ "$(grep -c '"kind":"error"' "$TEST_TMP/call-failure.stream")" -eq 1 ] \
   || fail "afdata_call child failure did not contain exactly one terminal error"
@@ -301,6 +551,396 @@ for dup_case in "--tag a --tag b" "--tag=a --tag b" "--dry-run --dry-run" "--out
     || fail "repeated argument '$dup_case' gave error.code $actual"
 done
 
+# An enum takes only its values; a list takes any number, each kept as typed.
+# shellcheck disable=SC2016
+typed_script='
+  set -euo pipefail
+  source "$1"
+  shift
+  tags=stale
+  afdata_args_begin "typed.sh [OPTIONS]"
+  afdata_args_enum channel --channel CHANNEL "Release channel" stable stable "pre view"
+  afdata_args_enum level --level LEVEL "Level" "" low high
+  afdata_args_list tags --tag TAG "Tag"
+  afdata_args_parse "$@"
+  printf "%s|%s|%s" "$channel" "$level" "${#tags[@]}"
+  for tag in ${tags[@]+"${tags[@]}"}; do printf "|%s" "$tag"; done
+'
+typed() {
+  AFDATA_BIN="$AFDATA_BIN" AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split \
+    bash -c "$typed_script" bash "$ROOTPATH/bash/afdata.sh" "$@"
+}
+[ "$(typed)" = "stable||0" ] || fail "enum and list defaults are wrong: $(typed)"
+# shellcheck disable=SC2016
+actual="$(typed --tag 'a  b' --channel 'pre view' --tag='$(exit 9)"' --level high --tag '*')"
+# shellcheck disable=SC2016
+[ "$actual" = 'pre view|high|3|a  b|$(exit 9)"|*' ] || fail "enum or list values changed: $actual"
+for bad in "--channel=nightly cli_invalid_argument_value" "--level=low --level=low cli_duplicate_argument"; do
+  status=0
+  # shellcheck disable=SC2086
+  typed ${bad% *} > "$TEST_TMP/typed.stdout" 2> "$TEST_TMP/typed.stderr" || status=$?
+  [ "$status" -eq 2 ] && [ ! -s "$TEST_TMP/typed.stdout" ] || fail "typed arguments accepted ${bad% *}"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/typed.stderr" /error/code)"
+  [ "$actual" = "${bad##* }" ] || fail "${bad% *} gave error.code $actual"
+done
+grep -q 'pre view' <<<"$(typed --help)" || fail "help does not list the enum values"
+# shellcheck disable=SC2016
+for declaration in \
+  'afdata_args_enum mode --mode MODE "Mode" other a b' \
+  'afdata_args_enum mode --mode MODE "Mode" a' \
+  'afdata_args_enum mode --mode MODE "Mode" "" a ""' \
+  'afdata_args_list mode --mode MODE "Mode" extra' \
+  'afdata_args_list "x=1;y" --mode MODE "Mode"' \
+  'afdata_args_flag docs --docs "Docs"' \
+  'afdata_args_integer count --count N "Count" 1.5' \
+  'afdata_args_integer count --count N "Count" 007' \
+  'afdata_args_number ratio --ratio N "Ratio" .5' \
+  'afdata_args_source token --token-secret TOKEN "Token"' \
+  'afdata_args_source token --token-secret TOKEN "Token" env stdin' \
+  'afdata_args_source token --token-secret TOKEN "Token" env env'; do
+  if AFDATA_BIN="$AFDATA_BIN" bash -c 'source "$1"; afdata_args_begin "x.sh"; eval "$2"' \
+    bash "$ROOTPATH/bash/afdata.sh" "$declaration" >/dev/null 2>&1; then
+    fail "a bad declaration was accepted: $declaration"
+  fi
+done
+# What the registry itself may not say is refused when the arguments are parsed.
+for declaration in \
+  'sensitive_default afdata_args_option key --api-key-secret KEY "Key" secret-canary' \
+  'value_type_contradicts_name afdata_args_option wait --wait-ms MS "Wait"' \
+  'value_contradicts_name afdata_args_option name --name-slug NAME "Name" a/b' \
+  'prompt_source_without_secret afdata_args_source name --name NAME "Name" prompt'; do
+  status=0
+  # shellcheck disable=SC2016
+  AFDATA_BIN="$AFDATA_BIN" bash -c 'source "$1"; afdata_args_begin "x.sh"; eval "$2"; afdata_args_parse' \
+    bash "$ROOTPATH/bash/afdata.sh" "${declaration#* }" \
+    > "$TEST_TMP/declared.stdout" 2> "$TEST_TMP/declared.stderr" || status=$?
+  [ "$status" -eq 1 ] && [ ! -s "$TEST_TMP/declared.stdout" ] || fail "the registry accepted: $declaration"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/declared.stderr" /error/message)"
+  case "$actual" in
+    *canary*) fail "the refusal quoted a secret: $actual" ;;
+    "${declaration%% *}:"*) ;;
+    *) fail "'$declaration' was refused with: $actual" ;;
+  esac
+done
+
+# Numbers are judged before the script sees them.
+# shellcheck disable=SC2016
+number_script='
+  set -euo pipefail
+  source "$1"
+  shift
+  afdata_args_begin "number.sh [OPTIONS]"
+  afdata_args_integer count --count N "Count" 3
+  afdata_args_number ratio --ratio-percent N "Ratio"
+  afdata_args_list waits --wait-ms MS "Wait" number
+  afdata_args_parse "$@"
+  printf "%s|%s|%s" "$count" "$ratio" "${waits[*]-}"
+'
+number() {
+  AFDATA_BIN="$AFDATA_BIN" AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split \
+    bash -c "$number_script" bash "$ROOTPATH/bash/afdata.sh" "$@"
+}
+actual="$(number)"; [ "$actual" = "3||" ] || fail "number defaults are wrong: $actual"
+actual="$(number --count -5 --ratio-percent 0.5 --wait-ms 10 --wait-ms 20)"
+[ "$actual" = "-5|0.5|10 20" ] || fail "number values changed: $actual"
+grep -q -- '--count=3' <<<"$(number --help)" || fail "help does not show the number default"
+for bad in --count=abc --count=1.5 --ratio-percent=half --wait-ms=soon; do
+  status=0
+  number "$bad" > "$TEST_TMP/number.stdout" 2> "$TEST_TMP/number.stderr" || status=$?
+  [ "$status" -eq 2 ] && [ ! -s "$TEST_TMP/number.stdout" ] || fail "a number option accepted $bad"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/number.stderr" /error/code)"
+  [ "$actual" = cli_invalid_argument_value ] || fail "$bad gave error.code $actual"
+done
+
+# An argument that may not be empty is refused when an unset variable leaves it
+# so; every other text may be empty.
+# shellcheck disable=SC2016
+nonempty_script='
+  set -euo pipefail
+  source "$1"
+  shift
+  afdata_args_begin "nonempty.sh [OPTIONS] SOURCE"
+  afdata_args_option note --note TEXT "Note"
+  afdata_args_option target --target PATH "Target" build
+  afdata_args_list extra --extra PATH "More"
+  afdata_args_positional source SOURCE "Source"
+  afdata_args_nonempty target extra source
+  afdata_args_parse "$@"
+  printf "%s|%s|%s|%s" "$note" "$target" "${extra[*]-}" "$source"
+'
+nonempty() {
+  AFDATA_BIN="$AFDATA_BIN" bash -c "$nonempty_script" bash "$ROOTPATH/bash/afdata.sh" "$@"
+}
+actual="$(nonempty --note '' --extra a --extra b src)"
+[ "$actual" = "|build|a b|src" ] || fail "nonempty arguments gave '$actual'"
+for bad in "--target= src" "--extra=a --extra= src" "''"; do
+  status=0
+  eval "nonempty $bad" > "$TEST_TMP/nonempty.stdout" 2> "$TEST_TMP/nonempty.stderr" || status=$?
+  [ "$status" -eq 2 ] && [ ! -s "$TEST_TMP/nonempty.stdout" ] || fail "nonempty.sh $bad returned $status"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/nonempty.stderr" /error/code)"
+  [ "$actual" = cli_invalid_argument_value ] || fail "nonempty.sh $bad gave error.code $actual"
+done
+# It is about text declared before it, and nothing else.
+for declaration in "missing" "count" "mode" "token" ""; do
+  status=0
+  actual="$(
+    afdata_args_begin "nonempty.sh"
+    afdata_args_integer count --count N "Count"
+    afdata_args_enum mode --mode MODE "Mode" "" fast slow
+    afdata_args_source token --token-secret TOKEN "Token" env
+    # shellcheck disable=SC2086
+    afdata_args_nonempty $declaration 2>&1
+  )" || status=$?
+  [ "$status" -eq 2 ] || fail "afdata_args_nonempty '$declaration' returned $status: $actual"
+  case "$actual" in
+    *"is not a text option"* | *"requires a VARIABLE"*) ;;
+    *) fail "afdata_args_nonempty '$declaration' was refused with: $actual" ;;
+  esac
+done
+
+# A source's variable holds the value, wherever the caller kept it. IFS is the
+# script's own business and must not change how the declaration is read.
+# shellcheck disable=SC2016
+source_script='
+  set -euo pipefail
+  source "$1"
+  shift
+  IFS=,
+  afdata_args_begin "source.sh [OPTIONS]"
+  afdata_args_source token --token-secret TOKEN "Token" env file prompt
+  afdata_args_source body --body TEXT "Body" argv file
+  afdata_args_flag verbose --verbose "Verbose"
+  afdata_args_parse "$@"
+  printf "%s|%s|%s" "$token" "$body" "$verbose"
+'
+sourced() {
+  AFDATA_BIN="$AFDATA_BIN" AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split SOURCE_TOKEN=token-canary \
+    bash -c "$source_script" bash "$ROOTPATH/bash/afdata.sh" "$@"
+}
+printf 'line one\nline two\n' > "$TEST_TMP/body.txt"
+body_file="$TEST_TMP/body.txt"
+case "$OSTYPE" in msys*) body_file="$(cygpath -m "$body_file")" ;; esac
+actual="$(sourced)"; [ "$actual" = "||false" ] || fail "absent sources are not empty: $actual"
+actual="$(sourced --token-secret-env SOURCE_TOKEN --body 'a  b' --verbose)"
+[ "$actual" = "token-canary|a  b|true" ] || fail "sources gave '$actual'"
+actual="$(printf 'piped' | sourced --token-secret-file - --body-file "$body_file")"
+[ "$actual" = $'piped|line one\nline two\n|false' ] || fail "file sources gave '$actual'"
+grep -q -- '--token-secret-env' <<<"$(sourced --help)" || fail "help does not list a channel"
+for bad in \
+  "2 cli_unregistered_combination --token-secret-env SOURCE_TOKEN --token-secret-prompt" \
+  "2 cli_unknown_argument --token-secret literal-canary" \
+  "1 value_source_unreadable --token-secret-env SOURCE_ABSENT"; do
+  read -r expected_status expected_code bad_arguments <<<"$bad"
+  status=0
+  # shellcheck disable=SC2086
+  sourced $bad_arguments > "$TEST_TMP/sourced.stdout" 2> "$TEST_TMP/sourced.stderr" || status=$?
+  [ "$status" -eq "$expected_status" ] && [ ! -s "$TEST_TMP/sourced.stdout" ] || fail "$bad_arguments returned $status"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/sourced.stderr" /error/code)"
+  [ "$actual" = "$expected_code" ] || fail "$bad_arguments gave error.code $actual"
+  grep -q canary "$TEST_TMP/sourced.stderr" && fail "$bad_arguments leaked its value"
+done
+
+# A source's name declares its value, as any option's does.
+# shellcheck disable=SC2016
+declared_script='
+  set -euo pipefail
+  source "$1"
+  shift
+  afdata_args_begin "declared.sh [OPTIONS]"
+  afdata_args_source wait_ms --wait-ms MS "Wait" argv env file
+  afdata_args_parse "$@"
+  printf "%s" "$wait_ms"
+'
+declared() {
+  AFDATA_BIN="$AFDATA_BIN" FITS=5000 UNFIT=5s-canary \
+    bash -c "$declared_script" bash "$ROOTPATH/bash/afdata.sh" "$@"
+}
+actual="$(declared --wait-ms-env FITS)"; [ "$actual" = 5000 ] || fail "a source gave '$actual'"
+actual="$(printf 5000 | declared --wait-ms-file -)"; [ "$actual" = 5000 ] || fail "stdin gave '$actual'"
+for bad in "--wait-ms 5s-canary" "--wait-ms-env UNFIT" "--wait-ms-file -"; do
+  status=0
+  # shellcheck disable=SC2086
+  printf 5s-canary | declared $bad > "$TEST_TMP/declared.stdout" 2> "$TEST_TMP/declared.stderr" || status=$?
+  [ "$status" -eq 2 ] && [ ! -s "$TEST_TMP/declared.stdout" ] || fail "declared.sh $bad returned $status"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/declared.stderr" /error/code)"
+  [ "$actual" = cli_invalid_argument_value ] || fail "declared.sh $bad gave error.code $actual"
+  grep -q canary "$TEST_TMP/declared.stderr" && fail "declared.sh $bad repeated the value"
+done
+
+# A required option is part of the interface, whichever kind it is.
+# shellcheck disable=SC2016
+required_script='
+  set -euo pipefail
+  source "$1"
+  shift
+  afdata_args_begin "required.sh [OPTIONS]"
+  afdata_args_option target --target NAME ""
+  afdata_args_list tags --tag TAG "Tag"
+  afdata_args_source token --token-secret TOKEN "" env file
+  afdata_args_required target tags token
+  afdata_args_parse "$@"
+  printf "%s|%s|%s" "$target" "${tags[*]}" "$token"
+'
+required() {
+  AFDATA_BIN="$AFDATA_BIN" AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split REQUIRED_TOKEN=token-canary \
+    bash -c "$required_script" bash "$ROOTPATH/bash/afdata.sh" "$@"
+}
+actual="$(required --target a --tag x --tag y --token-secret-env REQUIRED_TOKEN)"
+[ "$actual" = "a|x y|token-canary" ] || fail "required options gave '$actual'"
+for bad in \
+  "--tag x --token-secret-env REQUIRED_TOKEN" \
+  "--target a --token-secret-env REQUIRED_TOKEN" \
+  "--target a --tag x"; do
+  status=0
+  # shellcheck disable=SC2086
+  required $bad > "$TEST_TMP/required.stdout" 2> "$TEST_TMP/required.stderr" || status=$?
+  [ "$status" -eq 2 ] && [ ! -s "$TEST_TMP/required.stdout" ] || fail "a required option was optional: $bad"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/required.stderr" /error/code)"
+  [ "$actual" = cli_unregistered_combination ] || fail "'$bad' gave error.code $actual"
+done
+# shellcheck disable=SC2016
+for declaration in \
+  'afdata_args_required' \
+  'afdata_args_required absent' \
+  'afdata_args_flag go --go "Go"; afdata_args_required go' \
+  'afdata_args_option name --name NAME "Name" x; afdata_args_required name' \
+  'afdata_args_positional name NAME "Name"; afdata_args_required name' \
+  'afdata_args_required AFDATA_ARGS_REST' \
+  'afdata_args_nonempty AFDATA_ARGS_REST'; do
+  if AFDATA_BIN="$AFDATA_BIN" bash -c 'source "$1"; afdata_args_begin "x.sh"; eval "$2"' \
+    bash "$ROOTPATH/bash/afdata.sh" "$declaration" >/dev/null 2>&1; then
+    fail "a bad requirement was accepted: $declaration"
+  fi
+done
+
+# Trailing arguments take both constraints under the name they arrive in, and a
+# second declaration in the same shell starts without them.
+# shellcheck disable=SC2016
+trailing_script='
+  set -euo pipefail
+  source "$1"
+  shift
+  afdata_args_begin "trailing.sh FILE..."
+  afdata_args_rest FILE "File to read"
+  afdata_args_required AFDATA_ARGS_REST
+  afdata_args_nonempty AFDATA_ARGS_REST
+  (afdata_args_parse "$@"; printf "%s|" "${AFDATA_ARGS_REST[@]}")
+  afdata_args_begin "trailing.sh [FILE...]"
+  afdata_args_rest FILE "File to read"
+  afdata_args_parse
+  printf "%s" "${#AFDATA_ARGS_REST[@]}"
+'
+trailing() {
+  AFDATA_BIN="$AFDATA_BIN" AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split \
+    bash -c "$trailing_script" bash "$ROOTPATH/bash/afdata.sh" "$@"
+}
+actual="$(trailing a "b c")"
+[ "$actual" = "a|b c|0" ] || fail "required trailing arguments gave '$actual'"
+status=0
+trailing >/dev/null 2>"$TEST_TMP/trailing.stderr" || status=$?
+[ "$status" -eq 2 ] || fail "required trailing arguments were optional ($status)"
+actual="$(afdata_cli value --input-format json "$TEST_TMP/trailing.stderr" /error/code)"
+[ "$actual" = cli_unregistered_combination ] || fail "missing trailing arguments gave error.code $actual"
+status=0
+trailing a "" >/dev/null 2>"$TEST_TMP/trailing.stderr" || status=$?
+[ "$status" -eq 2 ] || fail "an empty trailing argument was accepted ($status)"
+actual="$(afdata_cli value --input-format json "$TEST_TMP/trailing.stderr" /error/code)"
+[ "$actual" = cli_invalid_argument_value ] || fail "an empty trailing argument gave error.code $actual"
+actual="$(afdata_cli value --input-format json "$TEST_TMP/trailing.stderr" /error/message)"
+[ "$actual" = "invalid value for \`FILE\`: expected text that is not empty" ] \
+  || fail "a positional is not named as help names it: $actual"
+
+# A registry file gives a script subcommands, exclusive shapes and groups, and
+# the parser gives it the action with every argument of that command set.
+cat > "$TEST_TMP/registry.json" <<'JSON'
+{"$schema":"https://agentfirstkit.com/spec/agent-first-data/cli-spec-v2.schema.json","name":"runner",
+"lifecycle_output":{"kind":"protocol","formats":["json","plain"],"destinations":["split"],"default_format":"plain","default_destination":"split"},
+"commands":[
+ {"command_path":[],"arguments":[],"combinations":[]},
+ {"command_path":["test"],"about":"Run tests","arguments":[
+  {"argument_id":"suite","syntax":{"kind":"positional","index":0},"value_type":{"kind":"string"},"value_name":"SUITE","repeatable":true},
+  {"argument_id":"all","syntax":{"kind":"long","name":"--all"},"value_type":{"kind":"flag"}},
+  {"argument_id":"dry_run","syntax":{"kind":"long","name":"--dry-run"},"value_type":{"kind":"flag"}},
+  {"argument_id":"jobs","syntax":{"kind":"long","name":"--jobs"},"value_type":{"kind":"integer"},"value_name":"N","default":4},
+  {"argument_id":"label","syntax":{"kind":"long","name":"--label"},"value_type":{"kind":"string"},"value_name":"TEXT"},
+  {"argument_id":"token_secret_env","syntax":{"kind":"long","name":"--token-secret-env"},"value_type":{"kind":"string"},"value_name":"VAR","source":{"operand":"token_secret","channel":"env"}},
+  {"argument_id":"token_secret_file","syntax":{"kind":"long","name":"--token-secret-file"},"value_type":{"kind":"string"},"value_name":"PATH","source":{"operand":"token_secret","channel":"file"}}],
+ "combinations":[
+  {"combination_id":"test-named","action_id":"test_named","about":"Run named suites","required":["suite"],
+   "optional":["dry_run","jobs","label","token_secret_env","token_secret_file"],
+   "groups":[{"members":["token_secret_env","token_secret_file"]}],
+   "output":{"kind":"protocol","formats":["json","yaml","plain"],"destinations":["split","stdout","stderr"],"default_format":"plain","default_destination":"split"}},
+  {"combination_id":"test-all","action_id":"test_all","about":"Run every suite","required":["all"],"optional":["jobs"],
+   "output":{"kind":"protocol","formats":["json"],"destinations":["split"],"default_format":"json","default_destination":"split"}}]},
+ {"command_path":["where"],"about":"Print a path","arguments":[],"combinations":[
+  {"combination_id":"where","action_id":"where","output":{"kind":"raw"}}]}]}
+JSON
+# shellcheck disable=SC2016
+registry_script='
+  set -euo pipefail
+  source "$1"
+  registry="$2"
+  shift 2
+  suite=stale
+  afdata_args_registry "$registry"
+  afdata_args_parse "$@"
+  printf "%s:%s:%s" "$AFDATA_ARGS_ACTION" "$AFDATA_OUTPUT" "$AFDATA_OUTPUT_TO"
+  if [ "$AFDATA_ARGS_ACTION" = where ]; then afdata_log info hidden; exit; fi
+  printf "|%s|%s|%s|%s|%s|%s" "${#suite[@]}" "$all" "$dry_run" "$jobs" "$label" "$token_secret"
+  for item in ${suite[@]+"${suite[@]}"} ${AFDATA_ARGS_ORDER[@]+"${AFDATA_ARGS_ORDER[@]}"}; do
+    printf "|%s" "$item"
+  done
+'
+registry() {
+  env -u AFDATA_OUTPUT -u AFDATA_OUTPUT_TO AFDATA_BIN="$AFDATA_BIN" REGISTRY_TOKEN=token-canary \
+    ${registry_env[@]+"${registry_env[@]}"} \
+    bash -c "$registry_script" bash "$ROOTPATH/bash/afdata.sh" "$TEST_TMP/registry.json" "$@"
+}
+registry_env=()
+# shellcheck disable=SC2016
+actual="$(registry test 'a  b' --label='$(exit 9)' '*' --token-secret-env REGISTRY_TOKEN)"
+# shellcheck disable=SC2016
+[ "$actual" = 'test_named:plain:split|2|false|false|4|$(exit 9)|token-canary|a  b|*|suite|label|suite|token_secret' ] \
+  || fail "a registry call gave '$actual'"
+actual="$(registry test --all --jobs 2)"
+[ "$actual" = "test_all:json:split|0|true|false|2|||all|jobs" ] || fail "the other shape gave '$actual'"
+actual="$(printf 'piped' | registry test a --token-secret-file -)"
+[ "$actual" = "test_named:plain:split|1|false|false|4||piped|a|suite|token_secret" ] \
+  || fail "a registry source from stdin gave '$actual'"
+actual="$(registry where 2>"$TEST_TMP/registry.stderr")"
+[ "$actual" = "where:json:stderr" ] || fail "a raw shape gave '$actual'"
+grep -q hidden "$TEST_TMP/registry.stderr" || fail "a raw shape lost its events"
+# The caller's own choice is the default where the shape offers it, and what is
+# typed outranks both.
+registry_env=(AFDATA_OUTPUT=yaml AFDATA_OUTPUT_TO=stderr)
+case "$(registry test a)" in test_named:yaml:stderr\|*) ;; *) fail "an inherited output was ignored" ;; esac
+case "$(registry test a --output json)" in test_named:json:stderr\|*) ;; *) fail "a typed output was ignored" ;; esac
+case "$(registry test --all)" in test_all:json:split\|*) ;; *) fail "a shape took an output it does not offer" ;; esac
+registry_env=()
+grep -q -- 'runner test --all' <<<"$(registry test --help)" || fail "registry help does not list a shape"
+for bad in "test --all --dry-run" "test --all a" "test" "absent"; do
+  status=0
+  # shellcheck disable=SC2086
+  registry $bad > "$TEST_TMP/registry.stdout" 2> "$TEST_TMP/registry.stderr" || status=$?
+  [ "$status" -eq 2 ] && [ ! -s "$TEST_TMP/registry.stdout" ] || fail "the registry allowed: $bad"
+done
+# shellcheck disable=SC2016
+for declaration in \
+  'afdata_args_registry' \
+  'afdata_args_registry -' \
+  'afdata_args_registry "$3"; afdata_args_option x --x X "X"' \
+  'afdata_args_registry "$3"; afdata_args_flag x --x "X"' \
+  'afdata_args_registry "$3"; afdata_args_positional x X "X"' \
+  'afdata_args_registry "$3"; afdata_args_rest X "X"' \
+  'afdata_args_registry "$3"; afdata_args_required x' \
+  'afdata_args_registry "$3"; afdata_args_raw_output'; do
+  status=0
+  AFDATA_BIN="$AFDATA_BIN" bash -c 'source "$1"; eval "$2"' \
+    bash "$ROOTPATH/bash/afdata.sh" "$declaration" "$TEST_TMP/registry.json" >/dev/null 2>&1 || status=$?
+  [ "$status" -eq 2 ] || fail "a registry took a declaration: $declaration"
+done
+[ -s "$TEST_TMP/registry.json" ] || fail "parsing removed the registry file"
+
 # Optional positionals may be omitted; defaults appear in help; the rest list
 # collects extra positionals with or without a preceding `--`.
 # shellcheck disable=SC2016
@@ -326,7 +966,7 @@ actual="$(AFDATA_BIN="$AFDATA_BIN" bash -c "$rest_script" bash "$ROOTPATH/bash/a
 [ "$actual" = "n|l|1" ] || fail "flag-shaped rest after -- gave '$actual'"
 help_text="$(AFDATA_BIN="$AFDATA_BIN" bash -c "$rest_script" bash "$ROOTPATH/bash/afdata.sh" --help)"
 case "$help_text" in
-  *"[X ...]"*"defaults: --config=config.toml --output=json --output-to=split"*) ;;
+  *"[<X>...]"*"defaults: --config=config.toml --output=json --output-to=split"*) ;;
   *) fail "help did not show the rest argument and defaults: $help_text" ;;
 esac
 # shellcheck disable=SC2016
@@ -337,28 +977,42 @@ help_script='
   afdata_args_begin "help.sh [OPTIONS]"
   if [ "${TEST_RAW_HELP:-0}" = 1 ]; then afdata_args_raw_output; fi
   afdata_args_option title --title TEXT "Title" "hello world"
-  afdata_args_option api_key --api-key-secret TEXT "API key" "secret-canary"
+  afdata_args_option api_key --api-key-secret TEXT "API key"
   afdata_args_option service --service-url URL "Service URL" "https://user:url-canary@example.test/"
   afdata_args_flag verbose --verbose "Verbose mode"
   afdata_args_parse "$@"
   printf "%s\n" "$title"
 '
-for option in --unknown --verbose; do
+for option in --verbose --title=x; do
   status=0
   AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split AFDATA_BIN="$AFDATA_BIN" bash -c "$help_script" bash "$ROOTPATH/bash/afdata.sh" \
     --help "$option" > "$TEST_TMP/help.stdout" 2> "$TEST_TMP/help.stderr" || status=$?
   [ "$status" -eq 2 ] && [ ! -s "$TEST_TMP/help.stdout" ] || fail "mixed help accepted $option"
-  "$AFDATA_BIN" validate "$TEST_TMP/help.stderr" --strict >/dev/null
+  valid_stream "$TEST_TMP/help.stderr" || fail "mixed help did not emit one valid error"
   [[ "$(cat "$TEST_TMP/help.stderr")" == *"--help cannot be combined with other arguments"* ]] \
     || fail "wrong mixed help diagnostic"
 done
-for value in --help --output; do
-  actual="$(AFDATA_BIN="$AFDATA_BIN" bash -c "$help_script" bash "$ROOTPATH/bash/afdata.sh" --title "$value")"
-  [ "$actual" = "$value" ] || fail "option value '$value' was interpreted as an option"
+# A token that looks like an option is one; `=` says it is a value. A forgotten
+# value must not swallow the option after it.
+for value in --help --output --verbose -x; do
+  status=0
+  AFDATA_BIN="$AFDATA_BIN" bash -c "$help_script" bash "$ROOTPATH/bash/afdata.sh" --title "$value" \
+    > "$TEST_TMP/dash-value.stdout" 2> "$TEST_TMP/dash-value.stderr" || status=$?
+  [ "$status" -eq 2 ] && [ ! -s "$TEST_TMP/dash-value.stdout" ] || fail "--title swallowed '$value'"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/dash-value.stderr" /error/code)"
+  [ "$actual" = cli_missing_argument_value ] || fail "'--title $value' gave error.code $actual"
+  actual="$(AFDATA_BIN="$AFDATA_BIN" bash -c "$help_script" bash "$ROOTPATH/bash/afdata.sh" --title="$value")"
+  [ "$actual" = "$value" ] || fail "'--title=$value' was not taken as a value"
 done
+actual="$(AFDATA_BIN="$AFDATA_BIN" bash -c "$help_script" bash "$ROOTPATH/bash/afdata.sh" --title -5)"
+[ "$actual" = -5 ] || fail "a negative number was not taken as a value"
+actual="$(AFDATA_BIN="$AFDATA_BIN" bash -c "$help_script" bash "$ROOTPATH/bash/afdata.sh" --title $'a\nb\n'; printf x)"
+[ "$actual" = $'a\nb\n\nx' ] || fail "a value with newlines was changed"
+actual="$(AFDATA_BIN="$AFDATA_BIN" bash -c "$help_script" bash "$ROOTPATH/bash/afdata.sh" --title '')"
+[ -z "$actual" ] || fail "an empty value fell back to the default"
 for raw_help_mode in 0 1; do
   help_text="$(TEST_RAW_HELP="$raw_help_mode" AFDATA_BIN="$AFDATA_BIN" bash -c "$help_script" bash "$ROOTPATH/bash/afdata.sh" --help)"
-  [[ "$help_text" == *'defaults: --title="hello world"'* ]] || fail "help did not quote a default containing whitespace"
+  [[ "$help_text" == *' --title="hello world"'* ]] || fail "help did not quote a default containing whitespace"
   [[ "$help_text" != *canary* ]] || fail "help exposed a sensitive default"
 done
 if AFDATA_BIN="$AFDATA_BIN" AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split bash -c '
@@ -373,8 +1027,38 @@ else
 fi
 [ "$args_status" -eq 2 ] || fail "unknown argument did not return status 2"
 [ ! -s "$TEST_TMP/args.stdout" ] || fail "argument error wrote to stdout under split routing"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/args.stderr" /error/code)"; [ "$actual" = cli_error ] \
-  || fail "argument error was not structured"
+actual="$(afdata_cli value --input-format json "$TEST_TMP/args.stderr" /error/code)"; [ "$actual" = cli_unknown_argument ] \
+  || fail "unknown argument gave error.code $actual"
+
+# A missing required argument is named, and a script that has no version may
+# declare the spelling for itself.
+args_status=0
+AFDATA_BIN="$AFDATA_BIN" bash -c "$rest_script" bash "$ROOTPATH/bash/afdata.sh" \
+  > "$TEST_TMP/args.stdout" 2> "$TEST_TMP/args.stderr" || args_status=$?
+[ "$args_status" -eq 2 ] || fail "missing required argument returned $args_status, not 2"
+actual="$(afdata_cli value --input-format json "$TEST_TMP/args.stderr" /error/message)"
+[ "$actual" = "missing required NAME" ] || fail "missing argument was reported as '$actual'"
+# shellcheck disable=SC2016
+actual="$(AFDATA_BIN="$AFDATA_BIN" bash -c '
+  set -euo pipefail
+  source "$1"
+  afdata_args_begin "release.sh [OPTIONS]"
+  afdata_args_option version --version VERSION "Version to release"
+  afdata_args_parse --version 1.2.0
+  printf "%s" "$version"
+' bash "$ROOTPATH/bash/afdata.sh")"
+[ "$actual" = 1.2.0 ] || fail "a script could not declare --version"
+
+# Parsing leaves the script's own stdin alone.
+# shellcheck disable=SC2016
+actual="$(printf 'from-stdin' | AFDATA_BIN="$AFDATA_BIN" bash -c '
+  set -euo pipefail
+  source "$1"
+  afdata_args_begin "stdin.sh"
+  afdata_args_parse
+  cat
+' bash "$ROOTPATH/bash/afdata.sh")"
+[ "$actual" = from-stdin ] || fail "argument parsing consumed the script's stdin"
 
 # Parser failures identify argument names and categories without copying raw
 # values into the structured error message.
@@ -422,7 +1106,7 @@ fi
 [ "$unresolved_output_status" -eq 2 ] || fail "unresolved output selector case did not exit 2"
 [ ! -s "$TEST_TMP/unresolved-output.stdout" ] \
   || fail "unresolved output selector redirected its own parser error"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/unresolved-output.stderr" /error/code)"; [ "$actual" = cli_error ] \
+actual="$(afdata_cli value --input-format json "$TEST_TMP/unresolved-output.stderr" /error/code)"; [ "$actual" = cli_unexpected_positional ] \
   || fail "unresolved output selector reformatted its own parser error"
 if grep -q 'positional-canary-secret' "$TEST_TMP/unresolved-output.stderr"; then
   fail "unresolved output selector error copied the raw positional value"
@@ -449,6 +1133,8 @@ grep -qx 'child stderr' "$TEST_TMP/run.stderr" \
   || fail "afdata_run did not emit one terminal failure"
 actual="$(grep '"kind":"error"' "$TEST_TMP/run.stderr" | afdata_cli value - /error/code)"; [ "$actual" = child_process_failed ] \
   || fail "afdata_run used the wrong child failure code"
+actual="$(grep '"kind":"error"' "$TEST_TMP/run.stderr" | afdata_cli values - /error/command_name /error/exit_code)"
+[ "$actual" = $'bash\n7' ] || fail "afdata_run did not name the child and its status: $actual"
 
 afdata_run --quiet bash -c '
   printf "quiet child stdout\n"
@@ -497,28 +1183,62 @@ AFDATA_OUTPUT_TO="split"
   || fail "unified quiet afdata_run changed the child exit status"
 grep -qx 'unified failure diagnostic' "$TEST_TMP/unified-failure.stderr" \
   || fail "unified quiet afdata_run did not replay native diagnostics"
-afdata_cli validate "$TEST_TMP/unified-failure.stream" >/dev/null \
+valid_stream "$TEST_TMP/unified-failure.stream" \
   || fail "unified quiet afdata_run did not emit a valid terminal stream"
 [ "$(grep -c '"kind":"error"' "$TEST_TMP/unified-failure.stream")" -eq 1 ] \
   || fail "unified quiet afdata_run did not emit exactly one terminal error"
 
-# afdata_run also accepts shell functions. Its locals must not intercept
-# assignments made by that function through Bash's dynamic scope.
+# A shell function handed to a runner stops at its first failure, as it would on
+# a line of its own, and the failure is reported. Its assignments stay in it, and
+# the caller keeps errexit and its ERR trap.
+cat > "$TEST_TMP/function-failure.sh" <<'PROBE'
+set -Eeuo pipefail
+_AFDATA_BASH_SOURCE="$("$AFDATA_BIN" shell bash)"
+source /dev/stdin <<<"$_AFDATA_BASH_SOURCE"
+unset _AFDATA_BASH_SOURCE
+trap 'printf "line\n" >> "$ERR_LOG"' ERR
 command_name=before
-child_status=before
-mutate_caller_state() {
-  command_name=after
-  child_status=after
-}
-afdata_run mutate_caller_state > "$TEST_TMP/function.stdout" 2> "$TEST_TMP/function.stderr"
-[ "$command_name" = after ] || fail "afdata_run shadowed a child function variable"
-[ "$child_status" = after ] || fail "afdata_run shadowed a child function status variable"
+build() { command_name=after; false; printf 'went on\n'; }
+fine() { command_name=after; }
+afdata_run fine 2>/dev/null
+[ "$command_name" = before ]
+case "$1" in
+  run) afdata_run build ;;
+  quiet) afdata_run --quiet build ;;
+  timeout) afdata_timeout 5 build ;;
+  try)
+    afdata_try out err status build
+    printf 'status=%s out=%s\n' "$status" "$out"
+    afdata_try out '&1' status build
+    printf 'status=%s out=%s\n' "$status" "$out"
+    false
+    ;;
+esac
+printf 'end\n'
+PROBE
+for runner in run quiet timeout try; do
+  expected=
+  [ "$runner" != try ] || expected=$'status=1 out=\nstatus=1 out='
+  function_status=0
+  : > "$TEST_TMP/err.log"
+  function_out="$(ERR_LOG="$TEST_TMP/err.log" "$BASH" "$TEST_TMP/function-failure.sh" "$runner" \
+    2> "$TEST_TMP/function.stderr")" || function_status=$?
+  [ "$function_status" -eq 1 ] || fail "$runner: a failing function ended with $function_status"
+  [ -s "$TEST_TMP/err.log" ] || fail "$runner: the caller lost its ERR trap"
+  [ "$function_out" = "$expected" ] || fail "$runner: a function carried on past its failure: $function_out"
+  case "$runner" in
+    run | quiet)
+      grep -q '"child_process_failed"' "$TEST_TMP/function.stderr" \
+        || fail "$runner: a failing function was not reported"
+      ;;
+  esac
+done
 
 # ═══════════════════════════════════════════
-# afdata guard: destructive-operand validation
+# afdata file: guarded changes
 # ═══════════════════════════════════════════
 
-# The spelling `afdata guard` prints for a resolved path on this platform: a
+# The spelling `afdata file guard` prints for a resolved path on this platform: a
 # POSIX absolute path everywhere, and the native drive form under a
 # Windows-native Bash, where the guard answers in the form the platform's own
 # verbs and APIs accept. Expectations are built through this rather than being
@@ -537,21 +1257,21 @@ guard_form() {
 guard_plain="$TEST_TMP/guard-plain"
 mkdir -p "$guard_plain"
 guard_plain_canonical="$(guard_form "$(cd "$guard_plain" && pwd -P)")"
-actual="$(afdata_cli guard path "$guard_plain")"; [ "$actual" = "$guard_plain_canonical" ] \
-  || fail "afdata guard path did not print the normalized target"
+actual="$(afdata_cli file guard "$guard_plain")"; [ "$actual" = "$guard_plain_canonical" ] \
+  || fail "afdata file guard did not print the normalized target"
 
 # Two-step form: the guard's own exit status and stderr are not swallowed
 # inside a command substitution used as an argument (design's recommended
 # form, over the inline baseline, for exactly this reason).
-if guard_empty_out="$(afdata_cli guard path "" 2>"$TEST_TMP/guard-empty.stderr")"; then
-  fail "afdata guard accepted an empty VALUE"
+if guard_empty_out="$(afdata_cli file guard "" 2>"$TEST_TMP/guard-empty.stderr")"; then
+  fail "afdata file guard accepted an empty path"
 else
   guard_empty_status=$?
 fi
-[ "$guard_empty_status" -eq 1 ] || fail "afdata guard empty VALUE did not exit 1"
-[ -z "$guard_empty_out" ] || fail "afdata guard empty VALUE wrote to stdout"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/guard-empty.stderr" /error/code)"; [ "$actual" = guard_empty_value ] \
-  || fail "afdata guard empty VALUE used the wrong error code"
+[ "$guard_empty_status" -eq 2 ] || fail "afdata file guard empty path did not exit 2"
+[ -z "$guard_empty_out" ] || fail "afdata file guard empty path wrote to stdout"
+actual="$(afdata_cli value --input-format json "$TEST_TMP/guard-empty.stderr" /error/code)"; [ "$actual" = cli_invalid_argument_value ] \
+  || fail "afdata file guard empty path used the wrong error code"
 
 # Nested composition: a value read out of a document, guarded before it ever
 # reaches a destructive verb — the pattern the design recommends instead of
@@ -564,11 +1284,11 @@ JSON
 guard_nested_dir="$(afdata_cli value "$guard_nested_root/build.json" /output_dir)"
 guard_nested_result="$(
   cd "$guard_nested_root" \
-    && afdata_cli guard cwd_path "$guard_nested_dir"
+    && afdata_cli file guard "$guard_nested_dir" --under .
 )"
 guard_nested_expected="$(guard_form "$(cd "$guard_nested_root/output" && pwd -P)")"
 [ "$guard_nested_result" = "$guard_nested_expected" ] \
-  || fail "nested afdata value | afdata guard cwd_path did not resolve the documented value"
+  || fail "nested afdata value | afdata file guard --under . did not resolve the documented value"
 
 # Unquoted inline call: the guard rejecting collapses to zero shell words, so
 # a downstream `rm -f` given no operand exits successfully on the supported
@@ -582,7 +1302,7 @@ touch "$unquoted_guard_dir/keep-me"
 # call-position lint must leave it alone rather than the test being rewritten to
 # satisfy it — this line exists to prove the shape stays harmless.
 # shellcheck disable=SC2046,SC2086
-rm -rf -- $(afdata_cli guard path "" 2>/dev/null) || true # afdata-lint-allow
+rm -rf -- $(afdata_cli file guard "" 2>/dev/null) || true # afdata-lint-allow
 [ -e "$unquoted_guard_dir/keep-me" ] \
   || fail "an unquoted rejected guard call still let something be removed"
 
@@ -590,44 +1310,43 @@ rm -rf -- $(afdata_cli guard path "" 2>/dev/null) || true # afdata-lint-allow
 # verb's operand at the filesystem root, $HOME, the current directory, or a
 # real directory outside a containment root must never touch that target.
 guard_regression_case() {
-  local probe_type="$1"
-  local probe_value="$2"
-  local probe_dir="$3"
+  local probe_dir="$1"
+  shift
   local probe_sentinel="$probe_dir/regression-sentinel"
   local probe_out
   mkdir -p "$probe_dir"
   touch "$probe_sentinel"
-  probe_out="$(afdata_cli guard "$probe_type" "$probe_value" 2>/dev/null)" || true
+  probe_out="$(afdata_cli file guard "$@" 2>/dev/null)" || true
   [ -z "$probe_out" ] \
-    || fail "afdata guard $probe_type '$probe_value' should have rejected but printed output"
+    || fail "afdata file guard $* should have rejected but printed output"
   rm -rf -- "$probe_out"
   [ -e "$probe_sentinel" ] \
-    || fail "afdata guard $probe_type '$probe_value' let a downstream rm -rf reach $probe_dir"
+    || fail "afdata file guard $* let a downstream rm -rf reach $probe_dir"
 }
 
-guard_blank_out="$(afdata_cli guard path "   " 2>/dev/null)" || true
-[ -z "$guard_blank_out" ] || fail "afdata guard accepted an all-whitespace VALUE"
+guard_blank_out="$(afdata_cli file guard "   " 2>/dev/null)" || true
+[ -z "$guard_blank_out" ] || fail "afdata file guard accepted an all-whitespace path"
 
-# `--under`: an anchor the TYPE vocabulary cannot name on its own. This is the
+# `--under`: an anchor the caller names. This is the
 # shape scripts/test.sh uses for its own build artifacts, where the anchor is
 # the checkout root rather than the temp area or the current directory.
 guard_anchor="$TEST_TMP/guard-anchor"
 mkdir -p "$guard_anchor/build"
 guard_anchor_child="$(guard_form "$(cd "$guard_anchor/build" && pwd -P)")"
-actual="$(afdata_cli guard path "$guard_anchor/build" --under "$guard_anchor")"; [ "$actual" = "$guard_anchor_child" ] \
-  || fail "afdata guard --under did not accept a child of the anchor"
+actual="$(afdata_cli file guard "$guard_anchor/build" --under "$guard_anchor")"; [ "$actual" = "$guard_anchor_child" ] \
+  || fail "afdata file guard --under did not accept a child of the anchor"
 
 guard_outside_anchor="$TEST_TMP/guard-outside-anchor"
 mkdir -p "$guard_outside_anchor"
-guard_under_out="$(afdata_cli guard path "$guard_outside_anchor" --under "$guard_anchor" 2>/dev/null)" || true
-[ -z "$guard_under_out" ] || fail "afdata guard --under accepted a target outside the anchor"
+guard_under_out="$(afdata_cli file guard "$guard_outside_anchor" --under "$guard_anchor" 2>/dev/null)" || true
+[ -z "$guard_under_out" ] || fail "afdata file guard --under accepted a target outside the anchor"
 
 # An unset shell variable reaching --under must not silently degrade to "under
 # the current directory".
-guard_blank_root_out="$(afdata_cli guard path "$guard_anchor/build" --under "" \
+guard_blank_root_out="$(afdata_cli file guard "$guard_anchor/build" --under "" \
   2>"$TEST_TMP/guard-blank-root.stderr")" || true
-[ -z "$guard_blank_root_out" ] || fail "afdata guard accepted a blank --under root"
-actual="$(afdata_cli value --input-format json "$TEST_TMP/guard-blank-root.stderr" /error/code)"; [ "$actual" = guard_invalid_root ] \
+[ -z "$guard_blank_root_out" ] || fail "afdata file guard accepted a blank --under root"
+actual="$(afdata_cli value --input-format json "$TEST_TMP/guard-blank-root.stderr" /error/code)"; [ "$actual" = cli_invalid_argument_value ] \
   || fail "a blank --under root used the wrong error code"
 
 # A symlink sitting inside the containment root but pointing out of it: `rm`
@@ -636,19 +1355,19 @@ actual="$(afdata_cli value --input-format json "$TEST_TMP/guard-blank-root.stder
 ln -s "$guard_outside_anchor" "$guard_anchor/escape_link"
 [ -L "$guard_anchor/escape_link" ] \
   || fail "this platform did not create a real symlink, so the link cases below would test a copy"
-guard_escape_out="$(afdata_cli guard path "$guard_anchor/escape_link" --under "$guard_anchor" \
+guard_escape_out="$(afdata_cli file guard "$guard_anchor/escape_link" --under "$guard_anchor" \
   2>"$TEST_TMP/guard-escape.stderr")" || true
-[ -z "$guard_escape_out" ] || fail "afdata guard accepted a symlink escaping the containment root"
+[ -z "$guard_escape_out" ] || fail "afdata file guard accepted a symlink escaping the containment root"
 actual="$(afdata_cli value --input-format json "$TEST_TMP/guard-escape.stderr" /error/code)"; [ "$actual" = guard_symlink_escapes_containment ] \
   || fail "a containment-escaping symlink used the wrong error code"
 
 # A symlink that stays inside the root still passes, and still passes as the
 # link itself rather than as its target.
 ln -s "$guard_anchor/build" "$guard_anchor/inside_link"
-actual="$(afdata_cli guard path "$guard_anchor/inside_link" --under "$guard_anchor")"
+actual="$(afdata_cli file guard "$guard_anchor/inside_link" --under "$guard_anchor")"
 expected="$(guard_form "$(cd "$guard_anchor" && pwd -P)/inside_link")"
 [ "$actual" = "$expected" ] \
-  || fail "afdata guard did not pass a contained symlink through as itself"
+  || fail "afdata file guard did not pass a contained symlink through as itself"
 
 # `set -e` contrast, both recommended forms. These run in real child shells:
 # errexit is suppressed inside a subshell used as an `if`/`||` condition, so
@@ -664,7 +1383,7 @@ guard_sete_status=0
 # shellcheck disable=SC2016
 bash -c '
   set -euo pipefail
-  target="$("$1" guard path "" 2>/dev/null)"
+  target="$("$1" file guard "" 2>/dev/null)"
   rm -rf -- "$2/keep-me"
   printf "%s" "$target"
 ' bash "$AFDATA_BIN" "$guard_sete_dir" >/dev/null 2>&1 || guard_sete_status=$?
@@ -677,7 +1396,7 @@ bash -c '
 # shellcheck disable=SC2016
 bash -c '
   set +e
-  rm -rf -- "$("$1" guard path "" 2>/dev/null)"
+  rm -rf -- "$("$1" file guard "" 2>/dev/null)"
   exit 0
 ' bash "$AFDATA_BIN"
 [ -e "$guard_sete_dir/keep-me" ] || fail "an inline rejected guard removed something without set -e"
@@ -695,18 +1414,18 @@ case "${OSTYPE:-}" in
     ;;
   *) guard_root_value=/ ;;
 esac
-guard_regression_case path "$guard_root_value" "$guard_regression_root/root-case"
+guard_regression_case "$guard_regression_root/root-case" "$guard_root_value"
 if [ -n "${HOME:-}" ]; then
-  guard_regression_case path "$HOME" "$guard_regression_root/home-case"
+  guard_regression_case "$guard_regression_root/home-case" "$HOME"
 fi
-guard_regression_case tmp_path "$ROOTPATH" "$guard_regression_root/outside-tmp-case"
+guard_regression_case "$guard_regression_root/outside-tmp-case" "$ROOTPATH" --under-tmp
 
 mkdir -p "$guard_regression_root/cwd-case"
 touch "$guard_regression_root/cwd-case/regression-sentinel"
-guard_cwd_out="$(cd "$guard_regression_root/cwd-case" && afdata_cli guard cwd_path . 2>/dev/null)" || true
-[ -z "$guard_cwd_out" ] || fail "afdata guard cwd_path . on the current directory should have rejected"
+guard_cwd_out="$(cd "$guard_regression_root/cwd-case" && afdata_cli file guard . 2>/dev/null)" || true
+[ -z "$guard_cwd_out" ] || fail "afdata file guard . on the current directory should have rejected"
 [ -e "$guard_regression_root/cwd-case/regression-sentinel" ] \
-  || fail "a cwd_path . rejection still let something reach the current directory"
+  || fail "a rejection of the current directory still let something reach the current directory"
 
 # Git Bash on Windows auto-translates a POSIX-looking absolute argument
 # (`/c/...`, `/tmp/...`) into native Windows form before a non-MSYS .exe ever
@@ -717,263 +1436,112 @@ guard_cwd_out="$(cd "$guard_regression_root/cwd-case" && afdata_cli guard cwd_pa
 if [ -n "${MSYSTEM:-}" ]; then
   msys_probe_dir="$TEST_TMP/guard-msys-probe"
   mkdir -p "$msys_probe_dir"
-  msys_guard_out="$(afdata_cli guard path "$msys_probe_dir")"
+  msys_guard_out="$(afdata_cli file guard "$msys_probe_dir")"
   case "$msys_guard_out" in
     [A-Za-z]:\\*) : ;;
-    *) fail "afdata guard on Git Bash did not print a native Windows path: $msys_guard_out" ;;
+    *) fail "afdata file guard on Git Bash did not print a native Windows path: $msys_guard_out" ;;
   esac
 fi
 
-# afdata_remove
+# afdata file remove, as a script uses it: the result goes nowhere, a refusal
+# stays on stderr and stops the script.
 #
 # Every rejection below aims at a directory this test created inside TEST_TMP
-# and guards it against a containment root it does not sit under. The refusal is
+# and holds it to a containment root it does not sit under. The refusal is
 # therefore structural, and a hypothetical guard defect could only reach a
-# directory the EXIT trap removes anyway — no probe here names $HOME, the
-# checkout, or anything else whose loss would matter.
+# directory the EXIT trap removes anyway.
 remove_ok_dir="$TEST_TMP/remove-ok"
 mkdir -p "$remove_ok_dir/nested"
 printf 'x\n' > "$remove_ok_dir/nested/file"
-afdata_remove tmp_path "$remove_ok_dir"
-[ ! -e "$remove_ok_dir" ] || fail "afdata_remove did not remove an approved directory"
-# Idempotent like `rm -rf`, so a repeated cleanup cannot kill a `set -e` script.
-afdata_remove tmp_path "$remove_ok_dir" \
-  || fail "afdata_remove rejected a path that no longer exists"
+afdata_cli file remove "$remove_ok_dir" --under-tmp >/dev/null
+[ ! -e "$remove_ok_dir" ] || fail "afdata file remove did not remove an approved directory"
+# Repeating a cleanup cannot kill a `set -e` script.
+actual="$(afdata_cli file remove "$remove_ok_dir" --under-tmp)" \
+  || fail "afdata file remove rejected a path that no longer exists"
+actual="$(afdata_cli value - /result/changed <<<"$actual")"; [ "$actual" = false ] \
+  || fail "afdata file remove claimed to remove an absent path"
 
 remove_sentinel="$TEST_TMP/remove-sentinel"
 remove_other_root="$TEST_TMP/remove-other-root"
 mkdir -p "$remove_sentinel" "$remove_other_root"
 printf 'intact\n' > "$remove_sentinel/marker"
 
-remove_status=0
-afdata_remove path "$remove_sentinel" --under "$remove_other_root" 2>/dev/null \
-  || remove_status=$?
-[ "$remove_status" -ne 0 ] || fail "afdata_remove reported success on a rejected value"
-[ -e "$remove_sentinel/marker" ] || fail "a rejected afdata_remove still reached its target"
-actual="$(cat "$remove_sentinel/marker")"; [ "$actual" = intact ] \
-  || fail "a rejected afdata_remove modified its target"
-
-remove_status=0
-afdata_remove tmp_path 2>/dev/null || remove_status=$?
-[ "$remove_status" -eq 2 ] || fail "afdata_remove accepted a call with no VALUE"
-
-# The contrast that justifies this function existing at all, asserted from real
-# child processes: errexit is suppressed inside the subshell an `if` condition
-# creates, so testing it here directly would pass while verifying nothing.
+# Errexit is suppressed inside the subshell an `if` condition creates, so it is
+# asserted from a real child. The inline spelling is the contrast that shows why
+# the removal is a command: in an argument position the guard's status is lost.
 cat > "$TEST_TMP/remove-errexit.sh" <<'PROBE'
 set -euo pipefail
 # shellcheck disable=SC1090
 source "$1"
 case "$4" in
-  function) afdata_remove path "$2" --under "$3" ;;
-  inline) rm -rf -- "$(afdata_cli guard path "$2" --under "$3")" ;; # afdata-lint-allow
+  command) afdata_cli file remove "$2" --under "$3" >/dev/null ;;
+  inline) rm -rf -- "$(afdata_cli file guard "$2" --under "$3")" ;; # afdata-lint-allow
 esac
 printf 'REACHED-PAST-CLEANUP\n'
 PROBE
 
-for remove_form in function inline; do
-  remove_probe_out=""
-  remove_status=0
-  remove_probe_out="$(AFDATA_BIN="$AFDATA_BIN" "$legacy_bash" \
+for remove_form in command inline; do
+  remove_probe_out="" remove_probe_err="" remove_status=0
+  afdata_try remove_probe_out remove_probe_err remove_status \
+    env AFDATA_BIN="$AFDATA_BIN" "$legacy_bash" \
     "$TEST_TMP/remove-errexit.sh" "$ROOTPATH/bash/afdata.sh" \
-    "$remove_sentinel" "$remove_other_root" "$remove_form" 2>/dev/null)" \
-    || remove_status=$?
-  case "$remove_form" in
-    function)
-      [ "$remove_status" -ne 0 ] \
-        || fail "afdata_remove let a set -e script survive a guard rejection"
-      [ -z "$remove_probe_out" ] \
-        || fail "afdata_remove let a set -e script run past a guard rejection"
-      ;;
-    inline)
-      # Pinned as the defect this function exists to remove, not as behaviour
-      # anyone wants: in an argument position the guard's status is discarded,
-      # and `rm -f` is defined to exit 0 on an operand naming nothing. Should
-      # this assertion ever fail, the premise changed — revisit whether
-      # afdata_remove is still needed rather than "fixing" the test.
-      [ "$remove_probe_out" = REACHED-PAST-CLEANUP ] \
-        || fail "the inline spelling no longer runs on past a rejection; afdata_remove's premise needs rechecking"
-      ;;
-  esac
-  [ -e "$remove_sentinel/marker" ] \
+    "$remove_sentinel" "$remove_other_root" "$remove_form"
+  actual="$(afdata_cli value - /error/code <<<"$remove_probe_err")"
+  [ "$actual" = guard_outside_containment ] \
+    || fail "the $remove_form probe lost the reason on stderr: $remove_probe_err"
+  if [ "$remove_form" = command ]; then
+    [ "$remove_status" -ne 0 ] || fail "a rejected file remove did not stop a set -e script"
+    [ -z "$remove_probe_out" ] || fail "a set -e script ran past a rejected file remove"
+  else
+    [ "$remove_probe_out" = REACHED-PAST-CLEANUP ] \
+      || fail "the inline spelling no longer runs on past a rejection; the documentation needs rechecking"
+  fi
+  actual="$(cat "$remove_sentinel/marker")"; [ "$actual" = intact ] \
     || fail "the $remove_form probe reached its target despite a rejection"
 done
 
-# afdata_trash
-#
-# Nothing here reaches a real trash. The entry point is stubbed on PATH, so what
-# is under test is this kit's dispatch and its refusals — whether a desktop's
-# trash can works is that desktop's contract, not this one's, and a suite that
-# filled the tester's trash to find out would be its own defect.
-#
-# Which program gets stubbed follows the platform, because the entry point does:
-# Windows ships no trash command, so the kit drives PowerShell there and hands
-# the operand over in the environment rather than in argv. Stubbing whatever
-# this host would really call keeps every assertion below about dispatch, on
-# both shapes, instead of pinning one platform's argv.
-trash_stub_dir="$TEST_TMP/trash-stub"
-mkdir -p "$trash_stub_dir"
+# afdata file copy and rename through the kit, and `&&` stopping at the first
+# failure.
+file_dir="$TEST_TMP/file-verbs"
+mkdir -p "$file_dir/source/nested"
+printf 'one\n' > "$file_dir/source/nested/a"
+afdata_cli file copy "$file_dir/source" "$file_dir/copy" --under "$file_dir" >/dev/null
+[ "$(cat "$file_dir/copy/nested/a")" = one ] || fail "afdata file copy did not copy a directory"
+file_status=0
+{
+  afdata_cli file rename "$file_dir/source" "$file_dir/moved" \
+    && afdata_cli file copy "$file_dir/copy" "$file_dir/moved" \
+    && afdata_cli file remove "$file_dir/copy"
+} >/dev/null 2>"$TEST_TMP/file-chain.stderr" || file_status=$?
+[ "$file_status" -eq 1 ] || fail "a failure inside an && chain was lost"
+actual="$(afdata_cli value --input-format json "$TEST_TMP/file-chain.stderr" /error/code)"
+[ "$actual" = file_target_exists ] || fail "an && chain failed for the wrong reason: $actual"
+[ -e "$file_dir/copy" ] || fail "an && chain ran on past a failure"
+[ ! -e "$file_dir/moved/copy" ] || fail "afdata file copy nested into an existing directory"
+
+# Multi-line text through two descriptors arrives exactly, quotes included. Bash
+# on Windows cannot hand a descriptor to a native program.
+text_file="$TEST_TMP/text-verbs.rs"
+printf 'a\n    let x = "it'\''s";\nb /usr/bin\n' > "$text_file"
 case "${OSTYPE:-}" in
-  msys | cygwin | win32)
-    trash_stub_name=powershell
-    cat > "$trash_stub_dir/powershell" <<'STUB'
-#!/usr/bin/env bash
-printf '%s\n' "$AFDATA_TRASH_TARGET" >> "$AFDATA_TRASH_STUB_LOG"
-# The real entry point prints this as its last act, and the kit does not count a
-# run without it as a success.
-printf 'AFDATA-TRASH-OK'
-STUB
-    ;;
+  msys | cygwin | win32) ;;
   *)
-    trash_stub_name=trash
-    cat > "$trash_stub_dir/trash" <<'STUB'
-#!/usr/bin/env bash
-printf '%s\n' "$@" >> "$AFDATA_TRASH_STUB_LOG"
-STUB
+    afdata_cli text replace "$text_file" --old-fd 3 --new-fd 4 >/dev/null 3<<'OLD' 4<<'NEW'
+    let x = "it's";
+OLD
+    let x = "$fine\1&";
+NEW
+    # The text is literal, dollar sign included.
+    # shellcheck disable=SC2016
+    grep -qxF '    let x = "$fine\1&";' "$text_file" \
+      || fail "afdata text replace changed the text it was given"
     ;;
 esac
-chmod +x "$trash_stub_dir/$trash_stub_name"
-# A PATH entry is split on `:`, so it takes the POSIX form even where `pwd`
-# answers with a drive letter.
-trash_stub_path="$(cd "$trash_stub_dir" && builtin pwd)"
-AFDATA_TRASH_STUB_LOG="$TEST_TMP/trash-stub.log"
-export AFDATA_TRASH_STUB_LOG
-: > "$AFDATA_TRASH_STUB_LOG"
-
-trash_victim="$TEST_TMP/trash-victim"
-mkdir -p "$trash_victim"
-printf 'intact\n' > "$trash_victim/marker"
-
-PATH="$trash_stub_path:$PATH" afdata_trash tmp_path "$trash_victim"
-# The operand is the last thing logged under either shape. It is checked by
-# looking through it at a file only the victim holds, rather than by comparing
-# text: on Windows the guard hands over a native `C:\…` path, which is the right
-# operand spelled in a way no POSIX string built here would match.
-trash_logged_operand="$(tail -n 1 "$AFDATA_TRASH_STUB_LOG")"
-if [ -z "$trash_logged_operand" ] || [ ! -e "$trash_logged_operand/marker" ]; then
-  fail "afdata_trash did not hand the guarded path to the trash entry point"
-fi
-if [ "$trash_stub_name" = trash ]; then
-  grep -qxF -- '--' "$AFDATA_TRASH_STUB_LOG" \
-    || fail "afdata_trash did not pass -- before the operand"
-fi
-# The stub does not delete, so the directory is still here — which is what lets
-# the refusal checks below distinguish "was not trashed" from "was never there".
-[ -e "$trash_victim/marker" ] || fail "the trash stub was expected to leave its operand alone"
-
-# A rejected value never reaches the entry point.
-: > "$AFDATA_TRASH_STUB_LOG"
-trash_other_root="$TEST_TMP/trash-other-root"
-mkdir -p "$trash_other_root"
-remove_status=0
-PATH="$trash_stub_path:$PATH" \
-  afdata_trash path "$trash_victim" --under "$trash_other_root" 2>/dev/null \
-  || remove_status=$?
-[ "$remove_status" -ne 0 ] || fail "afdata_trash reported success on a rejected value"
-[ ! -s "$AFDATA_TRASH_STUB_LOG" ] || fail "a rejected afdata_trash still invoked the trash"
-[ -e "$trash_victim/marker" ] || fail "a rejected afdata_trash still reached its target"
-
-# Idempotent like afdata_remove, and without invoking anything.
-: > "$AFDATA_TRASH_STUB_LOG"
-PATH="$trash_stub_path:$PATH" afdata_trash tmp_path "$TEST_TMP/trash-absent" \
-  || fail "afdata_trash rejected a path that does not exist"
-[ ! -s "$AFDATA_TRASH_STUB_LOG" ] || fail "afdata_trash invoked the trash for an absent path"
-
-# With no trash on the host it must refuse, and above all must not fall back to
-# deleting: a reversible verb that quietly becomes an irreversible one is the
-# precise failure this kit exists to prevent. $AFDATA_BIN is absolute, so the
-# empty PATH still leaves afdata reachable.
-: > "$AFDATA_TRASH_STUB_LOG"
-trash_empty_path="$TEST_TMP/trash-empty-path"
-mkdir -p "$trash_empty_path"
-trash_empty_path="$(cd "$trash_empty_path" && builtin pwd)"
-remove_status=0
-trash_unavailable_stderr="$(PATH="$trash_empty_path" \
-  afdata_trash tmp_path "$trash_victim" 2>&1 >/dev/null)" || remove_status=$?
-[ "$remove_status" -ne 0 ] || fail "afdata_trash succeeded with no trash available"
-case "$trash_unavailable_stderr" in
-  *trash_unavailable*) : ;;
-  *) fail "afdata_trash did not report trash_unavailable: $trash_unavailable_stderr" ;;
-esac
-[ -e "$trash_victim/marker" ] \
-  || fail "afdata_trash fell back to deleting when no trash was available"
-
-remove_status=0
-afdata_trash tmp_path 2>/dev/null || remove_status=$?
-[ "$remove_status" -eq 2 ] || fail "afdata_trash accepted a call with no VALUE"
-
-# The Windows entry point answers in exit codes rather than by being a command
-# that either worked or did not, so the mapping from those codes to AFDATA
-# errors is a surface of its own and is pinned here.
-#
-# It is exercised on every platform rather than only on Windows: the branch is
-# chosen by $OSTYPE, so setting that and putting stub entry points on PATH runs
-# the same dispatch anywhere, and a mapping that only a Windows runner ever
-# checks is a mapping nobody checks while writing it. What genuinely needs
-# Windows — a native path surviving `[ -e ]`, a real cygpath, a real Recycle
-# Bin — is not what these cases claim to cover.
-trash_saved_ostype="${OSTYPE:-}"
-OSTYPE=msys
-cat > "$trash_stub_dir/cygpath" <<'STUB'
-#!/usr/bin/env bash
-# `-w PATH` is the only form the kit uses, and off Windows there is nothing to
-# convert, so the value comes straight back.
-shift
-printf '%s\n' "$1"
-STUB
-chmod +x "$trash_stub_dir/cygpath"
-
-trash_case() {
-  # $1 exit code, $2 stdout, $3 expected AFDATA error code ('' when the call
-  # must succeed). The stub stands in for the entry point wholesale, so what is
-  # under test is this kit's reading of the answer, not PowerShell's.
-  cat > "$trash_stub_dir/powershell" <<STUB
-#!/usr/bin/env bash
-printf '%s' '$2'
-exit $1
-STUB
-  chmod +x "$trash_stub_dir/powershell"
-  mkdir -p "$trash_victim"
-  printf 'intact\n' > "$trash_victim/marker"
-  trash_case_status=0
-  trash_case_stderr="$(PATH="$trash_stub_path:$PATH" \
-    afdata_trash tmp_path "$trash_victim" 2>&1 >/dev/null)" || trash_case_status=$?
-  [ -e "$trash_victim/marker" ] \
-    || fail "the entry point stub was expected to leave its operand alone"
-  if [ -z "$3" ]; then
-    [ "$trash_case_status" -eq 0 ] \
-      || fail "afdata_trash rejected an entry point that reported success"
-    return 0
-  fi
-  [ "$trash_case_status" -ne 0 ] \
-    || fail "afdata_trash reported success for entry point exit $1"
-  case "$trash_case_stderr" in
-    *"$3"*) : ;;
-    *) fail "entry point exit $1 did not become $3: $trash_case_stderr" ;;
-  esac
-}
-
-trash_case 0 'AFDATA-TRASH-OK' ''
-# The defect the token exists for, measured rather than imagined: PowerShell
-# handed a script it could not parse to the end ran the part it had, discarded
-# the rest and exited 0. Success is therefore never read from the exit code
-# alone.
-trash_case 0 '' trash_incomplete
-trash_case 10 'the Recycle Bin is switched off for this volume' trash_unavailable
-# Gone without reaching the bin is not interchangeable with "nothing was
-# touched", so it must not arrive wearing the code that promises the latter.
-trash_case 12 'deleted, but nothing arrived in the Recycle Bin' trash_not_reversible
-
-# The reason the entry point gives has to survive into the error, because on
-# Windows the answer turns on which volume the target sits on rather than on
-# which host it is.
-case "$trash_case_stderr" in
-  *"nothing arrived in the Recycle Bin"*) : ;;
-  *) fail "afdata_trash dropped the entry point's reason: $trash_case_stderr" ;;
-esac
-
-OSTYPE="$trash_saved_ostype"
-rm -f "$trash_stub_dir/cygpath" "$trash_stub_dir/powershell"
+# Text that looks like a path is not a path: Git Bash must leave it alone.
+afdata_cli text replace "$text_file" --old /usr/bin --new /opt/bin >/dev/null
+grep -qxF 'b /opt/bin' "$text_file" || fail "text beginning with / did not arrive as written"
+afdata_cli text find "$text_file" --text /usr/bin --count 0 >/dev/null \
+  || fail "afdata text find still sees the replaced text"
 
 # Raw-output scripts: stdout carries only the script's own bare value.
 raw_script="$TEST_TMP/raw-script.sh"
@@ -997,7 +1565,8 @@ for raw_flag in "--output-to stdout" "--output=plain" "--output yaml" "--output-
   raw_run $raw_flag > "$TEST_TMP/raw.stdout" 2> "$TEST_TMP/raw.stderr" || raw_status=$?
   [ "$raw_status" -eq 2 ] || fail "raw script accepted '$raw_flag' (status $raw_status)"
   [ ! -s "$TEST_TMP/raw.stdout" ] || fail "raw script rejection wrote to stdout"
-  grep -q cli_error "$TEST_TMP/raw.stderr" || fail "raw script rejection was not a cli_error"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/raw.stderr" /error/code)"
+  [ "$actual" = cli_unregistered_combination ] || fail "raw script rejection gave error.code $actual"
 done
 
 AFDATA_OUTPUT_TO=stdout raw_run > "$TEST_TMP/raw.stdout" 2> "$TEST_TMP/raw.stderr" \
@@ -1047,26 +1616,23 @@ for raw_order in before after; do
     || fail "afdata_args_raw_output $raw_order was not a cli_error"
 done
 
-# The documented file-based loop: trailing elements missing a field give three
-# iterations, an empty array none. The scratch directory sits under TEST_TMP,
-# which this test already removes; the documented EXIT trap is top-level code
-# and would name a function-local variable that is gone when a subshell exits.
-afdata() { "$AFDATA_BIN" "$@"; }
-file_loop() {
-  local tmp
-  tmp="$(mktemp -d "$TEST_TMP/file-loop.XXXXXX")"
-  afdata values "$1" /name --each /items > "$tmp/names"
-  afdata values "$1" /email --each /items --default-text '' > "$tmp/emails"
-  while IFS= read -r name <&3 && IFS= read -r email <&4; do
+# The record loop documented in references/documents.md and docs/bash.md: each
+# child is one record, a missing trailing field keeps its record whole, and an
+# empty array never runs the body.
+record_loop() {
+  local tmp="$TEST_TMP/records"
+  afdata_cli values "$1" /name /email --each /items --default-text '' > "$tmp"
+  while IFS= read -r name && IFS= read -r email; do
     printf '%s %s\n' "$name" "$email"
-  done 3< "$tmp/names" 4< "$tmp/emails"
+  done < "$tmp"
 }
 printf '{"items":[{"name":"a","email":"a@x"},{"name":"b"},{"name":"c"}]}' > "$TEST_TMP/items3.json"
 printf '{"items":[]}' > "$TEST_TMP/items0.json"
-[ "$( file_loop "$TEST_TMP/items3.json" | wc -l | tr -d ' ')" = 3 ] \
-  || fail "file-based loop did not run 3 times"
-[ "$( file_loop "$TEST_TMP/items0.json" | wc -l | tr -d ' ')" = 0 ] \
-  || fail "file-based loop did not run 0 times on an empty array"
+actual="$(record_loop "$TEST_TMP/items3.json"; printf end)"
+[ "$actual" = "$(printf 'a a@x\nb \nc \nend')" ] \
+  || fail "documented record loop misread its records: $actual"
+actual="$(record_loop "$TEST_TMP/items0.json"; printf end)"
+[ "$actual" = end ] || fail "documented record loop ran for an empty array: $actual"
 
 # The old environment declaration no longer exists: an exported variable must
 # not turn an ordinary child script into a raw-output one.
@@ -1133,6 +1699,35 @@ for seconds_case in "afdata_wait_line $TEST_TMP/x 1 0.5" "afdata_wait_line $TEST
   [ "$actual" = cli_error ] || fail "'$seconds_case' error.code was $actual"
 done
 
+# What is no signal, no process or no command is refused before anything is
+# signalled or run: the bystander survives, and an unset pid is no stopped one.
+afdata_spawn "$TEST_TMP/bystander.out" "&1" sleep 30
+bystander_pid="$AFDATA_SPAWN_PID"
+refused() {
+  local status=0
+  "$@" > "$TEST_TMP/refused.stdout" 2> "$TEST_TMP/refused.stderr" || status=$?
+  [ "$status" -eq 2 ] || fail "'$*' returned $status, not 2"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/refused.stderr" /error/code)"
+  [ "$actual" = cli_error ] || fail "'$*' error.code was $actual"
+}
+for bad_signal in NOSUCH "" 0 9 EXIT -9; do
+  refused afdata_stop "$bad_signal" "$bystander_pid" 1
+done
+for bad_target in "" - 0 -0 -1 abc "-$bystander_pid x" "--$bystander_pid"; do
+  refused afdata_stop TERM "$bad_target" 1
+done
+for bad_pid in "" 0 "-$bystander_pid" abc; do
+  refused afdata_wait_line "$TEST_TMP/bystander.out" "$bad_pid" 1
+done
+refused afdata_run ""
+refused afdata_run --quiet -- ""
+refused afdata_call ""
+refused afdata_timeout 1 ""
+refused afdata_spawn "$TEST_TMP/none.out" "&1" ""
+refused afdata_try try_out try_err try_status ""
+kill -0 "$bystander_pid" 2>/dev/null || fail "a refused afdata_stop signalled a process"
+afdata_stop sigterm "$bystander_pid" 5 || fail "afdata_stop refused a signal name in lower case"
+
 afdata_spawn "$TEST_TMP/stubborn.out" "&1" bash -c 'trap "" TERM; echo ready; while :; do sleep 0.1; done'
 stubborn_pid="$AFDATA_SPAWN_PID"
 actual="$(afdata_wait_line "$TEST_TMP/stubborn.out" "$stubborn_pid" 10)"; [ "$actual" = ready ] \
@@ -1141,7 +1736,26 @@ afdata_stop TERM "-$stubborn_pid" 1 2>"$TEST_TMP/stubborn.err" \
   || fail "afdata_stop did not escalate to KILL"
 kill -0 "$stubborn_pid" 2>/dev/null && fail "TERM-ignoring child survived afdata_stop"
 grep -q 'sent KILL' "$TEST_TMP/stubborn.err" || fail "afdata_stop escalation was not logged"
+actual="$(afdata_cli values --input-format json "$TEST_TMP/stubborn.err" /log/pid /log/signal)"
+[ "$actual" = "$stubborn_pid"$'\nTERM' ] || fail "afdata_stop did not name what it stopped: $actual"
 wait "$stubborn_pid" 2>/dev/null && fail "afdata_stop left a child to reap" || :
+
+# A group is stopped when all of it is: here its first process obeys TERM and a
+# descendant does not. The second time, that first process is gone beforehand.
+for leader in "wait" "exit 0"; do
+  orphan_out="$TEST_TMP/orphan-${leader%% *}.out"
+  afdata_spawn "$orphan_out" "&1" \
+    bash -c '(trap "" TERM; echo ready; exec sleep 33) & '"$leader"
+  orphan_group="$AFDATA_SPAWN_PID"
+  for _ in {1..50}; do
+    [ ! -s "$orphan_out" ] || break
+    sleep 0.1
+  done
+  afdata_stop TERM "-$orphan_group" 1 2>"$TEST_TMP/orphan.err" \
+    || fail "afdata_stop did not report the whole group gone ($leader)"
+  grep -q 'sent KILL' "$TEST_TMP/orphan.err" || fail "a descendant did not get KILL ($leader)"
+  if pgrep -f 'sleep 33' >/dev/null 2>&1; then fail "afdata_stop left a descendant running ($leader)"; fi
+done
 
 unlimited="$(afdata_timeout 0 bash -c 'sleep 0.1; printf finished')" \
   || fail "afdata_timeout 0 failed"
@@ -1207,6 +1821,8 @@ timeout_elapsed=$(($(date +%s) - timeout_started))
 [ "$timeout_elapsed" -lt 8 ] || fail "afdata_timeout waited ${timeout_elapsed}s on a child the command started"
 [ -z "$timeout_out" ] || fail "afdata_timeout let a forking script print after the deadline"
 grep -q 'timed out after 1s' "$TEST_TMP/group.err" || fail "afdata_timeout did not log the timeout"
+actual="$(afdata_cli values --input-format json "$TEST_TMP/group.err" /log/command_name /log/timeout_s)"
+[ "$actual" = $'timeout-child.sh\n1' ] || fail "afdata_timeout did not name what it stopped: $actual"
 sleep 0.3
 if pgrep -f 'sleep 31' >/dev/null 2>&1; then fail "afdata_timeout left a child process running"; fi
 
@@ -1234,7 +1850,7 @@ if pgrep -f 'sleep 32' >/dev/null 2>&1; then fail "afdata_timeout left a functio
   [ "$timeout_elapsed" -ge 1 ] || exit 12
 ) || fail "afdata_timeout deadline is not wall-clock when sleep is a function ($?)"
 
-# afdata_mktemp, afdata_try and afdata_remove --quiet.
+# afdata_mktemp and afdata_try.
 mktemp_script="$TEST_TMP/mktemp-case.sh"
 cat > "$mktemp_script" <<'CASE'
 set -euo pipefail
@@ -1271,6 +1887,20 @@ rmdir "$outside_dir" 2>/dev/null || rm -rf "$outside_dir"
 case "$mktemp_err" in *tmpdir_outside_platform_temp*) ;; *) fail "afdata_mktemp did not report tmpdir_outside_platform_temp: $mktemp_err" ;; esac
 [ -z "$leftovers" ] || fail "afdata_mktemp left $leftovers behind after refusing"
 
+# A check that could not run is not a verdict on TMPDIR.
+unchecked_dir="$TEST_TMP/unchecked"
+mkdir "$unchecked_dir"
+mktemp_status=0
+# shellcheck disable=SC2016
+mktemp_err="$(TMPDIR="$unchecked_dir" AFDATA_BIN="$TEST_TMP/no-such-afdata" "$legacy_bash" -c '
+  set -euo pipefail
+  source "$1"
+  afdata_mktemp x
+' bash "$ROOTPATH/bash/afdata.sh" 2>&1)" || mktemp_status=$?
+[ "$mktemp_status" -eq 127 ] || fail "afdata_mktemp without afdata exited $mktemp_status: $mktemp_err"
+case "$mktemp_err" in *tmpdir_outside*) fail "afdata_mktemp blamed TMPDIR: $mktemp_err" ;; *no-such-afdata*) ;; *) fail "afdata_mktemp hid why: $mktemp_err" ;; esac
+[ -z "$(ls -A "$unchecked_dir")" ] || fail "afdata_mktemp left a file behind without afdata"
+
 # afdata_try keeps the status, stdout and stderr, and never trips set -e. A
 # literal &1 as ERR_VAR merges stderr into OUT_VAR. It also works with an empty
 # array expanded under set -u on the oldest Bash.
@@ -1303,16 +1933,6 @@ to-err" ] || exit 38
   echo survived
 ' bash "$ROOTPATH/bash/afdata.sh" > "$TEST_TMP/try.out" 2>&1 || fail "afdata_try case failed ($(cat "$TEST_TMP/try.out"))"
 grep -q survived "$TEST_TMP/try.out" || fail "afdata_try aborted a set -e script"
-
-quiet_dir="$TEST_TMP/quiet-remove"
-mkdir -p "$quiet_dir"
-afdata_remove --quiet tmp_path "$quiet_dir" > "$TEST_TMP/quiet.out" 2>&1 || fail "afdata_remove --quiet failed on an approved path"
-[ ! -e "$quiet_dir" ] || fail "afdata_remove --quiet did not remove the path"
-[ ! -s "$TEST_TMP/quiet.out" ] || fail "afdata_remove --quiet produced output"
-quiet_status=0
-afdata_remove --quiet path "$TEST_TMP" --under "$ROOTPATH/docs" > "$TEST_TMP/quiet.out" 2>&1 || quiet_status=$?
-[ "$quiet_status" -ne 0 ] || fail "afdata_remove --quiet reported success on a rejected value"
-[ ! -s "$TEST_TMP/quiet.out" ] || fail "afdata_remove --quiet printed a rejection event"
 
 # afdata_spawn restores the caller's monitor-mode state either way.
 set -m
@@ -1360,7 +1980,6 @@ case "$OSTYPE" in
       [ "${fields[*]}" = "x y" ] || fail "Git Bash changed array input"
       actual="$(afdata_cli value - /path <<<'{"path":"/keep/me"}')"
       [ "$actual" = /keep/me ] || fail "Git Bash changed stdin lookup"
-      afdata_slug_generate 'Café Notes' >/dev/null
       [ -z "${MSYS2_ARG_CONV_EXCL+x}" ] || fail "kit changed caller's conversion policy"
     )
     ;;
@@ -1388,7 +2007,7 @@ mkdir "$into_tmp"
   [ "${#items[@]}" -eq 0 ] || fail "afdata_into did not honor --missing-ok"
   items=(stale)
   afdata_into items values "$into_doc" '' --each /names --default-text 'd'
-  [ "${#items[@]}" -eq 3 ] || fail "afdata_into with --default changed the element count"
+  [ "${#items[@]}" -eq 3 ] || fail "afdata_into with --default-text changed the element count"
   printf '%s' '{"rows":[{"n":"a"},{}]}' > "$TEST_TMP/into-rows.json"
   afdata_into items values "$TEST_TMP/into-rows.json" /n --each /rows --default-text ''
   [ "${#items[@]}" -eq 2 ] && [ "${items[0]}" = a ] && [ -z "${items[1]}" ] \
@@ -1399,7 +2018,7 @@ mkdir "$into_tmp"
   afdata_into items values "$TEST_TMP/no-such-into.json" /k 2>"$TEST_TMP/into.err" || into_status=$?
   [ "$into_status" -eq 1 ] || fail "afdata_into returned $into_status for an unreadable file, not 1"
   [ "${#items[@]}" -eq 0 ] || fail "afdata_into left elements after an afdata failure"
-  grep -q '"code":"document_io_failed"' "$TEST_TMP/into.err" \
+  grep -q '"code":"file_io_failed"' "$TEST_TMP/into.err" \
     || fail "afdata_into hid afdata's error event: $(cat "$TEST_TMP/into.err")"
   [ -z "$(ls -A "$into_tmp")" ] || fail "afdata_into left its temporary file behind"
 )
@@ -1427,32 +2046,9 @@ into_status=0
 afdata_into items values 2>"$TEST_TMP/into.err" || into_status=$?
 [ "$into_status" -eq 2 ] || fail "afdata_into accepted a call with no verb arguments"
 
-# The array-iteration pattern documented in references/documents.md, run
-# verbatim: a missing trailing field must not drop rows, and an empty array
-# must not run the body.
-iter_out() {
-  local doc="$1" i=0 names emails
-  afdata_into names values "$doc" /name --each /items
-  afdata_into emails values "$doc" /email --each /items --default-text ''
-  while [ "$i" -lt "${#names[@]}" ]; do
-    printf '%s %s\n' "${names[$i]}" "${emails[$i]}"
-    i=$((i + 1))
-  done
-}
-iter_doc="$TEST_TMP/iter.json"
-printf '%s' '{"items":[{"name":"a","email":"a@x"},{"name":"b"},{"name":"c"}]}' > "$iter_doc"
-iter_result="$(iter_out "$iter_doc")"
-[ "$(printf '%s\n' "$iter_result" | wc -l | tr -d ' ')" -eq 3 ] \
-  || fail "documented array iteration did not run 3 times: $iter_result"
-[ "$iter_result" = "$(printf 'a a@x\nb \nc ')" ] \
-  || fail "documented array iteration misaligned its columns: $iter_result"
-printf '%s' '{"items":[]}' > "$iter_doc"
-iter_result="$(iter_out "$iter_doc")"
-[ -z "$iter_result" ] || fail "documented array iteration ran for an empty array: $iter_result"
-
 # Positional arguments from variables go after `--`: flag-shaped text stays text.
 set -- --json -x 3
-array_out="$(afdata array -- "$@")"
+array_out="$(afdata_cli array -- "$@")"
 [ "$array_out" = '["--json","-x","3"]' ] \
   || fail "afdata array -- \"\$@\" altered flag-shaped arguments: $array_out"
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Sourceable Bash helpers for writing AFDATA-style command-line scripts.
-# This file deliberately changes no shell options and performs no work when sourced.
+# Sourcing this file changes no shell options. It settles one thing: whose
+# event stream this script writes to.
 
 if [ "${_AFDATA_SH_LOADED:-0}" = "1" ]; then
   # `return` handles repeated sourcing; `exit` only covers deliberate execution
@@ -11,13 +12,30 @@ fi
 _AFDATA_SH_LOADED=1
 # Public API marker read by callers that pin a supported helper surface.
 # shellcheck disable=SC2034
-AFDATA_BASH_API_VERSION=3
+AFDATA_BASH_API_VERSION=5
+
+# A place in the caller's event stream is for the one script that afdata_call
+# starts. The environment would hand it to every descendant, and a script whose
+# output is captured with $(...) would write its result somewhere else. So the
+# marker is 1 only on the way from afdata_call; the script that takes it puts its
+# own process there. That still holds for a script this one hands over to with
+# `exec`, and for no other process. A bare process number would not do: the first
+# process of a container is number 1.
+case "${_AFDATA_BASH_CHILD:-}" in
+  "") ;;
+  1 | "pid-$$") export _AFDATA_BASH_CHILD="pid-$$" ;;
+  *) unset _AFDATA_BASH_CHILD AFDATA_OUTPUT AFDATA_OUTPUT_TO ;;
+esac
 
 _AFDATA_ARGS_OPTION_VARS=()
 _AFDATA_ARGS_OPTION_FLAGS=()
 _AFDATA_ARGS_OPTION_VALUE_NAMES=()
 _AFDATA_ARGS_OPTION_DESCRIPTIONS=()
 _AFDATA_ARGS_OPTION_DEFAULTS=()
+_AFDATA_ARGS_OPTION_TYPES=()
+_AFDATA_ARGS_OPTION_CHOICES=()
+_AFDATA_ARGS_OPTION_ARITIES=()
+_AFDATA_ARGS_OPTION_REQUIRED=()
 _AFDATA_ARGS_FLAG_VARS=()
 _AFDATA_ARGS_FLAG_FLAGS=()
 _AFDATA_ARGS_FLAG_DESCRIPTIONS=()
@@ -27,17 +45,24 @@ _AFDATA_ARGS_POSITIONAL_DESCRIPTIONS=()
 _AFDATA_ARGS_POSITIONAL_MODES=()
 _AFDATA_ARGS_REST_NAME=""
 _AFDATA_ARGS_REST_DESCRIPTION=""
+_AFDATA_ARGS_REST_REQUIRED=false
+_AFDATA_ARGS_NONEMPTY=" "
+_AFDATA_ARGS_REGISTRY=""
+_AFDATA_ARGS_REGISTRY_DEFAULTS=()
 AFDATA_ARGS_REST=()
+AFDATA_ARGS_ACTION=""
+AFDATA_ARGS_ORDER=()
 
 afdata_cli() {
   local afdata_bin="${AFDATA_BIN:-afdata}"
   # MSYS cannot distinguish a JSON Pointer from an absolute file name.
-  # With FILE first, only that operand needs translation. Keep other native
-  # commands (including guard) on their normal argument conversion policy.
+  # With FILE first, only that operand needs translation. `text` is the same:
+  # the text itself may begin with `/`. Keep other native commands (including
+  # `file`, whose operands are all paths) on their normal argument conversion.
   case "$OSTYPE" in
     msys*)
       case "${1:-}" in
-        add|count|get|has|keys|paths|read|set|type|unset|value|values)
+        add|count|edit|get|has|keys|paths|read|set|type|unset|value|values)
           local verb="$1" file="${2:-}"
           case "$file" in
             /*) file="$(cygpath -m -- "$file")" || return ;;
@@ -48,7 +73,36 @@ afdata_cli() {
             return
           fi
           ;;
-        path) MSYS2_ARG_CONV_EXCL='*' command "$afdata_bin" "$@"; return ;;
+        text)
+          if [ "$#" -ge 3 ]; then
+            local text_verb="$2" text_file="$3"
+            case "$text_file" in
+              /*) text_file="$(cygpath -m -- "$text_file")" || return ;;
+            esac
+            shift 3
+            MSYS2_ARG_CONV_EXCL='*' command "$afdata_bin" text "$text_verb" "$text_file" "$@"
+            return
+          fi
+          ;;
+        # The arguments `cli` judges belong to the script, unconverted.
+        cli|path) MSYS2_ARG_CONV_EXCL='*' command "$afdata_bin" "$@"; return ;;
+        # These may name files as well; `=` tells their pointers from them.
+        emit|lint|render|object|array)
+          local joined=() kept="${MSYS2_ARG_CONV_EXCL:-}"
+          while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
+            if [ "$1" = --foreign-at ] && [ "$#" -ge 2 ]; then
+              joined+=("--foreign-at=$2")
+              shift 2
+            else
+              joined+=("$1")
+              shift
+            fi
+          done
+          # A lone `*` already excludes everything, and means so only alone.
+          [ "$kept" = '*' ] || kept="${kept:+$kept;}--foreign-at="
+          MSYS2_ARG_CONV_EXCL="$kept" command "$afdata_bin" "${joined[@]}" "$@"
+          return
+          ;;
       esac
       ;;
   esac
@@ -61,8 +115,7 @@ afdata_cli() {
 #
 # A script that called afdata_args_raw_output writes a bare value on stdout
 # itself, so every event goes to stderr and the inherited AFDATA_OUTPUT_TO is
-# ignored. The state is deliberately not exported: a child script is an
-# ordinary kit script.
+# ignored. The state is not exported: a child script is an ordinary kit script.
 _AFDATA_RAW_OUTPUT=false
 
 _afdata_raw_output() {
@@ -72,6 +125,25 @@ _afdata_raw_output() {
 # A non-negative whole number of seconds.
 _afdata_seconds_valid() {
   [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+# A process number. The target of a signal is one, or `-` and one for a whole
+# group. An unset variable leaves neither, and 0 and -1 would reach this script's
+# own group and every process of the user.
+_afdata_pid_valid() {
+  [[ "$1" =~ ^[1-9][0-9]*$ ]]
+}
+
+_afdata_target_valid() {
+  [ "$1" != -1 ] && _afdata_pid_valid "${1#-}"
+}
+
+# The name of a signal, with or without SIG. EXIT is a trap, not a signal.
+_afdata_signal_valid() {
+  local _afdata_internal_number
+  [[ "$1" =~ ^[A-Za-z] ]] || return 1
+  _afdata_internal_number="$(kill -l "$1" 2>/dev/null)" || return 1
+  [ "$_afdata_internal_number" != 0 ]
 }
 
 _afdata_emit() {
@@ -88,83 +160,193 @@ _afdata_emit() {
     "$@"
 }
 
+# Every event helper passes the options of `afdata emit` on after its own
+# arguments. More payload members are each a `--field NAME` and one typed value
+# in the spelling `afdata object` uses:
+#
+#     afdata_log info "Copied files" --field target --text="$dir" --field files --json="$n"
+#
+# Join a value from a variable with `=`: one that starts with `-` is refused
+# after a space, where it could be an option.
+#
+# Give a value its own field rather than writing it into the message: a reader
+# gets it by name and type, and a `_secret` name is masked.
+#
+# The names are listed, because a message or a hint may begin with `--` too. The
+# end-to-end test holds both lists to what `afdata emit` declares.
+_afdata_is_event_option() {
+  case "$1" in
+    --field | --trace | --timestamp-now | --secret-name | --url-name) return 0 ;;
+    --foreign-at | --max-input-bytes | --hint | --retryable) return 0 ;;
+    --field=* | --trace=* | --secret-name=* | --url-name=*) return 0 ;;
+    --foreign-at=* | --max-input-bytes=* | --hint=* | --retryable=*) return 0 ;;
+  esac
+  return 1
+}
+
+_afdata_is_value_option() {
+  case "$1" in
+    --text | --text-file | --text-fd | --text-env) return 0 ;;
+    --json | --json-file | --json-fd | --json-env) return 0 ;;
+    --text=* | --text-file=* | --text-fd=* | --text-env=*) return 0 ;;
+    --json=* | --json-file=* | --json-fd=* | --json-env=*) return 0 ;;
+  esac
+  return 1
+}
+
+# What follows a helper's own arguments is nothing, or starts with an option.
+_afdata_options_valid() {
+  [ "$#" -eq 0 ] || _afdata_is_event_option "$1"
+}
+
 afdata_log() {
-  if [ "$#" -ne 2 ] || [ -z "$2" ]; then
+  local usage="usage: afdata_log <debug|info|warn|error> <MESSAGE> [--field <NAME> <VALUE>]... [EMIT OPTION]..."
+  if [ "$#" -lt 2 ] || [ -z "$2" ] || ! _afdata_options_valid "${@:3}"; then
     _afdata_function_error \
-      "afdata_log requires LEVEL and a nonempty MESSAGE" \
-      "usage: afdata_log <debug|info|warn|error> <MESSAGE>"
+      "afdata_log requires LEVEL and a nonempty MESSAGE, then only emit options such as --field" \
+      "$usage"
     return 2
   fi
-  case "$1" in
+  local level="$1" message="$2"
+  shift 2
+  case "$level" in
     debug | info | warn | error) ;;
     *)
       _afdata_function_error \
         "afdata_log LEVEL must be debug, info, warn, or error" \
-        "usage: afdata_log <debug|info|warn|error> <MESSAGE>"
+        "$usage"
       return 2
       ;;
   esac
-  _afdata_emit log -- "$1" "$2"
+  _afdata_emit log "$@" -- "$level" "$message"
 }
 
-afdata_result() {
+# Emit one progress event. How far the work is goes in fields that name what
+# they count, such as `--field done_bytes --json="$n"`.
+afdata_progress() {
+  if [ "$#" -lt 1 ] || [ -z "$1" ] || ! _afdata_options_valid "${@:2}"; then
+    _afdata_function_error \
+      "afdata_progress requires a nonempty MESSAGE, then only emit options such as --field" \
+      "usage: afdata_progress <MESSAGE> [--field <NAME> <VALUE>]... [EMIT OPTION]..."
+    return 2
+  fi
+  local message="$1"
+  shift
+  _afdata_emit progress "$@" -- "$message"
+}
+
+# Emit an event whose payload is one value: KIND, then a MESSAGE or one typed
+# value, with the options of `afdata emit`.
+_afdata_value_event() {
+  local kind="$1" name="afdata_$1" child=false under="" take
+  local value=() options=()
+  shift
   if _afdata_raw_output; then
     _afdata_function_error \
-      "afdata_result is not available in a raw-output script" \
+      "$name is not available in a raw-output script" \
       "write the bare value with printf '%s' instead"
     return 2
   fi
-  # A lone `--json` is a payload left out, not a message spelled `--json`.
-  if ! { [ "$#" -eq 1 ] && [ -n "$1" ] && [ "$1" != "--json" ]; } \
-    && ! { [ "$#" -eq 2 ] && [ "$1" = "--json" ] && [ -n "$2" ]; }; then
+  # A child invoked through afdata_call participates in its parent's event
+  # stream. The outermost script owns the unique terminal result, so a
+  # successful child completion is diagnostic rather than terminal.
+  if [ "$kind" = result ] && [ -n "${_AFDATA_BASH_CHILD:-}" ]; then
+    child=true
+  fi
+  if [ -n "${1:-}" ] && ! _afdata_is_value_option "$1" && ! _afdata_is_event_option "$1" \
+    && _afdata_options_valid "${@:2}"; then
+    if [ "$child" = true ]; then
+      afdata_log info "$@"
+    else
+      _afdata_emit "$kind" "${@:2}" -- "$1"
+    fi
+    return
+  fi
+  if [ -n "${1:-}" ] && { _afdata_is_value_option "$1" || _afdata_is_event_option "$1"; }; then
+    # In a child's log the value is the member `result`, so the value goes right
+    # after that name and a region of it starts below there.
+    [ "$child" = false ] || under=/result
+    while [ "$#" -gt 0 ]; do
+      take=2
+      case "$1" in
+        --timestamp-now | --*=*) take=1 ;;
+        --*) ;;
+        *) take=1 ;;
+      esac
+      [ "$take" -le "$#" ] || take=1
+      if _afdata_is_value_option "$1"; then
+        # A second value, or an option left without its operand, is an error.
+        if [ "${#value[@]}" -gt 0 ] || { [ "$take" -eq 1 ] && [ "${1#*=}" = "$1" ]; }; then
+          value=()
+          break
+        fi
+        value=("${@:1:take}")
+      elif [ "$1" = --foreign-at ] && [ "$take" -eq 2 ]; then
+        options+=("--foreign-at=$under$2")
+      elif [ "${1#--foreign-at=}" != "$1" ]; then
+        options+=("--foreign-at=$under${1#--foreign-at=}")
+      else
+        options+=("${@:1:take}")
+      fi
+      shift "$take"
+    done
+  fi
+  if [ "${#value[@]}" -eq 0 ]; then
     _afdata_function_error \
-      "afdata_result requires a nonempty MESSAGE or --json JSON" \
-      "usage: afdata_result <MESSAGE> | --json <JSON>"
+      "$name requires a nonempty MESSAGE or one typed value such as --json JSON" \
+      "usage: $name <MESSAGE | --text <TEXT> | --json <JSON> | --text-file <FILE> | --json-file <FILE> | --text-fd <N> | --json-fd <N> | --text-env <VAR> | --json-env <VAR>> [EMIT OPTION]..."
     return 2
   fi
-  # A child invoked through afdata_call participates in its parent's finite
-  # event stream. The outermost script owns the unique terminal result, so a
-  # successful child completion is diagnostic rather than terminal.
-  if [ "${_AFDATA_BASH_CHILD:-0}" = "1" ]; then
-    if [ "$#" -eq 2 ]; then
-      # Redact the structured payload before demoting it to diagnostic text.
-      # Never interpolate the caller's raw JSON into a log message.
-      local child_result
-      # Split, not stdout: a rejected payload's error event must reach stderr
-      # rather than vanish into the discarded capture.
-      child_result="$(afdata_cli emit result --json="$2" --output json --output-to split)" || return $?
-      afdata_log info "$child_result"
-    else
-      afdata_log info "$1"
-    fi
-    return $?
-  fi
-  if [ "$#" -eq 2 ]; then
-    _afdata_emit result --json="$2"
+  if [ "$child" = true ]; then
+    _afdata_emit log --field result "${value[@]}" ${options[@]+"${options[@]}"} -- info "child result"
   else
-    _afdata_emit result -- "$1"
+    _afdata_emit "$kind" "${value[@]}" ${options[@]+"${options[@]}"}
   fi
 }
 
+# Emit one piece of the output, for a script whose output is a sequence: rows,
+# pages, notifications. It goes where the result goes, and a child's data stays
+# data under afdata_call, because the reader would miss it. What the reader can
+# do without is afdata_progress. One afdata_result still ends the stream.
+afdata_data() {
+  _afdata_value_event data "$@"
+}
+
+afdata_result() {
+  _afdata_value_event result "$@"
+}
+
 afdata_error() {
-  if [ "$#" -lt 2 ] || [ "$#" -gt 3 ] || [ -z "$1" ] || [ -z "$2" ] \
-    || { [ "$#" -eq 3 ] && [ -z "$3" ]; }; then
+  local hint="" code="${1:-}" message="${2:-}"
+  local valid=true
+  if [ "$#" -lt 2 ] || [ -z "$code" ] || [ -z "$message" ]; then
+    valid=false
+  else
+    shift 2
+    if [ "$#" -gt 0 ] && ! _afdata_is_event_option "$1"; then
+      hint="$1"
+      [ -n "$hint" ] || valid=false
+      shift
+    fi
+    _afdata_options_valid "$@" || valid=false
+  fi
+  if [ "$valid" = false ]; then
     _afdata_function_error \
-      "afdata_error requires nonempty CODE and MESSAGE and accepts a nonempty HINT" \
-      "usage: afdata_error <CODE> <MESSAGE> [HINT]"
+      "afdata_error requires nonempty CODE and MESSAGE and accepts a nonempty HINT, then emit options such as --field" \
+      "usage: afdata_error <CODE> <MESSAGE> [HINT] [--field <NAME> <VALUE>]... [EMIT OPTION]..."
     return 2
   fi
-  if [ "$#" -eq 3 ]; then
-    _afdata_emit error --hint="$3" -- "$1" "$2"
+  if [ -n "$hint" ]; then
+    _afdata_emit error --hint="$hint" "$@" -- "$code" "$message"
   else
-    _afdata_emit error -- "$1" "$2"
+    _afdata_emit error "$@" -- "$code" "$message"
   fi
 }
 
 _afdata_function_error() {
   local message="$1"
   local hint="$2"
-  if ! _afdata_emit error --hint="$hint" -- cli_error "$message"; then
+  if ! _afdata_emit error --hint="$hint" --retryable=false -- cli_error "$message"; then
     :
   fi
   return 2
@@ -173,7 +355,7 @@ _afdata_function_error() {
 # Read an enumeration into a Bash array: afdata_into ARRAY_NAME VERB ARGS...
 #
 # VERB is values, keys or paths; ARGS are that verb's own arguments, and
-# `--null` is added here. Use it as a plain command, never inside `$(...)`:
+# `--nul` is added here. Use it as a plain command, never inside `$(...)`:
 #
 #     afdata_into names values "$file" /name --each /items --missing-ok
 #
@@ -219,8 +401,8 @@ afdata_into() {
   _afdata_internal_tmp="$(mktemp)" || return 1
   # Keep a leading option and its argument together, including a bare --.
   case "$1" in
-    -?*) set -- --null "$@" ;;
-    *) set -- "$1" --null "${@:2}" ;;
+    -?*) set -- --nul "$@" ;;
+    *) set -- "$1" --nul "${@:2}" ;;
   esac
   afdata_cli "$_afdata_internal_verb" "$@" > "$_afdata_internal_tmp" \
     || _afdata_internal_status=$?
@@ -233,85 +415,10 @@ afdata_into() {
   return "$_afdata_internal_status"
 }
 
-# Return one checked portable segment as shell text, or propagate the CLI error.
-afdata_slug_generate() {
-  if [ "$#" -ne 1 ]; then
-    _afdata_function_error "afdata_slug_generate requires one text value" \
-      "usage: afdata_slug_generate TEXT"
-    return 2
-  fi
-  local _afdata_internal_event
-  _afdata_internal_event="$(afdata_cli slug generate --output json --output-to split -- "$1")" || return
-  # Git Bash would rewrite the pointer as a path; this call names no file.
-  afdata_cli value - --input-format json /result/value_slug <<<"$_afdata_internal_event"
-}
-
-afdata_slug_validate() {
-  if [ "$#" -ne 1 ]; then
-    _afdata_function_error "afdata_slug_validate requires one path segment" \
-      "usage: afdata_slug_validate VALUE"
-    return 2
-  fi
-  afdata_cli slug validate --output json --output-to split -- "$1" >/dev/null
-}
-
-# Remove one path, but only after `guard` has approved it.
-#
-# Exists because the obvious spelling cannot be made to fail loudly:
-#
-#     rm -rf -- "$(afdata guard tmp_path "$dir")"    # do not write this
-#
-# In an argument position the guard's exit status is discarded, and `rm -f` is
-# defined to exit 0 when its operand names nothing — so a rejected value leaves
-# the target untouched (which is the point of the guard) while the script runs
-# on as though the removal had succeeded. That is not a platform quirk to route
-# around: `-f` suppressing "it wasn't there" is what `-f` means.
-#
-# As a command, this function's exit status *is* the guard's, so `set -e` stops
-# on a rejection. The verb stays in Bash; afdata only ever reads and validates.
-#
-# TYPE and any --under ROOT are forwarded to `guard` untouched, so the call
-# reads exactly like the guard it wraps and this kit never has a second opinion
-# about the vocabulary:
-#
-#     afdata_remove tmp_path "$work_dir"
-#     afdata_remove path "$out_dir/$name" --under "$out_dir"
-#
-# Removing a path that does not exist succeeds, matching `rm -rf`, so repeated
-# cleanup is idempotent. Callers that clean up several paths in one EXIT trap
-# should decide explicitly what a rejection means: under `set -e` the first
-# failure aborts the trap and later paths are never reached, so append `|| :`
-# to each call when every path must be attempted.
-afdata_remove() {
-  # --quiet is a leading option: it silences the guard's rejection event so a
-  # cleanup run inside an asserted stream adds nothing to it. The status is
-  # unchanged, so a rejection still stops a `set -e` script.
-  local _afdata_internal_quiet=false
-  if [ "${1:-}" = "--quiet" ]; then
-    _afdata_internal_quiet=true
-    shift
-  fi
-  if [ "$#" -lt 2 ]; then
-    _afdata_function_error \
-      "afdata_remove requires TYPE and VALUE" \
-      "usage: afdata_remove [--quiet] <path|tmp_path|cwd_path> <VALUE> [--under <ROOT>]"
-    return 2
-  fi
-  # Declared separately: `local target="$(...)"` would make `local` the command
-  # whose status the shell sees, masking the very exit code this exists to keep.
-  local _afdata_internal_target
-  if [ "$_afdata_internal_quiet" = true ]; then
-    _afdata_internal_target="$(afdata_cli guard "$@" 2>/dev/null)" || return
-  else
-    _afdata_internal_target="$(afdata_cli guard "$@")" || return
-  fi
-  rm -rf -- "$_afdata_internal_target"
-}
-
 # Create a temporary file (or directory with -d) under $TMPDIR, store its path
 # in the variable named VAR, and remove it when the shell exits.
 #
-# The path goes through `guard tmp_path` before anything trusts it: a $TMPDIR
+# The path goes through `file guard --under-tmp` before anything trusts it: a $TMPDIR
 # that resolves outside the platform temp area is reported as
 # `tmpdir_outside_platform_temp` (and the file just created is deleted), so the
 # later cleanup can never be the first place that discovers it.
@@ -327,7 +434,7 @@ _afdata_cleanup_tmp() {
   local _afdata_internal_path
   # `${arr[@]+...}` keeps an empty array valid under `set -u` on Bash 3.2.
   for _afdata_internal_path in ${_AFDATA_TMP_PATHS[@]+"${_AFDATA_TMP_PATHS[@]}"}; do
-    afdata_remove --quiet tmp_path "$_afdata_internal_path" || :
+    afdata_cli file remove --under-tmp -- "$_afdata_internal_path" >/dev/null 2>&1 || :
   done
   _AFDATA_TMP_PATHS=()
 }
@@ -351,19 +458,30 @@ afdata_mktemp() {
     return 2
   fi
   local _afdata_internal_var="$1" _afdata_internal_path
+  local _afdata_internal_refusal _afdata_internal_status=0
   if [ "$_afdata_internal_dir" = true ]; then
     _afdata_internal_path="$(mktemp -d "${TMPDIR:-/tmp}/afdata.XXXXXX")" || return
   else
     _afdata_internal_path="$(mktemp "${TMPDIR:-/tmp}/afdata.XXXXXX")" || return
   fi
-  if ! afdata_cli guard tmp_path "$_afdata_internal_path" >/dev/null 2>&1; then
+  _afdata_internal_refusal="$(
+    afdata_cli file guard --under-tmp -- "$_afdata_internal_path" 2>&1 >/dev/null
+  )" || _afdata_internal_status=$?
+  if [ "$_afdata_internal_status" -ne 0 ]; then
     # mktemp created it a moment ago, so deleting it directly is not the
-    # unguarded removal afdata_remove exists to prevent.
+    # removal of an unchecked path that `file remove` exists to prevent.
     rm -rf -- "$_afdata_internal_path"
-    afdata_error tmpdir_outside_platform_temp \
-      "\$TMPDIR resolves outside the platform temp area that guard tmp_path accepts" \
-      "unset TMPDIR, or point it back inside the system temp area" || :
-    return 1
+    case "$_afdata_internal_refusal" in
+      *'"guard_outside_containment"'*)
+        afdata_error tmpdir_outside_platform_temp \
+          "\$TMPDIR resolves outside the platform temp area that --under-tmp accepts" \
+          "unset TMPDIR, or point it back inside the system temp area" || :
+        return 1
+        ;;
+    esac
+    # Anything else, such as no afdata to ask, speaks for itself.
+    printf '%s\n' "$_afdata_internal_refusal" >&2
+    return "$_afdata_internal_status"
   fi
   _AFDATA_TMP_PATHS+=("$_afdata_internal_path")
   _afdata_attach_tmp_trap
@@ -390,6 +508,29 @@ _afdata_attach_tmp_trap() {
 _afdata_cleanup_tmp' EXIT
 }
 
+# Bash ignores errexit in all of a command it tests, so `if "$@"` would let a
+# shell function carry on past its own failures and end well. A runner that needs
+# the status turns errexit off here, runs COMMAND in a subshell that turns it
+# on again, and takes `$?`. Both halves work on the caller's locals
+# _afdata_internal_errexit and _afdata_internal_err_trap.
+_afdata_errexit_suspend() {
+  _afdata_internal_errexit=false
+  case "$-" in *e*) _afdata_internal_errexit=true ;; esac
+  # Under errtrace an ERR trap would fire for the status being taken.
+  _afdata_internal_err_trap="$(trap -p ERR)"
+  trap - ERR
+  set +e
+}
+
+_afdata_errexit_resume() {
+  if [ -n "$_afdata_internal_err_trap" ]; then
+    eval "$_afdata_internal_err_trap"
+  fi
+  if [ "$_afdata_internal_errexit" = true ]; then
+    set -e
+  fi
+}
+
 # Run COMMAND with stdout in the variable named OUT_VAR, stderr in ERR_VAR (the
 # literal &1 merges it into OUT_VAR, the convention afdata_spawn uses) and its
 # exit status in STATUS_VAR, and return 0 whatever the command did, so
@@ -400,11 +541,11 @@ _afdata_cleanup_tmp' EXIT
 #     [ "$status" -eq 3 ] || fail "..."
 #     afdata_try out '&1' status some-command --flag
 #
-# The three names must differ. COMMAND runs in a subshell (command
-# substitution), so a shell function's variable assignments do not reach the
-# caller. Returns 2 on a usage error.
+# The three names must differ. COMMAND runs in a subshell, so a shell function
+# stops at its first failure under `set -e`, and its variable assignments do not
+# reach the caller. Returns 2 on a usage error.
 afdata_try() {
-  if [ "$#" -lt 4 ]; then
+  if [ "$#" -lt 4 ] || [ -z "$4" ]; then
     _afdata_function_error \
       "afdata_try requires OUT_VAR, ERR_VAR, STATUS_VAR and a command" \
       "usage: afdata_try <OUT_VAR> <ERR_VAR|&1> <STATUS_VAR> COMMAND [ARG ...]"
@@ -421,22 +562,20 @@ afdata_try() {
   local _afdata_internal_out_var="$1" _afdata_internal_err_var="$2"
   local _afdata_internal_status_var="$3"
   local _afdata_internal_out _afdata_internal_err="" _afdata_internal_status
-  local _afdata_internal_errfile=""
+  local _afdata_internal_errfile="" _afdata_internal_errexit _afdata_internal_err_trap
   shift 3
   if [ "$_afdata_internal_err_var" = "&1" ]; then
-    if _afdata_internal_out="$("$@" 2>&1)"; then
-      _afdata_internal_status=0
-    else
-      _afdata_internal_status=$?
-    fi
+    _afdata_errexit_suspend
+    _afdata_internal_out="$(_afdata_errexit_resume; "$@" 2>&1)"
+    _afdata_internal_status=$?
+    _afdata_errexit_resume
   else
     # Stderr goes through a file so stdout and stderr are two captures.
     _afdata_internal_errfile="$(mktemp "${TMPDIR:-/tmp}/afdata-try.XXXXXX")" || return $?
-    if _afdata_internal_out="$("$@" 2>"$_afdata_internal_errfile")"; then
-      _afdata_internal_status=0
-    else
-      _afdata_internal_status=$?
-    fi
+    _afdata_errexit_suspend
+    _afdata_internal_out="$(_afdata_errexit_resume; "$@" 2>"$_afdata_internal_errfile")"
+    _afdata_internal_status=$?
+    _afdata_errexit_resume
     _afdata_internal_err="$(cat "$_afdata_internal_errfile")" || {
       _afdata_internal_status=$?
       rm -f "$_afdata_internal_errfile"
@@ -452,407 +591,33 @@ afdata_try() {
   return 0
 }
 
-# Name the platform's own trash entry point, or fail. Never invents one, and
-# never falls back to a real delete: the whole value of the verb below is that
-# it is reversible, and a silent downgrade would be the exact shape this kit
-# exists to remove — a failure wearing success's clothes.
-#
-# Windows is decided first and by the shell it is running under, not by what is
-# on PATH. It ships no trash command at all, so its entry point is PowerShell
-# driving the same shell operation Explorer performs; and an MSYS distribution
-# may well carry `trash-put`, which would write a freedesktop trash directory
-# under $HOME that Explorer neither lists nor restores from. A trash can nobody
-# can open is not the reversibility this verb promises, so the Unix entries are
-# not consulted there.
-_afdata_trash_command() {
-  case "${OSTYPE:-}" in
-    msys | cygwin | win32)
-      if command -v powershell >/dev/null 2>&1; then
-        printf 'powershell'
-      elif command -v pwsh >/dev/null 2>&1; then
-        printf 'pwsh'
-      else
-        return 1
-      fi
-      return 0
-      ;;
-  esac
-  if command -v trash >/dev/null 2>&1; then
-    printf 'trash'
-  elif command -v gio >/dev/null 2>&1; then
-    printf 'gio'
-  elif command -v trash-put >/dev/null 2>&1; then
-    printf 'trash-put'
-  else
-    return 1
-  fi
-}
-
-# The Windows entry point, which had to be assembled by hand rather than named.
-#
-# Windows ships no trash command, and the obvious PowerShell recipe is actively
-# wrong: `Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(...,
-# SendToRecycleBin)` was measured on Windows 11 deleting outright — nothing
-# reached the Recycle Bin at all — in precisely the sessions a script runs in,
-# where no desktop exists. It reports success while doing the irreversible
-# thing, which is the one failure this verb exists to prevent, so it is not used
-# here. IFileOperation is the interface Explorer itself drives, and it recycles
-# from a session with no desktop.
-#
-# Nothing about the Recycle Bin is reimplemented: placement, naming collisions,
-# expiry and the "put back" record stay the shell's contract, exactly as they
-# stay the desktop's on the other platforms.
-#
-# What Windows provides no call for is *failing* when it cannot recycle. Every
-# route that cannot reach the bin deletes the entry permanently and reports
-# success — a UNC path, a network drive, the per-volume NukeOnDelete switch, the
-# NoRecycleFiles policy, and an entry larger than the bin's quota, each measured
-# on a real host rather than reasoned about. So each is decided before anything
-# is touched. `trash`, `gio trash` and `trash-put` fail closed by themselves;
-# this is the same guarantee, assembled out of the parts Windows does give.
-#
-# Exit codes: 10 refused and nothing touched; 11 the operation failed and the
-# entry is as it was; 12 the entry is gone but never reached the bin, which
-# means the guarantee broke and saying so loudly is all that is left to do.
-#
-# The script is handed over as a file rather than on stdin, and the operand
-# travels in the environment so that neither shell's quoting rules have to be
-# reasoned about for a path that will routinely hold spaces and backslashes.
-# `-Command -` was measured doing the one thing this verb may not do: PowerShell
-# executes a piped script as it reads it, and on reaching the end it silently
-# discarded the trailing statements — the recycle among them — and exited 0.
-# A script that cannot be parsed in full has to fail loudly, which is what
-# `-File` does, and the token below covers anything that manages not to.
-_afdata_trash_windows() {
-  local _afdata_internal_dir _afdata_internal_script
-  local _afdata_internal_native _afdata_internal_status
-  _afdata_internal_dir="$(mktemp -d)" || return 1
-  _afdata_internal_script="$_afdata_internal_dir/trash.ps1"
-  cat > "$_afdata_internal_script" <<'AFDATA_TRASH_POWERSHELL'
-$ErrorActionPreference = 'Stop'
-$target = $env:AFDATA_TRASH_TARGET
-
-# stdout carries the one line a caller turns into an AFDATA error; the exit code
-# says which error it is.
-function Deny([int]$code, [string]$reason) {
-  [Console]::Out.Write($reason)
-  exit $code
-}
-
-# `guard` prints what canonicalization produces, and on Windows that carries the
-# `\\?\` extended-length prefix. It is a genuine path — the shell's file tests,
-# `rm` and .NET all accept it — but its leading backslashes read as UNC, and the
-# shell's own item API does not take the prefixed form. So it is unwrapped here,
-# before anything looks at the root. `\\?\UNC\server\share` is the real UNC
-# spelling wearing the same prefix, and stays refused.
-if ($target.StartsWith('\\?\')) {
-  if ($target.StartsWith('\\?\UNC\')) {
-    Deny 10 "a UNC path has no Recycle Bin: $target"
-  }
-  $target = $target.Substring(4)
-}
-
-$root = [System.IO.Path]::GetPathRoot($target)
-if (-not $root -or $root.StartsWith('\\')) {
-  Deny 10 "a UNC path has no Recycle Bin: $target"
-}
-$drive = New-Object System.IO.DriveInfo $root
-if ($drive.DriveType -ne [System.IO.DriveType]::Fixed) {
-  Deny 10 "$root is a $($drive.DriveType) drive, and only a fixed drive recycles"
-}
-foreach ($hive in 'HKCU:', 'HKLM:') {
-  $policy = Get-ItemProperty -ErrorAction SilentlyContinue -Name NoRecycleFiles `
-    -Path "$hive\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
-  if ($policy -and $policy.NoRecycleFiles -eq 1) {
-    Deny 10 'the NoRecycleFiles policy switches the Recycle Bin off on this host'
-  }
-}
-
-# The per-volume settings are keyed by the volume's GUID, so a GUID that will
-# not resolve means they cannot be read — and a guarantee that cannot be checked
-# is refused rather than assumed.
-$volumeId = $null
-try { $volumeId = (Get-Volume -DriveLetter $root.Substring(0, 1)).UniqueId } catch {
-  try {
-    $volumeId = (Get-CimInstance -ErrorAction Stop -ClassName Win32_Volume `
-      -Filter ("DriveLetter='{0}:'" -f $root.Substring(0, 1))).DeviceID
-  } catch {}
-}
-if (-not ($volumeId -match '(\{[0-9a-fA-F-]+\})')) {
-  Deny 10 "cannot identify the volume behind $root, so its Recycle Bin settings cannot be read"
-}
-$settings = Get-ItemProperty -ErrorAction SilentlyContinue `
-  -Path ('HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\' + $Matches[1])
-if ($settings -and $settings.NukeOnDelete -eq 1) {
-  Deny 10 "the Recycle Bin is switched off for $root (NukeOnDelete)"
-}
-
-# An entry bigger than the bin's quota is deleted outright, so it is measured
-# first. The walk stops the moment the limit is passed, and a subtree that
-# cannot be read is left for the operation itself to fail on.
-if ($settings -and $null -ne $settings.MaxCapacity) {
-  $limit = [int64]$settings.MaxCapacity * 1MB
-  $size = 0
-  try {
-    if (Test-Path -LiteralPath $target -PathType Container) {
-      foreach ($file in [System.IO.Directory]::EnumerateFiles($target, '*', [System.IO.SearchOption]::AllDirectories)) {
-        $size += (New-Object System.IO.FileInfo $file).Length
-        if ($size -gt $limit) { break }
-      }
-    } else {
-      $size = (New-Object System.IO.FileInfo $target).Length
-    }
-  } catch {}
-  if ($size -gt $limit) {
-    # A quota of zero is a real setting and means the bin holds nothing at all —
-    # measured deleting outright rather than recycling — so it is refused like
-    # any other oversize entry, but saying "0MB against a 0MB limit" would read
-    # as a bug in this check rather than as the volume's configuration.
-    if ($limit -eq 0) {
-      Deny 10 "the Recycle Bin on $root is set to hold nothing (MaxCapacity is 0)"
-    }
-    Deny 10 ("$target is larger than the Recycle Bin on $root will hold (" +
-      [int64]($size / 1MB) + "MB against a " + $settings.MaxCapacity + "MB limit)")
-  }
-}
-
-try {
-  Add-Type -Language CSharp -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-
-namespace Afdata
-{
-    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    public interface IShellItem
-    {
-        void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
-        void GetParent(out IShellItem ppsi);
-        void GetDisplayName(uint sigdnName, out IntPtr ppszName);
-        void GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
-        void Compare(IShellItem psi, uint hint, out int piOrder);
-    }
-
-    // Every method ahead of DeleteItem is declared even though none is called:
-    // the declaration order is the vtable, and a shorter interface would call
-    // whatever happens to sit in DeleteItem's slot.
-    [ComImport, Guid("947aab5f-0a5c-4c13-b4d6-4bf7836fc9f8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    public interface IFileOperation
-    {
-        void Advise(IntPtr sink, out uint cookie);
-        void Unadvise(uint cookie);
-        void SetOperationFlags(uint flags);
-        void SetProgressMessage([MarshalAs(UnmanagedType.LPWStr)] string message);
-        void SetProgressDialog(IntPtr popd);
-        void SetProperties(IntPtr array);
-        void SetOwnerWindow(IntPtr owner);
-        void ApplyPropertiesToItem(IShellItem item);
-        void ApplyPropertiesToItems(object items);
-        void RenameItem(IShellItem item, [MarshalAs(UnmanagedType.LPWStr)] string newName, IntPtr sink);
-        void RenameItems(object items, [MarshalAs(UnmanagedType.LPWStr)] string newName);
-        void MoveItem(IShellItem item, IShellItem destination, [MarshalAs(UnmanagedType.LPWStr)] string newName, IntPtr sink);
-        void MoveItems(object items, IShellItem destination);
-        void CopyItem(IShellItem item, IShellItem destination, [MarshalAs(UnmanagedType.LPWStr)] string copyName, IntPtr sink);
-        void CopyItems(object items, IShellItem destination);
-        void DeleteItem(IShellItem item, IntPtr sink);
-        void DeleteItems(object items);
-        void NewItem(IShellItem destination, uint attributes, [MarshalAs(UnmanagedType.LPWStr)] string name, [MarshalAs(UnmanagedType.LPWStr)] string templateName, IntPtr sink);
-        void PerformOperations();
-        void GetAnyOperationsAborted([MarshalAs(UnmanagedType.Bool)] out bool aborted);
-    }
-
-    public static class Trash
-    {
-        [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
-        private static extern void SHCreateItemFromParsingName(
-            [MarshalAs(UnmanagedType.LPWStr)] string path, IntPtr bindContext, ref Guid riid,
-            [MarshalAs(UnmanagedType.Interface)] out IShellItem item);
-
-        public static bool Recycle(string path, uint flags)
-        {
-            IFileOperation operation = (IFileOperation)Activator.CreateInstance(
-                Type.GetTypeFromCLSID(new Guid("3ad05575-8857-4850-9277-11b85bdb8e09")));
-            operation.SetOperationFlags(flags);
-            Guid itemId = new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE");
-            IShellItem item;
-            SHCreateItemFromParsingName(path, IntPtr.Zero, ref itemId, out item);
-            operation.DeleteItem(item, IntPtr.Zero);
-            operation.PerformOperations();
-            bool aborted;
-            operation.GetAnyOperationsAborted(out aborted);
-            return !aborted;
-        }
-    }
-}
-'@
-} catch {
-  Deny 10 'this PowerShell cannot compile the shell interop, so it cannot reach the Recycle Bin'
-}
-
-# Whether the entry really went to the bin is settled by the bin's own directory
-# on this volume gaining something — the same evidence a person restoring the
-# entry would go by, and independent of anything the API chooses to report.
-$sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
-$binDir = Join-Path (Join-Path $root '$Recycle.Bin') $sid
-function Get-BinEntryCount {
-  if (Test-Path -LiteralPath $binDir) {
-    return @(Get-ChildItem -LiteralPath $binDir -Force -ErrorAction SilentlyContinue).Count
-  }
-  return 0
-}
-$before = Get-BinEntryCount
-
-# FOF_NO_UI keeps a dialog from ever being drawn, which matters most where there
-# is no desktop to draw one on; FOF_ALLOWUNDO is what asks for the bin.
-if (-not [Afdata.Trash]::Recycle($target, (0x0614 -bor 0x0040))) {
-  [Console]::Error.Write("the shell aborted trashing $target, which has been left alone")
-  exit 11
-}
-if (Test-Path -LiteralPath $target) {
-  [Console]::Error.Write("the shell reported no error, but $target is still on disk")
-  exit 11
-}
-if ((Get-BinEntryCount) -le $before) {
-  Deny 12 "$target was deleted, but nothing arrived in the Recycle Bin on $root"
-}
-# Printed as the last act of the script, so a caller can tell "ran to the end"
-# from "stopped somewhere and exited 0".
-[Console]::Out.Write('AFDATA-TRASH-OK')
-AFDATA_TRASH_POWERSHELL
-  # PowerShell reads a native path; the kit is running under a shell that hands
-  # out POSIX ones.
-  _afdata_internal_native="$(cygpath -w "$_afdata_internal_script")" || {
-    rm -rf -- "$_afdata_internal_dir"
-    return 1
-  }
-  _afdata_internal_status=0
-  AFDATA_TRASH_TARGET="$2" command "$1" \
-    -NoProfile -NonInteractive -ExecutionPolicy Bypass \
-    -File "$_afdata_internal_native" || _afdata_internal_status=$?
-  # This kit's own scratch file, created by mktemp two lines above and named by
-  # nothing the caller supplied, so it is removed rather than routed through the
-  # guard that exists for operands a caller can influence.
-  rm -rf -- "$_afdata_internal_dir"
-  return "$_afdata_internal_status"
-}
-
-# Move one guarded path to the platform's trash instead of deleting it.
-#
-# Same call shape as afdata_remove, and for the same reason: the guard's exit
-# status lands in this function's, not in an argument position. Which of the two
-# to use is the caller's decision, made in the source rather than guessed at
-# runtime — build output and mktemp scratch belong to afdata_remove, a person's
-# own files to this. Do not reach for it to clean temporary directories: they
-# are meant to disappear, and trashing every build's scratch space fills the
-# trash by the gigabyte with things nobody will ever restore.
-#
-# Where a trash exists, the system owns it — expiry, restore, and the "put back"
-# metadata are the desktop's job, not this kit's, which is what keeps the
-# reversible verb free of any state afdata would have to maintain.
-#
-# Where none exists — a container, a CI runner, a headless host — this fails
-# with `trash_unavailable` rather than deleting. A caller that must proceed
-# there wants afdata_remove and should say so. The same code covers a host that
-# has a trash which this particular target cannot reach, because the caller's
-# answer to both is the same one.
-#
-# Removing a path that is already gone succeeds, matching afdata_remove, so
-# repeated cleanup stays idempotent.
-afdata_trash() {
-  if [ "$#" -lt 2 ]; then
-    _afdata_function_error \
-      "afdata_trash requires TYPE and VALUE" \
-      "usage: afdata_trash <path|tmp_path|cwd_path> <VALUE> [--under <ROOT>]"
-    return 2
-  fi
-
-  local _afdata_internal_target _afdata_internal_trash
-  local _afdata_internal_reason _afdata_internal_status
-  _afdata_internal_target="$(afdata_cli guard "$@")" || return
-
-  # `-L` as well as `-e`: a dangling symlink is a real entry to trash even
-  # though `-e` follows the link and reports it missing.
-  if [ ! -e "$_afdata_internal_target" ] && [ ! -L "$_afdata_internal_target" ]; then
-    return 0
-  fi
-
-  if ! _afdata_internal_trash="$(_afdata_trash_command)"; then
-    afdata_error trash_unavailable \
-      "no trash is available on this host" \
-      "install one, or use afdata_remove when deletion is what the caller means" || :
-    return 1
-  fi
-
-  case "$_afdata_internal_trash" in
-    powershell | pwsh)
-      # Exit 10 is the Windows entry point refusing, and it means what finding
-      # no entry point at all means: nothing was touched, and this target cannot
-      # be made reversible. It carries its own reason because "which host" is
-      # not enough to act on when the answer turns on which drive the target
-      # sits on. Exit 12 is the one outcome that is not interchangeable with it
-      # — the entry is gone and did not reach the bin — so it gets a code of its
-      # own rather than being folded into a refusal that promises the opposite.
-      _afdata_internal_status=0
-      _afdata_internal_reason="$(_afdata_trash_windows \
-        "$_afdata_internal_trash" "$_afdata_internal_target")" \
-        || _afdata_internal_status=$?
-      case "$_afdata_internal_status" in
-        0)
-          # Exit 0 is not taken as success on its own. A PowerShell handed a
-          # script it cannot parse to the end was measured running the part it
-          # had, discarding the rest and exiting 0 — so the entry point prints a
-          # token as its last act, and a missing token means the run stopped
-          # somewhere unknown rather than that the target was trashed.
-          if [ "$_afdata_internal_reason" != "AFDATA-TRASH-OK" ]; then
-            afdata_error trash_incomplete \
-              "the trash entry point exited 0 without running to completion" \
-              "check whether $_afdata_internal_target still exists before retrying" || :
-            return 1
-          fi
-          return 0
-          ;;
-        10)
-          afdata_error trash_unavailable \
-            "${_afdata_internal_reason:-no trash is available for this target}" \
-            "use afdata_remove when deletion is what the caller means" || :
-          return 1
-          ;;
-        12)
-          afdata_error trash_not_reversible \
-            "${_afdata_internal_reason:-the target was deleted without reaching the trash}" \
-            "the entry is gone and cannot be restored from the trash" || :
-          return 1
-          ;;
-      esac
-      return "$_afdata_internal_status"
-      ;;
-    gio) command gio trash -- "$_afdata_internal_target" ;;
-    *) command "$_afdata_internal_trash" -- "$_afdata_internal_target" ;;
-  esac
-}
-
 # Invoke another executable that uses this Bash kit while keeping terminal
-# ownership in the current script. The child keeps live AFDATA logs and errors;
-# only its successful afdata_result is converted to an info log. Use afdata_run
-# instead for raw programs or children that do not load this library.
+# ownership in the current script. The child keeps its live data, progress, logs
+# and errors; only its successful afdata_result becomes an info log, whose
+# `result` field holds the value a --json result carried. The child also takes
+# this script's output format and destination. A script started any other way
+# writes as if it were run on its own. Use afdata_run instead for raw programs or
+# children that do not load this library.
 afdata_call() {
   if [ "${1:-}" = "--" ]; then
     shift
   fi
-  if [ "$#" -eq 0 ]; then
+  if [ -z "${1:-}" ]; then
     _afdata_function_error \
       "afdata_call requires a command" \
       "usage: afdata_call [--] <AFDATA_BASH_COMMAND> [ARG ...]"
     return 2
   fi
-  _AFDATA_BASH_CHILD=1 "$@"
+  AFDATA_OUTPUT="${AFDATA_OUTPUT:-json}" AFDATA_OUTPUT_TO="${AFDATA_OUTPUT_TO:-split}" \
+    _AFDATA_BASH_CHILD=1 "$@"
 }
 
 # Run a child process in passthrough mode by default. --quiet buffers combined
 # output, discards it on success, and replays it on stderr on failure. Only the
 # wrapper's start/completion messages are AFDATA log events; a failure is a
 # terminal child_process_failed error. Arguments are intentionally not logged
-# because they may contain secrets.
+# because they may contain secrets. The command runs in a subshell, as it does in
+# afdata_try and afdata_timeout.
 afdata_run() {
   local _afdata_internal_quiet=false
   if [ "${1:-}" = "--quiet" ]; then
@@ -862,50 +627,43 @@ afdata_run() {
   if [ "${1:-}" = "--" ]; then
     shift
   fi
-  if [ "$#" -eq 0 ]; then
+  if [ -z "${1:-}" ]; then
     _afdata_function_error \
       "afdata_run requires a command" \
       "usage: afdata_run [--quiet] [--] <COMMAND> [ARG ...]"
     return 2
   fi
 
-  # Reserved locals keep an invoked shell function's dynamic scope unchanged.
   local _afdata_internal_command_name="${1##*/}"
-  local _afdata_internal_child_status
-  local _afdata_internal_output=""
-  afdata_log info "Running ${_afdata_internal_command_name}"
+  local _afdata_internal_child_status _afdata_internal_output=""
+  local _afdata_internal_errexit _afdata_internal_err_trap
+  local _afdata_internal_named=(--field command_name --text="$_afdata_internal_command_name")
+  afdata_log info "Running ${_afdata_internal_command_name}" "${_afdata_internal_named[@]}"
 
+  _afdata_errexit_suspend
   if [ "$_afdata_internal_quiet" = true ]; then
     # Buffer the child's combined output in memory rather than a temp file, so
     # an interrupted or signalled script leaves nothing to clean up and no
-    # caller trap is touched. Command substitution runs the child in a subshell,
-    # which is fine for the noninteractive programs (cargo, npm, …) --quiet
-    # exists for.
-    if _afdata_internal_output="$("$@" 2>&1)"; then
-      afdata_log info "${_afdata_internal_command_name} completed"
-      return 0
-    else
-      _afdata_internal_child_status=$?
-      if [ -n "$_afdata_internal_output" ]; then
-        printf '%s\n' "$_afdata_internal_output" >&2
-      fi
-      afdata_error child_process_failed \
-        "${_afdata_internal_command_name} failed with exit code ${_afdata_internal_child_status}" \
-        "inspect the child output above" || :
-      return "$_afdata_internal_child_status"
-    fi
-  fi
-
-  if "$@"; then
-    afdata_log info "${_afdata_internal_command_name} completed"
-    return 0
+    # caller trap is touched.
+    _afdata_internal_output="$(_afdata_errexit_resume; "$@" 2>&1)"
   else
-    _afdata_internal_child_status=$?
-    afdata_error child_process_failed \
-      "${_afdata_internal_command_name} failed with exit code ${_afdata_internal_child_status}" \
-      "inspect the child output above" || :
-    return "$_afdata_internal_child_status"
+    (_afdata_errexit_resume; "$@")
   fi
+  _afdata_internal_child_status=$?
+  _afdata_errexit_resume
+
+  if [ "$_afdata_internal_child_status" -eq 0 ]; then
+    afdata_log info "${_afdata_internal_command_name} completed" "${_afdata_internal_named[@]}"
+    return 0
+  fi
+  if [ -n "$_afdata_internal_output" ]; then
+    printf '%s\n' "$_afdata_internal_output" >&2
+  fi
+  afdata_error child_process_failed \
+    "${_afdata_internal_command_name} failed with exit code ${_afdata_internal_child_status}" \
+    "inspect the child output above" "${_afdata_internal_named[@]}" \
+    --field exit_code --json="$_afdata_internal_child_status" || :
+  return "$_afdata_internal_child_status"
 }
 
 # Background process lifecycle. Deadlines count `sleep 0.1` ticks instead of
@@ -946,7 +704,7 @@ _afdata_exit_trap_resume() {
 # reach its descendants. The pid is returned in AFDATA_SPAWN_PID. The caller's
 # monitor-mode (`set -m`) state is restored before returning.
 afdata_spawn() {
-  if [ "$#" -lt 3 ]; then
+  if [ "$#" -lt 3 ] || [ -z "$3" ]; then
     _afdata_function_error \
       "afdata_spawn requires OUT, ERR and a command" \
       "usage: afdata_spawn OUT ERR COMMAND [ARG ...]"
@@ -983,6 +741,12 @@ afdata_wait_line() {
       "usage: afdata_wait_line OUT PID SECONDS"
     return 2
   fi
+  if ! _afdata_pid_valid "$2"; then
+    _afdata_function_error \
+      "afdata_wait_line PID must be a process number, got: $2" \
+      "usage: afdata_wait_line OUT PID SECONDS"
+    return 2
+  fi
   if ! _afdata_seconds_valid "$3"; then
     _afdata_function_error \
       "afdata_wait_line SECONDS must be a non-negative whole number, got: $3" \
@@ -1006,14 +770,49 @@ afdata_wait_line() {
   head -n 1 "$_afdata_internal_out"
 }
 
+# Whether TARGET, a pid or -pid for its whole process group, still runs. `kill
+# -0` also finds processes that have exited and wait to be reaped, and the first
+# process of a container may never reap the orphans of a group. Where /proc says
+# so, those do not count.
+_afdata_target_runs() {
+  kill -0 -- "$1" 2>/dev/null || return 1
+  [[ "$1" == -* ]] && [ -r "/proc/$$/stat" ] || return 0
+  local _afdata_internal_file _afdata_internal_stat
+  local _afdata_internal_state _afdata_internal_parent _afdata_internal_group _afdata_internal_rest
+  for _afdata_internal_file in /proc/[0-9]*/stat; do
+    _afdata_internal_stat=""
+    # A process may exit between the listing and the read.
+    { IFS= read -r -d "" _afdata_internal_stat <"$_afdata_internal_file" || :; } 2>/dev/null
+    # PID (NAME) STATE PARENT GROUP ..., where NAME may hold anything.
+    IFS=" " read -r _afdata_internal_state _afdata_internal_parent _afdata_internal_group \
+      _afdata_internal_rest <<<"${_afdata_internal_stat##*) }"
+    if [ "$_afdata_internal_group" = "${1#-}" ] && [[ "$_afdata_internal_state" != [ZX] ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Send SIGNAL (a name such as TERM) to TARGET, a pid or -pid for its whole
-# process group, wait up to SECONDS (default 10) for the process to exit, then
-# escalate to KILL with a warn log. Always reaps the child; returns 0 once the
-# process is gone.
+# process group, wait up to SECONDS (default 10) for all of TARGET to exit, then
+# escalate to KILL with a warn log. A group outlives its first process while a
+# descendant runs. Always reaps the child; returns 0 once TARGET is gone.
 afdata_stop() {
   if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
     _afdata_function_error \
       "afdata_stop requires SIGNAL and TARGET" \
+      "usage: afdata_stop SIGNAL TARGET [SECONDS]"
+    return 2
+  fi
+  if ! _afdata_signal_valid "$1"; then
+    _afdata_function_error \
+      "afdata_stop SIGNAL must be the name of a signal, got: $1" \
+      "name one, for example TERM or INT"
+    return 2
+  fi
+  if ! _afdata_target_valid "$2"; then
+    _afdata_function_error \
+      "afdata_stop TARGET must be a process number, or - and one for its group, got: $2" \
       "usage: afdata_stop SIGNAL TARGET [SECONDS]"
     return 2
   fi
@@ -1029,14 +828,16 @@ afdata_stop() {
   local _afdata_internal_escalated=false
   # A signalled job started under `set -m` makes an interactive-style shell
   # print "Terminated: 15" when it is reaped; that notice is noise here.
+  # KILL cannot be refused, so a second is ample for it to take effect.
   {
-    if kill -0 "$_afdata_internal_pid" 2>/dev/null; then
+    if _afdata_target_runs "$_afdata_internal_target"; then
       kill "-$_afdata_internal_signal" -- "$_afdata_internal_target" 2>/dev/null || :
-      while kill -0 "$_afdata_internal_pid" 2>/dev/null; do
+      while _afdata_target_runs "$_afdata_internal_target"; do
         if [ "$_afdata_internal_ticks" -le 0 ]; then
+          [ "$_afdata_internal_escalated" = false ] || break
           _afdata_internal_escalated=true
+          _afdata_internal_ticks=10
           kill -KILL -- "$_afdata_internal_target" 2>/dev/null || :
-          break
         fi
         sleep 0.1
         _afdata_internal_ticks=$((_afdata_internal_ticks - 1))
@@ -1045,9 +846,12 @@ afdata_stop() {
     wait "$_afdata_internal_pid" || :
   } 2>/dev/null
   if [ "$_afdata_internal_escalated" = true ]; then
-    afdata_log warn "Process ${_afdata_internal_pid} ignored ${_afdata_internal_signal}; sent KILL"
+    local _afdata_internal_what=Process
+    [ "$_afdata_internal_target" = "$_afdata_internal_pid" ] || _afdata_internal_what="Process group"
+    afdata_log warn "$_afdata_internal_what ${_afdata_internal_pid} ignored ${_afdata_internal_signal}; sent KILL" \
+      --field pid --json="$_afdata_internal_pid" --field signal --text="$_afdata_internal_signal"
   fi
-  ! kill -0 "$_afdata_internal_pid" 2>/dev/null
+  ! _afdata_target_runs "$_afdata_internal_target"
 }
 
 # Run COMMAND with the caller's stdin and redirections, in its own process
@@ -1058,12 +862,13 @@ afdata_stop() {
 # command's own status.
 #
 # COMMAND runs in a subshell, so a function's variable assignments do not
-# reach the caller. The wait loop uses `command sleep`, so a caller that
+# reach the caller. SECONDS of 0 sets no deadline and leaves COMMAND in the
+# caller's process group. The wait loop uses `command sleep`, so a caller that
 # defines a `sleep` function still gets a wall-clock deadline. On timeout a
 # warn log names the command. A command that reads the terminal is
 # stopped (background process group) until the deadline.
 afdata_timeout() {
-  if [ "$#" -lt 2 ]; then
+  if [ "$#" -lt 2 ] || [ -z "$2" ]; then
     _afdata_function_error \
       "afdata_timeout requires SECONDS and a command" \
       "usage: afdata_timeout SECONDS COMMAND [ARG ...]"
@@ -1099,7 +904,9 @@ afdata_timeout() {
   fi
   while kill -0 "$_afdata_internal_pid" 2>/dev/null; do
     if [ "$_afdata_internal_ticks" -le 0 ]; then
-      afdata_log warn "$1 timed out after ${_afdata_internal_seconds}s"
+      afdata_log warn "${1##*/} timed out after ${_afdata_internal_seconds}s" \
+        --field command_name --text="${1##*/}" \
+        --field timeout_s --json="$((10#$_afdata_internal_seconds))"
       afdata_stop TERM "-$_afdata_internal_pid" 5 || :
       return 124
     fi
@@ -1120,6 +927,9 @@ afdata_args_begin() {
   AFDATA_ARGS_USAGE="$1"
   AFDATA_OUTPUT="${AFDATA_OUTPUT:-json}"
   AFDATA_OUTPUT_TO="${AFDATA_OUTPUT_TO:-split}"
+  # What the user set is for the outermost script alone. A called script leaves
+  # both in the environment, where only its own process takes them.
+  [ -n "${_AFDATA_BASH_CHILD:-}" ] || export -n AFDATA_OUTPUT AFDATA_OUTPUT_TO
   _AFDATA_RAW_OUTPUT=false
   case "$AFDATA_OUTPUT" in
     json | yaml | plain) ;;
@@ -1145,6 +955,10 @@ afdata_args_begin() {
   _AFDATA_ARGS_OPTION_VALUE_NAMES=()
   _AFDATA_ARGS_OPTION_DESCRIPTIONS=()
   _AFDATA_ARGS_OPTION_DEFAULTS=()
+  _AFDATA_ARGS_OPTION_TYPES=()
+  _AFDATA_ARGS_OPTION_CHOICES=()
+  _AFDATA_ARGS_OPTION_ARITIES=()
+  _AFDATA_ARGS_OPTION_REQUIRED=()
   _AFDATA_ARGS_FLAG_VARS=()
   _AFDATA_ARGS_FLAG_FLAGS=()
   _AFDATA_ARGS_FLAG_DESCRIPTIONS=()
@@ -1154,7 +968,53 @@ afdata_args_begin() {
   _AFDATA_ARGS_POSITIONAL_MODES=()
   _AFDATA_ARGS_REST_NAME=""
   _AFDATA_ARGS_REST_DESCRIPTION=""
+  _AFDATA_ARGS_REST_REQUIRED=false
+  _AFDATA_ARGS_NONEMPTY=" "
+  _AFDATA_ARGS_REGISTRY=""
+  _AFDATA_ARGS_REGISTRY_DEFAULTS=()
   AFDATA_ARGS_REST=()
+  AFDATA_ARGS_ACTION=""
+  AFDATA_ARGS_ORDER=()
+}
+
+# Take the whole interface from FILE, a cli-spec-v2 registry, in place of
+# afdata_args_begin and declarations. It is for a script with subcommands, or
+# with arguments that only some calls may combine.
+#
+# afdata_args_parse then sets AFDATA_ARGS_ACTION to the action the command line
+# selected, and one variable for each argument of its command, named by the
+# argument's id: `true` or `false` for a flag, an array for a repeatable
+# argument, and otherwise a string, empty when it was not given and has no
+# default. A sourced operand holds the value itself. AFDATA_ARGS_ORDER lists the
+# id of each argument typed, in order.
+afdata_args_registry() {
+  if [ "$#" -ne 1 ] || [ -z "$1" ] || [ "$1" = - ]; then
+    _afdata_function_error \
+      "afdata_args_registry requires a registry file" \
+      "usage: afdata_args_registry <FILE>; a script's stdin belongs to its arguments"
+    return 2
+  fi
+  local _afdata_internal_output="${AFDATA_OUTPUT:-}"
+  local _afdata_internal_output_to="${AFDATA_OUTPUT_TO:-}"
+  afdata_args_begin "${0##*/} --help" || return
+  _AFDATA_ARGS_PHASE=registry
+  _AFDATA_ARGS_REGISTRY="$1"
+  # What the caller chose outranks the registry's default, as it does a
+  # declared script's.
+  if [ -n "$_afdata_internal_output" ]; then
+    _AFDATA_ARGS_REGISTRY_DEFAULTS=(--default-output "$_afdata_internal_output")
+  fi
+  if [ -n "$_afdata_internal_output_to" ]; then
+    _AFDATA_ARGS_REGISTRY_DEFAULTS[${#_AFDATA_ARGS_REGISTRY_DEFAULTS[@]}]=--default-output-to
+    _AFDATA_ARGS_REGISTRY_DEFAULTS[${#_AFDATA_ARGS_REGISTRY_DEFAULTS[@]}]="$_afdata_internal_output_to"
+  fi
+}
+
+# Refuse FUNCTION where a registry file already declares every argument.
+_afdata_args_declaring() {
+  [ "${_AFDATA_ARGS_PHASE:-}" = registry ] || return 0
+  _afdata_function_error "$1 cannot add to a registry file" \
+    "declare it in the registry, or use afdata_args_begin and no registry"
 }
 
 # Declare that the script's stdout is a bare value it writes itself. Call it
@@ -1191,7 +1051,7 @@ _afdata_args_flag_in_use() {
   local candidate="$1"
   local index
   case "$candidate" in
-    --help|--output|--output-to) return 0 ;;
+    --help|--docs|--output|--output-to) return 0 ;;
   esac
   for ((index = 0; index < ${#_AFDATA_ARGS_OPTION_FLAGS[@]}; index++)); do
     [ "${_AFDATA_ARGS_OPTION_FLAGS[index]}" = "$candidate" ] && return 0
@@ -1217,13 +1077,148 @@ _afdata_args_var_in_use() {
   return 1
 }
 
+# One option with one value. An empty DEFAULT means none.
 afdata_args_option() {
+  _afdata_args_single afdata_args_option string "$@"
+}
+
+# As afdata_args_option, for a value that is a whole number, or any number. A
+# name that declares a number, such as --timeout-ms, needs one of these.
+afdata_args_integer() {
+  _afdata_args_single afdata_args_integer integer "$@"
+}
+
+afdata_args_number() {
+  _afdata_args_single afdata_args_number number "$@"
+}
+
+# FUNCTION TYPE, then the arguments FUNCTION was called with.
+_afdata_args_single() {
+  local _afdata_internal_function="$1" _afdata_internal_type="$2"
+  shift 2
   if [ "$#" -lt 4 ] || [ "$#" -gt 5 ]; then
     _afdata_function_error \
-      "afdata_args_option requires VARIABLE, FLAG, VALUE_NAME, DESCRIPTION, and an optional DEFAULT" \
-      "usage: afdata_args_option <VARIABLE> <--long-flag> <VALUE_NAME> <DESCRIPTION> [DEFAULT]"
+      "$_afdata_internal_function requires VARIABLE, FLAG, VALUE_NAME, DESCRIPTION, and an optional DEFAULT" \
+      "usage: $_afdata_internal_function <VARIABLE> <--long-flag> <VALUE_NAME> <DESCRIPTION> [DEFAULT]"
     return 2
   fi
+  if [ -n "${5-}" ] && ! _afdata_args_literal_valid "$_afdata_internal_type" "$5"; then
+    _afdata_function_error "the default of '$2' is not a JSON $_afdata_internal_type" \
+      "write it as JSON does, for example 5, or pass an empty DEFAULT for none"
+    return 2
+  fi
+  _afdata_args_declare_option "$_afdata_internal_type" single "$1" "$2" "$3" "$4" "${5-}" "" || return
+  printf -v "$1" '%s' "${5-}"
+}
+
+# Whether TEXT, written bare into the registry, is a JSON value of TYPE.
+_afdata_args_literal_valid() {
+  case "$1" in
+    integer) [[ "$2" =~ ^-?(0|[1-9][0-9]*)$ ]] ;;
+    number) [[ "$2" =~ ^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?$ ]] ;;
+  esac
+}
+
+# A value the caller may pass from somewhere other than the command line, which
+# `ps` and shell history show. Each CHANNEL is an option of its own, at most one
+# of which may be given:
+#
+#     argv     --NAME VALUE       the value itself
+#     env      --NAME-env VAR     an environment variable
+#     file     --NAME-file PATH   a whole file, verbatim; - is stdin
+#     fd       --NAME-fd N        an inherited descriptor, 3 or above
+#     prompt   --NAME-prompt      the terminal, without echo; secrets only
+#
+# VARIABLE holds the value itself, read once the whole command line is legal, or
+# is empty when no channel was given.
+afdata_args_source() {
+  if [ "$#" -lt 5 ]; then
+    _afdata_function_error \
+      "afdata_args_source requires VARIABLE, FLAG, VALUE_NAME, DESCRIPTION, and the channels" \
+      "usage: afdata_args_source <VARIABLE> <--long-flag> <VALUE_NAME> <DESCRIPTION> <argv|env|file|fd|prompt>..."
+    return 2
+  fi
+  local _afdata_internal_channel _afdata_internal_channels=" "
+  for _afdata_internal_channel in "${@:5}"; do
+    case "$_afdata_internal_channel" in
+      argv | env | file | fd | prompt) ;;
+      *)
+        _afdata_function_error "invalid source channel '$_afdata_internal_channel'" \
+          "valid channels: argv, env, file, fd, prompt"
+        return 2
+        ;;
+    esac
+    case "$_afdata_internal_channels" in
+      *" $_afdata_internal_channel "*)
+        _afdata_function_error "duplicate source channel '$_afdata_internal_channel'" \
+          "list each channel once"
+        return 2
+        ;;
+    esac
+    _afdata_internal_channels="$_afdata_internal_channels$_afdata_internal_channel "
+  done
+  _afdata_args_declare_option source single "$1" "$2" "$3" "$4" "" "$_afdata_internal_channels" || return
+  printf -v "$1" '%s' ""
+}
+
+# An option whose value is one of a closed set. An empty DEFAULT means none.
+afdata_args_enum() {
+  if [ "$#" -lt 6 ]; then
+    _afdata_function_error \
+      "afdata_args_enum requires VARIABLE, FLAG, VALUE_NAME, DESCRIPTION, DEFAULT, and the values" \
+      "usage: afdata_args_enum <VARIABLE> <--long-flag> <VALUE_NAME> <DESCRIPTION> <DEFAULT> <VALUE>..."
+    return 2
+  fi
+  local _afdata_internal_choice _afdata_internal_choices="" _afdata_internal_known=false
+  [ -n "$5" ] || _afdata_internal_known=true
+  for _afdata_internal_choice in "${@:6}"; do
+    if [ -z "$_afdata_internal_choice" ]; then
+      _afdata_function_error "a value of '$2' is empty" "list the nonempty values it accepts"
+      return 2
+    fi
+    [ "$_afdata_internal_choice" != "$5" ] || _afdata_internal_known=true
+    _afdata_json_string "$_afdata_internal_choice"
+    _afdata_internal_choices="$_afdata_internal_choices${_afdata_internal_choices:+,}$_AFDATA_JSON_STRING"
+  done
+  if [ "$_afdata_internal_known" = false ]; then
+    _afdata_function_error "the default of '$2' is not one of its values" \
+      "pass one of the values, or an empty DEFAULT for none"
+    return 2
+  fi
+  _afdata_args_declare_option enum single "$1" "$2" "$3" "$4" "$5" "$_afdata_internal_choices" || return
+  printf -v "$1" '%s' "$5"
+}
+
+# An option that may be given any number of times. VARIABLE becomes an array of
+# its values in command-line order. TYPE is what each value is: string, the
+# default, integer, or number.
+afdata_args_list() {
+  if [ "$#" -lt 4 ] || [ "$#" -gt 5 ]; then
+    _afdata_function_error \
+      "afdata_args_list requires VARIABLE, FLAG, VALUE_NAME, DESCRIPTION, and an optional TYPE" \
+      "usage: afdata_args_list <VARIABLE> <--long-flag> <VALUE_NAME> <DESCRIPTION> [string|integer|number]"
+    return 2
+  fi
+  case "${5-string}" in
+    string | integer | number) ;;
+    *)
+      _afdata_function_error "invalid list type '$5'" "valid types: string, integer, number"
+      return 2
+      ;;
+  esac
+  _afdata_args_declare_option "${5-string}" list "$1" "$2" "$3" "$4" "" "" || return
+  eval "$1=()"
+}
+
+# Record one option:
+# TYPE ARITY VARIABLE FLAG VALUE_NAME DESCRIPTION DEFAULT CHOICES.
+# TYPE is a value type, or source. ARITY is single or list. CHOICES is the
+# values of an enum as JSON strings joined by commas, or the channels of a
+# source as words.
+_afdata_args_declare_option() {
+  local _afdata_internal_type="$1" _afdata_internal_arity="$2"
+  shift 2
+  _afdata_args_declaring "an option" || return
   if ! _afdata_args_valid_var "$1"; then
     _afdata_function_error "invalid or reserved Bash variable name '$1'" \
       "use snake_case without the _afdata_, _AFDATA_, or AFDATA_ prefix"
@@ -1243,8 +1238,93 @@ afdata_args_option() {
   _AFDATA_ARGS_OPTION_FLAGS[_afdata_internal_index]="$2"
   _AFDATA_ARGS_OPTION_VALUE_NAMES[_afdata_internal_index]="$3"
   _AFDATA_ARGS_OPTION_DESCRIPTIONS[_afdata_internal_index]="$4"
-  _AFDATA_ARGS_OPTION_DEFAULTS[_afdata_internal_index]="${5-}"
-  printf -v "$1" '%s' "${5-}"
+  _AFDATA_ARGS_OPTION_DEFAULTS[_afdata_internal_index]="$5"
+  _AFDATA_ARGS_OPTION_TYPES[_afdata_internal_index]="$_afdata_internal_type"
+  _AFDATA_ARGS_OPTION_CHOICES[_afdata_internal_index]="$6"
+  _AFDATA_ARGS_OPTION_ARITIES[_afdata_internal_index]="$_afdata_internal_arity"
+  _AFDATA_ARGS_OPTION_REQUIRED[_afdata_internal_index]=false
+}
+
+# Require options declared before, by VARIABLE: a call that leaves one out is a
+# usage error. A source is given through any one of its channels, and a list at
+# least once. AFDATA_ARGS_REST requires at least one trailing argument.
+afdata_args_required() {
+  if [ "$#" -eq 0 ]; then
+    _afdata_function_error "afdata_args_required requires a VARIABLE" \
+      "usage: afdata_args_required <VARIABLE>..."
+    return 2
+  fi
+  _afdata_args_declaring afdata_args_required || return
+  local _afdata_internal_variable _afdata_internal_index _afdata_internal_found
+  for _afdata_internal_variable in "$@"; do
+    if [ "$_afdata_internal_variable" = AFDATA_ARGS_REST ] && [ -n "$_AFDATA_ARGS_REST_NAME" ]; then
+      _AFDATA_ARGS_REST_REQUIRED=true
+      continue
+    fi
+    _afdata_internal_found=""
+    for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_OPTION_VARS[@]}; _afdata_internal_index++)); do
+      if [ "${_AFDATA_ARGS_OPTION_VARS[_afdata_internal_index]}" = "$_afdata_internal_variable" ]; then
+        _afdata_internal_found="$_afdata_internal_index"
+      fi
+    done
+    if [ -z "$_afdata_internal_found" ]; then
+      _afdata_function_error "'$_afdata_internal_variable' is not an option declared before" \
+        "declare the option first; a flag is never required, and a positional says so itself"
+      return 2
+    fi
+    if [ -n "${_AFDATA_ARGS_OPTION_DEFAULTS[_afdata_internal_found]}" ]; then
+      _afdata_function_error "'$_afdata_internal_variable' has a default, so it is never missing" \
+        "drop the default or the requirement"
+      return 2
+    fi
+    _AFDATA_ARGS_OPTION_REQUIRED[_afdata_internal_found]=true
+  done
+}
+
+# Refuse an empty string for options, lists or positionals of text declared
+# before, by VARIABLE, or for trailing arguments, by AFDATA_ARGS_REST. An unset
+# variable in the caller's command line arrives as one, and a path is never empty
+# on purpose.
+afdata_args_nonempty() {
+  if [ "$#" -eq 0 ]; then
+    _afdata_function_error "afdata_args_nonempty requires a VARIABLE" \
+      "usage: afdata_args_nonempty <VARIABLE>..."
+    return 2
+  fi
+  _afdata_args_declaring afdata_args_nonempty || return
+  local _afdata_internal_variable _afdata_internal_index _afdata_internal_found
+  for _afdata_internal_variable in "$@"; do
+    _afdata_internal_found=false
+    if [ "$_afdata_internal_variable" = AFDATA_ARGS_REST ] && [ -n "$_AFDATA_ARGS_REST_NAME" ]; then
+      _afdata_internal_found=true
+    fi
+    for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_OPTION_VARS[@]}; _afdata_internal_index++)); do
+      if [ "${_AFDATA_ARGS_OPTION_VARS[_afdata_internal_index]}" = "$_afdata_internal_variable" ] \
+        && [ "${_AFDATA_ARGS_OPTION_TYPES[_afdata_internal_index]}" = string ]; then
+        _afdata_internal_found=true
+      fi
+    done
+    for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_POSITIONAL_VARS[@]}; _afdata_internal_index++)); do
+      if [ "${_AFDATA_ARGS_POSITIONAL_VARS[_afdata_internal_index]}" = "$_afdata_internal_variable" ]; then
+        _afdata_internal_found=true
+      fi
+    done
+    if [ "$_afdata_internal_found" = false ]; then
+      _afdata_function_error "'$_afdata_internal_variable' is not a text option or positional declared before" \
+        "declare it first; a number, an enum value and a source are never an empty string"
+      return 2
+    fi
+    _AFDATA_ARGS_NONEMPTY="$_AFDATA_ARGS_NONEMPTY$_afdata_internal_variable "
+  done
+}
+
+# Store the registry type of the text argument VARIABLE in
+# _AFDATA_ARGS_STRING_TYPE.
+_afdata_args_string_type() {
+  _AFDATA_ARGS_STRING_TYPE='{"kind":"string"}'
+  case "$_AFDATA_ARGS_NONEMPTY" in
+    *" $1 "*) _AFDATA_ARGS_STRING_TYPE='{"kind":"string","nonempty":true}' ;;
+  esac
 }
 
 afdata_args_flag() {
@@ -1254,6 +1334,7 @@ afdata_args_flag() {
       "usage: afdata_args_flag <VARIABLE> <--long-flag> <DESCRIPTION>"
     return 2
   fi
+  _afdata_args_declaring afdata_args_flag || return
   if ! _afdata_args_valid_var "$1"; then
     _afdata_function_error "invalid or reserved Bash variable name '$1'" \
       "use snake_case without the _afdata_, _AFDATA_, or AFDATA_ prefix"
@@ -1282,6 +1363,7 @@ afdata_args_positional() {
       "usage: afdata_args_positional <VARIABLE> <NAME> <DESCRIPTION> [required|optional]"
     return 2
   fi
+  _afdata_args_declaring afdata_args_positional || return
   if ! _afdata_args_valid_var "$1"; then
     _afdata_function_error "invalid or reserved Bash variable name '$1'" \
       "use snake_case without the _afdata_, _AFDATA_, or AFDATA_ prefix"
@@ -1323,6 +1405,7 @@ afdata_args_rest() {
       "usage: afdata_args_rest <NAME> <DESCRIPTION>"
     return 2
   fi
+  _afdata_args_declaring afdata_args_rest || return
   if [ -n "$_AFDATA_ARGS_REST_NAME" ]; then
     _afdata_function_error "duplicate rest argument declaration '$1'" "declare at most one rest argument"
     return 2
@@ -1332,275 +1415,346 @@ afdata_args_rest() {
   AFDATA_ARGS_REST=()
 }
 
-afdata_args_help() {
-  local index
-  local label
-  printf 'Usage: %s\n' "${AFDATA_ARGS_USAGE:-${0##*/}}"
-
-  if [ "${#_AFDATA_ARGS_POSITIONAL_VARS[@]}" -gt 0 ]; then
-    printf '\nArguments:\n'
-    for ((index = 0; index < ${#_AFDATA_ARGS_POSITIONAL_VARS[@]}; index++)); do
-      label="${_AFDATA_ARGS_POSITIONAL_NAMES[index]}"
-      if [ "${_AFDATA_ARGS_POSITIONAL_MODES[index]}" = optional ]; then
-        label="[${label}]"
-      fi
-      printf '  %-24s %s\n' "$label" "${_AFDATA_ARGS_POSITIONAL_DESCRIPTIONS[index]}"
+# Store TEXT as a JSON string literal in _AFDATA_JSON_STRING. A function that
+# printed it would cost a subshell for each declared argument.
+_afdata_json_string() {
+  local _afdata_internal_text="$1"
+  # The replacements are quoted variables and the expansions are not quoted as a
+  # whole: every other spelling reads a backslash differently across versions.
+  local _afdata_internal_from="\\" _afdata_internal_to="\\\\" _afdata_internal_code
+  _afdata_internal_text=${_afdata_internal_text//"$_afdata_internal_from"/"$_afdata_internal_to"}
+  _afdata_internal_from="\""
+  _afdata_internal_to="\\\""
+  _afdata_internal_text=${_afdata_internal_text//"$_afdata_internal_from"/"$_afdata_internal_to"}
+  if [[ "$_afdata_internal_text" == *[[:cntrl:]]* ]]; then
+    for _afdata_internal_code in {1..31}; do
+      printf -v _afdata_internal_to '\\u%04x' "$_afdata_internal_code"
+      printf -v _afdata_internal_from '%b' "\\x${_afdata_internal_to#??00}"
+      _afdata_internal_text=${_afdata_internal_text//"$_afdata_internal_from"/"$_afdata_internal_to"}
     done
   fi
-  if [ -n "$_AFDATA_ARGS_REST_NAME" ]; then
-    [ "${#_AFDATA_ARGS_POSITIONAL_VARS[@]}" -gt 0 ] || printf '\nArguments:\n'
-    printf '  %-24s %s\n' "[${_AFDATA_ARGS_REST_NAME} ...]" "$_AFDATA_ARGS_REST_DESCRIPTION"
-  fi
+  _AFDATA_JSON_STRING="\"$_afdata_internal_text\""
+}
 
-  printf '\nOptions:\n'
-  for ((index = 0; index < ${#_AFDATA_ARGS_OPTION_VARS[@]}; index++)); do
-    label="${_AFDATA_ARGS_OPTION_FLAGS[index]} ${_AFDATA_ARGS_OPTION_VALUE_NAMES[index]}"
-    printf '  %-24s %s\n' "$label" "${_AFDATA_ARGS_OPTION_DESCRIPTIONS[index]}"
-  done
-  for ((index = 0; index < ${#_AFDATA_ARGS_FLAG_VARS[@]}; index++)); do
-    printf '  %-24s %s\n' \
-      "${_AFDATA_ARGS_FLAG_FLAGS[index]}" \
-      "${_AFDATA_ARGS_FLAG_DESCRIPTIONS[index]}"
-  done
-  if ! _afdata_raw_output; then
-    printf '  %-24s %s\n' '--output FORMAT' 'Output format: json, yaml, or plain'
-    printf '  %-24s %s\n' '--output-to DEST' 'Event destination: split, stdout, or stderr'
+# Append one argument to the caller's registry: ID SYNTAX TYPE VALUE_NAME ABOUT
+# [EXTRA]. SYNTAX, TYPE and EXTRA are JSON; TYPE carries its own constraints.
+_afdata_args_describe() {
+  local _afdata_internal_entry
+  _afdata_internal_entry="{\"argument_id\":\"$1\",\"syntax\":$2,\"value_type\":$3"
+  if [ -n "$4" ]; then
+    _afdata_json_string "$4"
+    _afdata_internal_entry="$_afdata_internal_entry,\"value_name\":$_AFDATA_JSON_STRING"
   fi
-  printf '  %-24s %s\n' '--help' 'Print help'
+  if [ -n "$5" ]; then
+    _afdata_json_string "$5"
+    _afdata_internal_entry="$_afdata_internal_entry,\"about\":$_AFDATA_JSON_STRING"
+  fi
+  _afdata_internal_entry="$_afdata_internal_entry${6:-}}"
+  _afdata_internal_arguments="$_afdata_internal_arguments${_afdata_internal_arguments:+,}$_afdata_internal_entry"
+}
 
-  local defaults=""
-  local default_value
-  for ((index = 0; index < ${#_AFDATA_ARGS_OPTION_VARS[@]}; index++)); do
-    case "${_AFDATA_ARGS_OPTION_FLAGS[index]}" in
-      *[-_][sS][eE][cC][rR][eE][tT]|*[-_][uU][rR][lL]) continue ;;
+# Append a sourced operand to the caller's registry, one argument per channel
+# and the group that allows one of them: FLAG VALUE_NAME ABOUT CHANNELS
+# REQUIRED.
+_afdata_args_describe_source() {
+  local _afdata_internal_operand="${1#--}"
+  _afdata_internal_operand="${_afdata_internal_operand//-/_}"
+  local _afdata_internal_channel _afdata_internal_suffix _afdata_internal_members=""
+  local _afdata_internal_type _afdata_internal_name _afdata_internal_how _afdata_internal_extra
+  local IFS=' '
+  # The channels were checked when they were declared: words, nothing to glob.
+  # shellcheck disable=SC2086
+  for _afdata_internal_channel in $4; do
+    _afdata_internal_suffix="-$_afdata_internal_channel"
+    _afdata_internal_type='{"kind":"string"}'
+    case "$_afdata_internal_channel" in
+      argv) _afdata_internal_suffix="" _afdata_internal_name="$2" _afdata_internal_how="" ;;
+      env) _afdata_internal_name=VAR _afdata_internal_how="from an environment variable" ;;
+      file) _afdata_internal_name=PATH _afdata_internal_how="from a file, or - for stdin" ;;
+      fd)
+        _afdata_internal_type='{"kind":"integer","range":[3,2147483647]}'
+        _afdata_internal_name=N
+        _afdata_internal_how="from an inherited file descriptor"
+        ;;
+      prompt)
+        _afdata_internal_type='{"kind":"flag"}'
+        _afdata_internal_name=""
+        _afdata_internal_how="asked for on the terminal without echo"
+        ;;
     esac
-    if [ -n "${_AFDATA_ARGS_OPTION_DEFAULTS[index]}" ]; then
-      default_value="${_AFDATA_ARGS_OPTION_DEFAULTS[index]}"
-      if [[ "$default_value" == *[[:space:]\"\']* ]]; then
-        default_value="${default_value//\\/\\\\}"
-        default_value="${default_value//\"/\\\"}"
-        default_value="\"${default_value}\""
-      fi
-      defaults="${defaults} ${_AFDATA_ARGS_OPTION_FLAGS[index]}=$default_value"
+    _afdata_internal_extra=",\"source\":{\"operand\":\"$_afdata_internal_operand\",\"channel\":\"$_afdata_internal_channel\"}"
+    _afdata_args_describe "$_afdata_internal_operand${_afdata_internal_suffix/-/_}" \
+      "{\"kind\":\"long\",\"name\":\"$1$_afdata_internal_suffix\"}" "$_afdata_internal_type" \
+      "$_afdata_internal_name" "$3${3:+${_afdata_internal_how:+, }}$_afdata_internal_how" \
+      "$_afdata_internal_extra"
+    _afdata_internal_members="$_afdata_internal_members${_afdata_internal_members:+,}\"$_afdata_internal_operand${_afdata_internal_suffix/-/_}\""
+  done
+  _afdata_internal_optional="$_afdata_internal_optional${_afdata_internal_optional:+,}$_afdata_internal_members"
+  _afdata_internal_groups="$_afdata_internal_groups${_afdata_internal_groups:+,}{\"members\":[$_afdata_internal_members],\"required\":$5}"
+}
+
+# Store the declared interface as a cli-spec-v2 registry in _AFDATA_ARGS_SPEC.
+# A script has one command and one shape. Its positionals have no name a caller
+# types, so they take ids no long option can map to. What a declaration may not
+# say, such as a default for a secret, is the compiler's to refuse.
+_afdata_args_build_spec() {
+  local _afdata_internal_arguments="" _afdata_internal_required="" _afdata_internal_optional=""
+  local _afdata_internal_groups=""
+  local _afdata_internal_index _afdata_internal_flag _afdata_internal_id _afdata_internal_extra
+  local _afdata_internal_type
+  local _afdata_internal_positionals="${#_AFDATA_ARGS_POSITIONAL_VARS[@]}"
+  for ((_afdata_internal_index = 0; _afdata_internal_index < _afdata_internal_positionals; _afdata_internal_index++)); do
+    _afdata_internal_id="positional__$_afdata_internal_index"
+    _afdata_args_string_type "${_AFDATA_ARGS_POSITIONAL_VARS[_afdata_internal_index]}"
+    _afdata_args_describe "$_afdata_internal_id" \
+      "{\"kind\":\"positional\",\"index\":$_afdata_internal_index}" "$_AFDATA_ARGS_STRING_TYPE" \
+      "${_AFDATA_ARGS_POSITIONAL_NAMES[_afdata_internal_index]}" \
+      "${_AFDATA_ARGS_POSITIONAL_DESCRIPTIONS[_afdata_internal_index]}"
+    if [ "${_AFDATA_ARGS_POSITIONAL_MODES[_afdata_internal_index]}" = required ]; then
+      _afdata_internal_required="$_afdata_internal_required${_afdata_internal_required:+,}\"$_afdata_internal_id\""
+    else
+      _afdata_internal_optional="$_afdata_internal_optional${_afdata_internal_optional:+,}\"$_afdata_internal_id\""
     fi
   done
+  if [ -n "$_AFDATA_ARGS_REST_NAME" ]; then
+    _afdata_args_string_type AFDATA_ARGS_REST
+    _afdata_args_describe positional__rest \
+      "{\"kind\":\"positional\",\"index\":$_afdata_internal_positionals}" "$_AFDATA_ARGS_STRING_TYPE" \
+      "$_AFDATA_ARGS_REST_NAME" "$_AFDATA_ARGS_REST_DESCRIPTION" ',"repeatable":true'
+    if [ "$_AFDATA_ARGS_REST_REQUIRED" = true ]; then
+      _afdata_internal_required="$_afdata_internal_required${_afdata_internal_required:+,}\"positional__rest\""
+    else
+      _afdata_internal_optional="$_afdata_internal_optional${_afdata_internal_optional:+,}\"positional__rest\""
+    fi
+  fi
+  for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_OPTION_VARS[@]}; _afdata_internal_index++)); do
+    _afdata_internal_flag="${_AFDATA_ARGS_OPTION_FLAGS[_afdata_internal_index]}"
+    _afdata_internal_id="${_afdata_internal_flag#--}"
+    _afdata_internal_id="${_afdata_internal_id//-/_}"
+    _afdata_internal_type="${_AFDATA_ARGS_OPTION_TYPES[_afdata_internal_index]}"
+    if [ "$_afdata_internal_type" = source ]; then
+      _afdata_args_describe_source "$_afdata_internal_flag" \
+        "${_AFDATA_ARGS_OPTION_VALUE_NAMES[_afdata_internal_index]}" \
+        "${_AFDATA_ARGS_OPTION_DESCRIPTIONS[_afdata_internal_index]}" \
+        "${_AFDATA_ARGS_OPTION_CHOICES[_afdata_internal_index]}" \
+        "${_AFDATA_ARGS_OPTION_REQUIRED[_afdata_internal_index]}"
+      continue
+    fi
+    _afdata_internal_extra="${_AFDATA_ARGS_OPTION_DEFAULTS[_afdata_internal_index]}"
+    if [ -n "$_afdata_internal_extra" ]; then
+      case "$_afdata_internal_type" in
+        integer | number) ;;
+        *)
+          _afdata_json_string "$_afdata_internal_extra"
+          _afdata_internal_extra="$_AFDATA_JSON_STRING"
+          ;;
+      esac
+      _afdata_internal_extra=",\"default\":$_afdata_internal_extra"
+    fi
+    if [ "$_afdata_internal_type" = enum ]; then
+      _afdata_internal_type="{\"kind\":\"enum\",\"values\":[${_AFDATA_ARGS_OPTION_CHOICES[_afdata_internal_index]}]}"
+    elif [ "$_afdata_internal_type" = string ]; then
+      _afdata_args_string_type "${_AFDATA_ARGS_OPTION_VARS[_afdata_internal_index]}"
+      _afdata_internal_type="$_AFDATA_ARGS_STRING_TYPE"
+    else
+      _afdata_internal_type="{\"kind\":\"$_afdata_internal_type\"}"
+    fi
+    if [ "${_AFDATA_ARGS_OPTION_ARITIES[_afdata_internal_index]}" = list ]; then
+      _afdata_internal_extra="$_afdata_internal_extra,\"repeatable\":true"
+    fi
+    _afdata_args_describe "$_afdata_internal_id" \
+      "{\"kind\":\"long\",\"name\":\"$_afdata_internal_flag\"}" "$_afdata_internal_type" \
+      "${_AFDATA_ARGS_OPTION_VALUE_NAMES[_afdata_internal_index]}" \
+      "${_AFDATA_ARGS_OPTION_DESCRIPTIONS[_afdata_internal_index]}" "$_afdata_internal_extra"
+    if [ "${_AFDATA_ARGS_OPTION_REQUIRED[_afdata_internal_index]}" = true ]; then
+      _afdata_internal_required="$_afdata_internal_required${_afdata_internal_required:+,}\"$_afdata_internal_id\""
+    else
+      _afdata_internal_optional="$_afdata_internal_optional${_afdata_internal_optional:+,}\"$_afdata_internal_id\""
+    fi
+  done
+  for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_FLAG_VARS[@]}; _afdata_internal_index++)); do
+    _afdata_internal_flag="${_AFDATA_ARGS_FLAG_FLAGS[_afdata_internal_index]}"
+    _afdata_internal_id="${_afdata_internal_flag#--}"
+    _afdata_internal_id="${_afdata_internal_id//-/_}"
+    _afdata_args_describe "$_afdata_internal_id" \
+      "{\"kind\":\"long\",\"name\":\"$_afdata_internal_flag\"}" '{"kind":"flag"}' "" \
+      "${_AFDATA_ARGS_FLAG_DESCRIPTIONS[_afdata_internal_index]}"
+    _afdata_internal_optional="$_afdata_internal_optional${_afdata_internal_optional:+,}\"$_afdata_internal_id\""
+  done
+
+  local _afdata_internal_protocol='"kind":"protocol","formats":["json","yaml","plain"],"destinations":["split","stdout","stderr"],"file_sinks":[]'
+  local _afdata_internal_output='{"kind":"raw","file_sinks":[]}'
   if ! _afdata_raw_output; then
-    defaults="${defaults} --output=${AFDATA_OUTPUT} --output-to=${AFDATA_OUTPUT_TO}"
+    _afdata_internal_output="{$_afdata_internal_protocol,\"default_format\":\"${AFDATA_OUTPUT:-json}\",\"default_destination\":\"${AFDATA_OUTPUT_TO:-split}\"}"
   fi
-  if [ -n "$defaults" ]; then
-    printf '\ndefaults:%s\n' "$defaults"
+  local _afdata_internal_name
+  _afdata_json_string "${0##*/}"
+  _afdata_internal_name="$_AFDATA_JSON_STRING"
+  _afdata_json_string "Usage: ${AFDATA_ARGS_USAGE:-${0##*/}}"
+  _AFDATA_ARGS_SPEC="{\"\$schema\":\"https://agentfirstkit.com/spec/agent-first-data/cli-spec-v2.schema.json\",\"name\":$_afdata_internal_name,\"about\":$_AFDATA_JSON_STRING,\"lifecycle_output\":{$_afdata_internal_protocol,\"default_format\":\"plain\",\"default_destination\":\"split\"},\"commands\":[{\"command_path\":[],\"arguments\":[$_afdata_internal_arguments],\"combinations\":[{\"combination_id\":\"run\",\"action_id\":\"run\",\"required\":[$_afdata_internal_required],\"optional\":[$_afdata_internal_optional],\"groups\":[$_afdata_internal_groups],\"output\":$_afdata_internal_output}]}]}"
+}
+
+# Judge the arguments against the declared interface and store the outcome's
+# fields in _AFDATA_ARGS_OUTCOME. `afdata cli resolve` owns every rule: what is
+# legal, how a usage error reads, how a source is read, and what help says. A
+# refusal has already been reported on stderr; its status is returned.
+_afdata_args_resolve() {
+  local _afdata_internal_field _afdata_internal_count
+  local _afdata_internal_specfile="" _afdata_internal_operand="$_AFDATA_ARGS_REGISTRY"
+  local IFS=' '
+  if [ -z "$_afdata_internal_operand" ]; then
+    _afdata_args_build_spec
+    # A source may be stdin, so the registry must not be. Reading in the CLI
+    # keeps a secret out of every argument list.
+    case " ${_AFDATA_ARGS_OPTION_TYPES[*]-} " in
+      *" source "*)
+        _afdata_internal_specfile="$(mktemp)" || return 1
+        printf '%s' "$_AFDATA_ARGS_SPEC" >"$_afdata_internal_specfile"
+        _afdata_internal_operand="$_afdata_internal_specfile"
+        ;;
+    esac
+  fi
+  if [ -n "$_afdata_internal_operand" ]; then
+    case "$OSTYPE" in
+      msys*) _afdata_internal_operand="$(cygpath -m -- "$_afdata_internal_operand")" ;;
+    esac
+  fi
+  _AFDATA_ARGS_OUTCOME=()
+  # NUL cannot pass through `$(...)`, and a process substitution discards its
+  # command's status, so the status travels as the last field.
+  while IFS= read -r -d '' _afdata_internal_field; do
+    _AFDATA_ARGS_OUTCOME[${#_AFDATA_ARGS_OUTCOME[@]}]="$_afdata_internal_field"
+  done < <(
+    _afdata_internal_status=0
+    if [ -n "$_afdata_internal_operand" ]; then
+      afdata_cli cli resolve --nul --read-sources --spec-file="$_afdata_internal_operand" \
+        ${_AFDATA_ARGS_REGISTRY_DEFAULTS[@]+"${_AFDATA_ARGS_REGISTRY_DEFAULTS[@]}"} -- "$@"
+    else
+      afdata_cli cli resolve --nul --spec-file - -- "$@" <<<"$_AFDATA_ARGS_SPEC"
+    fi || _afdata_internal_status=$?
+    printf '%s\0' "$_afdata_internal_status"
+  )
+  [ -z "$_afdata_internal_specfile" ] || rm -f -- "$_afdata_internal_specfile"
+  _afdata_internal_count=$((${#_AFDATA_ARGS_OUTCOME[@]} - 1))
+  _afdata_internal_field="${_AFDATA_ARGS_OUTCOME[_afdata_internal_count]}"
+  unset "_AFDATA_ARGS_OUTCOME[$_afdata_internal_count]"
+  return "$_afdata_internal_field"
+}
+
+# Print the text a `--help` or `--docs` outcome carries.
+_afdata_args_print_text() {
+  if [ "${_AFDATA_ARGS_OUTCOME[2]}" = stderr ]; then
+    printf '%s' "${_AFDATA_ARGS_OUTCOME[3]}" >&2
+  else
+    printf '%s' "${_AFDATA_ARGS_OUTCOME[3]}"
   fi
 }
 
-_afdata_args_abort() {
-  local message="$1"
-  local code="${2:-cli_error}"
-  local hint="try: ${0##*/} --help"
-  if ! afdata_error "$code" "$message" "$hint"; then
-    :
+# Print help without exiting, for a script that shows it on its own terms.
+afdata_args_help() {
+  _afdata_args_resolve --help || return
+  _afdata_args_print_text
+}
+
+# Assign one resolved argument, ID one|many VALUES..., to the variable its id
+# names.
+_afdata_args_assign_registry() {
+  local _afdata_internal_id="$1" _afdata_internal_arity="$2"
+  shift 2
+  if ! _afdata_args_valid_var "$_afdata_internal_id"; then
+    _afdata_function_error "argument id '$_afdata_internal_id' is not usable as a Bash variable" \
+      "rename the argument in the registry"
+    return 2
   fi
-  exit 2
-}
-
-# Record that FLAG was supplied; a second occurrence is a usage error, matching
-# the CLI contract. Uses the caller's _afdata_internal_seen (dynamic scope).
-_afdata_args_record_error() {
-  if [ -z "$_afdata_internal_error" ]; then
-    _afdata_internal_error="$1"
-    _afdata_internal_error_code="${2:-cli_error}"
+  if [ "$_afdata_internal_arity" = many ]; then
+    # The name was just checked; the values are only read.
+    eval "$_afdata_internal_id=(\${1+\"\$@\"})"
+  else
+    printf -v "$_afdata_internal_id" '%s' "${1-}"
   fi
 }
 
-_afdata_args_claim() {
-  case "$_afdata_internal_seen" in
-    *" $1 "*) _afdata_args_record_error "argument '$1' may not be repeated" cli_duplicate_argument ;;
-  esac
-  _afdata_internal_seen="$_afdata_internal_seen$1 "
-}
-
-_afdata_args_set_output() {
+# Assign one resolved argument, ID VALUE, to the variable that declared it.
+_afdata_args_assign() {
+  local _afdata_internal_index _afdata_internal_id
   case "$1" in
-    json|yaml|plain) _afdata_internal_next_output="$1" ;;
-    *) _afdata_args_record_error "invalid --output value; valid values: json, yaml, plain" ;;
+    positional__rest)
+      AFDATA_ARGS_REST[${#AFDATA_ARGS_REST[@]}]="$2"
+      return
+      ;;
+    positional__*)
+      printf -v "${_AFDATA_ARGS_POSITIONAL_VARS[${1#positional__}]}" '%s' "$2"
+      return
+      ;;
   esac
-}
-
-_afdata_args_set_output_to() {
-  case "$1" in
-    split|stdout|stderr) _afdata_internal_next_output_to="$1" ;;
-    *) _afdata_args_record_error "invalid --output-to value; valid values: split, stdout, stderr" ;;
-  esac
+  _afdata_internal_id="--${1//_/-}"
+  for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_OPTION_FLAGS[@]}; _afdata_internal_index++)); do
+    if [ "${_AFDATA_ARGS_OPTION_FLAGS[_afdata_internal_index]}" = "$_afdata_internal_id" ]; then
+      if [ "${_AFDATA_ARGS_OPTION_ARITIES[_afdata_internal_index]}" = list ]; then
+        # The name was checked when it was declared; the value is only read.
+        eval "${_AFDATA_ARGS_OPTION_VARS[_afdata_internal_index]}+=(\"\$2\")"
+      else
+        printf -v "${_AFDATA_ARGS_OPTION_VARS[_afdata_internal_index]}" '%s' "$2"
+      fi
+      return
+    fi
+  done
+  for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_FLAG_FLAGS[@]}; _afdata_internal_index++)); do
+    if [ "${_AFDATA_ARGS_FLAG_FLAGS[_afdata_internal_index]}" = "$_afdata_internal_id" ]; then
+      printf -v "${_AFDATA_ARGS_FLAG_VARS[_afdata_internal_index]}" '%s' "$2"
+      return
+    fi
+  done
 }
 
 # Parse arguments for an executable script. Like conventional argument parsers,
-# this exits the script with 0 for --help and 2 for malformed arguments.
+# this exits the script with 0 for --help and 2 for malformed arguments. Nothing
+# is assigned until the whole command line is known to be legal.
 afdata_args_parse() {
   # Every parser-local name uses a reserved prefix. Bash has dynamic scope, so
   # a plain local such as `mode` would otherwise intercept assignment to an
   # application variable with that name on Bash 3.2 (which lacks namerefs).
-  local _afdata_internal_positional_only=false
-  local _afdata_internal_positional_index=0
-  local _afdata_internal_arg
-  local _afdata_internal_flag
+  local _afdata_internal_field _afdata_internal_count _afdata_internal_id _afdata_internal_arity
   local _afdata_internal_value
-  local _afdata_internal_matched
-  local _afdata_internal_index
-  local _afdata_internal_variable
-  local _afdata_internal_error=""
-  local _afdata_internal_error_code=""
-  local _afdata_internal_argc="$#"
-  local _afdata_internal_saw_help=false
-  local _afdata_internal_saw_output=false
-  local _afdata_internal_seen=" "
-  # Output selectors become trusted only after the entire argv is valid.
-  # Until then usage errors keep the caller's pre-parse routing instead of
-  # letting a later-invalid argv redirect or reformat its own diagnostic.
-  local _afdata_internal_next_output="$AFDATA_OUTPUT"
-  local _afdata_internal_next_output_to="$AFDATA_OUTPUT_TO"
   _AFDATA_ARGS_PHASE=parsed
-
-  while [ "$#" -gt 0 ]; do
-    _afdata_internal_arg="$1"
-    shift
-
-    if [ "$_afdata_internal_positional_only" = false ]; then
-      case "$_afdata_internal_arg" in
-        --help)
-          _afdata_internal_saw_help=true
-          continue
-          ;;
-        --)
-          _afdata_internal_positional_only=true
-          continue
-          ;;
-        --output|--output=*|--output-to|--output-to=*)
-          _afdata_internal_saw_output=true
-          if _afdata_raw_output; then
-            _afdata_args_record_error "this script writes a raw value; --output and --output-to are not accepted"
-          fi
-          _afdata_internal_flag="${_afdata_internal_arg%%=*}"
-          _afdata_args_claim "$_afdata_internal_flag"
-          if [[ "$_afdata_internal_arg" == *=* ]]; then
-            _afdata_internal_value="${_afdata_internal_arg#*=}"
-          elif [ "$#" -gt 0 ]; then
-            _afdata_internal_value="$1"
-            shift
-          else
-            case "$_afdata_internal_flag" in
-              --output) _afdata_args_record_error "--output requires FORMAT" ;;
-              --output-to) _afdata_args_record_error "--output-to requires DEST" ;;
-            esac
-            continue
-          fi
-          case "$_afdata_internal_flag" in
-            --output) _afdata_args_set_output "$_afdata_internal_value" ;;
-            --output-to) _afdata_args_set_output_to "$_afdata_internal_value" ;;
-          esac
-          continue
-          ;;
-      esac
-
-      if [[ "$_afdata_internal_arg" == --*=* ]]; then
-        _afdata_internal_flag="${_afdata_internal_arg%%=*}"
-        _afdata_internal_value="${_afdata_internal_arg#*=}"
-        _afdata_internal_matched=false
-        for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_OPTION_FLAGS[@]}; _afdata_internal_index++)); do
-          if [ "${_AFDATA_ARGS_OPTION_FLAGS[_afdata_internal_index]}" = "$_afdata_internal_flag" ]; then
-            _afdata_args_claim "$_afdata_internal_flag"
-            _afdata_internal_variable="${_AFDATA_ARGS_OPTION_VARS[_afdata_internal_index]}"
-            printf -v "$_afdata_internal_variable" '%s' "$_afdata_internal_value"
-            _afdata_internal_matched=true
-            break
-          fi
-        done
-        if [ "$_afdata_internal_matched" = false ]; then
-          for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_FLAG_FLAGS[@]}; _afdata_internal_index++)); do
-            if [ "${_AFDATA_ARGS_FLAG_FLAGS[_afdata_internal_index]}" = "$_afdata_internal_flag" ]; then
-              _afdata_args_record_error "$_afdata_internal_flag does not take a value"
-            fi
-          done
-          _afdata_args_record_error "unknown long option"
-        fi
-        continue
-      fi
-
-      if [[ "$_afdata_internal_arg" == --* ]]; then
-        _afdata_internal_matched=false
-        for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_FLAG_FLAGS[@]}; _afdata_internal_index++)); do
-          if [ "${_AFDATA_ARGS_FLAG_FLAGS[_afdata_internal_index]}" = "$_afdata_internal_arg" ]; then
-            _afdata_args_claim "$_afdata_internal_arg"
-            _afdata_internal_variable="${_AFDATA_ARGS_FLAG_VARS[_afdata_internal_index]}"
-            printf -v "$_afdata_internal_variable" '%s' true
-            _afdata_internal_matched=true
-            break
-          fi
-        done
-        if [ "$_afdata_internal_matched" = true ]; then
-          continue
-        fi
-        for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_OPTION_FLAGS[@]}; _afdata_internal_index++)); do
-          if [ "${_AFDATA_ARGS_OPTION_FLAGS[_afdata_internal_index]}" = "$_afdata_internal_arg" ]; then
-            _afdata_args_claim "$_afdata_internal_arg"
-            if [ "$#" -eq 0 ]; then
-              _afdata_args_record_error "$_afdata_internal_arg requires ${_AFDATA_ARGS_OPTION_VALUE_NAMES[_afdata_internal_index]}"
-              _afdata_internal_matched=true
-              break
-            fi
-            _afdata_internal_variable="${_AFDATA_ARGS_OPTION_VARS[_afdata_internal_index]}"
-            printf -v "$_afdata_internal_variable" '%s' "$1"
-            shift
-            _afdata_internal_matched=true
-            break
-          fi
-        done
-        [ "$_afdata_internal_matched" = true ] \
-          || _afdata_args_record_error "unknown long option"
-        continue
-      fi
-
-      if [[ "$_afdata_internal_arg" == -* ]]; then
-        _afdata_args_record_error "unknown short option; use long kebab-case flags"
-        continue
-      fi
-    fi
-
-    if [ "$_afdata_internal_positional_index" -ge "${#_AFDATA_ARGS_POSITIONAL_VARS[@]}" ]; then
-      if [ -n "$_AFDATA_ARGS_REST_NAME" ]; then
-        AFDATA_ARGS_REST[${#AFDATA_ARGS_REST[@]}]="$_afdata_internal_arg"
-        continue
-      fi
-      _afdata_args_record_error "unexpected positional argument"
-      continue
-    fi
-    _afdata_internal_variable="${_AFDATA_ARGS_POSITIONAL_VARS[_afdata_internal_positional_index]}"
-    printf -v "$_afdata_internal_variable" '%s' "$_afdata_internal_arg"
-    _afdata_internal_positional_index=$((_afdata_internal_positional_index + 1))
-  done
-
-  if [ "$_afdata_internal_saw_help" = true ]; then
-    if [ "$_afdata_internal_saw_output" = true ]; then
-      _afdata_args_abort "help cannot be combined with --output or --output-to"
-    fi
-    if [ "$_afdata_internal_argc" -ne 1 ]; then
-      _afdata_args_abort "--help cannot be combined with other arguments"
-    fi
-    afdata_args_help
+  _afdata_args_resolve "$@" || exit $?
+  if [ "${_AFDATA_ARGS_OUTCOME[0]}" = text ]; then
+    _afdata_args_print_text
     exit 0
   fi
-  if [ -n "$_afdata_internal_error" ]; then
-    _afdata_args_abort "$_afdata_internal_error" "$_afdata_internal_error_code"
-  fi
 
-  for ((_afdata_internal_index = _afdata_internal_positional_index; _afdata_internal_index < ${#_AFDATA_ARGS_POSITIONAL_VARS[@]}; _afdata_internal_index++)); do
-    if [ "${_AFDATA_ARGS_POSITIONAL_MODES[_afdata_internal_index]}" = required ]; then
-      _afdata_args_abort \
-        "missing required argument ${_AFDATA_ARGS_POSITIONAL_NAMES[_afdata_internal_index]}"
+  # run FORMAT DESTINATION ACTION, COUNT and the ids typed, then for each
+  # argument ID one|many, COUNT and its values.
+  _afdata_internal_count="${_AFDATA_ARGS_OUTCOME[4]}"
+  if [ -n "$_AFDATA_ARGS_REGISTRY" ]; then
+    # Read by the script that called the parser.
+    # shellcheck disable=SC2034
+    AFDATA_ARGS_ACTION="${_AFDATA_ARGS_OUTCOME[3]}"
+    # shellcheck disable=SC2034
+    AFDATA_ARGS_ORDER=("${_AFDATA_ARGS_OUTCOME[@]:5:_afdata_internal_count}")
+    if [ -z "${_AFDATA_ARGS_OUTCOME[1]}" ]; then
+      _AFDATA_RAW_OUTPUT=true
+      AFDATA_OUTPUT_TO=stderr
     fi
+  fi
+  _afdata_internal_field=$((5 + _afdata_internal_count))
+  while [ "$_afdata_internal_field" -lt "${#_AFDATA_ARGS_OUTCOME[@]}" ]; do
+    _afdata_internal_id="${_AFDATA_ARGS_OUTCOME[_afdata_internal_field]}"
+    _afdata_internal_arity="${_AFDATA_ARGS_OUTCOME[_afdata_internal_field + 1]}"
+    _afdata_internal_count="${_AFDATA_ARGS_OUTCOME[_afdata_internal_field + 2]}"
+    _afdata_internal_field=$((_afdata_internal_field + 3))
+    if [ -n "$_AFDATA_ARGS_REGISTRY" ]; then
+      _afdata_args_assign_registry "$_afdata_internal_id" "$_afdata_internal_arity" \
+        "${_AFDATA_ARGS_OUTCOME[@]:_afdata_internal_field:_afdata_internal_count}" || exit $?
+    else
+      for _afdata_internal_value in "${_AFDATA_ARGS_OUTCOME[@]:_afdata_internal_field:_afdata_internal_count}"; do
+        _afdata_args_assign "$_afdata_internal_id" "$_afdata_internal_value"
+      done
+    fi
+    _afdata_internal_field=$((_afdata_internal_field + _afdata_internal_count))
   done
-
-  AFDATA_OUTPUT="$_afdata_internal_next_output"
-  AFDATA_OUTPUT_TO="$_afdata_internal_next_output_to"
-
-  # AFDATA-aware child commands inherit the caller's selected event routing.
-  export AFDATA_OUTPUT AFDATA_OUTPUT_TO
+  if ! _afdata_raw_output; then
+    AFDATA_OUTPUT="${_AFDATA_ARGS_OUTCOME[1]}"
+    AFDATA_OUTPUT_TO="${_AFDATA_ARGS_OUTCOME[2]}"
+  fi
 }

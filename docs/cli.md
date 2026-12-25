@@ -4,7 +4,7 @@
 
 Self-describing data and structured CLI contracts for AI agents — field-name suffixes for units and secrets, the afdata CLI for rendering, validation, path guards, and reading or editing structured documents (JSON, TOML, YAML, dotenv, INI, Markdown), plus libraries for Rust, Go, Python, TypeScript, and Bash.
 
-`afdata` is compiled from a closed `cli-spec-v1` registry: one source for argv parsing, typed invocation values, which parameter combinations are legal, output contracts, and help. An invocation runs only when it matches exactly one registered combination.
+`afdata` is compiled from a closed `cli-spec-v2` registry: one source for argv parsing, typed invocation values, which parameter combinations are legal, output contracts, and help. An invocation runs only when it matches exactly one registered combination.
 
 ## Global arguments
 
@@ -27,31 +27,41 @@ A **shape** is one legal set of arguments that may appear together, under a stab
 
 - [`afdata add`](#afdata-add) — Append one value to an existing array
 - [`afdata array`](#afdata-array) — Build one array from values, in argument order
+- [`afdata cli resolve`](#afdata-cli-resolve) — Judge a command line against a cli-spec-v2 registry
 - [`afdata count`](#afdata-count) — Print how many direct children a container has, with no trailing newline
+- [`afdata edit`](#afdata-edit) — Set, add and unset several values in one atomic write
+- [`afdata emit data`](#afdata-emit-data) — Emit one part of the output, ahead of the terminal event
 - [`afdata emit error`](#afdata-emit-error) — Emit a terminal error event
 - [`afdata emit log`](#afdata-emit-log) — Emit a diagnostic log event
+- [`afdata emit progress`](#afdata-emit-progress) — Emit a progress event
 - [`afdata emit result`](#afdata-emit-result) — Emit a terminal result event carrying one value
+- [`afdata file copy`](#afdata-file-copy) — Copy a file or directory to exactly DST, which must not exist
+- [`afdata file guard`](#afdata-file-guard) — Check a path that another command will change, and print it absolute with no trailing newline
+- [`afdata file remove`](#afdata-file-remove) — Remove a file, a directory with its contents, or a link itself; succeeds when nothing is there
+- [`afdata file rename`](#afdata-file-rename) — Rename a file or directory to exactly DST, which must not exist
+- [`afdata file trash`](#afdata-file-trash) — Move an entry to the system trash, or fail without deleting it; succeeds when nothing is there
 - [`afdata get`](#afdata-get) — Read a document or one value as a redacted AFDATA result
-- [`afdata guard`](#afdata-guard) — Validate a value against a destructive-verb operand type and print its normalized absolute path as raw stdout bytes
 - [`afdata has`](#afdata-has) — Print true or false, with no trailing newline, for whether PATH exists; null counts as present
 - [`afdata keys`](#afdata-keys) — List child names as lines, without their parent path
-- [`afdata lint`](#afdata-lint) — Check AFDATA contracts and suggest naming or value improvements
+- [`afdata lint`](#afdata-lint) — Check that every value fits the type its field name declares
 - [`afdata object`](#afdata-object) — Build one object from fields, each followed by its value
 - [`afdata path`](#afdata-path) — Encode literal key segments as one JSON Pointer, with no trailing newline
 - [`afdata paths`](#afdata-paths) — List each child's full JSON Pointer as lines
 - [`afdata read`](#afdata-read) — Write a document or subtree as a new document, faithfully; refused if it holds protected data and --reveal-secret is absent
-- [`afdata render`](#afdata-render) — Render JSON or JSONL through AFDATA redaction and formatting
+- [`afdata render`](#afdata-render) — Render a document or JSON Lines through AFDATA redaction and formatting
 - [`afdata set`](#afdata-set) — Set one value at a path, creating missing object parents
 - [`afdata shell bash`](#afdata-shell-bash) — Print the sourceable Bash authoring kit
 - [`afdata skill install`](#afdata-skill-install) — Install the Agent-First Data skill
 - [`afdata skill status`](#afdata-skill-status) — Report whether the Agent-First Data skill is installed, valid, and current
 - [`afdata skill uninstall`](#afdata-skill-uninstall) — Remove the Agent-First Data skill that afdata installed
 - [`afdata skill validate`](#afdata-skill-validate) — Validate an Agent Skill
-- [`afdata slug generate`](#afdata-slug-generate) — Generate a slug from text, using portable slug defaults
+- [`afdata slug generate`](#afdata-slug-generate) — Generate a slug from text with portable defaults, and print it with no trailing newline
 - [`afdata slug validate`](#afdata-slug-validate) — Validate an existing value as a path segment
+- [`afdata text find`](#afdata-text-find) — Count exact text in a file and list the line each occurrence starts on
+- [`afdata text replace`](#afdata-text-replace) — Replace every occurrence of exact text, if there are as many as stated
 - [`afdata type`](#afdata-type) — Print the JSON type of a document or addressed value, with no trailing newline
 - [`afdata unset`](#afdata-unset) — Remove one key, index, or identified element
-- [`afdata validate`](#afdata-validate) — Validate a protocol-v1 event stream, or a document against a contract or schema
+- [`afdata validate`](#afdata-validate) — Validate a document, or every record of JSON Lines, against a contract or schema
 - [`afdata value`](#afdata-value) — Write one scalar as raw bytes with no trailing newline; for one per line use values
 - [`afdata values`](#afdata-values) — Write many scalars as lines, from one parse of the document
 
@@ -60,7 +70,7 @@ A **shape** is one legal set of arguments that may appear together, under a stab
 Append one value to an existing array
 
 ```
-afdata add <FILE> <PATH> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] (<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>)
+afdata add <FILE> <PATH> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] (<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>|--text-env <VAR>|--json-env <VAR>|--text-prompt)
 ```
 
 If omitted, `--max-input-bytes` = `16777216`.
@@ -72,7 +82,9 @@ If omitted, `--max-input-bytes` = `16777216`.
 | `--input-format` | Document format override |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `--secret-name` | Extra exact field name to protect |
-| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
 | `--id-field` | The identifying field of the array --id-at names just before |
 | `TEXT` | A string, taken as written |
 | `--text` | A string, stating the type |
@@ -81,13 +93,16 @@ If omitted, `--max-input-bytes` = `16777216`.
 | `--json-file` | One JSON value from a file, or - for stdin |
 | `--text-fd` | A string from an inherited descriptor |
 | `--json-fd` | One JSON value from an inherited descriptor |
+| `--text-env` | A string from an environment variable |
+| `--json-env` | One JSON value from an environment variable |
+| `--text-prompt` | A secret string asked for on the terminal |
 
 ### `afdata array`
 
 Build one array from values, in argument order
 
 ```
-afdata array [--to <json|toml|yaml|dotenv|ini>] [--reveal-secret] [--secret-name <FIELD>...] [--max-input-bytes <BYTES>] [<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>]...
+afdata array [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--to <json|toml|yaml|dotenv|ini>] [--reveal-secret] [--max-input-bytes <BYTES>] [<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>|--text-env <VAR>|--json-env <VAR>]...
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
@@ -96,9 +111,11 @@ If omitted, `--max-input-bytes` = `16777216`, `--to` = `json`.
 
 | Argument | Meaning |
 |---|---|
+| `--secret-name` | Extra exact field name to protect |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
 | `--to` | Format to write; json is one compact line |
 | `--reveal-secret` | Deliver protected values and URL credentials |
-| `--secret-name` | Extra exact field name to protect |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `TEXT` | A string, taken as written |
 | `--text` | A string, stating the type |
@@ -107,6 +124,40 @@ If omitted, `--max-input-bytes` = `16777216`, `--to` = `json`.
 | `--json-file` | One JSON value from a file, or - for stdin |
 | `--text-fd` | A string from an inherited descriptor |
 | `--json-fd` | One JSON value from an inherited descriptor |
+| `--text-env` | A string from an environment variable |
+| `--json-env` | One JSON value from an environment variable |
+
+### `afdata cli resolve`
+
+Judge a command line against a cli-spec-v2 registry
+
+```
+afdata cli resolve [<ARG>...] (--spec <JSON>|--spec-file <PATH>) [--nul] [--read-sources] [--default-output <json|yaml|plain>] [--default-output-to <split|stdout|stderr>]
+```
+
+Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
+
+| Argument | Meaning |
+|---|---|
+| `ARG` | The command line to judge, without the program name; put -- first |
+| `--spec` | The registry |
+| `--spec-file` | The registry, from a file, or - for stdin |
+| `--nul` | Write NUL-terminated fields for a shell instead of JSON |
+| `--read-sources` | Read each sourced operand and report its value under the operand's own id |
+| `--default-output` | Default --output of every shape that offers this format |
+| `--default-output-to` | Default --output-to of every shape that offers this destination |
+
+For a program not written in Rust: it keeps one serialized registry and leaves parsing, matching, usage errors, and help to this command.
+
+A legal command line writes one JSON object with `outcome: "run"`, `command_path`, `action_id`, `combination_id`, `values` (defaults included), `argument_order` (one id per occurrence), and the `output` plan. `--help`, `--version`, and `--docs` write `outcome: "text"` with the `text` to print before exiting 0.
+
+With `--nul` the fields are `text`, format, destination, and the text; or `run`, format, destination, and action id, then `argument_order` as a count and that many ids, then every argument the command declares: its id, `one` or `many`, the number of values, and the values. An argument not given has no value, or `false` for a flag. Format and destination are empty for raw output. A registry that declares `file_sinks` needs the JSON form, as does a value that holds a NUL; without it the call exits 1 with `cli_unframeable`.
+
+A sourced operand arrives as the option that was typed, such as `token_secret_env` with a variable's name, and nothing is read. With `--read-sources` it arrives as `token_secret` with the value itself, read once the whole command line is known to be legal. A value that is not what the operand's name declares is a usage error, as it is on argv. A source that cannot be read exits 1 with `value_source_unreadable`, or for a file with the code of any file failure; pass the registry some other way than stdin when an operand may be read from there. Two operands that name stdin or one descriptor are a usage error, read or not.
+
+Values are written as given, secrets included: the caller already holds them, and needs them.
+
+A command line the registry refuses exits 2 with that program's own usage error on stderr. A registry that cannot be read or is not JSON exits 1 with the error any document gets, and one that `afdata validate --contract cli-spec` refuses exits 1 with `cli_spec_invalid` and the same `violations`: a member the schema does not know is an error, never ignored.
 
 ### `afdata count`
 
@@ -115,13 +166,13 @@ Print how many direct children a container has, with no trailing newline
 #### `count` — Answer for a container that must exist
 
 ```
-afdata count <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>]
+afdata count <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>]
 ```
 
 #### `count-missing-ok` — Answer for a container that may be missing or null
 
 ```
-afdata count <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH> --missing-ok
+afdata count <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH> --missing-ok
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
@@ -138,52 +189,78 @@ Arguments across every shape above:
 | `--input-format` | Document format override |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `--secret-name` | Extra exact field name to protect |
-| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
 | `--id-field` | The identifying field of the array --id-at names just before |
 | `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
 | `--missing-ok` | Answer as for an empty container when PATH is missing or null |
 
-### `afdata emit error`
+### `afdata edit`
 
-Emit a terminal error event
+Set, add and unset several values in one atomic write
+
+#### `edit` — Set and append values, and remove others
 
 ```
-afdata emit error <CODE> <MESSAGE> [--hint <HINT>] [--retryable]
+afdata edit <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] {(--set <PATH>|--add <PATH>) (--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>|--text-env <VAR>|--json-env <VAR>|--text-prompt)}... [--unset <PATH>...] [--replace]
 ```
+
+#### `edit-unset` — Only remove values
+
+```
+afdata edit <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] --unset <PATH>...
+```
+
+#### Shared defaults
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+Arguments across every shape above:
 
 | Argument | Meaning |
 |---|---|
-| `CODE` | Stable error code |
-| `MESSAGE` | Error message |
-| `--hint` | Suggested corrective action |
-| `--retryable` | Mark the failure safe to retry |
+| `FILE` | Document file to change |
+| `--input-format` | Document format override |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `--set` | JSON Pointer to set to the value that follows |
+| `--add` | JSON Pointer to the array that the value that follows is appended to |
+| `--unset` | JSON Pointer to remove |
+| `--replace` | Allow replacing a container with another kind of value |
+| `--text` | A string, stating the type |
+| `--json` | One JSON value |
+| `--text-file` | A string from a file, or - for stdin |
+| `--json-file` | One JSON value from a file, or - for stdin |
+| `--text-fd` | A string from an inherited descriptor |
+| `--json-fd` | One JSON value from an inherited descriptor |
+| `--text-env` | A string from an environment variable |
+| `--json-env` | One JSON value from an environment variable |
+| `--text-prompt` | A secret string asked for on the terminal |
 
-### `afdata emit log`
+Edits run in command-line order, each on what the ones before it left. If one is refused, the file keeps its original bytes and the error names that edit's path.
 
-Emit a diagnostic log event
+### `afdata emit data`
+
+Emit one part of the output, ahead of the terminal event
 
 ```
-afdata emit log <debug|info|warn|error> <MESSAGE>
-```
-
-| Argument | Meaning |
-|---|---|
-| `LEVEL` | debug, info, warn, or error |
-| `MESSAGE` | Human-readable message |
-
-### `afdata emit result`
-
-Emit a terminal result event carrying one value
-
-```
-afdata emit result [--secret-name <FIELD>...] [--max-input-bytes <BYTES>] (<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>)
+afdata emit data [--trace <JSON>] [--timestamp-now] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--max-input-bytes <BYTES>] (<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>|--text-env <VAR>|--json-env <VAR>)
 ```
 
 If omitted, `--max-input-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
+| `--trace` | The event's trace: a JSON object of execution context, such as duration_ms |
+| `--timestamp-now` | Record the current time as timestamp_epoch_ms in the trace, in place of one --trace gives |
 | `--secret-name` | Extra exact field name to protect |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `TEXT` | A string, taken as written |
 | `--text` | A string, stating the type |
@@ -192,13 +269,214 @@ If omitted, `--max-input-bytes` = `16777216`.
 | `--json-file` | One JSON value from a file, or - for stdin |
 | `--text-fd` | A string from an inherited descriptor |
 | `--json-fd` | One JSON value from an inherited descriptor |
+| `--text-env` | A string from an environment variable |
+| `--json-env` | One JSON value from an environment variable |
+
+### `afdata emit error`
+
+Emit a terminal error event
+
+```
+afdata emit error <CODE> <MESSAGE> [--hint <HINT>] [--retryable <true|false>] [--field <NAME> (--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>|--text-env <VAR>|--json-env <VAR>)]... [--trace <JSON>] [--timestamp-now] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--max-input-bytes <BYTES>]
+```
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `CODE` | Stable error code |
+| `MESSAGE` | Error message |
+| `--hint` | Suggested corrective action |
+| `--retryable` | Whether repeating the same call can succeed; omit it when unknown |
+| `--field` | A literal payload member for the value that follows |
+| `--trace` | The event's trace: a JSON object of execution context, such as duration_ms |
+| `--timestamp-now` | Record the current time as timestamp_epoch_ms in the trace, in place of one --trace gives |
+| `--secret-name` | Extra exact field name to protect |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--text` | A string, stating the type |
+| `--json` | One JSON value |
+| `--text-file` | A string from a file, or - for stdin |
+| `--json-file` | One JSON value from a file, or - for stdin |
+| `--text-fd` | A string from an inherited descriptor |
+| `--json-fd` | One JSON value from an inherited descriptor |
+| `--text-env` | A string from an environment variable |
+| `--json-env` | One JSON value from an environment variable |
+
+### `afdata emit log`
+
+Emit a diagnostic log event
+
+```
+afdata emit log <debug|info|warn|error> <MESSAGE> [--field <NAME> (--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>|--text-env <VAR>|--json-env <VAR>)]... [--trace <JSON>] [--timestamp-now] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--max-input-bytes <BYTES>]
+```
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `LEVEL` | debug, info, warn, or error |
+| `MESSAGE` | Human-readable message |
+| `--field` | A literal payload member for the value that follows |
+| `--trace` | The event's trace: a JSON object of execution context, such as duration_ms |
+| `--timestamp-now` | Record the current time as timestamp_epoch_ms in the trace, in place of one --trace gives |
+| `--secret-name` | Extra exact field name to protect |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--text` | A string, stating the type |
+| `--json` | One JSON value |
+| `--text-file` | A string from a file, or - for stdin |
+| `--json-file` | One JSON value from a file, or - for stdin |
+| `--text-fd` | A string from an inherited descriptor |
+| `--json-fd` | One JSON value from an inherited descriptor |
+| `--text-env` | A string from an environment variable |
+| `--json-env` | One JSON value from an environment variable |
+
+### `afdata emit progress`
+
+Emit a progress event
+
+```
+afdata emit progress <MESSAGE> [--field <NAME> (--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>|--text-env <VAR>|--json-env <VAR>)]... [--trace <JSON>] [--timestamp-now] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--max-input-bytes <BYTES>]
+```
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `MESSAGE` | Human-readable message |
+| `--field` | A literal payload member for the value that follows |
+| `--trace` | The event's trace: a JSON object of execution context, such as duration_ms |
+| `--timestamp-now` | Record the current time as timestamp_epoch_ms in the trace, in place of one --trace gives |
+| `--secret-name` | Extra exact field name to protect |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--text` | A string, stating the type |
+| `--json` | One JSON value |
+| `--text-file` | A string from a file, or - for stdin |
+| `--json-file` | One JSON value from a file, or - for stdin |
+| `--text-fd` | A string from an inherited descriptor |
+| `--json-fd` | One JSON value from an inherited descriptor |
+| `--text-env` | A string from an environment variable |
+| `--json-env` | One JSON value from an environment variable |
+
+### `afdata emit result`
+
+Emit a terminal result event carrying one value
+
+```
+afdata emit result [--trace <JSON>] [--timestamp-now] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--max-input-bytes <BYTES>] (<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>|--text-env <VAR>|--json-env <VAR>)
+```
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `--trace` | The event's trace: a JSON object of execution context, such as duration_ms |
+| `--timestamp-now` | Record the current time as timestamp_epoch_ms in the trace, in place of one --trace gives |
+| `--secret-name` | Extra exact field name to protect |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `TEXT` | A string, taken as written |
+| `--text` | A string, stating the type |
+| `--json` | One JSON value |
+| `--text-file` | A string from a file, or - for stdin |
+| `--json-file` | One JSON value from a file, or - for stdin |
+| `--text-fd` | A string from an inherited descriptor |
+| `--json-fd` | One JSON value from an inherited descriptor |
+| `--text-env` | A string from an environment variable |
+| `--json-env` | One JSON value from an environment variable |
+
+### `afdata file copy`
+
+Copy a file or directory to exactly DST, which must not exist
+
+```
+afdata file copy <SRC> <DST> [--replace] [--under <ROOT>] [--under-tmp]
+```
+
+| Argument | Meaning |
+|---|---|
+| `SRC` | File or directory to copy |
+| `DST` | The final path, never a directory to put SRC into; its parent must exist |
+| `--replace` | Allow replacing a regular file, which passes its permissions on |
+| `--under` | Require every location this changes to be strictly inside ROOT, such as . for the current directory |
+| `--under-tmp` | Require every location this changes to be strictly inside the system temporary area |
+
+The copy appears complete or not at all, with SRC's permissions but not its times, ownership, or access lists. Links inside a directory are copied as links. SRC is only read, so no containment applies to it.
+
+### `afdata file guard`
+
+Check a path that another command will change, and print it absolute with no trailing newline
+
+```
+afdata file guard <PATH> [--under <ROOT>] [--under-tmp]
+```
+
+Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
+
+| Argument | Meaning |
+|---|---|
+| `PATH` | The entry itself, never followed |
+| `--under` | Require every location this changes to be strictly inside ROOT, such as . for the current directory |
+| `--under-tmp` | Require every location this changes to be strictly inside the system temporary area |
+
+### `afdata file remove`
+
+Remove a file, a directory with its contents, or a link itself; succeeds when nothing is there
+
+```
+afdata file remove <PATH> [--under <ROOT>] [--under-tmp]
+```
+
+| Argument | Meaning |
+|---|---|
+| `PATH` | The entry itself, never followed |
+| `--under` | Require every location this changes to be strictly inside ROOT, such as . for the current directory |
+| `--under-tmp` | Require every location this changes to be strictly inside the system temporary area |
+
+### `afdata file rename`
+
+Rename a file or directory to exactly DST, which must not exist
+
+```
+afdata file rename <SRC> <DST> [--replace] [--under <ROOT>] [--under-tmp]
+```
+
+| Argument | Meaning |
+|---|---|
+| `SRC` | File or directory to rename |
+| `DST` | The final path, never a directory to put SRC into; its parent must exist |
+| `--replace` | Allow replacing a regular file, which passes its permissions on |
+| `--under` | Require every location this changes to be strictly inside ROOT, such as . for the current directory |
+| `--under-tmp` | Require every location this changes to be strictly inside the system temporary area |
+
+It happens in one step or not at all, within one volume. For another volume, write `afdata file copy SRC DST && afdata file remove SRC`.
+
+### `afdata file trash`
+
+Move an entry to the system trash, or fail without deleting it; succeeds when nothing is there
+
+```
+afdata file trash <PATH> [--under <ROOT>] [--under-tmp]
+```
+
+| Argument | Meaning |
+|---|---|
+| `PATH` | The entry itself, never followed |
+| `--under` | Require every location this changes to be strictly inside ROOT, such as . for the current directory |
+| `--under-tmp` | Require every location this changes to be strictly inside the system temporary area |
 
 ### `afdata get`
 
 Read a document or one value as a redacted AFDATA result
 
 ```
-afdata get <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>]
+afdata get <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>]
 ```
 
 If omitted, `--max-input-bytes` = `16777216`.
@@ -209,32 +487,18 @@ If omitted, `--max-input-bytes` = `16777216`.
 | `--input-format` | Document format override |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `--secret-name` | Extra exact field name to protect |
-| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
 | `--id-field` | The identifying field of the array --id-at names just before |
 | `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
-
-### `afdata guard`
-
-Validate a value against a destructive-verb operand type and print its normalized absolute path as raw stdout bytes
-
-```
-afdata guard <path|tmp_path|cwd_path> <VALUE> [--under <ROOT>]
-```
-
-Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
-
-| Argument | Meaning |
-|---|---|
-| `TYPE` | path: no containment beyond the shared reject set; tmp_path: must sit strictly under the system temp area; cwd_path: must sit strictly under the current directory |
-| `VALUE` | Value to validate, e.g. the contents of a shell variable |
-| `--under` | Additional containment root VALUE must sit strictly under, for a target anchored to a directory the caller knows and the TYPE vocabulary cannot name |
 
 ### `afdata has`
 
 Print true or false, with no trailing newline, for whether PATH exists; null counts as present
 
 ```
-afdata has <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH>
+afdata has <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH>
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
@@ -247,7 +511,9 @@ If omitted, `--max-input-bytes` = `16777216`.
 | `--input-format` | Document format override |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `--secret-name` | Extra exact field name to protect |
-| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
 | `--id-field` | The identifying field of the array --id-at names just before |
 | `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
 
@@ -258,13 +524,13 @@ List child names as lines, without their parent path
 #### `keys` — Answer for a container that must exist
 
 ```
-afdata keys <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>] [--null]
+afdata keys <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>] [--nul]
 ```
 
 #### `keys-missing-ok` — Answer for a container that may be missing or null
 
 ```
-afdata keys <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH> --missing-ok [--null]
+afdata keys <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH> --missing-ok [--nul]
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
@@ -281,28 +547,32 @@ Arguments across every shape above:
 | `--input-format` | Document format override |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `--secret-name` | Extra exact field name to protect |
-| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
 | `--id-field` | The identifying field of the array --id-at names just before |
 | `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
 | `--missing-ok` | Answer as for an empty container when PATH is missing or null |
-| `--null` | Use NUL separators |
+| `--nul` | Use NUL separators |
 
 ### `afdata lint`
 
-Check AFDATA contracts and suggest naming or value improvements
+Check that every value fits the type its field name declares
 
 ```
-afdata lint <INPUT> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|plist>] [--max-input-bytes <BYTES>] [--violations-only] [--schema-document]
+afdata lint [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] <INPUT> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|plist>] [--max-input-bytes <BYTES>] [--schema-document]
 ```
 
 If omitted, `--max-input-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
+| `--secret-name` | Extra exact field name to protect |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
 | `INPUT` | Input file, or - for stdin |
 | `--input-format` | Document format override |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
-| `--violations-only` | Check contracts and skip advisory analysis |
 | `--schema-document` | Interpret schema property declarations in the input |
 
 ### `afdata object`
@@ -310,7 +580,7 @@ If omitted, `--max-input-bytes` = `16777216`.
 Build one object from fields, each followed by its value
 
 ```
-afdata object [--field <NAME> (<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>)]... [--to <json|toml|yaml|dotenv|ini>] [--reveal-secret] [--secret-name <FIELD>...] [--max-input-bytes <BYTES>]
+afdata object [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--field <NAME> (<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>|--text-env <VAR>|--json-env <VAR>|--text-prompt)]... [--to <json|toml|yaml|dotenv|ini>] [--reveal-secret] [--max-input-bytes <BYTES>]
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
@@ -319,10 +589,12 @@ If omitted, `--max-input-bytes` = `16777216`, `--to` = `json`.
 
 | Argument | Meaning |
 |---|---|
+| `--secret-name` | Extra exact field name to protect |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
 | `--field` | A literal key for the value that follows |
 | `--to` | Format to write; json is one compact line |
 | `--reveal-secret` | Deliver protected values and URL credentials |
-| `--secret-name` | Extra exact field name to protect |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `TEXT` | A string, taken as written |
 | `--text` | A string, stating the type |
@@ -331,6 +603,9 @@ If omitted, `--max-input-bytes` = `16777216`, `--to` = `json`.
 | `--json-file` | One JSON value from a file, or - for stdin |
 | `--text-fd` | A string from an inherited descriptor |
 | `--json-fd` | One JSON value from an inherited descriptor |
+| `--text-env` | A string from an environment variable |
+| `--json-env` | One JSON value from an environment variable |
+| `--text-prompt` | A secret string asked for on the terminal |
 
 ### `afdata path`
 
@@ -353,13 +628,13 @@ List each child's full JSON Pointer as lines
 #### `paths` — Answer for a container that must exist
 
 ```
-afdata paths <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>] [--null]
+afdata paths <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>] [--nul]
 ```
 
 #### `paths-missing-ok` — Answer for a container that may be missing or null
 
 ```
-afdata paths <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH> --missing-ok [--null]
+afdata paths <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH> --missing-ok [--nul]
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
@@ -376,11 +651,13 @@ Arguments across every shape above:
 | `--input-format` | Document format override |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `--secret-name` | Extra exact field name to protect |
-| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
 | `--id-field` | The identifying field of the array --id-at names just before |
 | `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
 | `--missing-ok` | Answer as for an empty container when PATH is missing or null |
-| `--null` | Use NUL separators |
+| `--nul` | Use NUL separators |
 
 ### `afdata read`
 
@@ -389,13 +666,13 @@ Write a document or subtree as a new document, faithfully; refused if it holds p
 #### `read` — Read the document or the value at PATH
 
 ```
-afdata read <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>] [--to <json|toml|yaml|dotenv|ini>] [--reveal-secret]
+afdata read <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>] [--to <json|toml|yaml|dotenv|ini>] [--reveal-secret]
 ```
 
 #### `read-default` — Read the value at PATH, or a default
 
 ```
-afdata read <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH> [--to <json|toml|yaml|dotenv|ini>] [--reveal-secret] --default <JSON>
+afdata read <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH> [--to <json|toml|yaml|dotenv|ini>] [--reveal-secret] --default-json <JSON>
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
@@ -412,37 +689,42 @@ Arguments across every shape above:
 | `--input-format` | Document format override |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `--secret-name` | Extra exact field name to protect |
-| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
 | `--id-field` | The identifying field of the array --id-at names just before |
 | `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
 | `--to` | Format to write; json is one compact line |
 | `--reveal-secret` | Deliver protected values and URL credentials |
-| `--default` | Value to write instead when PATH is missing or null |
+| `--default-json` | Value to write instead when PATH is missing or null |
 
 ### `afdata render`
 
-Render JSON or JSONL through AFDATA redaction and formatting
+Render a document or JSON Lines through AFDATA redaction and formatting
 
 ```
-afdata render <INPUT> [--secret-name <FIELD>...] [--max-input-bytes <BYTES>]
+afdata render [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] <INPUT> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>]
 ```
 
 If omitted, `--max-input-bytes` = `16777216`.
 
 | Argument | Meaning |
 |---|---|
-| `INPUT` | Input file, or - for stdin |
 | `--secret-name` | Extra exact field name to protect |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `INPUT` | Input file, or - for stdin |
+| `--input-format` | Document format override |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 
-**Output:** Rendered input values or JSONL, without a `result` envelope. A single value has no final newline. Multi-value JSONL input produces newline-terminated values, separated by YAML document markers in YAML mode. Successful values follow `--output-to`; `split` writes them to stdout.
+**Output:** The rendered input, without a `result` envelope. A document has no final newline. Each record of a JSON Lines input ends in one, however many there are, and YAML starts each with a document marker. `split` writes to stdout; `--output-to` moves it.
 
 ### `afdata set`
 
 Set one value at a path, creating missing object parents
 
 ```
-afdata set <FILE> <PATH> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] [--replace] (<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>|--text-env <NAME>|--text-prompt)
+afdata set <FILE> <PATH> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] [--replace] (<TEXT>|--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>|--text-env <VAR>|--json-env <VAR>|--text-prompt)
 ```
 
 If omitted, `--max-input-bytes` = `16777216`.
@@ -454,9 +736,11 @@ If omitted, `--max-input-bytes` = `16777216`.
 | `--input-format` | Document format override |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `--secret-name` | Extra exact field name to protect |
-| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
 | `--id-field` | The identifying field of the array --id-at names just before |
-| `--replace` | Allow putting a different kind of value where a container is |
+| `--replace` | Allow replacing a container with another kind of value |
 | `TEXT` | A string, taken as written |
 | `--text` | A string, stating the type |
 | `--json` | One JSON value |
@@ -464,7 +748,8 @@ If omitted, `--max-input-bytes` = `16777216`.
 | `--json-file` | One JSON value from a file, or - for stdin |
 | `--text-fd` | A string from an inherited descriptor |
 | `--json-fd` | One JSON value from an inherited descriptor |
-| `--text-env` | A secret string from an environment variable |
+| `--text-env` | A string from an environment variable |
+| `--json-env` | One JSON value from an environment variable |
 | `--text-prompt` | A secret string asked for on the terminal |
 
 ### `afdata shell bash`
@@ -571,49 +856,15 @@ If omitted, `--max-input-bytes` = `16777216`.
 
 ### `afdata slug generate`
 
-Generate a slug from text, using portable slug defaults
-
-#### `slug-generate` — Generate a slug and check it against the selected target
+Generate a slug from text with portable defaults, and print it with no trailing newline
 
 ```
-afdata slug generate <TEXT> [--delimiter <CHAR>] [--no-lowercase] [--max-chars <N>] [--max-bytes <BYTES>] [--normalization <nfc|none>] [--charset <portable|unicode-alphanumeric|ascii-alphanumeric|unicode-letters-digits|unicode-letters-marks-digits>] [--dots <replace|preserve|preserve-between-digits>] [--validation <portable|none|local-path|url-path>]
+afdata slug generate <TEXT> [--delimiter <CHAR>] [--no-lowercase] [--max-chars <N>] [--max-bytes <BYTES>|--no-byte-limit] [--normalization <nfc|none>] [--charset <portable|ascii-alphanumeric|unicode-letters-digits|unicode-letters-marks-digits>] [--dots <replace|preserve|preserve-between-digits>] [--policy <portable|local-path|url-path|none>] [--fallback <SLUG>|--fallback-verbatim <SLUG>]
 ```
 
-#### `slug-generate-unbounded` — Generate a slug and check it against the selected target, with no byte limit during generation
+Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
-```
-afdata slug generate <TEXT> [--delimiter <CHAR>] [--no-lowercase] [--max-chars <N>] --no-byte-limit [--normalization <nfc|none>] [--charset <portable|unicode-alphanumeric|ascii-alphanumeric|unicode-letters-digits|unicode-letters-marks-digits>] [--dots <replace|preserve|preserve-between-digits>] [--validation <portable|none|local-path|url-path>]
-```
-
-#### `slug-generate-fallback` — Replace an empty slug with a fallback that satisfies the configuration
-
-```
-afdata slug generate <TEXT> [--delimiter <CHAR>] [--no-lowercase] [--max-chars <N>] [--max-bytes <BYTES>] [--normalization <nfc|none>] [--charset <portable|unicode-alphanumeric|ascii-alphanumeric|unicode-letters-digits|unicode-letters-marks-digits>] [--dots <replace|preserve|preserve-between-digits>] [--validation <portable|none|local-path|url-path>] --fallback <SLUG>
-```
-
-#### `slug-generate-fallback-unbounded` — Replace an empty slug with a fallback that satisfies the configuration, with no byte limit during generation
-
-```
-afdata slug generate <TEXT> [--delimiter <CHAR>] [--no-lowercase] [--max-chars <N>] --no-byte-limit [--normalization <nfc|none>] [--charset <portable|unicode-alphanumeric|ascii-alphanumeric|unicode-letters-digits|unicode-letters-marks-digits>] [--dots <replace|preserve|preserve-between-digits>] [--validation <portable|none|local-path|url-path>] --fallback <SLUG>
-```
-
-#### `slug-generate-fallback-verbatim` — Replace an empty slug with a stored value
-
-```
-afdata slug generate <TEXT> [--delimiter <CHAR>] [--no-lowercase] [--max-chars <N>] [--max-bytes <BYTES>] [--normalization <nfc|none>] [--charset <portable|unicode-alphanumeric|ascii-alphanumeric|unicode-letters-digits|unicode-letters-marks-digits>] [--dots <replace|preserve|preserve-between-digits>] [--validation <portable|none|local-path|url-path>] --fallback-verbatim <SLUG>
-```
-
-#### `slug-generate-fallback-verbatim-unbounded` — Replace an empty slug with a stored value, with no byte limit during generation
-
-```
-afdata slug generate <TEXT> [--delimiter <CHAR>] [--no-lowercase] [--max-chars <N>] --no-byte-limit [--normalization <nfc|none>] [--charset <portable|unicode-alphanumeric|ascii-alphanumeric|unicode-letters-digits|unicode-letters-marks-digits>] [--dots <replace|preserve|preserve-between-digits>] [--validation <portable|none|local-path|url-path>] --fallback-verbatim <SLUG>
-```
-
-#### Shared defaults
-
-If omitted, `--delimiter` = `-`, `--dots` = `replace`.
-
-Arguments across every shape above:
+If omitted, `--charset` = `portable`, `--delimiter` = `-`, `--dots` = `replace`, `--normalization` = `nfc`, `--policy` = `portable`.
 
 | Argument | Meaning |
 |---|---|
@@ -621,14 +872,14 @@ Arguments across every shape above:
 | `--delimiter` | Delimiter inserted for each run of filtered characters |
 | `--no-lowercase` | Keep the original case instead of lowercasing the slug |
 | `--max-chars` | Cap the slug to at most N Unicode characters |
-| `--max-bytes` | Cap the slug to this UTF-8 byte length |
-| `--no-byte-limit` | Remove the generation byte limit; the validation policy still applies |
+| `--max-bytes` | Cap the slug to this UTF-8 byte length instead of 255 |
+| `--no-byte-limit` | Remove the generation byte limit; the policy still applies |
 | `--normalization` | Unicode normalization policy |
 | `--charset` | Character set kept from the input after filtering |
 | `--dots` | How input dots are handled before other characters become delimiters |
-| `--validation` | Validation applied to the generated slug |
+| `--policy` | Path-segment kind to validate the generated slug against |
 | `--fallback` | Slug substituted when the generated slug would otherwise be empty; must satisfy the same character set, delimiter, dot, case and length rules |
-| `--fallback-verbatim` | Same, inserted exactly as written for a value that must match something already stored; portable validation also requires the fallback to satisfy the generation grammar |
+| `--fallback-verbatim` | Same, inserted exactly as written for a value that must match something already stored; the portable policy also requires the fallback to satisfy the generation grammar |
 
 ### `afdata slug validate`
 
@@ -645,12 +896,56 @@ If omitted, `--policy` = `portable`.
 | `VALUE` | Value to validate as a path segment |
 | `--policy` | Path-segment kind to validate against |
 
+### `afdata text find`
+
+Count exact text in a file and list the line each occurrence starts on
+
+```
+afdata text find <FILE> (--text <TEXT>|--text-file <PATH>|--text-fd <N>|--text-env <VAR>) [--count <N>] [--max-input-bytes <BYTES>]
+```
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `FILE` | UTF-8 file, or - for stdin |
+| `--text` | Exact text to find |
+| `--text-file` | Exact text to find, from a file, or - for stdin |
+| `--text-fd` | Exact text to find, from an inherited file descriptor |
+| `--text-env` | Exact text to find, from an environment variable |
+| `--count` | Fail unless the text occurs exactly N times; 0 for not at all |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+
+### `afdata text replace`
+
+Replace every occurrence of exact text, if there are as many as stated
+
+```
+afdata text replace <FILE> (--old <TEXT>|--old-file <PATH>|--old-fd <N>|--old-env <VAR>) (--new <TEXT>|--new-file <PATH>|--new-fd <N>|--new-env <VAR>) [--count <N>] [--max-input-bytes <BYTES>]
+```
+
+If omitted, `--count` = `1`, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `FILE` | UTF-8 file to change |
+| `--old` | Exact text to replace |
+| `--old-file` | Exact text to replace, from a file, or - for stdin |
+| `--old-fd` | Exact text to replace, from an inherited file descriptor |
+| `--old-env` | Exact text to replace, from an environment variable |
+| `--new` | Text to put there, or '' to delete |
+| `--new-file` | Text to put there, or '' to delete, from a file, or - for stdin |
+| `--new-fd` | Text to put there, or '' to delete, from an inherited file descriptor |
+| `--new-env` | Text to put there, or '' to delete, from an environment variable |
+| `--count` | How many times the text must occur; otherwise nothing changes |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+
 ### `afdata type`
 
 Print the JSON type of a document or addressed value, with no trailing newline
 
 ```
-afdata type <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>]
+afdata type <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>]
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
@@ -663,7 +958,9 @@ If omitted, `--max-input-bytes` = `16777216`.
 | `--input-format` | Document format override |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `--secret-name` | Extra exact field name to protect |
-| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
 | `--id-field` | The identifying field of the array --id-at names just before |
 | `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
 
@@ -672,7 +969,7 @@ If omitted, `--max-input-bytes` = `16777216`.
 Remove one key, index, or identified element
 
 ```
-afdata unset <FILE> <PATH> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...]
+afdata unset <FILE> <PATH> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...]
 ```
 
 If omitted, `--max-input-bytes` = `16777216`.
@@ -684,29 +981,25 @@ If omitted, `--max-input-bytes` = `16777216`.
 | `--input-format` | Document format override |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `--secret-name` | Extra exact field name to protect |
-| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
 | `--id-field` | The identifying field of the array --id-at names just before |
 
 ### `afdata validate`
 
-Validate a protocol-v1 event stream, or a document against a contract or schema
+Validate a document, or every record of JSON Lines, against a contract or schema
 
-#### `validate` — Validate protocol-v1 events
-
-```
-afdata validate <INPUT> [--strict] [--per-event] [--max-input-bytes <BYTES>]
-```
-
-#### `validate-contract` — Validate a built-in document type
+#### `validate-contract` — Validate against a built-in contract
 
 ```
-afdata validate <INPUT> [--max-input-bytes <BYTES>] --contract <cli-spec|cli-help>
+afdata validate <INPUT> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|plist>] [--max-input-bytes <BYTES>] --contract <event|event-stream|cli-spec|cli-help>
 ```
 
 #### `validate-schema` — Validate against a local JSON Schema
 
 ```
-afdata validate <INPUT> [--max-input-bytes <BYTES>] --schema <FILE>
+afdata validate <INPUT> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|plist>] [--max-input-bytes <BYTES>] --schema <FILE>
 ```
 
 #### Shared defaults
@@ -718,18 +1011,17 @@ Arguments across every shape above:
 | Argument | Meaning |
 |---|---|
 | `INPUT` | Input file, or - for stdin |
-| `--strict` | Enforce the strict protocol profile |
-| `--per-event` | Validate values independently without stream lifecycle rules |
+| `--input-format` | Document format override |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
-| `--contract` | Validate a built-in AFDATA document type |
-| `--schema` | Validate using a local JSON Schema |
+| `--contract` | event: one protocol-v1 event; event-stream: all events of one invocation, as JSON Lines or one array; cli-spec: a cli-spec-v2 registry; cli-help: a help result |
+| `--schema` | A local JSON Schema, or - for stdin |
 
 ### `afdata value`
 
 Write one scalar as raw bytes with no trailing newline; for one per line use values
 
 ```
-afdata value <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH> [--reveal-secret] [--default-text <TEXT>]
+afdata value <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH> [--reveal-secret] [--default-text <TEXT>]
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
@@ -742,7 +1034,9 @@ If omitted, `--max-input-bytes` = `16777216`.
 | `--input-format` | Document format override |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `--secret-name` | Extra exact field name to protect |
-| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
 | `--id-field` | The identifying field of the array --id-at names just before |
 | `PATH` | JSON Pointer to one scalar |
 | `--reveal-secret` | Deliver protected values and URL credentials |
@@ -755,13 +1049,13 @@ Write many scalars as lines, from one parse of the document
 #### `values` — Read the named paths
 
 ```
-afdata values <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH>... [--reveal-secret] [--default-text <TEXT>] [--null]
+afdata values <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH>... [--reveal-secret] [--default-text <TEXT>] [--nul]
 ```
 
 #### `values-each` — Read paths under each child of one container
 
 ```
-afdata values <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH>... --each <PARENT> [--reveal-secret] [--default-text <TEXT>] [--missing-ok] [--null]
+afdata values <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH>... --each <PARENT> [--reveal-secret] [--default-text <TEXT>] [--missing-ok] [--nul]
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
@@ -778,14 +1072,16 @@ Arguments across every shape above:
 | `--input-format` | Document format override |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 | `--secret-name` | Extra exact field name to protect |
-| `--id-at` | An array whose elements --id-field identifies; PATH then names them |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
 | `--id-field` | The identifying field of the array --id-at names just before |
 | `PATH` | JSON Pointer to one scalar; with --each, relative to each child |
-| `--each` | Read every PATH under each child of the container at PARENT |
+| `--each` | Take each child of the container at PARENT in order, writing every PATH under it |
 | `--reveal-secret` | Deliver protected values and URL credentials |
 | `--default-text` | Text for a PATH that is missing or null, keeping lines aligned |
 | `--missing-ok` | Write nothing when PARENT is missing or null |
-| `--null` | Use NUL separators, so values containing newlines are framed intact |
+| `--nul` | Use NUL separators, so values containing newlines are framed intact |
 
 ## Exit codes
 
@@ -794,16 +1090,16 @@ Arguments across every shape above:
 | 0 | The command ran and succeeded. |
 | 1 | The command ran and failed. The event carries a domain `error.code`. |
 | 2 | The invocation was rejected before anything ran. `error.code` is one of the `cli_*` codes below. |
-| 4 | Output could not be written (`output_write_failed`); a closed reader is success. |
+| 4 | Output could not be written (`output_write_failed`); a reader that stops reading the output is success. |
 
 The split is the useful one for a caller: exit 2 means the call was never made, so retrying it unchanged cannot help, while exit 1 means it was.
 
 ## CLI errors
 
-Every structural failure emits one strict JSON `kind:"error"` event on stderr, leaves stdout empty, and exits 2. The `code` names the failure — `cli_unknown_argument` for an unknown spelling, `cli_unregistered_combination` for registered arguments in a mixture that is not, and one each for `cli_unknown_command`, `cli_missing_argument_value`, `cli_invalid_argument_value`, `cli_duplicate_argument`, `cli_unexpected_positional`, and `cli_invalid_utf8`. `message` identifies a safe argument spelling or the failure category and `hint` gives the command to run next; neither ever quotes a raw value, including secrets. These are decided before any config, secret source, filesystem, network, or domain I/O.
+Every structural failure emits one strict JSON `kind:"error"` event on stderr, leaves stdout empty, and exits 2. The `code` names the failure — `cli_unknown_argument` for an unknown spelling, `cli_unregistered_combination` for registered arguments in a mixture that is not, and one each for `cli_unknown_command`, `cli_missing_argument_value`, `cli_invalid_argument_value`, `cli_duplicate_argument`, `cli_unexpected_positional`, and `cli_invalid_utf8`. `message` identifies a safe argument spelling or the failure category and `hint` gives the command to run next; neither ever quotes a raw value, including secrets. `argument_position` is the word at fault, counted from 1 after the program name, where a single word is. These are decided before any config, secret source, filesystem, network, or domain I/O.
 
-`cli_invocation_invalid` (exit 1) describes the tool itself rather than the call: the program misread its own resolved invocation — an unknown action id, or an argument id the selected combination cannot produce. It is a defect to report, not an input to correct; retrying the same command cannot help. `output_setup_failed` (exit 1) means an output sink (`--stdout-file`, `--stderr-file`, stream redirection) could not be established; the message names the flag and path, which is usually a missing directory or a permission to fix.
+`cli_invocation_invalid` (exit 1) describes the tool itself rather than the call: the program misread its own resolved invocation — an unknown action id, or an argument id the selected combination cannot produce. It is a defect to report, not an input to correct; retrying the same command cannot help. A file for `--stdout-file` or `--stderr-file` that cannot be opened is a file error (exit 1), usually `file_io_failed` with a `reason` such as `not_found` or `permission_denied`: `file` is the path and `argument_id` says which option named it. `output_setup_failed` (exit 1) means the streams could not be redirected for any other reason, such as a platform that does not support it.
 
 A tool may also exit 2 with a code of its own for a usage error its argument grammar cannot express — two arguments that are each valid but cannot be combined, or a value whose meaning depends on the target. Such a call is likewise refused before anything is changed.
 
-Domain failures (exit 1) carry their own stable `error.code` instead, drawn from whatever this tool defines rather than from the `cli_*` set. Error events are routinely logged, so a message never quotes a value that came from an argument able to carry a credential — a header, a cookie, a token, a password, a proxy URL, an environment value, a form field. Such an error names the argument and the shape that was wrong, and stops there. A value that cannot be a secret — a path, a dot-path, a session name — is quoted, because an error that cannot say which one it means is not worth logging either.
+Domain failures (exit 1) carry their own stable `error.code` instead, drawn from whatever this tool defines rather than from the `cli_*` set. Error events are routinely logged, so a message never quotes a value that came from an argument able to carry a credential — a header, a cookie, a token, a password, a proxy URL, an environment value, a form field. Such an error names the argument and the shape that was wrong, and stops there. A value that cannot be a secret — a file path, a JSON Pointer, a field name — is quoted, because an error that cannot say which one it means is not worth logging either.

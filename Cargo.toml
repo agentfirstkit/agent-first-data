@@ -1,6 +1,6 @@
 [package]
 name = "agent-first-data"
-version = "0.44.0"
+version = "0.45.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Self-describing data and structured CLI contracts for AI agents — field-name suffixes for units and secrets, the afdata CLI for rendering, validation, path guards, and reading or editing structured documents (JSON, TOML, YAML, dotenv, INI, Markdown), plus libraries for Rust, Go, Python, TypeScript, and Bash."
@@ -14,7 +14,7 @@ path = "rust/src/lib.rs"
 [[bin]]
 name = "afdata"
 path = "cli/src/main.rs"
-required-features = ["cli"]
+required-features = ["cli", "schema-validate"]
 
 [[example]]
 name = "agent_cli"
@@ -32,17 +32,18 @@ path = "rust/examples/afdata_bench.rs"
 
 [features]
 # Batteries included by default, for both the binary and the library:
-# `cargo install agent-first-data` gets the full CLI (closed-world help-v2,
+# `cargo install agent-first-data` gets the full CLI (closed-world help-v3,
 # skill management, stream redirection) and `cargo add agent-first-data` gets
 # the general-purpose helpers including tracing. Consumers that want only the
 # core formatting/redaction/protocol/document surface opt out with
 # `default-features = false`.
 default = [
     "cli",
+    "schema-validate",
+    "file",
     "slug",
     "tracing",
     "skill-admin",
-    "libc",
     "stream-redirect",
     "yaml",
     "toml",
@@ -53,22 +54,23 @@ default = [
 ]
 # The whole CLI surface: the closed-world compiler (`cli_spec`), the AFDATA
 # adapter that turns a resolved outcome into a protocol event (`cli_afdata`),
-# the emitter and version payloads (`cli`), and the `afdata` binary. With it
-# off nothing CLI-shaped is linked, which is exactly what `scripts/test.sh
-# static` builds to prove the data surface stands alone. `OutputFormat` is the
-# deliberate exception: `render` takes it, so it lives in the feature-neutral
-# `output` module.
-cli = ["schema-validate"]
-slug = ["dep:unicode-general-category", "dep:unicode-normalization"]
+# and the emitter and version payloads (`cli`). With it off nothing CLI-shaped is
+# linked, which is exactly what `scripts/test.sh static` builds to prove the
+# data surface stands alone. `OutputFormat` is the deliberate exception:
+# `render` takes it, so it lives in the feature-neutral `output` module.
+#
+# It adds no dependency of its own. JSON Schema validation is a separate
+# capability; a program gets the shared `validate` verb by enabling both.
+cli = []
+# Path guards, copy, rename, remove and trash. It adds no dependency.
+file = []
+slug = ["dep:unicode-normalization"]
 tracing = ["dep:tracing", "dep:tracing-subscriber"]
-skill = ["dep:noyalib", "libc"]
+# `SKILL.md` metadata is YAML front matter, read by the document reader.
+skill = ["yaml"]
 skill-admin = ["skill"]
-# Unix hardened document opens: `O_NONBLOCK` keeps special-file rejection from
-# blocking, and `O_NOFOLLOW` implements `SymlinkPolicy::NoFollow` atomically.
-libc = ["dep:libc"]
-# File-descriptor redirection is Unix-specific and uses libc directly, so
-# selecting it also selects the Unix support it requires.
-stream-redirect = ["libc"]
+# File-descriptor redirection, on Unix.
+stream-redirect = []
 yaml = ["dep:noyalib"]
 toml = ["dep:toml", "dep:toml_edit"]
 dotenv = []
@@ -77,14 +79,15 @@ ini = []
 # backends so an installed CLI reads a README out of the box; `default-features
 # = false` drops it and `pulldown-cmark` with it.
 markdown = ["dep:pulldown-cmark"]
-# Read-only XML property lists (`.plist`, `ioreg -a` output). In `default` like
-# the other format backends; binary property lists are refused with a hint.
-plist = ["dep:plist"]
+# Read-only property lists, XML and binary (`.plist`, `ioreg -a` output). In
+# `default` like the other format backends.
+plist = ["dep:plist", "dep:quick-xml"]
+# Offline JSON Schema validation. `jsonschema` is the heaviest dependency here,
+# so nothing else selects it.
 schema-validate = ["dep:jsonschema"]
 schemars = ["schema-validate", "dep:schemars"]
 
 [dependencies]
-unicode-general-category = { version = "1.1", optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 # Protocol readers/renderers and document edits both preserve numeric digits.
 # `serde_json::Value` is the public protocol payload, so removing this feature
@@ -98,9 +101,6 @@ jiff = { version = "1", default-features = false, features = ["std"] }
 url = "2"
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"], optional = true }
-# Used by the `libc` feature for hardened document opens and by
-# `stream-redirect`, which enables that feature.
-libc = { version = "0.2", optional = true }
 noyalib = { version = "0.0.65", features = ["lossless-u64"], optional = true }
 toml = { version = "1", optional = true }
 toml_edit = { version = "0.25", optional = true }
@@ -108,15 +108,24 @@ toml_edit = { version = "0.25", optional = true }
 # binary, neither of which a block reader uses; what is left is the pull parser
 # over three small pure-Rust crates (bitflags, memchr, unicase).
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
-# XML reader only; the serde bridge is not used.
+# Binary property lists and dates. An XML property list is read here, over the
+# XML reader this crate uses itself: its own reading accepts a file that ends
+# early, drops an entity it does not know, and names no line.
 plist = { version = "1", default-features = false, optional = true }
+quick-xml = { version = "0.42", default-features = false, optional = true }
 
-jsonschema = { version = "0.66", default-features = false, optional = true }
+jsonschema = { version = "0.67", default-features = false, optional = true }
 schemars = { version = "1.2", default-features = false, optional = true }
 # `SecretString` wipes its buffer on drop and compares in constant time. Both
 # are part of the type's contract, so neither is optional.
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 subtle = { version = "2", default-features = false }
+
+# Document opens that neither block on a special file nor follow a symlink, the
+# prompt's echo control, and descriptor redirection: what std does not expose.
+# Not a feature, because a build without it would differ in what it guarantees.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

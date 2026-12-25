@@ -29,7 +29,7 @@ func TestDecodeProtocolEventResult(t *testing.T) {
 func TestDecodeProtocolEventError(t *testing.T) {
 	event, _ := NewJSONError("not_found", "not found").
 		Hint("try again").
-		Retryable().
+		Retryable(true).
 		Field("field", "email").
 		Build()
 	line, _ := json.Marshal(event)
@@ -63,7 +63,7 @@ func TestDecodeProtocolEventError(t *testing.T) {
 }
 
 func TestDecodeProtocolEventErrorWithoutHint(t *testing.T) {
-	event, _ := NewJSONError("failed", "oops").Build()
+	event, _ := NewJSONError("failed", "oops").Retryable(false).Build()
 	line, _ := json.Marshal(event)
 
 	decoded, err := DecodeProtocolEvent(string(line))
@@ -75,7 +75,28 @@ func TestDecodeProtocolEventErrorWithoutHint(t *testing.T) {
 		t.Errorf("hint = %v, want nil", errEvent.Hint)
 	}
 	if errEvent.Retryable == nil || *errEvent.Retryable {
-		t.Errorf("retryable = true, want false")
+		t.Errorf("retryable = %v, want false", errEvent.Retryable)
+	}
+}
+
+func TestDecodeProtocolEventData(t *testing.T) {
+	event := NewJSONData([]any{"a", nil}).Trace(map[string]any{"page": 2}).Build()
+	line, _ := json.Marshal(event)
+
+	decoded, err := DecodeProtocolEvent(string(line))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	data, ok := decoded.(*DecodedData)
+	if !ok {
+		t.Fatalf("decoded type = %T, want *DecodedData", decoded)
+	}
+	items, ok := data.Data.([]any)
+	if !ok || len(items) != 2 || items[0] != "a" || items[1] != nil {
+		t.Errorf("data = %v", data.Data)
+	}
+	if data.Trace["page"] != json.Number("2") {
+		t.Errorf("trace = %v", data.Trace)
 	}
 }
 
@@ -140,7 +161,7 @@ func TestDecodeProtocolEventRejectsInvalidUTF8(t *testing.T) {
 	}
 }
 
-func TestDecodeProtocolEventFailsStrictValidation(t *testing.T) {
+func TestDecodeProtocolEventKeepsAbsentRetryableNil(t *testing.T) {
 	decoded, err := DecodeProtocolEvent(`{"kind":"error","error":{"code":"failed","message":"Failed"}}`)
 	if err != nil {
 		t.Fatal(err)
@@ -167,12 +188,13 @@ func TestProtocolDecodeFixtures(t *testing.T) {
 			if (err == nil) != valid {
 				t.Fatalf("valid = %v, error = %v", valid, err)
 			}
+			checkFixtureViolation(t, err, tc)
 			if expected, ok := tc["expected_result_json"].(string); ok {
 				result, isResult := decoded.(*DecodedResult)
 				if !isResult {
 					t.Fatalf("expected a result event, got %T", decoded)
 				}
-				if got := Render(result.Result, OutputFormatJson, OutputOptions{}); got != expected {
+				if got := Render(result.Result, OutputFormatJSON, Redactor{}); got != expected {
 					t.Errorf("result = %q, want %q", got, expected)
 				}
 			}
@@ -191,10 +213,8 @@ func asEventDecodeError(err error, target **EventDecodeError) bool {
 // TestNumberFidelityFixtures drives spec/fixtures/number_fidelity.json
 // (shared across all four SDKs). DecodeProtocolEvent already used
 // dec.UseNumber() before this phase; this suite is the regression guard for
-// that plus the marshalToObject fix in afdata.go (builder Trace/Extend/error
-// Build no longer round-trip a caller-supplied struct through
-// json.Unmarshal into map[string]any without UseNumber, which silently
-// collapsed >2^53 struct fields to float64).
+// that plus marshalToObject, which must keep a caller-supplied struct's >2^53
+// integers from collapsing to float64.
 func TestNumberFidelityFixtures(t *testing.T) {
 	for _, tc := range loadFixture("number_fidelity.json") {
 		name := tc["name"].(string)
@@ -211,19 +231,19 @@ func TestNumberFidelityFixtures(t *testing.T) {
 				t.Fatalf("decoded type = %T, want *DecodedResult", decoded)
 			}
 
-			gotJSON := Render(result.Result, OutputFormatJson, OutputOptions{})
+			gotJSON := Render(result.Result, OutputFormatJSON, Redactor{})
 			if gotJSON != expectedJSON {
 				t.Errorf("json got %q, want %q", gotJSON, expectedJSON)
 			}
 
 			if expectedYAML, ok := tc["expected_yaml"].(string); ok {
-				gotYAML := Render(result.Result, OutputFormatYaml, OutputOptions{})
+				gotYAML := Render(result.Result, OutputFormatYAML, Redactor{})
 				if gotYAML != expectedYAML {
 					t.Errorf("yaml got %q, want %q", gotYAML, expectedYAML)
 				}
 			}
 			if expectedPlain, ok := tc["expected_plain"].(string); ok {
-				gotPlain := Render(result.Result, OutputFormatPlain, OutputOptions{})
+				gotPlain := Render(result.Result, OutputFormatPlain, Redactor{})
 				if gotPlain != expectedPlain {
 					t.Errorf("plain got %q, want %q", gotPlain, expectedPlain)
 				}
@@ -232,20 +252,18 @@ func TestNumberFidelityFixtures(t *testing.T) {
 	}
 }
 
-// TestNumberFidelityDoesNotRegressOrdinaryDecodedNumbersInPlainOutput guards
-// the pre-existing (not newly introduced) json.Number handling in
-// asInt64/asFloat64/yamlScalar/plainScalar: DecodeProtocolEvent wraps every
-// decoded number, including small ordinary ones, in json.Number, so Plain's
-// suffix arithmetic must keep working for a routine decoded event.
-func TestNumberFidelityDoesNotRegressOrdinaryDecodedNumbersInPlainOutput(t *testing.T) {
+// DecodeProtocolEvent wraps every decoded number, including small ordinary
+// ones, in json.Number; Plain must write a routine decoded event's numbers as
+// numbers.
+func TestOrdinaryDecodedNumbersInPlainOutput(t *testing.T) {
 	line := `{"kind":"result","result":{"duration_ms":42,"size_bytes":5242880,"cpu_percent":85.5},"trace":{}}`
 	decoded, err := DecodeProtocolEvent(line)
 	if err != nil {
 		t.Fatalf("decode failed: %v", err)
 	}
 	result := decoded.(*DecodedResult).Result
-	got := Render(result, OutputFormatPlain, OutputOptions{})
-	want := "cpu=85.5% duration=42ms size=5.0MiB"
+	got := Render(result, OutputFormatPlain, Redactor{})
+	want := "cpu_percent=85.5 duration_ms=42 size_bytes=5242880"
 	if got != want {
 		t.Errorf("plain got %q, want %q", got, want)
 	}

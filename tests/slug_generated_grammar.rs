@@ -5,14 +5,14 @@
 //! held to "the grammar the pipeline would have produced", so a generated slug
 //! the fallback check refuses means the two have drifted apart.
 
-use agent_first_data::{
-    AllowedCharacterSet, DotHandlingPolicy, EmptyOutputPolicy, SlugConfig, slugify,
+use agent_first_data::slug::{
+    AllowedCharacterSet, DotHandlingPolicy, EmptyOutputPolicy, SlugConfig, SlugNormalization,
+    SlugValidationPolicy, slugify,
 };
 
 fn configurations() -> Vec<SlugConfig> {
     let mut configurations = Vec::new();
     for allowed_character_set in [
-        AllowedCharacterSet::UnicodeAlphanumericCharacters,
         AllowedCharacterSet::AsciiAlphanumericCharacters,
         AllowedCharacterSet::UnicodeLettersAndDecimalDigits,
         AllowedCharacterSet::UnicodeLettersMarksAndDecimalDigits,
@@ -32,8 +32,8 @@ fn configurations() -> Vec<SlugConfig> {
                             allowed_character_set,
                             dot_handling_policy,
                             max_slug_bytes: None,
-                            normalization: agent_first_data::SlugNormalization::None,
-                            validation_policy: agent_first_data::SlugValidationPolicy::None,
+                            normalization: SlugNormalization::None,
+                            validation_policy: SlugValidationPolicy::None,
                             ..SlugConfig::default()
                         });
                     }
@@ -65,13 +65,12 @@ fn generated_slugs_satisfy_the_fallback_grammar_and_are_stable() {
             .map(|_| alphabet[next() % alphabet.len()])
             .collect();
         let config = &configurations[next() % configurations.len()];
-        // The marks set refuses a mark as its delimiter; that is covered elsewhere.
+        // Input that keeps nothing is refused, and so is a mark as the marks
+        // set's delimiter; both are covered elsewhere.
         let Ok(generated) = slugify(&input, config).map(|result| result.slug.into_string()) else {
             continue;
         };
-        if generated.is_empty() {
-            continue;
-        }
+        assert!(!generated.is_empty(), "{input:?} under {config:?}");
         let as_fallback = SlugConfig {
             empty_output_policy: EmptyOutputPolicy::UseFallbackSlug(generated.clone()),
             ..config.clone()

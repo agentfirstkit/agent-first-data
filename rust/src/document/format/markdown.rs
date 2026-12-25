@@ -178,12 +178,24 @@ impl<'a> LineIndex<'a> {
         let content_end = self
             .content
             .get(..source.end)
-            .map_or(source.end, |head| head.trim_end().len())
+            .map_or(source.end, |head| head.trim_ascii_end().len())
             .max(source.start);
         let end_offset = content_end.saturating_sub(1).max(source.start);
         SourceLines {
             start: self.number_at(source.start),
             end: self.number_at(end_offset),
+        }
+    }
+
+    /// The range of a block whose own content runs to `content_end`. A fence
+    /// that is never closed holds every line to the end of its container, and
+    /// blank ones among them are content, not a separator.
+    fn range_through(&self, source: &Range<usize>, content_end: usize) -> SourceLines {
+        let range = self.range(source);
+        let last = self.number_at(content_end.saturating_sub(1).max(source.start));
+        SourceLines {
+            end: range.end.max(last),
+            ..range
         }
     }
 }
@@ -192,6 +204,22 @@ impl<'a> LineIndex<'a> {
 struct SourceLines {
     start: i64,
     end: i64,
+}
+
+impl SourceLines {
+    /// This range, reaching at least to the end of every one of `blocks`.
+    fn covering(self, blocks: &Value) -> Self {
+        let last = blocks
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block.get("source_end_line")?.as_integer())
+            .max();
+        Self {
+            end: last.map_or(self.end, |last| self.end.max(last)),
+            ..self
+        }
+    }
 }
 
 /// Refuse a document containing a bare `\r` — a carriage return not followed
@@ -269,8 +297,7 @@ fn metadata_block(format: &str, source: &Range<usize>, lines: &LineIndex<'_>) ->
     block(
         "frontmatter",
         String::new(),
-        source,
-        lines,
+        lines.range(source),
         vec![("format", Value::String(format.to_string()))],
     )
 }
@@ -456,7 +483,7 @@ fn read_blocks(
             Event::Rule => {
                 let source = source.clone();
                 *cursor += 1;
-                blocks.push(block("rule", String::new(), &source, lines, vec![]));
+                blocks.push(block("rule", String::new(), lines.range(&source), vec![]));
             }
             Event::Start(tag) if !is_inline_tag(tag) => {
                 let source = source.clone();
@@ -475,8 +502,7 @@ fn read_blocks(
                     blocks.push(block(
                         "paragraph",
                         text,
-                        &source,
-                        lines,
+                        lines.range(&source),
                         vec![("inlines", inlines)],
                     ));
                 }
@@ -514,8 +540,7 @@ fn read_block(
             Some(block(
                 "paragraph",
                 text,
-                source,
-                lines,
+                lines.range(source),
                 vec![("inlines", inlines)],
             ))
         }
@@ -524,8 +549,7 @@ fn read_block(
             Some(block(
                 "heading",
                 text,
-                source,
-                lines,
+                lines.range(source),
                 vec![
                     ("level", Value::Integer(*level as i64)),
                     ("inlines", inlines),
@@ -539,11 +563,11 @@ fn read_block(
                 CodeBlockKind::Fenced(info) => info.trim().to_string(),
                 CodeBlockKind::Indented => String::new(),
             };
+            let (text, content_end) = read_verbatim(events, cursor);
             Some(block(
                 "code",
-                read_verbatim(events, cursor),
-                source,
-                lines,
+                text,
+                lines.range_through(source, content_end),
                 // `language`, not CommonMark's `info`: a field must say what
                 // it holds without its neighbours (spec/agent-first-data.md
                 // rule 5, "Self-contained"). Sharing one name with the
@@ -553,13 +577,15 @@ fn read_block(
                 vec![("language", Value::String(info))],
             ))
         }
-        Tag::HtmlBlock => Some(block(
-            "html",
-            read_verbatim(events, cursor),
-            source,
-            lines,
-            vec![],
-        )),
+        Tag::HtmlBlock => {
+            let (text, content_end) = read_verbatim(events, cursor);
+            Some(block(
+                "html",
+                text,
+                lines.range_through(source, content_end),
+                vec![],
+            ))
+        }
         // A `+++`/`---` metadata block, reported as its own kind without
         // copying its potentially secret-bearing source into `text`: which
         // fields it holds is TOML's or YAML's answer, and
@@ -582,8 +608,7 @@ fn read_block(
             Some(block(
                 "blockquote",
                 text,
-                source,
-                lines,
+                lines.range(source).covering(&children),
                 vec![("blocks", children)],
             ))
         }
@@ -592,8 +617,7 @@ fn read_block(
             Some(block(
                 "list",
                 text,
-                source,
-                lines,
+                lines.range(source).covering(&children),
                 vec![
                     ("ordered", Value::Bool(first_number.is_some())),
                     ("blocks", children),
@@ -607,8 +631,7 @@ fn read_block(
             Some(block(
                 "item",
                 text,
-                source,
-                lines,
+                lines.range(source).covering(&children),
                 vec![("blocks", children)],
             ))
         }
@@ -843,19 +866,24 @@ impl InlineReader {
 ///
 /// Nothing is flattened here — the content is not prose. The single trailing
 /// newline every such block carries (the line break before its closing fence,
-/// or ending its last line) is dropped; everything else is verbatim.
-fn read_verbatim(events: &[SpannedEvent<'_>], cursor: &mut usize) -> String {
+/// or ending its last line) is dropped; everything else is verbatim. The offset
+/// is where the content ends in the source.
+fn read_verbatim(events: &[SpannedEvent<'_>], cursor: &mut usize) -> (String, usize) {
     let mut text = String::new();
-    while let Some((event, _)) = events.get(*cursor) {
+    let mut content_end = 0;
+    while let Some((event, source)) = events.get(*cursor) {
         *cursor += 1;
         match event {
             Event::End(_) => break,
-            Event::Text(chunk) | Event::Html(chunk) => text.push_str(chunk),
+            Event::Text(chunk) | Event::Html(chunk) => {
+                text.push_str(chunk);
+                content_end = source.end;
+            }
             _ => {}
         }
     }
     let unterminated = text.trim_suffix('\n');
-    unterminated.trim_suffix('\r').to_string()
+    (unterminated.trim_suffix('\r').to_string(), content_end)
 }
 
 /// Consume an unhandled container's whole subtree, including its own `End`.
@@ -895,14 +923,7 @@ fn covered_range(events: &[SpannedEvent<'_>], start: usize, end: usize) -> Range
 
 /// Assemble one block: the `type`, flattened `text`, and 1-based inclusive
 /// source-line range every block carries, plus kind-specific fields.
-fn block(
-    kind: &str,
-    text: String,
-    source: &Range<usize>,
-    lines: &LineIndex<'_>,
-    extra: Vec<(&str, Value)>,
-) -> Value {
-    let source = lines.range(source);
+fn block(kind: &str, text: String, source: SourceLines, extra: Vec<(&str, Value)>) -> Value {
     let mut fields = BTreeMap::from([
         ("type".to_string(), Value::String(kind.to_string())),
         ("text".to_string(), Value::String(text)),
@@ -1491,9 +1512,9 @@ mod tests {
         // the file's line endings, and holds no document text — dropping it
         // left `failed to parse Markdown` and nothing to act on.
         assert!(
-            error.redacted_message().contains("CRLF line endings"),
+            error.to_string().contains("CRLF line endings"),
             "{}",
-            error.redacted_message()
+            error.to_string()
         );
 
         // The endings every current tool writes are unaffected, and both
@@ -1563,21 +1584,33 @@ mod tests {
     }
 
     #[test]
-    fn a_byte_order_mark_makes_the_first_block_a_paragraph() {
-        // CommonMark does not strip a BOM, so `\u{feff}# Title` is not a
-        // heading. Pinned because a Windows editor writes one silently: the
-        // file then has no section at all, which fails loudly — the outcome to
-        // keep, against publishing "\u{feff}Title" as a name.
-        assert_eq!(
-            types("\u{feff}# Title\n\nlead\n", "/preamble/blocks"),
-            ["paragraph".to_string(), "paragraph".to_string()]
-        );
-    }
-
-    #[test]
     fn empty_document_has_no_blocks() {
         assert_eq!(shape("", "/preamble/blocks"), []);
         assert_eq!(shape("\n\n   \n", "/preamble/blocks"), []);
+    }
+
+    #[test]
+    fn a_range_holds_every_line_of_the_text() {
+        for (source, address, start, end) in [
+            // Never closed, so the blank lines are its content.
+            ("~~~\nopen\n\n\n", "/preamble/blocks/0", 1, 4),
+            ("- ~~~\n  a\n\n\ntext\n", "/preamble/blocks/0", 1, 4),
+            (
+                "- ~~~\n  a\n\n\ntext\n",
+                "/preamble/blocks/0/blocks/0",
+                1,
+                4,
+            ),
+            ("# T\n\n~~~\na\n\n", "/h1/0", 1, 5),
+            ("~~~\na\n~~~\n\n\n", "/preamble/blocks/0", 1, 3),
+            ("    a\n\n\nb\n", "/preamble/blocks/0", 1, 1),
+            // A no-break space is text, so its line is not a separator.
+            ("a\n\u{a0}\n\nb\n", "/preamble/blocks/0", 1, 2),
+        ] {
+            let line = |name: &str| integer(source, &format!("{address}/{name}"));
+            assert_eq!(line("source_start_line"), start, "{source:?} {address}");
+            assert_eq!(line("source_end_line"), end, "{source:?} {address}");
+        }
     }
 
     #[test]

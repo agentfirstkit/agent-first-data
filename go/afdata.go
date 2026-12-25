@@ -1,11 +1,10 @@
 // Package afdata implements Agent-First Data (AFDATA) output formatting
 // and protocol templates.
 //
-// Public APIs include protocol v1 builders + 2 value-copy redactors (redact
-// _secret and _url fields) + 2 URL-string redactors (operate on one URL
-// string; the value redactors apply these to _url fields) + the Render output
-// entry point + 4 utilities + CLI helpers + OutputFormat + RedactionPolicy +
-// Redactor + PlainStyle + OutputOptions + LogFilters.
+// It builds, validates and decodes protocol v1 events, redacts values, URLs,
+// prose and command lines by field name, renders a value as JSON, YAML or plain
+// (Render), checks the string formats that suffixes name, and writes a
+// command's events and exit code (CliEmitter).
 package afdata
 
 import (
@@ -14,7 +13,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"math/big"
 	"reflect"
 	"regexp"
 	"sort"
@@ -37,21 +35,9 @@ const (
 	LogLevelError LogLevel = "error"
 )
 
-// Event represents an SDK-built protocol v1 event envelope. Non-error builders
-// retain caller-provided traces verbatim; validate external traces explicitly.
+// Event represents an SDK-built protocol v1 event envelope.
 type Event struct {
 	envelope map[string]any
-}
-
-// BuilderError represents an error encountered during builder construction,
-// with structured details about what validation failed.
-type BuilderError struct {
-	msg string
-	// Can be expanded with structured fields for errors.As() matching
-}
-
-func (e *BuilderError) Error() string {
-	return e.msg
 }
 
 // ═══════════════════════════════════════════
@@ -123,7 +109,7 @@ func BuildCliError(message string, hint string) Event {
 	if message == "" {
 		message = "unspecified error"
 	}
-	builder := NewJSONError("cli_error", message)
+	builder := NewJSONError("cli_error", message).Retryable(false)
 	if hint != "" {
 		builder.Hint(hint)
 	}
@@ -131,63 +117,103 @@ func BuildCliError(message string, hint string) Event {
 	if err == nil {
 		return event
 	}
-	return Event{envelope: map[string]any{
-		"kind": "error",
-		"error": map[string]any{
-			"code":      "cli_error",
-			"message":   "unspecified error",
-			"retryable": false,
-		},
-		"trace": map[string]any{},
-	}}
+	return newEvent("error", map[string]any{
+		"code":      "cli_error",
+		"message":   "unspecified error",
+		"retryable": false,
+	}, nil)
 }
 
-// ═════════════════════════════════════════════
-// JSON Result Builder
-// ═════════════════════════════════════════════
-
-// JSONResultBuilder constructs result events with optional trace.
-type JSONResultBuilder struct {
-	result any
-	trace  any
-}
-
-// NewJSONResult creates a builder for a result event.
-func NewJSONResult(result any) *JSONResultBuilder {
-	return &JSONResultBuilder{result: result}
-}
-
-// Trace sets the trace object (must be or produce a JSON object).
-func (b *JSONResultBuilder) Trace(trace any) *JSONResultBuilder {
-	b.trace = trace
-	return b
-}
-
-// Build constructs the Event. This builder cannot fail.
-func (b *JSONResultBuilder) Build() Event {
-	envelope := map[string]any{
-		"kind":   "result",
-		"result": b.result,
-		"trace":  normalizeTrace(b.trace),
+// newEvent assembles one envelope. An unset or empty trace is left out: it says
+// nothing, and its presence would suggest that execution context was recorded.
+func newEvent(kind string, payload any, trace map[string]any) Event {
+	envelope := map[string]any{"kind": kind, kind: payload}
+	if len(trace) > 0 {
+		envelope["trace"] = trace
 	}
 	return Event{envelope: envelope}
 }
 
-// normalizeTrace coerces a builder trace into an object when it round-trips
-// through JSON as one, and otherwise returns it unchanged. It never fails: an
-// invalid (non-object) trace surfaces later at ValidateProtocolEvent, not at
-// Build time. A nil trace becomes an empty object.
-func normalizeTrace(trace any) any {
-	if trace == nil {
-		return map[string]any{}
+// eventTrace is the trace every builder carries, and its timestamp.
+type eventTrace struct {
+	members map[string]any
+	epochMs *int64
+}
+
+func (t *eventTrace) stamp(epochMs int64) { t.epochMs = &epochMs }
+
+// object returns the trace to send. The timestamp replaces a member of the
+// same name, and the caller's map is not modified.
+func (t *eventTrace) object() map[string]any {
+	if t.epochMs == nil {
+		return t.members
 	}
-	if obj, ok := trace.(map[string]any); ok {
-		return obj
-	}
-	if obj, err := marshalToObject(trace); err == nil {
-		return obj
-	}
-	return trace
+	stamped := make(map[string]any, len(t.members)+1)
+	maps.Copy(stamped, t.members)
+	stamped["timestamp_epoch_ms"] = *t.epochMs
+	return stamped
+}
+
+// ═════════════════════════════════════════════
+// JSON Event Builder
+// ═════════════════════════════════════════════
+
+// EventBuilder constructs a result, data, progress or log event from a
+// payload of any JSON value and an optional trace. An error event has required
+// fields and a builder of its own, ErrorBuilder.
+type EventBuilder struct {
+	kind    string
+	payload any
+	trace   eventTrace
+}
+
+// NewJSONResult creates a builder for a result event.
+func NewJSONResult(result any) *EventBuilder {
+	return &EventBuilder{kind: "result", payload: result}
+}
+
+// NewJSONData creates a builder for a data event, one part of the output the
+// caller asked for, delivered before the terminal event.
+//
+// An event whose loss would cost the caller something it needs is data; one
+// that only says how the work is going is progress (NewJSONProgress). Output
+// that fits in one event stays a single result (NewJSONResult).
+func NewJSONData(payload any) *EventBuilder {
+	return &EventBuilder{kind: "data", payload: payload}
+}
+
+// NewJSONProgress creates a builder for a progress event.
+func NewJSONProgress(payload any) *EventBuilder {
+	return &EventBuilder{kind: "progress", payload: payload}
+}
+
+// NewJSONLog creates a builder for a log event.
+func NewJSONLog(payload any) *EventBuilder {
+	return &EventBuilder{kind: "log", payload: payload}
+}
+
+// Trace sets the trace object. A nil or empty map means no trace.
+func (b *EventBuilder) Trace(trace map[string]any) *EventBuilder {
+	b.trace.members = trace
+	return b
+}
+
+// TimestampNow records the current time as trace.timestamp_epoch_ms.
+func (b *EventBuilder) TimestampNow() *EventBuilder {
+	return b.TimestampEpochMs(time.Now().UnixMilli())
+}
+
+// TimestampEpochMs records when the event happened as trace.timestamp_epoch_ms,
+// in milliseconds since the Unix epoch. It replaces a member of that name given
+// to Trace, whichever is called first.
+func (b *EventBuilder) TimestampEpochMs(epochMs int64) *EventBuilder {
+	b.trace.stamp(epochMs)
+	return b
+}
+
+// Build constructs the Event. This builder cannot fail.
+func (b *EventBuilder) Build() Event {
+	return newEvent(b.kind, b.payload, b.trace.object())
 }
 
 // marshalToObject converts value through the native-values walk and returns
@@ -209,60 +235,46 @@ func marshalToObject(value any) (map[string]any, error) {
 // JSON Error V1 Builder
 // ═════════════════════════════════════════════
 
-// JSONErrorBuilder constructs error events with optional hint, retryable, fields, and trace.
-type JSONErrorBuilder struct {
+// ErrorBuilder constructs error events with optional hint, retryable, fields, and trace.
+type ErrorBuilder struct {
 	code      string
 	message   string
-	retryable bool
+	retryable *bool
 	hint      string
 	fields    map[string]any
-	trace     any
-	errs      []error
-	fieldErrs []string
+	trace     eventTrace
+	// violation is the first call that could not be honoured, for Build.
+	violation *Violation
 }
 
 // NewJSONError creates a builder for an error event.
 // code and message must be non-empty strings.
-func NewJSONError(code string, message string) *JSONErrorBuilder {
-	b := &JSONErrorBuilder{
-		code:      code,
-		message:   message,
-		retryable: false,
-		fields:    make(map[string]any),
+func NewJSONError(code string, message string) *ErrorBuilder {
+	return &ErrorBuilder{
+		code:    code,
+		message: message,
+		fields:  make(map[string]any),
 	}
-	if code == "" {
-		b.errs = append(b.errs, &BuilderError{msg: "error code must be non-empty"})
-	}
-	if message == "" {
-		b.errs = append(b.errs, &BuilderError{msg: "error message must be non-empty"})
+}
+
+func (b *ErrorBuilder) refuse(violation *Violation) *ErrorBuilder {
+	if b.violation == nil {
+		b.violation = violation
 	}
 	return b
 }
 
-// Retryable marks the error as retryable (true).
-func (b *JSONErrorBuilder) Retryable() *JSONErrorBuilder {
-	b.retryable = true
+// Retryable says whether repeating the same call can succeed. Left unsaid, the
+// event does not carry the field.
+func (b *ErrorBuilder) Retryable(retryable bool) *ErrorBuilder {
+	b.retryable = &retryable
 	return b
 }
 
-// RetryableIf marks the error as retryable based on a boolean condition.
-func (b *JSONErrorBuilder) RetryableIf(flag bool) *JSONErrorBuilder {
-	b.retryable = flag
-	return b
-}
-
-// Hint sets the optional hint string.
-func (b *JSONErrorBuilder) Hint(text string) *JSONErrorBuilder {
+// Hint sets the optional hint string. An empty string leaves it unset.
+func (b *ErrorBuilder) Hint(text string) *ErrorBuilder {
 	if text != "" {
 		b.hint = text
-	}
-	return b
-}
-
-// HintIfSome sets a nonempty hint when one was supplied.
-func (b *JSONErrorBuilder) HintIfSome(text *string) *JSONErrorBuilder {
-	if text != nil {
-		return b.Hint(*text)
 	}
 	return b
 }
@@ -270,381 +282,243 @@ func (b *JSONErrorBuilder) HintIfSome(text *string) *JSONErrorBuilder {
 // Field adds a single extension field.
 // Reserved field names (code, message, hint, retryable) are recorded as errors,
 // returned at Build() time.
-func (b *JSONErrorBuilder) Field(name string, value any) *JSONErrorBuilder {
+func (b *ErrorBuilder) Field(name string, value any) *ErrorBuilder {
 	if isReservedErrorField(name) {
-		b.fieldErrs = append(b.fieldErrs, fmt.Sprintf("field %q is reserved", name))
-		return b
+		return b.refuse(&Violation{"error_field_reserved", "/error/" + name, "extension field " + quoted(name) + " is reserved"})
 	}
 	b.fields[name] = value
 	return b
 }
 
-// Fields merges extension fields from a map.
-// Reserved field names are skipped with an error recorded.
-func (b *JSONErrorBuilder) Fields(obj map[string]any) *JSONErrorBuilder {
-	if obj == nil {
-		return b
-	}
-	for k, v := range obj {
-		b.Field(k, v)
-	}
-	return b
-}
-
-// Extend merges fields from a struct (serialized via json tags) or map.
-// Reserved field names are rejected with an error recorded.
-func (b *JSONErrorBuilder) Extend(value any) *JSONErrorBuilder {
-	if value == nil {
+// Fields merges extension fields from a map, or from a struct serialized via
+// its json tags. A nil map adds nothing; a value that does not serialize to an
+// object, and a reserved field name, are errors returned at Build() time.
+func (b *ErrorBuilder) Fields(value any) *ErrorBuilder {
+	if rv := reflect.ValueOf(value); rv.Kind() == reflect.Map && rv.IsNil() {
 		return b
 	}
 	obj, err := marshalToObject(value)
-	if err != nil {
-		b.errs = append(b.errs, &BuilderError{msg: "extend: value must serialize to a JSON object"})
-		return b
+	if err != nil || obj == nil {
+		return b.refuse(&Violation{"error_not_object", "/error", "error fields must serialize to a JSON object"})
 	}
-	b.Fields(obj)
+	for _, name := range sortedObjectKeys(obj) {
+		b.Field(name, obj[name])
+	}
 	return b
 }
 
-// Trace sets the trace object.
-func (b *JSONErrorBuilder) Trace(trace any) *JSONErrorBuilder {
-	b.trace = trace
+// Trace sets the trace object. A nil or empty map means no trace.
+func (b *ErrorBuilder) Trace(trace map[string]any) *ErrorBuilder {
+	b.trace.members = trace
 	return b
 }
 
-// Build constructs the Event, performing strict validation.
-func (b *JSONErrorBuilder) Build() (Event, error) {
-	if len(b.errs) > 0 {
-		return Event{}, b.errs[0]
-	}
-	if len(b.fieldErrs) > 0 {
-		return Event{}, &BuilderError{msg: b.fieldErrs[0]}
+// TimestampNow records the current time as trace.timestamp_epoch_ms.
+func (b *ErrorBuilder) TimestampNow() *ErrorBuilder {
+	return b.TimestampEpochMs(time.Now().UnixMilli())
+}
+
+// TimestampEpochMs records when the event happened as trace.timestamp_epoch_ms,
+// in milliseconds since the Unix epoch. It replaces a member of that name given
+// to Trace, whichever is called first.
+func (b *ErrorBuilder) TimestampEpochMs(epochMs int64) *ErrorBuilder {
+	b.trace.stamp(epochMs)
+	return b
+}
+
+// Build constructs the Event. A non-nil error is a *Violation: the first call
+// that could not be honoured, else what ValidateProtocolEvent finds.
+func (b *ErrorBuilder) Build() (Event, error) {
+	if b.violation != nil {
+		return Event{}, b.violation
 	}
 
 	errorPayload := make(map[string]any)
 	maps.Copy(errorPayload, b.fields)
 	errorPayload["code"] = b.code
 	errorPayload["message"] = b.message
-	errorPayload["retryable"] = b.retryable
+	if b.retryable != nil {
+		errorPayload["retryable"] = *b.retryable
+	}
 	if b.hint != "" {
 		errorPayload["hint"] = b.hint
 	}
 
-	traceObj := map[string]any{}
-	if b.trace != nil {
-		if obj, ok := b.trace.(map[string]any); ok {
-			traceObj = obj
-		} else {
-			obj, err := marshalToObject(b.trace)
-			if err != nil {
-				return Event{}, &BuilderError{msg: "trace must be a JSON object"}
-			}
-			traceObj = obj
-		}
+	event := newEvent("error", errorPayload, b.trace.object())
+	if err := ValidateProtocolEvent(event.envelope); err != nil {
+		return Event{}, err
 	}
-
-	envelope := map[string]any{
-		"kind":  "error",
-		"error": errorPayload,
-		"trace": traceObj,
-	}
-	if _, err := json.Marshal(envelope); err != nil {
-		return Event{}, &BuilderError{msg: fmt.Sprintf("event is not JSON serializable: %v", err)}
-	}
-	return Event{envelope: envelope}, nil
+	return event, nil
 }
 
 func isReservedErrorField(name string) bool {
 	return name == "code" || name == "message" || name == "hint" || name == "retryable"
 }
 
-// stampTimestamp copies an object payload and sets timestamp_epoch_ms.
-// Non-object payloads are returned as supplied.
-func stampTimestamp(payload any, epochMs int64) any {
-	object, ok := payload.(map[string]any)
-	if !ok {
-		var err error
-		object, err = marshalToObject(payload)
-		if err != nil || object == nil {
-			return payload
+// Violation is one way an event or stream breaks protocol v1.
+//
+// RuleID is a stable, machine-readable contract. The full set:
+// event_not_object, kind_invalid, kind_unsupported, payload_missing,
+// unexpected_field, trace_not_object, error_not_object, error_code_invalid,
+// error_message_invalid, error_hint_invalid, error_retryable_invalid,
+// stream_non_terminal_after_terminal, stream_duplicate_terminal and
+// stream_missing_terminal, and error_field_reserved from ErrorBuilder. The
+// builders, the decoder and the emitter refuse an event with these same rules.
+type Violation struct {
+	RuleID string
+	// Pointer is the JSON Pointer of the offending location; "" is the whole
+	// event, or the whole stream.
+	Pointer string
+	// Message describes the violation for a person.
+	Message string
+}
+
+// Error returns the violation's message.
+func (v *Violation) Error() string { return v.Message }
+
+// Violations is every violation found in a stream, in order.
+// errors.As reaches the individual *Violation values.
+type Violations []*Violation
+
+// Error lists each violation with its pointer.
+func (vs Violations) Error() string {
+	parts := make([]string, len(vs))
+	for i, v := range vs {
+		if v.Pointer == "" {
+			parts[i] = v.Message
+		} else {
+			parts[i] = v.Pointer + ": " + v.Message
 		}
 	}
-	stamped := make(map[string]any, len(object)+1)
-	maps.Copy(stamped, object)
-	stamped["timestamp_epoch_ms"] = epochMs
-	return stamped
+	return strings.Join(parts, "; ")
 }
 
-// ═════════════════════════════════════════════
-// JSON Progress Builder
-// ═════════════════════════════════════════════
-
-// JSONProgressBuilder constructs progress events from a tool-defined payload and optional trace.
-type JSONProgressBuilder struct {
-	payload any
-	trace   any
-}
-
-// NewJSONProgress creates a builder for a progress event.
-func NewJSONProgress(payload any) *JSONProgressBuilder {
-	return &JSONProgressBuilder{payload: payload}
-}
-
-// Trace sets the trace object.
-func (b *JSONProgressBuilder) Trace(trace any) *JSONProgressBuilder {
-	b.trace = trace
-	return b
-}
-
-// TimestampNow writes the current time into the payload as
-// timestamp_epoch_ms (milliseconds since the Unix epoch), replacing any
-// existing value. Only an object-shaped payload (a map or struct) has a place for the
-// field; any other payload is left unchanged. The caller's map is not modified.
-func (b *JSONProgressBuilder) TimestampNow() *JSONProgressBuilder {
-	return b.TimestampEpochMs(time.Now().UnixMilli())
-}
-
-// TimestampEpochMs sets the timestamp on an object-shaped payload (a map or
-// struct), replacing any existing value.
-func (b *JSONProgressBuilder) TimestampEpochMs(epochMs int64) *JSONProgressBuilder {
-	b.payload = stampTimestamp(b.payload, epochMs)
-	return b
-}
-
-// Build constructs the Event. This builder cannot fail.
-func (b *JSONProgressBuilder) Build() Event {
-	envelope := map[string]any{
-		"kind":     "progress",
-		"progress": b.payload,
-		"trace":    normalizeTrace(b.trace),
+// Unwrap returns the violations as errors.
+func (vs Violations) Unwrap() []error {
+	errs := make([]error, len(vs))
+	for i, v := range vs {
+		errs[i] = v
 	}
-	return Event{envelope: envelope}
+	return errs
 }
 
-// ═════════════════════════════════════════════
-// JSON Log Builder
-// ═════════════════════════════════════════════
-
-// JSONLogBuilder constructs log events from a tool-defined payload and optional trace.
-type JSONLogBuilder struct {
-	payload any
-	trace   any
-}
-
-// NewJSONLog creates a builder for a log event.
-func NewJSONLog(payload any) *JSONLogBuilder {
-	return &JSONLogBuilder{payload: payload}
-}
-
-// Trace sets the trace object.
-func (b *JSONLogBuilder) Trace(trace any) *JSONLogBuilder {
-	b.trace = trace
-	return b
-}
-
-// TimestampNow writes the current time into the payload as
-// timestamp_epoch_ms (milliseconds since the Unix epoch), replacing any
-// existing value. Only an object-shaped payload (a map or struct) has a place for the
-// field; any other payload is left unchanged. The caller's map is not modified.
-func (b *JSONLogBuilder) TimestampNow() *JSONLogBuilder {
-	return b.TimestampEpochMs(time.Now().UnixMilli())
-}
-
-// TimestampEpochMs sets the timestamp on an object-shaped payload (a map or
-// struct), replacing any existing value.
-func (b *JSONLogBuilder) TimestampEpochMs(epochMs int64) *JSONLogBuilder {
-	b.payload = stampTimestamp(b.payload, epochMs)
-	return b
-}
-
-// Build constructs the Event. This builder cannot fail.
-func (b *JSONLogBuilder) Build() Event {
-	envelope := map[string]any{
-		"kind":  "log",
-		"log":   b.payload,
-		"trace": normalizeTrace(b.trace),
+// ValidateProtocolEvent validates one protocol v1 event envelope.
+//
+// A non-nil error is a *Violation describing the first rule broken.
+func ValidateProtocolEvent(event any) error {
+	if v := checkProtocolEvent(event); v != nil {
+		return v
 	}
-	return Event{envelope: envelope}
+	return nil
 }
 
-// ValidateProtocolEvent validates one protocol v1 event envelope. When strict
-// is true, it additionally applies the recommended strict profile: a required
-// trace object and event.error.retryable required and boolean.
-func ValidateProtocolEvent(event any, strict bool) error {
+func checkProtocolEvent(event any) *Violation {
 	obj, ok := event.(map[string]any)
 	if !ok {
-		return fmt.Errorf("event must be a JSON object")
+		return &Violation{"event_not_object", "", "event must be a JSON object"}
 	}
 	kind, ok := obj["kind"].(string)
 	if !ok {
-		return fmt.Errorf("event.kind must be one of result, error, progress, log")
+		return &Violation{"kind_invalid", "/kind", "event.kind must be one of result, error, data, progress, log"}
 	}
 	switch kind {
-	case "result", "error", "progress", "log":
+	case "result", "error", "data", "progress", "log":
 	default:
-		return fmt.Errorf("unsupported event kind %q", kind)
+		return &Violation{"kind_unsupported", "/kind", "unsupported event kind " + quoted(kind)}
 	}
 	if _, ok := obj[kind]; !ok {
-		return fmt.Errorf("event payload field %q is required", kind)
+		return &Violation{"payload_missing", "/" + kind, "event payload field " + quoted(kind) + " is required"}
 	}
+	keys := make([]string, 0, len(obj))
 	for key := range obj {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
 		if key != "kind" && key != kind && key != "trace" {
-			return fmt.Errorf("unexpected top-level field %q", key)
+			pointer := "/" + strings.ReplaceAll(strings.ReplaceAll(key, "~", "~0"), "/", "~1")
+			return &Violation{"unexpected_field", pointer, "unexpected top-level field " + quoted(key)}
 		}
 	}
-	trace, hasTrace := obj["trace"]
-	if hasTrace {
+	if trace, ok := obj["trace"]; ok {
 		if _, ok := trace.(map[string]any); !ok {
-			return fmt.Errorf("event.trace must be a JSON object when present")
+			return &Violation{"trace_not_object", "/trace", "event.trace must be a JSON object when present"}
 		}
-	}
-	if strict && !hasTrace {
-		return fmt.Errorf("event.trace is required by the strict profile")
 	}
 	if kind == "error" {
-		if err := validateErrorPayload(obj["error"]); err != nil {
-			return err
-		}
+		return checkErrorPayload(obj["error"])
 	}
-	if !strict {
-		return nil
-	}
-	switch kind {
-	case "error":
-		return validateStrictErrorPayload(obj["error"])
-	default:
-		return nil
-	}
+	return nil
 }
 
-func validateErrorPayload(value any) error {
+func checkErrorPayload(value any) *Violation {
 	errorPayload, ok := value.(map[string]any)
 	if !ok {
-		return fmt.Errorf("event.error must be a JSON object")
+		return &Violation{"error_not_object", "/error", "event.error must be a JSON object"}
 	}
-	code, ok := errorPayload["code"].(string)
-	if !ok || code == "" {
-		return fmt.Errorf("event.error.code must be a non-empty string")
+	if code, ok := errorPayload["code"].(string); !ok || code == "" {
+		return &Violation{"error_code_invalid", "/error/code", "event.error.code must be a non-empty string"}
 	}
-	message, ok := errorPayload["message"].(string)
-	if !ok || message == "" {
-		return fmt.Errorf("event.error.message must be a non-empty string")
+	if message, ok := errorPayload["message"].(string); !ok || message == "" {
+		return &Violation{"error_message_invalid", "/error/message", "event.error.message must be a non-empty string"}
 	}
 	if hint, ok := errorPayload["hint"]; ok {
 		if _, ok := hint.(string); !ok {
-			return fmt.Errorf("event.error.hint must be a string when present")
+			return &Violation{"error_hint_invalid", "/error/hint", "event.error.hint must be a string when present"}
 		}
 	}
-	if retryable, ok := errorPayload["retryable"]; ok {
-		if _, ok := retryable.(bool); !ok {
-			return fmt.Errorf("event.error.retryable must be a boolean when present")
-		}
+	// Absent is "unknown"; a value of the wrong type is not.
+	retryable, present := errorPayload["retryable"]
+	if _, isBool := retryable.(bool); present && !isBool {
+		return &Violation{"error_retryable_invalid", "/error/retryable", "event.error.retryable must be a boolean when present"}
 	}
 	return nil
 }
 
-// ValidateProtocolStream validates a finite structured CLI event stream:
-// (log | progress)* -> exactly one (result | error) -> end. When strict is
-// true, every event is additionally validated against the strict profile
-// (see ValidateProtocolEvent).
-func ValidateProtocolStream(events []any, strict bool) error {
+// ValidateProtocolStream validates one structured CLI execution's event stream:
+// (log | progress | data)* -> exactly one (result | error) -> end.
+//
+// A non-nil error is a Violations holding every violation in the
+// stream; a per-event pointer is prefixed with the event's index.
+func ValidateProtocolStream(events []any) error {
+	var violations Violations
 	terminalSeen := false
 	for idx, event := range events {
-		if err := ValidateProtocolEvent(event, strict); err != nil {
-			return fmt.Errorf("event %d: %w", idx, err)
+		at := "/" + strconv.Itoa(idx)
+		if v := checkProtocolEvent(event); v != nil {
+			v.Pointer = at + v.Pointer
+			violations = append(violations, v)
 		}
-		kind := event.(map[string]any)["kind"].(string)
-		switch kind {
-		case "log", "progress":
+		obj, _ := event.(map[string]any)
+		switch obj["kind"] {
+		case "log", "progress", "data":
 			if terminalSeen {
-				return fmt.Errorf("event %d: non-terminal event after terminal", idx)
+				violations = append(violations, &Violation{"stream_non_terminal_after_terminal", at, "non-terminal event after terminal"})
 			}
 		case "result", "error":
 			if terminalSeen {
-				return fmt.Errorf("event %d: duplicate terminal event", idx)
+				violations = append(violations, &Violation{"stream_duplicate_terminal", at, "duplicate terminal event"})
 			}
 			terminalSeen = true
-		default:
-			return fmt.Errorf("event %d: unsupported event kind %q", idx, kind)
 		}
 	}
 	if !terminalSeen {
-		return fmt.Errorf("event stream must contain exactly one terminal result or error")
+		violations = append(violations, &Violation{"stream_missing_terminal", "", "event stream must contain exactly one terminal result or error"})
 	}
-	return nil
-}
-
-func validateStrictErrorPayload(value any) error {
-	errorPayload, ok := value.(map[string]any)
-	if !ok {
-		return fmt.Errorf("event.error must be a JSON object")
+	if len(violations) == 0 {
+		return nil
 	}
-	// Validate retryable is present and boolean
-	retryable, ok := errorPayload["retryable"]
-	if !ok {
-		return fmt.Errorf("event.error.retryable is required by the strict profile")
-	}
-	if _, ok := retryable.(bool); !ok {
-		return fmt.Errorf("event.error.retryable must be a boolean")
-	}
-	return nil
-}
-
-func isNonNegativeInteger(value any) bool {
-	v := reflect.ValueOf(value)
-	if !v.IsValid() {
-		return false
-	}
-	switch v.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return v.Int() >= 0
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return true
-	case reflect.Float32, reflect.Float64:
-		f := v.Float()
-		return f >= 0 && math.Trunc(f) == f
-	default:
-		return false
-	}
+	return violations
 }
 
 // ═══════════════════════════════════════════
 // Public API: Output Formatters
 // ═══════════════════════════════════════════
 
-// RedactionPolicy controls scoped redaction behavior for Render.
-//
-// The policy selects a scope inside a structured value. A command line
-// (Redactor.Argv) and a bare URL string (Redactor.URL) have no result/trace
-// split to scope to, so on those two paths TraceOnly redacts in full like All,
-// and only RedactionOff turns redaction off.
-type RedactionPolicy string
-
-const (
-	// RedactionAll redacts every secret field anywhere in the value (the default;
-	// also the zero value "" of RedactionPolicy behaves as All).
-	RedactionAll RedactionPolicy = "All"
-	// RedactionTraceOnly redacts only inside the top-level trace object.
-	RedactionTraceOnly RedactionPolicy = "TraceOnly"
-	// RedactionOff redacts nothing.
-	RedactionOff RedactionPolicy = "Off"
-)
-
-// redactsUnscopedInput reports whether this policy redacts an input that carries
-// no scope of its own — a command line or a single URL string, as opposed to a
-// JSON value with a trace object to narrow to.
-//
-// TraceOnly narrows where redaction applies within a value; it does not weaken
-// redaction. A standalone argv or URL has no non-trace half to leave alone — and
-// both are diagnostic material by construction, the very thing TraceOnly scrubs
-// — so TraceOnly redacts them in full, exactly like All. Only Off, the caller
-// explicitly asking for raw output, disables redaction, and it does so on all
-// three paths alike.
-func (p RedactionPolicy) redactsUnscopedInput() bool {
-	return p != RedactionOff
-}
-
-// Redactor configures scoped redaction and extra secret field names.
+// Redactor configures redaction: extra field names, and the regions whose names
+// are not read. Redaction has no off switch; data whose names follow somebody
+// else's convention is marked with ForeignAt, and an empty route there marks the
+// whole value.
 // The zero value applies default full redaction with no extra names.
 type Redactor struct {
 	// SecretNames are field names to redact in addition to _secret suffixes.
@@ -654,75 +528,203 @@ type Redactor struct {
 	// URLNames are exact legacy field names whose string leaves receive
 	// URL-aware redaction in addition to _url/_URL fields.
 	URLNames []string
-	// RevealNames exempts exact structured field names; URL parameters and argv stay redacted.
-	RevealNames []string
-	// Policy controls where redaction is applied. Empty means default full redaction.
-	Policy RedactionPolicy
+	// RevealAt names the secret fields to reveal, each by its route: the ones a
+	// caller asked to be handed. Steps are spelled as for ValueAt, from the root
+	// of the value being redacted, which for an event is the event itself.
+	//
+	// The exception belongs to that place, not to the name: the same name
+	// anywhere else stays masked. What the field holds is redacted by its own
+	// names, and a secret field above it still masks it unless that one is
+	// revealed too. A route that leads nowhere reveals nothing. URL and Argv
+	// have no routes, so they never use this exception.
+	RevealAt [][]*string
+	// ForeignAt marks values as foreign: data carried here, whose names were
+	// chosen elsewhere and declare nothing under this convention — the rows of
+	// a query, a schema's own definitions, another program's document. Each
+	// route marks one region; its steps are spelled as for ValueAt, and an
+	// empty route marks the whole value.
+	//
+	// Names inside a region are not read, so nothing below it is redacted.
+	// Names on the route to it, its own key included, are this value's and keep
+	// their meaning: a secret one masks the whole region, and a URL one scrubs
+	// its strings.
+	//
+	// A route that leads nowhere marks nothing. URL and Argv take no regions.
+	ForeignAt [][]*string
 }
 
 // Value returns a JSON-safe copy of v with the redactor's redaction applied.
 func (r Redactor) Value(v any) any {
-	sanitized := sanitizeForJSON(v)
-	context := newRedactionContext(r)
-	return applyRedactionPolicyWithContext(sanitized, r.Policy, context)
+	return r.ValueAt(nil, v)
 }
 
-// ValueAt redacts a selected value in context. Non-nil path entries are
-// fields, and nil enters an array element.
+// ValueAt redacts value as the node found at path inside a larger value: the
+// result is exactly what that node looks like in Value of the whole. Non-nil
+// path entries are object keys, and nil enters an array element.
+//
+// Taking a node out of its document drops the names above it, and those names
+// are what redaction reads, so path carries them back: a secret key on it masks
+// the node whole (except that the secret field itself stays null when null), a
+// URL key scrubs every string the node holds, and a ForeignAt region leaves
+// what is inside it as it is.
 func (r Redactor) ValueAt(path []*string, value any) any {
-	if len(path) > maxDepth {
-		path = path[:maxDepth]
-	}
-	root := value
-	for i := len(path) - 1; i >= 0; i-- {
-		field := path[i]
-		if field != nil {
-			root = map[string]any{*field: root}
-		} else {
-			root = []any{root}
+	shown := sanitizeForJSON(value)
+	node := r.newWalk()
+	for i, step := range path {
+		if node.isTooDeep() {
+			break
 		}
-	}
-	shown := r.Value(root)
-	for _, field := range path {
-		switch node := shown.(type) {
-		case map[string]any:
-			if field == nil {
-				return shown
+		if step != nil && node.masksKey(*step) {
+			// The null exemption belongs to the secret field itself. A node
+			// below one was inside a value the whole render hides.
+			if i+1 < len(path) || shown != nil {
+				return redactedMarker
 			}
-			shown = node[*field]
-		case []any:
-			shown = node[0]
-		default:
-			return shown
+			return nil
 		}
+		node = node.child(step)
 	}
-	return shown
+	return node.redact(shown)
 }
 
-// IsSecretPath reports whether the structural path has a concealed field
-// within the policy's scope.
+// IsSecretPath reports whether the node at path is secret by name: some object
+// key on the route, outside any ForeignAt region, is secret and not revealed.
+// A URL field on the route does not count.
 func (r Redactor) IsSecretPath(path []*string) bool {
-	switch r.Policy {
-	case RedactionOff:
-		return false
-	case RedactionTraceOnly:
-		if len(path) == 0 || path[0] == nil || *path[0] != "trace" {
-			return false
+	node := r.newWalk()
+	for _, step := range path {
+		if step != nil && node.masksKey(*step) {
+			return true
 		}
+		node = node.child(step)
 	}
-	context := newRedactionContext(r)
-	for _, field := range path {
-		if field != nil && context.isSecretKey(*field) && !context.reveals(*field) {
+	return false
+}
+
+// routesAhead is what is left, at one node, of each marked route that agrees
+// with the steps taken to get there.
+type routesAhead [][]*string
+
+// startHere reports whether a route ends at the node itself.
+func (f routesAhead) startHere() bool {
+	for _, route := range f {
+		if len(route) == 0 {
 			return true
 		}
 	}
 	return false
 }
 
+// endAt reports whether a route ends at the member key.
+func (f routesAhead) endAt(key string) bool {
+	for _, route := range f {
+		if len(route) == 1 && route[0] != nil && *route[0] == key {
+			return true
+		}
+	}
+	return false
+}
+
+// enter returns the routes ahead of an object member, or, for a nil key, of an
+// array element.
+func (f routesAhead) enter(key *string) routesAhead {
+	var ahead routesAhead
+	for _, route := range f {
+		if len(route) == 0 || (route[0] == nil) != (key == nil) {
+			continue
+		}
+		if key == nil || *route[0] == *key {
+			ahead = append(ahead, route[1:])
+		}
+	}
+	return ahead
+}
+
+// redactionWalk is the structured walk standing at one node, with everything
+// the names above it decided. Redacting a whole value and judging a node by its
+// route are the same walk, so the two cannot disagree.
+type redactionWalk struct {
+	context redactionContext
+	regions routesAhead
+	reveal  routesAhead
+	depth   int
+	// inURL is set below a URL field: strings are scrubbed.
+	inURL bool
+	// foreign is set in a foreign region: names are not read.
+	foreign bool
+}
+
+func (r Redactor) newWalk() redactionWalk {
+	regions := routesAhead(r.ForeignAt)
+	return redactionWalk{
+		context: newRedactionContext(r),
+		regions: regions,
+		reveal:  routesAhead(r.RevealAt),
+		foreign: regions.startHere(),
+	}
+}
+
+func (w redactionWalk) masksKey(key string) bool {
+	return !w.foreign && w.context.isSecretKey(key) && !w.reveal.endAt(key)
+}
+
+func (w redactionWalk) child(key *string) redactionWalk {
+	next := w
+	next.regions = w.regions.enter(key)
+	next.reveal = w.reveal.enter(key)
+	next.foreign = w.foreign || next.regions.startHere()
+	next.depth = w.depth + 1
+	next.inURL = w.inURL || (!w.foreign && key != nil && w.context.isURLKey(*key))
+	return next
+}
+
+// isSettled reports whether nothing at or below this node can change.
+func (w redactionWalk) isSettled() bool { return w.foreign && !w.inURL }
+
+func (w redactionWalk) isTooDeep() bool { return w.depth >= maxDepth && !w.isSettled() }
+
+// redact returns the (possibly replaced) value. Containers are mutated in
+// place. No string outside a URL field is scanned.
+func (w redactionWalk) redact(value any) any {
+	if w.isSettled() {
+		return value
+	}
+	if w.isTooDeep() {
+		return maxDepthMarker
+	}
+	switch v := value.(type) {
+	case map[string]any:
+		for key, item := range v {
+			key := key
+			if !w.masksKey(key) {
+				v[key] = w.child(&key).redact(item)
+			} else if item != nil {
+				// A null secret is an absent secret. Masking it would
+				// manufacture the appearance of a configured credential —
+				// readers cannot tell "***"-because-set from
+				// "***"-because-null. Redaction hides a value that exists;
+				// it does not invent one.
+				v[key] = redactedMarker
+			}
+		}
+	case []any:
+		element := w.child(nil)
+		for i, item := range v {
+			v[i] = element.redact(item)
+		}
+	case string:
+		if w.inURL {
+			return redactURLFieldValue(v, w.context)
+		}
+	}
+	return value
+}
+
 // URL redacts secret components of a single URL string.
 //
 // A query parameter is redacted iff its (form-decoded) name ends in
-// _secret/_SECRET or matches an exact entry in SecretNames. A fragment written
+// _secret in any name style, or matches an exact entry in SecretNames. A
+// fragment written
 // in the same k=v&k=v shape — how an OAuth implicit-flow response carries its
 // token — is redacted by that same rule; any other fragment passes through
 // byte-for-byte. The userinfo password (scheme://user:pass@host) is always
@@ -731,12 +733,8 @@ func (r Redactor) IsSecretPath(path []*string) bool {
 // A string that is not a single, whitespace-free, scheme-prefixed URL (including
 // a URL embedded in surrounding prose) is returned unchanged.
 //
-// A URL is unscoped input: RedactionOff returns it unchanged, every other policy
-// redacts it in full.
+// No ForeignAt region applies to it.
 func (r Redactor) URL(rawURL string) string {
-	if !r.Policy.redactsUnscopedInput() {
-		return rawURL
-	}
 	context := newRedactionContext(r)
 	if redacted, ok := redactURLInStr(rawURL, context); ok {
 		return redacted
@@ -747,96 +745,97 @@ func (r Redactor) URL(rawURL string) string {
 // URLsInText redacts complete scheme-prefixed URL spans embedded in prose.
 // Surrounding text is never scanned for secret-looking names or values.
 func (r Redactor) URLsInText(text string) string {
-	if !r.Policy.redactsUnscopedInput() {
-		return text
-	}
 	return redactURLsInTextWithContext(text, newRedactionContext(r))
 }
 
-// Argv redacts secret values out of a command line, using the redactor's
-// policy and secret names.
+// Argv redacts a command line by the names of its long flags, as the fields of
+// the same names are redacted.
 //
-// A long flag whose name is secret by AFDATA naming (--api-key-secret, or an
-// exact SecretNames entry) has its value replaced by "***", in both
-// --flag=value and --flag value spellings. Everything else is preserved
-// byte-for-byte.
+// The value of a secret flag (--api-key-secret, or an exact SecretNames entry)
+// is replaced by "***". The value of a URL flag (--proxy-url, or an exact
+// URLNames entry) is scrubbed as a URL field is. Both hold for --flag=value and
+// --flag value. Everything else is preserved byte-for-byte.
 //
 // Free text is deliberately never scanned: a bare api_key_secret=sk-live
 // positional, or a secret-looking token after a non-secret flag, is left alone.
 // AFDATA decides sensitivity from the field name, and argv is no exception —
-// rename the flag rather than pattern-matching values. A flag with no value
-// (end of argv, or followed by another flag) is likewise left inspectable.
+// rename the flag rather than pattern-matching values.
+//
+// The token after a secret flag is masked whatever it looks like: a command
+// line does not say whether the flag took a value, and a secret may begin with
+// a dash. After a URL flag, a token that starts with "--" is read as the next
+// flag, because no URL starts that way.
 //
 // Only long (--) flags are recognized, matching the convention's
 // long-flags-only rule.
 //
-// A command line is unscoped input: RedactionOff returns args unchanged, every
-// other policy redacts in full.
+// No ForeignAt region applies to args.
 func (r Redactor) Argv(args []string) []string {
 	out := make([]string, 0, len(args))
-	if !r.Policy.redactsUnscopedInput() {
-		return append(out, args...)
-	}
 	context := newRedactionContext(r)
-	redactNext := false
+	// What the flag before this token says of its value.
+	valueOf := unprotected
 	for _, arg := range args {
-		if redactNext {
-			redactNext = false
-			if !strings.HasPrefix(arg, "--") {
-				out = append(out, redactedMarker)
-				continue
+		previous := valueOf
+		valueOf = unprotected
+		flag, isFlag := strings.CutPrefix(arg, "--")
+		switch {
+		case previous == protectedSecret:
+			// The token may itself be a protected flag, when the one before it
+			// took no value; the token after it is then a value too.
+			if isFlag {
+				valueOf = protectedFlag(flag, context)
 			}
-		}
-		if rest, ok := strings.CutPrefix(arg, "--"); ok {
-			if name, _, found := strings.Cut(rest, "="); found {
-				if isSecretFlagName(name, context) {
-					out = append(out, "--"+name+"="+redactedMarker)
-					continue
-				}
-			} else if isSecretFlagName(rest, context) {
-				redactNext = true
+			arg = redactedMarker
+		case isFlag:
+			name, value, inline := strings.Cut(flag, "=")
+			if !inline {
+				valueOf = protectedFlag(flag, context)
+				break
 			}
+			switch protectedFlag(name, context) {
+			case protectedSecret:
+				arg = "--" + name + "=" + redactedMarker
+			case protectedURL:
+				arg = "--" + name + "=" + redactURLFieldValue(value, context)
+			}
+		case previous == protectedURL:
+			arg = redactURLFieldValue(arg, context)
 		}
 		out = append(out, arg)
 	}
 	return out
 }
 
-// isSecretFlagName reports whether a long flag's name is secret by AFDATA
-// naming, normalizing the kebab-case flag spelling to the snake_case field
-// spelling the convention is defined in.
-func isSecretFlagName(flagName string, context redactionContext) bool {
-	normalized := strings.ReplaceAll(flagName, "-", "_")
-	return context.isSecretKey(normalized) || context.isSecretKey(flagName)
-}
-
-// PlainStyle controls plain (logfmt) rendering style. It affects plain output
-// ONLY; JSON and YAML are structure-preserving and ignore it.
-type PlainStyle string
+// protection is how the value under a name is protected.
+type protection int
 
 const (
-	// PlainStyleReadable strips AFDATA suffixes and formats values.
-	PlainStyleReadable PlainStyle = "Readable"
-	// PlainStyleRaw preserves keys and values after redaction.
-	PlainStyleRaw PlainStyle = "Raw"
+	unprotected protection = iota
+	// protectedSecret hides the value whole.
+	protectedSecret
+	// protectedURL scrubs the credentials a URL carries.
+	protectedURL
 )
 
-// OutputOptions combines redaction and rendering style.
-type OutputOptions struct {
-	Redaction Redactor
-	Style     PlainStyle
+// protectedFlag reports what a long flag's name says of its value, in its
+// kebab-case spelling or the snake_case field spelling the convention is defined
+// in.
+func protectedFlag(name string, context redactionContext) protection {
+	field := strings.ReplaceAll(name, "-", "_")
+	switch {
+	case context.isSecretKey(field) || context.isSecretKey(name):
+		return protectedSecret
+	case context.isURLKey(field) || context.isURLKey(name):
+		return protectedURL
+	}
+	return unprotected
 }
 
-// OutputOptionsForPolicy returns OutputOptions with the given redaction policy
-// and the default (Readable) style.
-func OutputOptionsForPolicy(p RedactionPolicy) OutputOptions {
-	return OutputOptions{Redaction: Redactor{Policy: p}}
-}
-
-// renderJSON formats value as single-line JSON with the given output options.
-// JSON ignores PlainStyle and preserves original keys and values after redaction.
-func renderJSON(value any, options OutputOptions) string {
-	return marshalOutputJSON(options.Redaction.Value(value))
+// renderJSON formats value as single-line JSON, redacted by redactor.
+// Original keys and values are preserved after redaction.
+func renderJSON(value any, redactor Redactor) string {
+	return marshalOutputJSON(redactor.Value(value))
 }
 
 func marshalOutputJSON(value any) string {
@@ -852,40 +851,35 @@ func marshalOutputJSON(value any) string {
 	return string(out)
 }
 
-// renderYaml formats value as multi-line YAML with the given output options.
+// renderYaml formats value as multi-line YAML, redacted by redactor.
 // Structure-preserving: like JSON, original keys, scalar types, and numeric
-// semantics are kept after redaction; secrets are still redacted. YAML output
-// ignores PlainStyle.
-func renderYaml(value any, options OutputOptions) string {
+// semantics are kept after redaction; secrets are still redacted.
+func renderYaml(value any, redactor Redactor) string {
 	lines := []string{"---"}
-	v := options.Redaction.Value(value)
+	v := redactor.Value(value)
 	renderYamlRaw(v, 0, &lines)
 	return strings.Join(lines, "\n")
 }
 
-// renderPlain formats value as single-line logfmt with the given output
-// options. Keys are stripped and values formatted unless PlainStyleRaw is
-// set; secrets are always redacted.
-func renderPlain(value any, options OutputOptions) string {
+// renderPlain is the redacted JSON on one line: path=value pairs sorted by
+// path.
+//
+// Nonempty objects flatten into dotted paths. Everything else, arrays and empty
+// objects included, is its compact JSON, so a value reads back with its type. A
+// root that is not a nonempty object has no path and is written alone.
+func renderPlain(value any, redactor Redactor) string {
 	var pairs [][2]string
-	v := options.Redaction.Value(value)
-	if _, ok := v.(map[string]any); !ok {
-		return escapePlainText(plainScalar(v), false)
-	}
-	if options.Style == PlainStyleRaw {
-		collectPlainPairsRaw(v, "", &pairs)
-	} else {
-		collectPlainPairs(v, "", &pairs)
-	}
-	if len(pairs) == 0 {
-		return "{}"
-	}
+	collectPlainPairs(redactor.Value(value), "", &pairs)
 	sort.Slice(pairs, func(i, j int) bool {
 		return jcsLess(pairs[i][0], pairs[j][0])
 	})
 	parts := make([]string, len(pairs))
 	for i, p := range pairs {
-		parts[i] = fmt.Sprintf("%s=%s", quoteLogfmtKey(p[0]), quoteLogfmtValue(p[1]))
+		if p[0] == "" {
+			parts[i] = p[1]
+		} else {
+			parts[i] = p[0] + "=" + p[1]
+		}
 	}
 	return strings.Join(parts, " ")
 }
@@ -918,7 +912,7 @@ func RedactURLsInText(text string) string {
 // RedactArgv redacts secret values out of a command line, using default
 // options. Returns args with the value of every _secret-suffixed long flag
 // replaced by "***", covering both --flag=value and --flag value.
-// For extra secret names or a non-default policy, use Redactor.Argv.
+// For extra secret names, use Redactor.Argv.
 //
 // Intended for CLIs that record their own invocation — startup diagnostics,
 // audit trails, crash reports — where writing argv verbatim would put a
@@ -928,10 +922,11 @@ func RedactArgv(args []string) []string {
 }
 
 // NormalizeUTCOffset normalizes a fixed UTC offset string to AFDATA canonical form.
-// It returns "UTC" for zero offset, or ±HH:MM for non-zero offsets. This helper
-// handles fixed offsets only; IANA timezone names and DST rules are out of scope.
+// It returns "UTC" for zero offset, or ±HH:MM for non-zero offsets. ASCII
+// whitespace around the offset is ignored. This helper handles fixed offsets
+// only; IANA timezone names and DST rules are out of scope.
 func NormalizeUTCOffset(s string) (string, bool) {
-	s = strings.TrimSpace(s)
+	s = strings.Trim(s, asciiWhitespace)
 	if strings.EqualFold(s, "UTC") || strings.EqualFold(s, "Z") {
 		return "UTC", true
 	}
@@ -1195,7 +1190,6 @@ const redactedMarker = "***"
 type redactionContext struct {
 	secretNames map[string]struct{}
 	urlNames    map[string]struct{}
-	revealNames map[string]struct{}
 }
 
 func newRedactionContext(r Redactor) redactionContext {
@@ -1207,20 +1201,11 @@ func newRedactionContext(r Redactor) redactionContext {
 	for _, name := range r.URLNames {
 		urlNames[name] = struct{}{}
 	}
-	revealNames := make(map[string]struct{}, len(r.RevealNames))
-	for _, name := range r.RevealNames {
-		revealNames[name] = struct{}{}
-	}
-	return redactionContext{secretNames: names, urlNames: urlNames, revealNames: revealNames}
-}
-
-func (c redactionContext) reveals(key string) bool {
-	_, ok := c.revealNames[key]
-	return ok
+	return redactionContext{secretNames: names, urlNames: urlNames}
 }
 
 func (c redactionContext) isURLKey(key string) bool {
-	if keyHasURLSuffix(key) {
+	if hasSuffix(key, suffixURL) {
 		return true
 	}
 	if len(c.urlNames) == 0 {
@@ -1231,7 +1216,7 @@ func (c redactionContext) isURLKey(key string) bool {
 }
 
 func (c redactionContext) isSecretKey(key string) bool {
-	if keyHasSecretSuffix(key) {
+	if hasSuffix(key, suffixSecret) {
 		return true
 	}
 	if len(c.secretNames) == 0 {
@@ -1241,127 +1226,55 @@ func (c redactionContext) isSecretKey(key string) bool {
 	return ok
 }
 
-func keyHasSecretSuffix(key string) bool {
-	return strings.HasSuffix(key, "_secret") || strings.HasSuffix(key, "_SECRET")
-}
-
-func keyHasURLSuffix(key string) bool {
-	return strings.HasSuffix(key, "_url") || strings.HasSuffix(key, "_URL")
-}
-
-// redactSecretsWithContext walks value applying default-policy redaction and
-// returns the (possibly replaced) value. Containers are mutated in place. A
-// _secret field becomes "***"; a _url field has its URL secrets scrubbed in
-// place. No other string is scanned.
 const maxDepth = 256
 const maxDepthMarker = "<afdata:max-depth>"
-
-func redactSecretsWithContext(value any, context redactionContext) any {
-	return redactSecretsWithContextDepth(value, context, 0)
-}
-
-func redactSecretsWithContextDepth(value any, context redactionContext, depth int) any {
-	if depth >= maxDepth {
-		return maxDepthMarker
-	}
-	switch v := value.(type) {
-	case map[string]any:
-		for k := range v {
-			switch {
-			case context.isSecretKey(k) && !context.reveals(k):
-				// A null secret is an absent secret. Masking it would
-				// manufacture the appearance of a configured credential —
-				// readers cannot tell "***"-because-set from
-				// "***"-because-null. Redaction hides a value that exists;
-				// it does not invent one.
-				if v[k] != nil {
-					v[k] = redactedMarker
-				}
-			case context.isURLKey(k):
-				v[k] = redactURLValueDepth(v[k], context, depth+1)
-			default:
-				v[k] = redactSecretsWithContextDepth(v[k], context, depth+1)
-			}
-		}
-		return v
-	case []any:
-		for i, item := range v {
-			v[i] = redactSecretsWithContextDepth(item, context, depth+1)
-		}
-		return v
-	default:
-		return value
-	}
-}
-
-func redactURLValueDepth(value any, context redactionContext, depth int) any {
-	if depth >= maxDepth {
-		return maxDepthMarker
-	}
-	switch v := value.(type) {
-	case string:
-		return redactURLFieldValue(v, context)
-	case []any:
-		for i, item := range v {
-			v[i] = redactURLValueDepth(item, context, depth+1)
-		}
-		return v
-	case map[string]any:
-		for key, item := range v {
-			if context.isSecretKey(key) && !context.reveals(key) {
-				if item != nil {
-					v[key] = redactedMarker
-				}
-			} else {
-				v[key] = redactURLValueDepth(item, context, depth+1)
-			}
-		}
-		return v
-	default:
-		return value
-	}
-}
-
-func applyRedactionPolicyWithContext(value any, redactionPolicy RedactionPolicy, context redactionContext) any {
-	switch redactionPolicy {
-	case RedactionTraceOnly:
-		if obj, ok := value.(map[string]any); ok {
-			if trace, exists := obj["trace"]; exists {
-				if context.isSecretKey("trace") && !context.reveals("trace") {
-					if trace != nil {
-						obj["trace"] = redactedMarker
-					}
-				} else {
-					obj["trace"] = redactSecretsWithContext(trace, context)
-				}
-			}
-		}
-		return value
-	case RedactionOff:
-		// Explicitly disabled.
-		return value
-	default:
-		// Zero value "" or RedactionAll falls back to full redaction.
-		return redactSecretsWithContext(value, context)
-	}
-}
 
 // ═══════════════════════════════════════════
 // URL Secret Redaction
 // ═══════════════════════════════════════════
 
+// redactURLFieldValue redacts the string value of a URL field. Whitespace around
+// the value is no part of the URL: it is set aside and written back as it was.
+// A value that cannot be read becomes the marker alone, whitespace and all.
 func redactURLFieldValue(s string, context redactionContext) string {
-	s = strings.TrimFunc(s, isSpanTerminatorWhitespace)
+	fromStart := strings.TrimLeftFunc(s, isSpanTerminatorWhitespace)
+	inner := strings.TrimRightFunc(fromStart, isSpanTerminatorWhitespace)
+	redacted := redactURLReference(inner, context)
+	if redacted == redactedMarker && inner != redactedMarker {
+		return redactedMarker
+	}
+	return s[:len(s)-len(fromStart)] + redacted + fromStart[len(inner):]
+}
+
+// redactURLReference redacts a URL field value without its surrounding
+// whitespace: an absolute URL, a mailto address, or a relative reference. It
+// returns the marker when the value is none of these.
+func redactURLReference(s string, context redactionContext) string {
 	if strings.IndexFunc(s, isSpanTerminatorWhitespace) >= 0 {
 		return redactedMarker
 	}
 	if redacted, ok := redactURLInStr(s, context); ok {
 		return redacted
 	}
-	if strings.Contains(s, "@") || strings.Contains(s, "://") {
+	if !isMailtoAddress(s) && (strings.Contains(s, "@") || strings.Contains(s, "://")) {
 		return redactedMarker
 	}
 	return redactReferenceTail(s, context, 0)
+}
+
+// isMailtoAddress reports whether s is a mailto URL naming an address, whose
+// "@" is therefore no credential sigil: nothing between "mailto:" and the first
+// '?' or '#' looks like userinfo or an authority.
+func isMailtoAddress(s string) bool {
+	const scheme = "mailto:"
+	if len(s) < len(scheme) || !strings.EqualFold(s[:len(scheme)], scheme) {
+		return false
+	}
+	address := s[len(scheme):]
+	if end := strings.IndexAny(address, "?#"); end >= 0 {
+		address = address[:end]
+	}
+	return !strings.Contains(address, ":") && !strings.Contains(address, "//")
 }
 
 // redactURLInStr redacts secret components of a single URL string, returning
@@ -1762,396 +1675,6 @@ func isASCIIAlphanumeric(b byte) bool {
 }
 
 // ═══════════════════════════════════════════
-// Suffix Processing
-// ═══════════════════════════════════════════
-
-// stripSuffixCI strips a suffix matching exact lowercase or exact uppercase only.
-func stripSuffixCI(key, suffixLower string) (string, bool) {
-	if strings.HasSuffix(key, suffixLower) {
-		return key[:len(key)-len(suffixLower)], true
-	}
-	suffixUpper := strings.ToUpper(suffixLower)
-	if strings.HasSuffix(key, suffixUpper) {
-		return key[:len(key)-len(suffixUpper)], true
-	}
-	return "", false
-}
-
-// tryStripGenericCents extracts currency code from _{code}_cents / _{CODE}_CENTS.
-func tryStripGenericCents(key string) (stripped, code string, ok bool) {
-	code = extractCurrencyCode(key)
-	if code == "" {
-		return "", "", false
-	}
-	suffixLen := len(code) + len("_cents") + 1 // _{code}_cents
-	stripped = key[:len(key)-suffixLen]
-	if stripped == "" {
-		return "", "", false
-	}
-	return stripped, code, true
-}
-
-// tryStripGenericMicro extracts currency code from _{code}_micro / _{CODE}_MICRO.
-func tryStripGenericMicro(key string) (stripped, code string, ok bool) {
-	code = extractCurrencyCodeMicro(key)
-	if code == "" {
-		return "", "", false
-	}
-	suffixLen := len(code) + len("_micro") + 1 // _{code}_micro
-	stripped = key[:len(key)-suffixLen]
-	if stripped == "" {
-		return "", "", false
-	}
-	return stripped, code, true
-}
-
-type processedField struct {
-	key         string
-	value       any
-	formatted   string
-	isFormatted bool
-}
-
-// tryProcessField tries suffix-driven processing.
-// Returns (stripped_key, formatted_value, true) or ("", "", false).
-func tryProcessField(key string, value any) (string, string, bool) {
-	// Group 1: compound timestamp suffixes
-	if stripped, ok := stripSuffixCI(key, "_epoch_ms"); ok {
-		if n, ok := asInt64(value); ok {
-			if formatted, ok := formatRFC3339Ms(n); ok {
-				return stripped, formatted, true
-			}
-		}
-		return "", "", false
-	}
-	if stripped, ok := stripSuffixCI(key, "_epoch_s"); ok {
-		if n, ok := asInt64(value); ok {
-			if n > math.MaxInt64/1000 || n < math.MinInt64/1000 {
-				return "", "", false // *1000 would overflow; fall through to raw
-			}
-			if formatted, ok := formatRFC3339Ms(n * 1000); ok {
-				return stripped, formatted, true
-			}
-		}
-		return "", "", false
-	}
-	if stripped, ok := stripSuffixCI(key, "_epoch_ns"); ok {
-		if ms, ok := epochNsToMs(value); ok {
-			if formatted, ok := formatRFC3339Ms(ms); ok {
-				return stripped, formatted, true
-			}
-		}
-		return "", "", false
-	}
-
-	// Group 2: compound currency suffixes
-	if stripped, ok := stripSuffixCI(key, "_usd_cents"); ok {
-		if n, ok := asInt64(value); ok {
-			sign, magnitude := signedMagnitude(n)
-			return stripped, fmt.Sprintf("%s$%d.%02d", sign, magnitude/100, magnitude%100), true
-		}
-		return "", "", false
-	}
-	if stripped, ok := stripSuffixCI(key, "_eur_cents"); ok {
-		if n, ok := asInt64(value); ok {
-			sign, magnitude := signedMagnitude(n)
-			return stripped, fmt.Sprintf("%s\u20ac%d.%02d", sign, magnitude/100, magnitude%100), true
-		}
-		return "", "", false
-	}
-	if stripped, code, ok := tryStripGenericCents(key); ok {
-		if n, ok := asInt64(value); ok {
-			sign, magnitude := signedMagnitude(n)
-			return stripped, fmt.Sprintf("%s%d.%02d %s", sign, magnitude/100, magnitude%100, strings.ToUpper(code)), true
-		}
-		return "", "", false
-	}
-	if stripped, code, ok := tryStripGenericMicro(key); ok {
-		if n, ok := asInt64(value); ok {
-			sign, magnitude := signedMagnitude(n)
-			return stripped, fmt.Sprintf("%s%d.%06d %s", sign, magnitude/1_000_000, magnitude%1_000_000, strings.ToUpper(code)), true
-		}
-		return "", "", false
-	}
-
-	// Group 3: multi-char suffixes
-	if stripped, ok := stripSuffixCI(key, "_rfc3339"); ok {
-		if s, ok := value.(string); ok {
-			return stripped, s, true
-		}
-		return "", "", false
-	}
-	if stripped, ok := stripSuffixCI(key, "_minutes"); ok {
-		if isNumeric(value) {
-			return stripped, plainScalar(value) + " minutes", true
-		}
-		return "", "", false
-	}
-	if stripped, ok := stripSuffixCI(key, "_hours"); ok {
-		if isNumeric(value) {
-			return stripped, plainScalar(value) + " hours", true
-		}
-		return "", "", false
-	}
-	if stripped, ok := stripSuffixCI(key, "_days"); ok {
-		if isNumeric(value) {
-			return stripped, plainScalar(value) + " days", true
-		}
-		return "", "", false
-	}
-
-	// Group 4: single-unit suffixes
-	if stripped, ok := stripSuffixCI(key, "_msats"); ok {
-		if text, ok := decimalIntText(value); ok {
-			return stripped, text + "msats", true
-		}
-		return "", "", false
-	}
-	if stripped, ok := stripSuffixCI(key, "_sats"); ok {
-		if text, ok := decimalIntText(value); ok {
-			return stripped, text + "sats", true
-		}
-		return "", "", false
-	}
-	if stripped, ok := stripSuffixCI(key, "_bytes"); ok {
-		if n, ok := asUint64(value); ok {
-			return stripped, formatBytesHuman(n), true
-		}
-		return "", "", false
-	}
-	if stripped, ok := stripSuffixCI(key, "_percent"); ok {
-		if isNumeric(value) {
-			return stripped, plainScalar(value) + "%", true
-		}
-		return "", "", false
-	}
-	// Group 5: short suffixes (last to avoid false positives)
-	if stripped, ok := stripSuffixCI(key, "_jpy"); ok {
-		if n, ok := asInt64(value); ok {
-			sign, magnitude := signedMagnitude(n)
-			return stripped, fmt.Sprintf("%s\u00a5%s", sign, formatWithCommas(magnitude)), true
-		}
-		return "", "", false
-	}
-	if stripped, ok := stripSuffixCI(key, "_ns"); ok {
-		if isNumeric(value) {
-			return stripped, plainScalar(value) + "ns", true
-		}
-		return "", "", false
-	}
-	if stripped, ok := stripSuffixCI(key, "_us"); ok {
-		if isNumeric(value) {
-			return stripped, plainScalar(value) + "\u03bcs", true
-		}
-		return "", "", false
-	}
-	if stripped, ok := stripSuffixCI(key, "_ms"); ok {
-		if formatted, ok := formatMsValue(value); ok {
-			return stripped, formatted, true
-		}
-		return "", "", false
-	}
-	if stripped, ok := stripSuffixCI(key, "_s"); ok {
-		if isNumeric(value) {
-			return stripped, plainScalar(value) + "s", true
-		}
-		return "", "", false
-	}
-
-	return "", "", false
-}
-
-// isRedacted reports whether a field already carries the redaction marker, i.e.
-// redaction ran over it and hid the value.
-func isRedacted(value any) bool {
-	s, ok := value.(string)
-	return ok && s == redactedMarker
-}
-
-// processObjectFields processes fields: strip keys, format values, detect collisions.
-func processObjectFields(m map[string]any) []processedField {
-	type entry struct {
-		stripped    string
-		original    string
-		value       any
-		formatted   string
-		isFormatted bool
-	}
-
-	entries := make([]entry, 0, len(m))
-	for k, v := range m {
-		if stripped, ok := stripSuffixCI(k, "_secret"); ok {
-			// Dropping _secret is the readable half of an actual redaction: the
-			// marker has done its job once the value reads "***". When the value
-			// was *not* redacted — policy Off, or a field outside trace under
-			// TraceOnly — the suffix is the only thing telling a downstream
-			// reader that api_key_secret=sk-live-xxx is a credential, so it stays.
-			displayKey := k
-			if isRedacted(v) {
-				displayKey = stripped
-			}
-			entries = append(entries, entry{displayKey, k, v, "", false})
-			continue
-		}
-		if stripped, formatted, ok := tryProcessField(k, v); ok {
-			entries = append(entries, entry{stripped, k, v, formatted, true})
-		} else {
-			entries = append(entries, entry{k, k, v, "", false})
-		}
-	}
-
-	// Detect collisions
-	counts := make(map[string]int)
-	for _, e := range entries {
-		counts[e.stripped]++
-	}
-
-	// Resolve collisions: revert both key and formatted value
-	result := make([]processedField, len(entries))
-	for i, e := range entries {
-		displayKey := e.stripped
-		isFormatted := e.isFormatted
-		formatted := e.formatted
-		if counts[e.stripped] > 1 && e.original != e.stripped {
-			displayKey = e.original
-			isFormatted = false
-			formatted = ""
-		}
-		result[i] = processedField{displayKey, e.value, formatted, isFormatted}
-	}
-
-	// Sort by display key (JCS order)
-	sort.Slice(result, func(i, j int) bool {
-		return jcsLess(result[i].key, result[j].key)
-	})
-	return result
-}
-
-// ═══════════════════════════════════════════
-// Formatting Helpers
-// ═══════════════════════════════════════════
-
-// formatMsAsSeconds formats ms as seconds: 3 decimal places, trim trailing zeros, min 1 decimal.
-func formatMsAsSeconds(ms float64) string {
-	formatted := fmt.Sprintf("%.3f", ms/1000)
-	trimmed := strings.TrimRight(formatted, "0")
-	if strings.HasSuffix(trimmed, ".") {
-		return trimmed + "0s"
-	}
-	return trimmed + "s"
-}
-
-// formatMsValue formats _ms value: < 1000 → {n}ms, ≥ 1000 → seconds.
-func formatMsValue(value any) (string, bool) {
-	n, ok := asFloat64(value)
-	if !ok {
-		return "", false
-	}
-	if math.Abs(n) >= 1000 {
-		return formatMsAsSeconds(n), true
-	}
-	return plainScalar(value) + "ms", true
-}
-
-const minRFC3339Ms int64 = -62135596800000
-const maxRFC3339Ms int64 = 253402300799999
-
-func formatRFC3339Ms(ms int64) (string, bool) {
-	if ms < minRFC3339Ms || ms > maxRFC3339Ms {
-		return "", false
-	}
-	sec := ms / 1000
-	rem := ms % 1000
-	if rem < 0 {
-		sec--
-		rem += 1000
-	}
-	nsec := rem * 1_000_000
-	t := time.Unix(sec, nsec).UTC()
-	return t.Format("2006-01-02T15:04:05.000Z"), true
-}
-
-func formatBytesHuman(bytes uint64) string {
-	const KiB = 1024.0
-	const MiB = KiB * 1024
-	const GiB = MiB * 1024
-	const TiB = GiB * 1024
-
-	b := float64(bytes)
-	switch {
-	case b >= TiB:
-		return fmt.Sprintf("%.1fTiB", b/TiB)
-	case b >= GiB:
-		return fmt.Sprintf("%.1fGiB", b/GiB)
-	case b >= MiB:
-		return fmt.Sprintf("%.1fMiB", b/MiB)
-	case b >= KiB:
-		return fmt.Sprintf("%.1fKiB", b/KiB)
-	default:
-		return fmt.Sprintf("%dB", bytes)
-	}
-}
-
-func formatWithCommas(n uint64) string {
-	s := fmt.Sprintf("%d", n)
-	if len(s) <= 3 {
-		return s
-	}
-	var result strings.Builder
-	for i, c := range s {
-		if i > 0 && (len(s)-i)%3 == 0 {
-			result.WriteByte(',')
-		}
-		result.WriteRune(c)
-	}
-	return result.String()
-}
-
-// extractCurrencyCode extracts code from _{code}_cents / _{CODE}_CENTS suffix.
-func extractCurrencyCode(key string) string {
-	var withoutCents string
-	if strings.HasSuffix(key, "_cents") {
-		withoutCents = key[:len(key)-6]
-	} else if strings.HasSuffix(key, "_CENTS") {
-		withoutCents = key[:len(key)-6]
-	} else {
-		return ""
-	}
-	return extractCurrencyCodeFromStem(withoutCents)
-}
-
-// extractCurrencyCodeMicro extracts code from _{code}_micro / _{CODE}_MICRO suffix.
-func extractCurrencyCodeMicro(key string) string {
-	var withoutMicro string
-	if strings.HasSuffix(key, "_micro") {
-		withoutMicro = key[:len(key)-6]
-	} else if strings.HasSuffix(key, "_MICRO") {
-		withoutMicro = key[:len(key)-6]
-	} else {
-		return ""
-	}
-	return extractCurrencyCodeFromStem(withoutMicro)
-}
-
-func extractCurrencyCodeFromStem(stem string) string {
-	idx := strings.LastIndex(stem, "_")
-	if idx < 0 {
-		return ""
-	}
-	code := stem[idx+1:]
-	if code == "" || len(code) < 3 || len(code) > 4 {
-		return ""
-	}
-	for i := 0; i < len(code); i++ {
-		c := code[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
-			return ""
-		}
-	}
-	return code
-}
-
-// ═══════════════════════════════════════════
 // YAML Rendering (structure-preserving)
 // ═══════════════════════════════════════════
 
@@ -2159,10 +1682,16 @@ func renderYamlRaw(value any, indent int, lines *[]string) {
 	prefix := strings.Repeat("  ", indent)
 	switch v := value.(type) {
 	case map[string]any:
+		if len(v) == 0 {
+			*lines = append(*lines, prefix+"{}")
+		}
 		for _, key := range sortedObjectKeys(v) {
 			renderYamlFieldRaw(prefix, key, v[key], indent, lines)
 		}
 	case []any:
+		if len(v) == 0 {
+			*lines = append(*lines, prefix+"[]")
+		}
 		renderYamlArrayRaw(v, indent, lines)
 	default:
 		*lines = append(*lines, fmt.Sprintf("%s%s", prefix, yamlScalar(value)))
@@ -2257,6 +1786,9 @@ func yamlKey(key string) string {
 
 var decimalYamlKey = regexp.MustCompile(`^[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?$`)
 
+// radixYamlKey is a YAML 1.2 hexadecimal or octal integer.
+var radixYamlKey = regexp.MustCompile(`^(?:0x[0-9a-fA-F]+|0o[0-7]+)$`)
+
 func isAmbiguousYamlKey(key string) bool {
 	switch strings.ToLower(key) {
 	case "true", "false", "null", "~", ".nan", ".inf", "+.inf", "-.inf":
@@ -2270,14 +1802,7 @@ func isAmbiguousYamlKey(key string) bool {
 	case "inf", "infinity", "nan":
 		return true
 	}
-	return decimalYamlKey.MatchString(key)
-}
-
-func quoteLogfmtKey(key string) string {
-	if isSafeKey(key) {
-		return key
-	}
-	return quoteLogfmtValue(key)
+	return decimalYamlKey.MatchString(key) || radixYamlKey.MatchString(key)
 }
 
 func isSafeKey(key string) bool {
@@ -2297,138 +1822,39 @@ func yamlScalar(value any) string {
 	switch v := value.(type) {
 	case string:
 		return fmt.Sprintf(`"%s"`, escapeYamlStr(v))
-	case nil:
-		return "null"
-	case bool:
-		if v {
-			return "true"
-		}
-		return "false"
-	case int:
-		return strconv.Itoa(v)
-	case int64:
-		return strconv.FormatInt(v, 10)
-	case float64:
-		return formatFloatCanonical(v)
-	case json.Number:
-		return formatNumberLiteral(v.String())
-	case map[string]any, []any:
-		return fmt.Sprintf(`"%s"`, escapeYamlStr(embeddedJSON(value)))
 	default:
-		return fmt.Sprintf(`"<unsupported:%T>"`, value)
+		// The callers write containers themselves; the rest is spelled as in JSON.
+		return compactJSON(value)
 	}
 }
 
 // ═══════════════════════════════════════════
-// Plain Rendering (logfmt)
+// Plain Rendering
 // ═══════════════════════════════════════════
 
-func collectPlainPairs(value any, prefix string, pairs *[][2]string) {
-	m, ok := value.(map[string]any)
-	if !ok {
+func collectPlainPairs(value any, path string, pairs *[][2]string) {
+	object, ok := value.(map[string]any)
+	if !ok || len(object) == 0 {
+		*pairs = append(*pairs, [2]string{path, compactJSON(value)})
 		return
 	}
-	for _, pf := range processObjectFields(m) {
-		fullKey := pf.key
-		if prefix != "" {
-			fullKey = prefix + "." + pf.key
+	for key, child := range object {
+		childPath := plainSegment(key)
+		if path != "" {
+			childPath = path + "." + childPath
 		}
-		if pf.isFormatted {
-			*pairs = append(*pairs, [2]string{fullKey, pf.formatted})
-		} else {
-			switch v := pf.value.(type) {
-			case map[string]any:
-				if len(v) == 0 {
-					*pairs = append(*pairs, [2]string{fullKey, "{}"})
-					continue
-				}
-				collectPlainPairs(v, fullKey, pairs)
-			case []any:
-				if len(v) == 0 {
-					*pairs = append(*pairs, [2]string{fullKey, "[]"})
-					continue
-				}
-				parts := make([]string, len(v))
-				for i, item := range v {
-					parts[i] = plainScalar(item)
-				}
-				*pairs = append(*pairs, [2]string{fullKey, strings.Join(parts, ",")})
-			case nil:
-				*pairs = append(*pairs, [2]string{fullKey, ""})
-			default:
-				*pairs = append(*pairs, [2]string{fullKey, plainScalar(pf.value)})
-			}
-		}
+		collectPlainPairs(child, childPath, pairs)
 	}
 }
 
-func collectPlainPairsRaw(value any, prefix string, pairs *[][2]string) {
-	m, ok := value.(map[string]any)
-	if !ok {
-		return
+// plainSegment spells a key as one path segment: bare when it is ASCII letters,
+// digits, '_' and '-', and a JSON string otherwise, so {"a.b":1} and
+// {"a":{"b":1}} differ.
+func plainSegment(key string) string {
+	if isSafeKey(key) && !strings.Contains(key, ".") {
+		return key
 	}
-	for _, key := range sortedObjectKeys(m) {
-		fullKey := key
-		if prefix != "" {
-			fullKey = prefix + "." + key
-		}
-		switch v := m[key].(type) {
-		case map[string]any:
-			if len(v) == 0 {
-				*pairs = append(*pairs, [2]string{fullKey, "{}"})
-				continue
-			}
-			collectPlainPairsRaw(v, fullKey, pairs)
-		case []any:
-			if len(v) == 0 {
-				*pairs = append(*pairs, [2]string{fullKey, "[]"})
-				continue
-			}
-			parts := make([]string, len(v))
-			for i, item := range v {
-				parts[i] = plainScalarRaw(item)
-			}
-			*pairs = append(*pairs, [2]string{fullKey, strings.Join(parts, ",")})
-		case nil:
-			*pairs = append(*pairs, [2]string{fullKey, ""})
-		default:
-			*pairs = append(*pairs, [2]string{fullKey, plainScalar(v)})
-		}
-	}
-}
-
-func plainScalar(value any) string {
-	switch v := value.(type) {
-	case string:
-		return v
-	case nil:
-		return "null"
-	case bool:
-		if v {
-			return "true"
-		}
-		return "false"
-	case int:
-		return strconv.Itoa(v)
-	case int64:
-		return strconv.FormatInt(v, 10)
-	case float64:
-		return formatFloatCanonical(v)
-	case json.Number:
-		return formatNumberLiteral(v.String())
-	case map[string]any, []any:
-		return embeddedJSON(value)
-	default:
-		return fmt.Sprintf("<unsupported:%T>", value)
-	}
-}
-
-func plainScalarRaw(value any) string {
-	switch value.(type) {
-	case map[string]any, []any:
-		return embeddedJSON(value)
-	}
-	return plainScalar(value)
+	return compactJSON(key)
 }
 
 func formatFloatCanonical(v float64) string {
@@ -2438,7 +1864,7 @@ func formatFloatCanonical(v float64) string {
 	return formatNumberLiteral(strconv.FormatFloat(v, 'g', -1, 64))
 }
 
-// formatNumberLiteral renders a number's literal canonically for YAML/plain:
+// formatNumberLiteral renders a number's literal canonically for YAML and Plain:
 // a float literal whose value is an integer below 1e21 in magnitude renders
 // as that integer ("3.0" -> "3", "-0.0" -> "-0"); anything else keeps its
 // digits, placed by placeDecimalPoint. Native floats (via their shortest
@@ -2579,48 +2005,16 @@ func normalizeExponent(s string) string {
 	return mantissa + "e" + sign + exp
 }
 
-func isPlainControl(r rune) bool {
-	return r < 0x20 || r >= 0x7f && r <= 0x9f || r == '\u2028' || r == '\u2029'
-}
-
-func quoteLogfmtValue(value string) string {
-	if strings.IndexFunc(value, func(r rune) bool {
-		return isPlainControl(r) || strings.ContainsRune(" \u00a0=\"\\", r)
-	}) < 0 {
-		return value
-	}
-	return "\"" + escapePlainText(value, true) + "\""
-}
-
-func escapePlainText(value string, escapeQuotes bool) string {
-	var escaped strings.Builder
-	escaped.Grow(len(value))
-	for _, r := range value {
-		switch {
-		case escapeQuotes && (r == '"' || r == '\\'):
-			escaped.WriteByte('\\')
-			escaped.WriteRune(r)
-		case isPlainControl(r):
-			fmt.Fprintf(&escaped, "\\u{%04x}", r)
-		default:
-			escaped.WriteRune(r)
-		}
-	}
-	return escaped.String()
-}
-
-// embeddedJSON writes a container nested inside a Plain array (or in a YAML
-// scalar position) as compact JSON with sorted keys. Its number leaves take
-// the canonical number form, the same text the value prints as a scalar, so a
-// nested 1.0 reads 1 and a decoded 1e5 reads 100000 in every SDK rather than
-// in each runtime's own JSON spelling.
-func embeddedJSON(value any) string {
+// compactJSON writes compact JSON with sorted keys and every number in the
+// canonical form, so a nested 1.0 reads 1 and a decoded 1e5 reads 100000 in
+// every SDK rather than in each runtime's own JSON spelling.
+func compactJSON(value any) string {
 	var out strings.Builder
-	writeEmbeddedJSON(value, &out)
+	writeCompactJSON(value, &out)
 	return out.String()
 }
 
-func writeEmbeddedJSON(value any, out *strings.Builder) {
+func writeCompactJSON(value any, out *strings.Builder) {
 	switch v := value.(type) {
 	case map[string]any:
 		out.WriteByte('{')
@@ -2630,7 +2024,7 @@ func writeEmbeddedJSON(value any, out *strings.Builder) {
 			}
 			writeJSONString(key, out)
 			out.WriteByte(':')
-			writeEmbeddedJSON(v[key], out)
+			writeCompactJSON(v[key], out)
 		}
 		out.WriteByte('}')
 	case []any:
@@ -2639,13 +2033,15 @@ func writeEmbeddedJSON(value any, out *strings.Builder) {
 			if i > 0 {
 				out.WriteByte(',')
 			}
-			writeEmbeddedJSON(item, out)
+			writeCompactJSON(item, out)
 		}
 		out.WriteByte(']')
 	case string:
 		writeJSONString(v, out)
-	case nil, bool, int, int64, float64, json.Number:
-		out.WriteString(plainScalar(v))
+	case float64:
+		out.WriteString(formatFloatCanonical(v))
+	case json.Number:
+		out.WriteString(formatNumberLiteral(v.String()))
 	default:
 		b, err := marshalUnescaped(v)
 		if err != nil {
@@ -2657,188 +2053,20 @@ func writeEmbeddedJSON(value any, out *strings.Builder) {
 }
 
 func writeJSONString(text string, out *strings.Builder) {
+	out.WriteString(quoted(text))
+}
+
+// quoted returns text as a JSON string, which is how a message quotes a name:
+// the same in every SDK, and as the name stands in the document.
+func quoted(text string) string {
 	// Marshaling a string cannot fail.
 	b, _ := marshalUnescaped(text)
-	out.Write(b)
+	return string(b)
 }
 
 // ═══════════════════════════════════════════
 // Utilities
 // ═══════════════════════════════════════════
-
-func asInt64(value any) (int64, bool) {
-	switch v := value.(type) {
-	case int:
-		return int64(v), true
-	case int64:
-		return v, true
-	case float64:
-		// A native float is read through its shortest decimal spelling, the
-		// text the canonical number form prints, so 2^60 counts as
-		// 1152921504606847000 exactly as a decoded literal of that spelling
-		// does in every SDK. Converting the binary value instead would give
-		// ...846976 here and not in Rust, which cannot tell the two apart.
-		// The text path also refuses anything outside int64 rather than
-		// saturating.
-		return asInt64(nativeFloatNumber(v))
-	case json.Number:
-		if n, err := v.Int64(); err == nil {
-			return n, true
-		}
-		// Check exact digits before conversion: float64 could round a fraction
-		// into an integer or change the amount by one currency unit.
-		if text, ok := integralFloatText(string(v)); ok {
-			n, err := strconv.ParseInt(text, 10, 64)
-			return n, err == nil
-		}
-	}
-	return 0, false
-}
-
-// nativeFloatNumber spells a native float as the decimal literal the
-// canonical number form starts from. A non-finite float gets a spelling no
-// integer check accepts.
-func nativeFloatNumber(v float64) json.Number {
-	if math.IsInf(v, 0) || math.IsNaN(v) {
-		return json.Number("NaN")
-	}
-	return json.Number(strconv.FormatFloat(v, 'g', -1, 64))
-}
-
-// asUint64 accepts the full unsigned 64-bit range that `_bytes` covers.
-func asUint64(value any) (uint64, bool) {
-	switch v := value.(type) {
-	case uint64:
-		return v, true
-	case float64:
-		// Read through the shortest spelling, as asInt64 does.
-		return asUint64(nativeFloatNumber(v))
-	case json.Number:
-		if n, err := strconv.ParseUint(string(v), 10, 64); err == nil {
-			return n, true
-		}
-		if text, ok := integralFloatText(string(v)); ok {
-			if text == "-0" {
-				return 0, true
-			}
-			n, err := strconv.ParseUint(text, 10, 64)
-			return n, err == nil
-		}
-	}
-	if n, ok := asInt64(value); ok && n >= 0 {
-		return uint64(n), true
-	}
-	return 0, false
-}
-
-func signedMagnitude(value int64) (string, uint64) {
-	if value < 0 {
-		return "-", uint64(-(value + 1)) + 1
-	}
-	return "", uint64(value)
-}
-
-// decimalIntText returns the exact digits of an integer-valued number or
-// decimal integer string, of any magnitude. Bitcoin amounts and _epoch_ns
-// only append a unit or divide, so unlike money suffixes they are not bounded
-// by int64: an integer literal keeps its digits, and a float counts when its
-// value is an integer below 1e21 (the canonical number form's integer range).
-// A numeric -0 is zero.
-func decimalIntText(value any) (string, bool) {
-	var literal string
-	switch v := value.(type) {
-	case string:
-		return v, isDecimalIntegerString(v)
-	case int:
-		return strconv.Itoa(v), true
-	case int64:
-		return strconv.FormatInt(v, 10), true
-	case uint64:
-		return strconv.FormatUint(v, 10), true
-	case float64:
-		if math.IsInf(v, 0) || math.IsNaN(v) {
-			return "", false
-		}
-		literal = strconv.FormatFloat(v, 'g', -1, 64)
-	case json.Number:
-		literal = string(v)
-	default:
-		return "", false
-	}
-	integer := literal
-	if strings.ContainsAny(literal, ".eE") {
-		text, ok := integralFloatText(literal)
-		if !ok {
-			return "", false
-		}
-		integer = text
-	}
-	if integer == "-0" {
-		integer = "0"
-	}
-	return integer, true
-}
-
-// epochNsToMs floor-divides an integer nanosecond count of any size to
-// milliseconds. A count beyond int64 nanoseconds is still a representable
-// instant (int64 ns ends in 2262), so the division runs on big integers.
-func epochNsToMs(value any) (int64, bool) {
-	text, ok := decimalIntText(value)
-	if !ok {
-		return 0, false
-	}
-	ns, ok := new(big.Int).SetString(text, 10)
-	if !ok {
-		return 0, false
-	}
-	// Euclidean division floors for a positive divisor.
-	ms := new(big.Int).Div(ns, big.NewInt(1_000_000))
-	if !ms.IsInt64() {
-		return 0, false
-	}
-	return ms.Int64(), true
-}
-
-// isNumeric reports whether a value is a number of any kind. Appending a unit
-// does no arithmetic, so a decoded literal beyond float64's range qualifies.
-func isNumeric(value any) bool {
-	switch value.(type) {
-	case int, int64, uint64, float64, json.Number:
-		return true
-	}
-	return false
-}
-
-func isDecimalIntegerString(s string) bool {
-	if after, ok := strings.CutPrefix(s, "-"); ok {
-		s = after
-	}
-	if s == "" {
-		return false
-	}
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-func asFloat64(value any) (float64, bool) {
-	switch v := value.(type) {
-	case int:
-		return float64(v), true
-	case int64:
-		return float64(v), true
-	case float64:
-		return v, true
-	case json.Number:
-		if n, err := v.Float64(); err == nil {
-			return n, true
-		}
-	}
-	return 0, false
-}
 
 // normalize converts a Go value through JSON round-trip to get map[string]any.
 func normalize(value any) any {

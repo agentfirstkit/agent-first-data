@@ -2,28 +2,29 @@ pub(crate) mod construct;
 pub(crate) mod edit;
 pub(crate) mod read;
 
-use crate::arguments::repeated_strings;
-use crate::input::{read_document_input, read_input_format, read_max_bytes};
-use crate::item::Budget;
-use crate::output::{build_error_event, document_error_builder, write_raw};
+use crate::input::{read_input_format, read_max_bytes};
+use crate::item::{Budget, Input};
+use crate::names::Names;
+use crate::output::{about, build_error_event, document_error, source_error, write_raw};
+use agent_first_data::cli::{
+    CliStop, ProcessEmitter, ResolvedInvocation, SourceError, ValueSource,
+};
 use agent_first_data::document::{
     Addressing, ArrayIdentity, DocumentError, Format as DocumentFormat, PathStep,
-    Value as DocumentValue, parse_path,
+    Value as DocumentValue, ValueType, parse_path, value_from_type,
 };
-use agent_first_data::{
-    CliStop, Event, OutputOptions, PlainStyle, ProcessEmitter, Redactor, ResolvedInvocation,
-    json_error, json_result,
-};
+use agent_first_data::lint::{LintOptions, lint_written_value};
+use agent_first_data::{Event, Redactor, json_error, json_result};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Input, addressing, and disclosure options. Each command declares the subset
 /// it takes; the rest keep their neutral value.
 pub(crate) struct DocumentOptions {
     pub(crate) input_format: Option<DocumentFormat>,
     /// `--id-at PATH --id-field FIELD` pairs.
-    identities: Vec<(String, String)>,
-    secret_names: Vec<String>,
+    pub(crate) identities: Vec<ArrayIdentity>,
+    pub(crate) names: Names,
     pub(crate) reveal_secret: bool,
     /// `--max-input-bytes`, which the registry keeps positive.
     pub(crate) max_bytes: u64,
@@ -42,11 +43,7 @@ impl DocumentOptions {
             } else {
                 Vec::new()
             },
-            secret_names: if invocation.declares("secret_name") {
-                repeated_strings(invocation, "secret_name")?
-            } else {
-                Vec::new()
-            },
+            names: Names::from_invocation(invocation)?,
             reveal_secret: invocation.declares("reveal_secret")
                 && invocation.flag("reveal_secret")?,
             max_bytes: read_max_bytes(invocation)?,
@@ -56,7 +53,7 @@ impl DocumentOptions {
         if options
             .identities
             .iter()
-            .any(|(_, field)| redactor.is_secret_name(field))
+            .any(|identity| redactor.is_secret_name(&identity.field))
         {
             return Err(CliStop::invalid_argument(
                 "--id-field names a protected field, which cannot identify elements",
@@ -67,7 +64,14 @@ impl DocumentOptions {
     }
 
     pub(crate) fn redactor(&self) -> Redactor {
-        Redactor::new().secret_names(self.secret_names.iter().cloned())
+        self.names.redactor()
+    }
+
+    /// What names declare to a write in `format`.
+    pub(crate) fn lint_options(&self, format: DocumentFormat) -> LintOptions {
+        self.names
+            .lint_options()
+            .untyped_text_scalars(format.is_untyped_text())
     }
 
     pub(crate) fn budget(&self) -> Budget {
@@ -79,14 +83,15 @@ impl DocumentOptions {
     /// and a mistyped `--id-at` doing nothing would leave the array it meant
     /// addressed by index. Judged from the arguments alone.
     ///
-    /// Each request is a path's segments; `None` stands for any one child.
+    /// Each request is a path's segments; `None` stands for any one child, and
+    /// `-` in a declaration for any element.
     pub(crate) fn require_in_scope(&self, requests: &[Vec<Option<String>>]) -> Result<(), CliStop> {
-        for (at, _) in &self.identities {
-            let at = parse_path(at).map_err(|error| CommandError::from(error).into_stop())?;
+        for identity in &self.identities {
+            let at = segments_of("--id-at", &identity.at)?;
             let related = requests.iter().any(|request| {
-                at.iter()
-                    .zip(request)
-                    .all(|(declared, asked)| asked.as_ref().is_none_or(|asked| asked == declared))
+                at.iter().zip(request).all(|(declared, asked)| {
+                    declared == "-" || asked.as_ref().is_none_or(|asked| asked == declared)
+                })
             });
             if !related {
                 return Err(CliStop::invalid_argument(
@@ -98,56 +103,31 @@ impl DocumentOptions {
         Ok(())
     }
 
-    pub(crate) fn identities(&self) -> Vec<ArrayIdentity<'_>> {
-        self.identities
-            .iter()
-            .map(|(at, field)| ArrayIdentity { at, field })
-            .collect()
-    }
-
-    pub(crate) fn addressing<'a>(
-        &self,
-        format: DocumentFormat,
-        identities: &'a [ArrayIdentity<'a>],
-    ) -> Addressing<'a> {
-        Addressing::identified(identities).with_heading_field(format.heading_field())
-    }
-
-    pub(crate) fn read(
-        &self,
-        path: &Path,
-    ) -> Result<(DocumentValue, DocumentFormat), DocumentError> {
-        read_document_input(path, self.input_format, self.max_bytes)
-    }
-
-    pub(crate) fn output_options(&self) -> OutputOptions {
-        OutputOptions {
-            redaction: self.redactor(),
-            style: PlainStyle::default(),
-        }
+    pub(crate) fn addressing(&self, format: DocumentFormat) -> Addressing<'_> {
+        Addressing::identified(&self.identities).with_heading_field(format.heading_field())
     }
 }
 
-fn read_identities(invocation: &ResolvedInvocation) -> Result<Vec<(String, String)>, CliStop> {
+fn read_identities(invocation: &ResolvedInvocation) -> Result<Vec<ArrayIdentity>, CliStop> {
     let refused = |message: &str| {
         CliStop::invalid_argument(message, "write --id-at PATH --id-field FIELD together")
     };
-    let mut identities: Vec<(String, String)> = Vec::new();
+    let mut identities: Vec<ArrayIdentity> = Vec::new();
     let mut at: Option<&str> = None;
     for occurrence in invocation.occurrences(&["id_at", "id_field"])? {
         let text = occurrence.text.unwrap_or_default();
         match (occurrence.argument_id, at.take()) {
             ("id_at", None) => at = Some(text),
             ("id_field", Some(path)) => {
-                let segments =
-                    parse_path(path).map_err(|error| CommandError::from(error).into_stop())?;
+                let segments = segments_of("--id-at", path)?;
                 if identities
                     .iter()
-                    .any(|(seen, _)| parse_path(seen).ok().as_ref() == Some(&segments))
+                    .filter_map(|seen| parse_path(&seen.at).ok())
+                    .any(|seen| may_name_one_array(&seen, &segments))
                 {
                     return Err(refused("one array is given two --id-at declarations"));
                 }
-                identities.push((path.to_string(), text.to_string()));
+                identities.push(ArrayIdentity::new(path, text));
             }
             _ => return Err(refused("--id-at and --id-field come in pairs")),
         }
@@ -158,29 +138,63 @@ fn read_identities(invocation: &ResolvedInvocation) -> Result<Vec<(String, Strin
     Ok(identities)
 }
 
+/// Whether two declarations could cover the same array, `-` being any element.
+fn may_name_one_array(left: &[String], right: &[String]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| left == right || left == "-" || right == "-")
+}
+
 /// The deepest document any backend here reads; a longer PATH addresses nothing
 /// and would only run into the recursion bounds further down.
 const MAX_PATH_SEGMENTS: usize = 128;
 
-/// A checked PATH as the segments a declaration is compared with.
-pub(crate) fn requested(path: &str) -> Result<Vec<Option<String>>, CliStop> {
-    Ok(parse_path(path)
-        .map_err(|error| CommandError::from(error).into_stop())?
-        .into_iter()
-        .map(Some)
-        .collect())
+/// The segments of a path given as `argument`, spelled as help spells it. The
+/// value is not repeated: a misplaced one may be a secret.
+fn segments_of(argument: &str, path: &str) -> Result<Vec<String>, CliStop> {
+    let refused = |reason: &str| {
+        CliStop::invalid_argument(
+            &format!("invalid value for `{argument}`: {reason}"),
+            "write a JSON Pointer such as /server/port; `afdata path SEGMENT...` encodes one",
+        )
+    };
+    let segments = parse_path(path).map_err(|error| match error {
+        DocumentError::PathSyntax { detail, .. } => refused(&detail),
+        error => refused(&error.to_string()),
+    })?;
+    if segments.len() > MAX_PATH_SEGMENTS {
+        return Err(refused(&format!(
+            "a path has at most {MAX_PATH_SEGMENTS} segments"
+        )));
+    }
+    Ok(segments)
 }
 
-/// A PATH argument, whose syntax is judged before anything is read.
-pub(crate) fn checked_path(path: &str) -> Result<String, CliStop> {
-    let segments = parse_path(path).map_err(|error| CommandError::from(error).into_stop())?;
-    if segments.len() > MAX_PATH_SEGMENTS {
-        return Err(CommandError::from(DocumentError::PathSyntax {
-            detail: format!("a path has at most {MAX_PATH_SEGMENTS} segments"),
-        })
-        .into_stop());
-    }
+/// A checked path as the segments a declaration is compared with.
+pub(crate) fn requested(path: &str) -> Result<Vec<Option<String>>, CliStop> {
+    Ok(segments_of("PATH", path)?.into_iter().map(Some).collect())
+}
+
+/// A path argument, whose syntax is judged before anything is read.
+pub(crate) fn checked_path(argument: &str, path: &str) -> Result<String, CliStop> {
+    segments_of(argument, path)?;
     Ok(path.to_string())
+}
+
+/// The path of an entry to set or remove, which the document root is not.
+pub(crate) fn entry_path(argument: &str, path: &str) -> Result<String, CliStop> {
+    if path.is_empty() {
+        return Err(CliStop::invalid_argument(
+            &format!(
+                "invalid value for `{argument}`: {}",
+                DocumentError::EmptyPath
+            ),
+            "name an entry of the document",
+        ));
+    }
+    checked_path(argument, path)
 }
 
 pub(crate) fn file_argument(invocation: &ResolvedInvocation) -> Result<PathBuf, CliStop> {
@@ -188,7 +202,8 @@ pub(crate) fn file_argument(invocation: &ResolvedInvocation) -> Result<PathBuf, 
 }
 
 /// Whether handing out the value at `route` would disclose anything redaction
-/// protects: a protected name on the way or below, or a URL credential.
+/// protects: a protected name on the way or below, or a URL it changes. `get`
+/// shows the redacted value, so what it hides is what raw delivery refuses.
 pub(crate) fn holds_protected(
     redactor: &Redactor,
     route: &mut Vec<PathStep>,
@@ -213,97 +228,192 @@ pub(crate) fn holds_protected(
         DocumentValue::Array(items) => items.iter().any(|child| below(PathStep::Element, child)),
         DocumentValue::String(text) => {
             let raw = Value::String(text.clone());
-            // No secret name is on the route, so a change is URL scrubbing.
-            redactor.value_at(route, &raw) != raw && url_carries_credentials(text, redactor)
+            redactor.value_at(route, &raw) != raw
         }
         _ => false,
     }
 }
 
-/// Whether a string redaction would change actually carries a credential: a
-/// userinfo password or a secret-named query or fragment parameter, at any
-/// redirect depth.
-///
-/// Redaction hides a URL value it cannot read as one clean URL in full, because
-/// it cannot point at the secret span. Raw delivery refuses only when a
-/// credential is really there, and passes a credential-free value that merely
-/// does not read cleanly — `mailto:x@y.z`, a path with a space in it — as is.
-/// Anything a real URL parser cannot read still counts as carrying one.
-fn url_carries_credentials(text: &str, redactor: &Redactor) -> bool {
-    // A clean URL is redacted span by span, so any change is a credential.
-    redactor.url(text) != text || url_text_carries_credentials(text, redactor, 0)
+/// Refuse to ask, without echo, for a value whose name does not make it a
+/// secret.
+pub(crate) fn refuse_open_prompt(
+    input: &Input,
+    place: &str,
+    protected: bool,
+) -> Result<(), CommandError> {
+    if protected || !input.is_prompt() {
+        return Ok(());
+    }
+    Err(CommandError::Argument(CliStop::invalid_argument(
+        &format!("--text-prompt asks for a secret, and `{place}` is not a secret field"),
+        "name it with --secret-name, or pass the value another way",
+    )))
 }
 
-fn url_text_carries_credentials(text: &str, redactor: &Redactor, depth: usize) -> bool {
-    if depth >= 16 {
-        return true;
+/// Refuse a literal that puts a secret on the command line. Null and the empty
+/// string put none there.
+pub(crate) fn refuse_secret_on_argv(
+    redactor: &Redactor,
+    route: &mut Vec<PathStep>,
+    value: &DocumentValue,
+    place: &str,
+) -> Result<(), CommandError> {
+    if value.as_str() == Some("") || !holds_protected(redactor, route, value) {
+        return Ok(());
     }
-    let Ok(url) = url::Url::parse(text) else {
-        return true;
+    Err(CommandError::refused(
+        "document_secret_argv",
+        format!("a secret cannot be written from argv to `{place}`"),
+    )
+    .field("path", place)
+    .hint("read it from a file, a descriptor, --text-env, or --text-prompt"))
+}
+
+/// Refuse to write a value at odds with what a name declares, by the rule
+/// `lint` applies. `present` counts the steps of `route` that lead to a node the
+/// document already holds. `text` is a value given as text, whose JSON reading
+/// may be the one that was meant.
+pub(crate) fn refuse_misfit(
+    options: &LintOptions,
+    route: &[PathStep],
+    present: usize,
+    value: &DocumentValue,
+    text: bool,
+    place: &str,
+) -> Result<(), CommandError> {
+    let misfit = |value: &DocumentValue| -> Result<Option<String>, CommandError> {
+        let violations = lint_written_value(route, present, &Value::try_from(value)?, options);
+        Ok(violations.into_iter().next().map(|first| first.message))
     };
-    if url.password().is_some() {
-        return true;
-    }
-    // Without `//` the parser sees no authority at all, so `user:pass@host`
-    // reads as scheme `user` and the password as path. Only a scheme whose
-    // `@` separates an address rather than userinfo is taken at its word.
-    if url.cannot_be_a_base() && text.contains('@') && url.scheme() != "mailto" {
-        return true;
-    }
-    let fragment_pairs = url
-        .fragment()
-        .map(|fragment| url::form_urlencoded::parse(fragment.as_bytes()))
-        .into_iter()
-        .flatten();
-    url.query_pairs()
-        .chain(fragment_pairs)
-        .any(|(name, value)| {
-            redactor.is_secret_name(&name)
-                || (url::Url::parse(&value).is_ok()
-                    && url_text_carries_credentials(&value, redactor, depth + 1))
-        })
+    let Some(requirement) = misfit(value)? else {
+        return Ok(());
+    };
+    let typed = value
+        .as_str()
+        .filter(|_| text)
+        .and_then(|text| value_from_type(ValueType::Json, Some(text)).ok());
+    let remedy = match typed {
+        Some(typed) if misfit(&typed)?.is_none() => "pass it with --json to keep its type",
+        _ => "correct the value",
+    };
+    Err(CommandError::refused(
+        "document_suffix_mismatch",
+        format!("cannot write `{place}`: {requirement}"),
+    )
+    .field("path", place)
+    .hint(format!(
+        "{remedy}, or mark names chosen elsewhere with --foreign-at"
+    )))
 }
 
-/// A document command failure. `Usage` is a mistake in the request that only
-/// the target can reveal (exit 2); `Document` wraps a library error; `Runtime`
-/// is a CLI-originated fact about the document or a source, with its own code.
+/// How a caller entitled to protected data asks for it.
+pub(crate) const REVEAL: &str = "pass --reveal-secret";
+
+/// Why a command that reads documents or values failed.
 pub(crate) enum CommandError {
-    Usage(String),
+    /// An argument is wrong whatever the document holds (exit 2).
+    Argument(CliStop),
+    /// A mistake in the request that only the document can reveal (exit 2).
+    Refused(Stated),
+    /// The document, as the library reports it.
     Document(DocumentError),
-    Runtime { code: &'static str, message: String },
+    /// An input that could not be obtained: the document, or a value.
+    Source(SourceError),
+    /// A value from outside argv that is not the JSON it was said to be.
+    Value {
+        source: ValueSource,
+        error: Box<DocumentError>,
+    },
+    /// A fact about the document that is this program's to state.
+    Runtime(Stated),
+}
+
+/// An error in this program's own words. What the message says of the case is
+/// in `fields` too, under the names the library's errors use, and what to do
+/// about it only in `hint`.
+pub(crate) struct Stated {
+    pub(crate) code: &'static str,
+    message: String,
+    hint: Option<String>,
+    fields: Vec<(&'static str, String)>,
+}
+
+impl Stated {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            hint: None,
+            fields: Vec::new(),
+        }
+    }
 }
 
 impl CommandError {
     pub(crate) fn runtime(code: &'static str, message: impl Into<String>) -> Self {
-        Self::Runtime {
-            code,
-            message: message.into(),
-        }
+        Self::Runtime(Stated::new(code, message))
     }
 
-    pub(crate) fn event(&self) -> (Event, u8) {
-        match self {
-            CommandError::Usage(message) => (
-                build_error_event(json_error("document_usage_error", message)),
-                2,
-            ),
-            // `redacted_message`, never `Display`: an error event is routinely
-            // logged, and `Display` quotes the offending document text.
-            CommandError::Document(error) => (build_error_event(document_error_builder(error)), 1),
-            CommandError::Runtime { code, message } => {
-                (build_error_event(json_error(code, message)), 1)
-            }
-        }
+    pub(crate) fn refused(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Refused(Stated::new(code, message))
     }
 
-    pub(crate) fn finish(&self, emitter: &mut ProcessEmitter) -> u8 {
-        let (event, code) = self.event();
+    /// Add a field to an error of this program's own.
+    pub(crate) fn field(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        if let Self::Refused(stated) | Self::Runtime(stated) = &mut self {
+            stated.fields.push((name, value.into()));
+        }
+        self
+    }
+
+    /// Say what to do about an error of this program's own.
+    pub(crate) fn hint(mut self, hint: impl Into<String>) -> Self {
+        if let Self::Refused(stated) | Self::Runtime(stated) = &mut self {
+            stated.hint = Some(hint.into());
+        }
+        self
+    }
+
+    /// The event and the exit code. `document` is what the command reads, if it
+    /// reads one; an error about something else names that instead.
+    pub(crate) fn event(self, document: Option<&ValueSource>) -> (Event, u8) {
+        let own = |stated: &Stated| {
+            let builder = json_error(stated.code, &stated.message)
+                .hint(stated.hint.as_deref())
+                .retryable(false);
+            let builder = stated
+                .fields
+                .iter()
+                .fold(builder, |builder, (name, value)| {
+                    builder.field(name, value.as_str().into())
+                });
+            about(builder, document)
+        };
+        let (builder, exit_code) = match &self {
+            Self::Argument(_) => return self.into_stop().into_parts(),
+            Self::Refused(stated) => (own(stated), 2),
+            Self::Document(error) => (document_error(error, document), 1),
+            Self::Source(error) => (source_error(error), 1),
+            Self::Value { source, error } => (document_error(error, Some(source)), 1),
+            Self::Runtime(stated) => (own(stated), 1),
+        };
+        (build_error_event(builder), exit_code)
+    }
+
+    pub(crate) fn finish(self, document: Option<&ValueSource>, emitter: &mut ProcessEmitter) -> u8 {
+        let (event, code) = self.event(document);
         emitter.finish(event, code)
     }
 
+    /// The refusal of a call judged from its arguments alone.
     pub(crate) fn into_stop(self) -> CliStop {
-        let (event, code) = self.event();
-        CliStop::new(event, code)
+        match self {
+            Self::Argument(stop) => stop,
+            error => {
+                let (event, code) = error.event(None);
+                CliStop::new(event, code)
+            }
+        }
     }
 }
 
@@ -313,17 +423,22 @@ impl From<DocumentError> for CommandError {
     }
 }
 
+impl From<SourceError> for CommandError {
+    fn from(error: SourceError) -> Self {
+        Self::Source(error)
+    }
+}
+
 /// Finish an edit: the success `result` and the `error` each go to their own
 /// stream under the default `--output-to split`.
 pub(crate) fn finish_edit(
     result: Result<Value, CommandError>,
-    options: &DocumentOptions,
+    document: &ValueSource,
     emitter: &mut ProcessEmitter,
 ) -> u8 {
-    emitter.set_options(options.output_options());
     match result {
         Ok(payload) => emitter.finish(json_result(payload).build(), 0),
-        Err(error) => error.finish(emitter),
+        Err(error) => error.finish(Some(document), emitter),
     }
 }
 
@@ -331,45 +446,65 @@ pub(crate) fn finish_edit(
 /// the event to stderr and leaves stdout empty.
 pub(crate) fn finish_raw(
     result: Result<Vec<u8>, CommandError>,
-    options: &DocumentOptions,
+    document: Option<&ValueSource>,
     emitter: &mut ProcessEmitter,
 ) -> u8 {
     match result {
         Ok(bytes) => write_raw(emitter, &bytes),
-        Err(error) => {
-            emitter.set_options(options.output_options());
-            error.finish(emitter)
-        }
+        Err(error) => error.finish(document, emitter),
     }
+}
+
+/// A selected value is converted by itself; name the place in the document.
+pub(crate) fn at_document_path(error: DocumentError, at: &str) -> DocumentError {
+    match error {
+        DocumentError::NonFiniteNumber { path } => DocumentError::NonFiniteNumber {
+            path: format!("{at}{path}"),
+        },
+        error => error,
+    }
+}
+
+/// The refusal of a value that format `to` cannot hold exactly.
+pub(crate) fn unrepresentable(to: DocumentFormat, reason: &str) -> CommandError {
+    let name = to.cli_name();
+    CommandError::runtime(
+        "document_unrepresentable",
+        format!("{name} cannot hold this value exactly: {reason}"),
+    )
+    .field("format", name)
 }
 
 /// A new document holding exactly `value`: compact JSON and a newline, or the
 /// whole of another format's encoding. A value the format cannot hold exactly
 /// is refused rather than approximated.
-pub(crate) fn encode(value: &DocumentValue, to: DocumentFormat) -> Result<Vec<u8>, CommandError> {
+pub(crate) fn encode(
+    value: &DocumentValue,
+    to: DocumentFormat,
+    at: &str,
+) -> Result<Vec<u8>, CommandError> {
     if to == DocumentFormat::Json {
-        let mut text = serde_json::to_string(&Value::try_from(value)?)
-            .map_err(|error| CommandError::runtime("json_serialize_failed", error.to_string()))?;
+        let mut text = serde_json::to_string(
+            &Value::try_from(value).map_err(|error| at_document_path(error, at))?,
+        )
+        .map_err(|error| CommandError::runtime("json_serialize_failed", error.to_string()))?;
         text.push('\n');
         return Ok(text.into_bytes());
     }
-    let unrepresentable = |reason: String| {
-        CommandError::runtime(
-            "document_unrepresentable",
-            format!("{} cannot hold this value exactly{reason}", to.cli_name()),
-        )
-    };
+    let altered = || unrepresentable(to, "it would read back as another value");
     // A save that fails, and a save that reads back differently, are one fact:
     // the target format cannot hold this value.
     let mut text = match to.save(value) {
         Ok(text) => text,
-        Err(error @ DocumentError::UnsupportedOperation { .. }) => {
-            return Err(unrepresentable(format!(": {error}")));
+        // The error's own framing names an operation nobody asked for; its
+        // detail is the reason.
+        Err(DocumentError::UnsupportedOperation { detail, .. }) => {
+            return Err(unrepresentable(to, &detail));
         }
-        Err(_) => return Err(unrepresentable(String::new())),
+        Err(_) => return Err(altered()),
     };
     if !to.load(&text).is_ok_and(|back| back.equivalent(value)) {
-        return Err(unrepresentable(String::new()));
+        return Err(altered());
     }
     if !text.ends_with('\n') {
         text.push('\n');
@@ -380,11 +515,10 @@ pub(crate) fn encode(value: &DocumentValue, to: DocumentFormat) -> Result<Vec<u8
 /// The `--to` format of a command that writes a new document.
 pub(crate) fn output_format(invocation: &ResolvedInvocation) -> Result<DocumentFormat, CliStop> {
     let name = invocation.text("to")?;
-    DocumentFormat::from_cli_name(name)
-        .ok_or_else(|| CommandError::Usage(format!("this build cannot encode {name}")).into_stop())
-}
-
-/// A `document_usage_error` (exit 2) found while projecting.
-pub(super) fn usage_stop(message: impl Into<String>) -> CliStop {
-    CommandError::Usage(message.into()).into_stop()
+    DocumentFormat::from_cli_name(name).ok_or_else(|| {
+        CliStop::invalid_argument(
+            &format!("this build cannot encode {name}"),
+            "run the command with --help",
+        )
+    })
 }

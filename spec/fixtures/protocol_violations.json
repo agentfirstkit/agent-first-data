@@ -1,0 +1,23 @@
+[
+  {"name":"event is not an object","events":[1],"violations":[["event_not_object","/0","event must be a JSON object"],["stream_missing_terminal","","event stream must contain exactly one terminal result or error"]]},
+  {"name":"kind is absent","events":[{"result":1}],"violations":[["kind_invalid","/0/kind","event.kind must be one of result, error, data, progress, log"],["stream_missing_terminal","","event stream must contain exactly one terminal result or error"]]},
+  {"name":"kind is unknown","events":[{"kind":"ready","ready":1}],"violations":[["kind_unsupported","/0/kind","unsupported event kind \"ready\""],["stream_missing_terminal","","event stream must contain exactly one terminal result or error"]]},
+  {"name":"payload is under another name","events":[{"kind":"result","error":{}}],"violations":[["payload_missing","/0/result","event payload field \"result\" is required"]]},
+  {"name":"a field name is escaped in its pointer","events":[{"kind":"result","result":1,"a/b~c":2}],"violations":[["unexpected_field","/0/a~1b~0c","unexpected top-level field \"a/b~c\""]]},
+  {"name":"a name is quoted as a JSON string","events":[{"kind":"result","result":1,"\"é\n\u200b":2}],"violations":[["unexpected_field","/0/\"é\n\u200b","unexpected top-level field \"\\\"é\\n\u200b\""]]},
+  {"name":"trace is not an object","events":[{"kind":"result","result":1,"trace":null}],"violations":[["trace_not_object","/0/trace","event.trace must be a JSON object when present"]]},
+  {"name":"log and progress payloads are tool-defined","events":[{"kind":"log","log":{"code":"cache_miss"}},{"kind":"progress","progress":[1,10],"trace":{}},{"kind":"result","result":{},"trace":{}}],"violations":[]},
+  {"name":"a data payload is any JSON value","events":[{"kind":"data","data":null},{"kind":"data","data":{"code":"row"}},{"kind":"result","result":{}}],"violations":[]},
+  {"name":"data has no payload","events":[{"kind":"data"},{"kind":"result","result":{}}],"violations":[["payload_missing","/0/data","event payload field \"data\" is required"]]},
+  {"name":"data after the terminal event","events":[{"kind":"result","result":{}},{"kind":"data","data":1}],"violations":[["stream_non_terminal_after_terminal","/1","non-terminal event after terminal"]]},
+  {"name":"error is not an object","events":[{"kind":"error","error":"x"}],"violations":[["error_not_object","/0/error","event.error must be a JSON object"]]},
+  {"name":"error code is empty","events":[{"kind":"error","error":{"code":"","message":"m"}}],"violations":[["error_code_invalid","/0/error/code","event.error.code must be a non-empty string"]]},
+  {"name":"error message is absent","events":[{"kind":"error","error":{"code":"c"}}],"violations":[["error_message_invalid","/0/error/message","event.error.message must be a non-empty string"]]},
+  {"name":"error hint is null","events":[{"kind":"error","error":{"code":"c","message":"m","hint":null}}],"violations":[["error_hint_invalid","/0/error/hint","event.error.hint must be a string when present"]]},
+  {"name":"error retryable is a string","events":[{"kind":"error","error":{"code":"c","message":"m","retryable":"false"}}],"violations":[["error_retryable_invalid","/0/error/retryable","event.error.retryable must be a boolean when present"]]},
+  {"name":"error retryable is null","events":[{"kind":"error","error":{"code":"c","message":"m","retryable":null}}],"violations":[["error_retryable_invalid","/0/error/retryable","event.error.retryable must be a boolean when present"]]},
+  {"name":"error retryable is optional","events":[{"kind":"error","error":{"code":"c","message":"m"}}],"violations":[]},
+  {"name":"error retryable is a boolean","events":[{"kind":"error","error":{"code":"c","message":"m","retryable":true}}],"violations":[]},
+  {"name":"an empty stream has no terminal","events":[],"violations":[["stream_missing_terminal","","event stream must contain exactly one terminal result or error"]]},
+  {"name":"every violation of a stream is reported in order","events":[{"kind":"log"},{"kind":"result","result":1},{"kind":"log","log":{}},{"kind":"error","error":{"code":"c"}}],"violations":[["payload_missing","/0/log","event payload field \"log\" is required"],["stream_non_terminal_after_terminal","/2","non-terminal event after terminal"],["error_message_invalid","/3/error/message","event.error.message must be a non-empty string"],["stream_duplicate_terminal","/3","duplicate terminal event"]]}
+]

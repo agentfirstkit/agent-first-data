@@ -15,9 +15,15 @@
 //! open with the requested delimiter, or whose block is never closed, is a hard
 //! error — sniffing a fence is exactly the shape-guessing AFDATA avoids.
 
-use crate::document::{DocumentError, DocumentResult};
+#[cfg(any(feature = "toml", feature = "yaml"))]
+use crate::document::{DocumentError, DocumentResult, ParseError, Value};
 
 /// The fence delimiter that brackets a frontmatter block.
+// A build with one of the two formats constructs only its own fence.
+#[cfg_attr(
+    not(any(feature = "markdown", all(feature = "toml", feature = "yaml"))),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delimiter {
     /// `+++` — Zola's TOML frontmatter.
@@ -36,6 +42,7 @@ impl Delimiter {
     }
 
     /// Human-readable format label used in error envelopes.
+    #[cfg(any(feature = "toml", feature = "yaml"))]
     fn label(self) -> &'static str {
         match self {
             Delimiter::Plus => "TOML frontmatter",
@@ -58,9 +65,10 @@ pub struct Parts<'a> {
 /// Split `source` into its frontmatter spans for the given delimiter.
 ///
 /// The opening delimiter must be the file's very first line (no leading blank
-/// lines, no BOM). The closing delimiter is the next line equal to the marker
+/// lines). The closing delimiter is the next line equal to the marker
 /// at column zero. A missing opening or closing fence is a [`DocumentError`],
 /// never a silent "there is no frontmatter, treat the whole file as body".
+#[cfg(any(feature = "toml", feature = "yaml"))]
 pub fn split(source: &str, delim: Delimiter) -> DocumentResult<Parts<'_>> {
     let marker = delim.marker();
 
@@ -70,10 +78,12 @@ pub fn split(source: &str, delim: Delimiter) -> DocumentResult<Parts<'_>> {
         None => source,
     };
     if first_line.trim_end() != marker {
-        return Err(DocumentError::ParseError {
-            format: delim.label().to_string(),
-            detail: format!("file does not begin with a `{marker}` frontmatter delimiter line"),
-        });
+        return Err(ParseError::stated(
+            delim.label(),
+            format!("the source does not begin with a `{marker}` frontmatter delimiter line"),
+        )
+        .at_line(1)
+        .into());
     }
     let Some(nl) = first_line_end else {
         // A bare `+++`/`---` with no trailing newline: opened, never closed.
@@ -90,8 +100,32 @@ pub(in crate::document) fn edit(
     edit_metadata: impl FnOnce(&str) -> DocumentResult<String>,
 ) -> DocumentResult<String> {
     let parts = split(source, delimiter)?;
-    let metadata = edit_metadata(parts.frontmatter)?;
+    let metadata = edit_metadata(parts.frontmatter).map_err(in_file)?;
     Ok(format!("{}{metadata}{}", parts.pre, parts.post))
+}
+
+/// Read the metadata block with the backend of its format.
+#[cfg(any(feature = "toml", feature = "yaml"))]
+pub(super) fn load(
+    source: &str,
+    delimiter: Delimiter,
+    load_metadata: impl FnOnce(&str) -> DocumentResult<Value>,
+) -> DocumentResult<Value> {
+    load_metadata(split(source, delimiter)?.frontmatter).map_err(in_file)
+}
+
+/// The inner parser counts lines from the block; the file has the opening
+/// fence above it.
+#[cfg(any(feature = "toml", feature = "yaml"))]
+fn in_file(error: DocumentError) -> DocumentError {
+    match error {
+        DocumentError::Parse(error) => ParseError {
+            line: error.line.map(|line| line + 1),
+            ..error
+        }
+        .into(),
+        other => other,
+    }
 }
 
 /// Find leading frontmatter without allocating an error for ordinary Markdown.
@@ -135,17 +169,19 @@ fn split_at_closing_line<'a>(
     }
 }
 
+#[cfg(any(feature = "toml", feature = "yaml"))]
 fn unterminated(delim: Delimiter) -> DocumentError {
-    DocumentError::ParseError {
-        format: delim.label().to_string(),
-        detail: format!(
+    ParseError::stated(
+        delim.label(),
+        format!(
             "unterminated frontmatter: no closing `{}` delimiter",
             delim.marker()
         ),
-    }
+    )
+    .into()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "toml", feature = "yaml"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
     use super::*;
@@ -209,20 +245,20 @@ mod tests {
     #[test]
     fn missing_opening_delimiter_errors() {
         let err = split("# Just a markdown heading\n", Delimiter::Plus).unwrap_err();
-        assert!(matches!(err, DocumentError::ParseError { .. }));
+        assert!(matches!(err, DocumentError::Parse(_)));
     }
 
     #[test]
     fn wrong_delimiter_errors() {
         // A `+++` file addressed as YAML frontmatter must not silently succeed.
         let err = split("+++\ntitle = \"x\"\n+++\n", Delimiter::Dash).unwrap_err();
-        assert!(matches!(err, DocumentError::ParseError { .. }));
+        assert!(matches!(err, DocumentError::Parse(_)));
     }
 
     #[test]
     fn unterminated_block_errors() {
         let err = split("+++\ntitle = \"x\"\nno closing fence\n", Delimiter::Plus).unwrap_err();
-        assert!(matches!(err, DocumentError::ParseError { .. }));
+        assert!(matches!(err, DocumentError::Parse(_)));
     }
 
     #[test]
@@ -230,6 +266,6 @@ mod tests {
         // A `+++` that is not at column zero is body content, so the block is
         // unterminated rather than closed there.
         let err = split("+++\ntitle = \"x\"\n  +++\n", Delimiter::Plus).unwrap_err();
-        assert!(matches!(err, DocumentError::ParseError { .. }));
+        assert!(matches!(err, DocumentError::Parse(_)));
     }
 }

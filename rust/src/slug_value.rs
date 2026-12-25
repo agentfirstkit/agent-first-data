@@ -79,7 +79,8 @@ pub enum PortableSlugRule {
 }
 
 impl PortableSlugRule {
-    /// Machine-readable rule name used by Rust diagnostics and the CLI.
+    /// The rule's stable name, which an error event carries as `rule_id`.
+    #[cfg(feature = "slug")]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Empty => "empty",
@@ -93,6 +94,7 @@ impl PortableSlugRule {
     }
 
     /// The offending character, when the rule identifies one.
+    #[cfg(feature = "slug")]
     pub const fn character(self) -> Option<char> {
         match self {
             Self::LeadingHyphen => Some('-'),
@@ -101,6 +103,28 @@ impl PortableSlugRule {
                 Some(character)
             }
             _ => None,
+        }
+    }
+}
+
+/// What is wrong with the value, to follow a colon. The character itself is left
+/// to [`character`](PortableSlugRule::character).
+impl std::fmt::Display for PortableSlugRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("it is empty"),
+            Self::TooLong => write!(f, "it is longer than {MAX_SLUG_BYTES} bytes"),
+            Self::LeadingHyphen => f.write_str("it starts with a hyphen"),
+            Self::TrailingDot => f.write_str("it ends in a dot"),
+            Self::ReservedDeviceName => {
+                f.write_str("it starts with a device name that Windows reserves, such as `con`")
+            }
+            Self::UnattachedMark(_) => {
+                f.write_str("it has a combining mark that follows no letter or digit")
+            }
+            Self::DisallowedCharacter(_) => {
+                f.write_str("it has a character other than a letter, digit, `-`, `_`, `.` or `@`")
+            }
         }
     }
 }

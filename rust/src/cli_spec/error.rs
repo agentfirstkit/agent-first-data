@@ -15,19 +15,6 @@ pub enum CliErrorRule {
 }
 
 impl CliErrorRule {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidUtf8 => "invalid_utf8",
-            Self::UnknownCommand => "unknown_command",
-            Self::UnknownArgument => "unknown_argument",
-            Self::MissingArgumentValue => "missing_argument_value",
-            Self::InvalidArgumentValue => "invalid_argument_value",
-            Self::DuplicateArgument => "duplicate_argument",
-            Self::UnexpectedPositional => "unexpected_positional",
-            Self::UnregisteredCombination => "unregistered_combination",
-        }
-    }
-
     /// The `error.code` this failure is reported under.
     ///
     /// The classification belongs in the code, beside `document_type_mismatch`
@@ -54,11 +41,16 @@ impl CliErrorRule {
 /// strings are for a human. The command path and the implicated argument names
 /// are not fields: both are already inside `hint` and `message` respectively,
 /// and a second, stringly-typed copy of either is a place for them to drift.
+/// `position` is one, because it is the only thing that can be said of a word
+/// nobody registered: what it holds may be a secret.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CliError {
     pub rule: CliErrorRule,
     pub message: String,
     pub hint: String,
+    /// The word of argv at fault, counted from 1 after the program name as a
+    /// shell counts `$1`. Absent when no single word is.
+    pub position: Option<usize>,
 }
 
 impl CliError {
@@ -68,17 +60,13 @@ impl CliError {
         message: impl Into<String>,
     ) -> Self {
         // The remedy follows the rule: only a mixture of known arguments is
-        // fixed by choosing among the registered combinations. A bad or
-        // missing value, a repeat, or an unknown name each has its own next
-        // step, and pointing them all at "combinations" sends a caller who
-        // typed one wrong number off to compare argument sets.
+        // fixed by comparing shapes. A bad or missing value, a repeat, or an
+        // unknown name each has its own next step.
         let hint = match rule {
             CliErrorRule::UnregisteredCombination => {
-                format!("run `{command_path} --help` and choose one registered combination")
+                format!("run `{command_path} --help` to see which arguments each shape takes")
             }
-            CliErrorRule::UnknownCommand => {
-                format!("run `{command_path} --help` to list the registered commands")
-            }
+            CliErrorRule::UnknownCommand => list_commands(&command_path),
             CliErrorRule::UnknownArgument | CliErrorRule::UnexpectedPositional => {
                 format!("run `{command_path} --help` to list the arguments each shape accepts")
             }
@@ -99,15 +87,27 @@ impl CliError {
             rule,
             message: message.into(),
             hint,
+            position: None,
         }
     }
 
-    pub(super) fn unregistered(command_path: String) -> Self {
-        Self::new(
-            CliErrorRule::UnregisteredCombination,
-            command_path,
-            "arguments do not match a registered CLI combination",
-        )
+    /// Say which word is at fault: `index` counts from 0 after the program name.
+    pub(super) fn at(mut self, index: usize) -> Self {
+        self.position = Some(index + 1);
+        self
+    }
+
+    /// Known arguments in a mixture no registered combination allows. `reason`
+    /// names them by their registered spelling, never by a typed value.
+    pub(super) fn unregistered(command_path: String, reason: impl Into<String>) -> Self {
+        Self::new(CliErrorRule::UnregisteredCombination, command_path, reason)
+    }
+
+    /// A command that only groups others, called without one of them.
+    pub(super) fn subcommand_required(command_path: String) -> Self {
+        let hint = list_commands(&command_path);
+        let error = Self::unregistered(command_path, "a subcommand is required");
+        Self { hint, ..error }
     }
 
     /// Fixed process exit status for every closed-world CLI error.
@@ -117,6 +117,10 @@ impl CliError {
     pub const fn exit_code(&self) -> u8 {
         2
     }
+}
+
+fn list_commands(command_path: &str) -> String {
+    format!("run `{command_path} --help` to list its commands")
 }
 
 impl std::fmt::Display for CliError {

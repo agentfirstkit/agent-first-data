@@ -4,12 +4,13 @@ use std::borrow::Cow;
 use std::fmt;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::slug_value::{MAX_SLUG_BYTES, PortableSlugRule, portable_slug_violation};
+pub use crate::slug_value::PortableSlugRule;
+use crate::slug_value::{MAX_SLUG_BYTES, portable_slug_violation};
 
 mod pipeline;
 mod validation;
 
-use pipeline::{apply_transliteration, filter_chars, truncate};
+use pipeline::{filter_chars, truncate};
 
 use validation::{
     validate_fallback, validate_local_path_segment, validate_replacement_delimiter,
@@ -21,20 +22,18 @@ use validation::{
 pub struct SlugConfig {
     /// Character inserted for each run of filtered input characters.
     pub replacement_delimiter: char,
-    /// Lowercase transliterated input before character filtering.
+    /// Lowercase the input before character filtering.
     pub lowercase_enabled: bool,
     /// Maximum number of Unicode scalar values to keep after lowercasing.
     pub max_slug_chars: Option<usize>,
     /// Maximum UTF-8 byte length after lowercasing.
     pub max_slug_bytes: Option<usize>,
-    /// Normalization applied after transliteration and maintained through casing.
+    /// Normalization applied to the input and maintained through casing.
     pub normalization: SlugNormalization,
-    /// Character set kept after transliteration and optional lowercasing.
+    /// Character set kept after optional lowercasing.
     pub allowed_character_set: AllowedCharacterSet,
     /// How dots are handled before other filtered characters become delimiters.
     pub dot_handling_policy: DotHandlingPolicy,
-    /// Optional transliteration applied before lowercasing and character filtering.
-    pub transliteration_policy: TransliterationPolicy,
     /// Optional validation applied after empty-output handling.
     pub validation_policy: SlugValidationPolicy,
     /// Behavior when the generated slug is empty.
@@ -58,9 +57,8 @@ impl SlugConfig {
             normalization: SlugNormalization::Nfc,
             allowed_character_set: AllowedCharacterSet::Portable,
             dot_handling_policy: DotHandlingPolicy::ReplaceAllDots,
-            transliteration_policy: TransliterationPolicy::None,
             validation_policy: SlugValidationPolicy::Portable,
-            empty_output_policy: EmptyOutputPolicy::KeepEmptySlug,
+            empty_output_policy: EmptyOutputPolicy::Reject,
         }
     }
 }
@@ -75,12 +73,12 @@ pub enum SlugNormalization {
 }
 
 /// Character sets that can pass through the slug filter.
+///
+/// Letters, decimal digits and combining marks are those of one frozen Unicode
+/// table, without its default-ignorable characters, so neither a toolchain nor
+/// a dependency update changes what a set keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllowedCharacterSet {
-    /// Rust's Unicode alphanumeric predicate. It keeps the combining marks that
-    /// carry the Unicode `Alphabetic` property — most dependent vowel signs —
-    /// and filters the rest, so viramas and tone marks still split a word.
-    UnicodeAlphanumericCharacters,
     /// ASCII letters and digits only.
     AsciiAlphanumericCharacters,
     /// Unicode letter categories plus Unicode decimal digits. Every combining
@@ -108,18 +106,6 @@ pub enum DotHandlingPolicy {
     /// Preserve a dot only when the previous and next characters are decimal
     /// digits that the character set keeps.
     PreserveDotsBetweenDecimalDigits,
-}
-
-/// Transliteration applied before lowercasing and character filtering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransliterationPolicy {
-    /// Do not transliterate.
-    None,
-    /// Replace static string patterns with static replacement strings. At each
-    /// position the longest matching pattern wins, so pattern order in the slice
-    /// does not matter. Empty or repeated patterns are rejected before the input
-    /// is processed, including repetitions with the same replacement.
-    StaticReplacementMap(&'static [(&'static str, &'static str)]),
 }
 
 /// A target surface a single path segment is checked against.
@@ -150,15 +136,16 @@ pub enum SlugValidationPolicy {
     Portable,
 }
 
-/// Behavior when the generated slug is empty.
+/// Behavior when nothing in the input survives. A slug is never empty: an empty
+/// path segment names nothing under any target.
 ///
 /// A fallback must not be empty, and it is checked before any input is read:
 /// a fallback that breaks its rules is refused for every input, not only for
 /// the rare one whose slug comes out empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmptyOutputPolicy {
-    /// Return the empty slug.
-    KeepEmptySlug,
+    /// Refuse the input with [`SlugError::EmptyPathSegment`].
+    Reject,
     /// Replace the empty slug with a fallback held to the same rules.
     ///
     /// The fallback is checked against the configuration that produced the
@@ -235,10 +222,6 @@ impl TryFrom<String> for SlugValue {
 /// Errors returned by slug generation or validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlugError {
-    /// A static transliteration map contains an empty pattern.
-    EmptyTransliterationPattern,
-    /// A static transliteration map repeats a pattern, even with the same replacement.
-    DuplicateTransliterationPattern,
     /// A path segment cannot be empty.
     EmptyPathSegment,
     /// A path segment cannot contain `/` or `\`.
@@ -292,7 +275,7 @@ pub enum GeneratedSlugRule {
     LengthLimit,
     /// NFC normalization is enabled but the value is not NFC.
     NotNfc,
-    /// The selected target requires a nonempty segment.
+    /// It is empty.
     Empty,
     /// Portable generation cannot retain a trailing dot.
     TrailingDot,
@@ -313,6 +296,23 @@ pub enum GeneratedSlugRule {
     },
 }
 
+impl GeneratedSlugRule {
+    /// The rule's stable name, which an error event carries as `rule_id`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::LengthLimit => "too_long",
+            Self::NotNfc => "not_nfc",
+            Self::Empty => "empty",
+            Self::TrailingDot => "trailing_dot",
+            Self::DelimiterAtEdge => "delimiter_at_edge",
+            Self::RepeatedDelimiter => "repeated_delimiter",
+            Self::FilteredCharacter { .. } => "filtered_character",
+            Self::NotLowercase { .. } => "not_lowercase",
+        }
+    }
+}
+
 /// The part of a [`SlugConfig`] that also claims its replacement delimiter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DelimiterConflict {
@@ -323,6 +323,18 @@ pub enum DelimiterConflict {
     /// Lowercasing is enabled and changes it, so it would be the one uncased
     /// character in an otherwise lowercased slug.
     ChangedByLowercasing,
+}
+
+impl DelimiterConflict {
+    /// The conflict's stable name, which an error event carries as `rule_id`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::KeptByCharacterSet => "kept_by_character_set",
+            Self::PreservedByDotPolicy => "preserved_by_dot_policy",
+            Self::ChangedByLowercasing => "changed_by_lowercasing",
+        }
+    }
 }
 
 /// Name a scalar in a one-line diagnostic. A combining mark would fuse with the
@@ -343,7 +355,7 @@ impl fmt::Display for GeneratedSlugRule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotNfc => f.write_str("it is not in NFC"),
-            Self::Empty => f.write_str("the target requires a nonempty segment"),
+            Self::Empty => f.write_str("it is empty"),
             Self::TrailingDot => f.write_str("it ends in a dot"),
             Self::LengthLimit => write!(f, "it is longer than the maximum slug length"),
             Self::DelimiterAtEdge => write!(
@@ -383,12 +395,6 @@ impl fmt::Display for DelimiterConflict {
 impl fmt::Display for SlugError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyTransliterationPattern => {
-                write!(f, "transliteration patterns must not be empty")
-            }
-            Self::DuplicateTransliterationPattern => {
-                write!(f, "transliteration patterns must be unique")
-            }
             Self::EmptyPathSegment => write!(f, "path segment must not be empty"),
             Self::PathSegmentSeparator { character } => {
                 write!(f, "path segment must not contain separator `{character}`")
@@ -401,11 +407,14 @@ impl fmt::Display for SlugError {
                 )
             }
             Self::InvalidPortableSlug(rule) => {
-                write!(
-                    f,
-                    "value must be a portable slug path segment ({})",
-                    rule.name()
-                )
+                write!(f, "value must be a portable slug path segment: {rule}")?;
+                if let PortableSlugRule::UnattachedMark(character)
+                | PortableSlugRule::DisallowedCharacter(character) = rule
+                {
+                    f.write_str(": ")?;
+                    write_scalar(f, *character)?;
+                }
+                Ok(())
             }
             Self::ValueViolatesConfig(rule) => {
                 write!(f, "value does not satisfy this configuration: {rule}")
@@ -441,16 +450,92 @@ impl fmt::Display for SlugError {
 
 impl std::error::Error for SlugError {}
 
+impl SlugError {
+    /// The stable error code.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::EmptyPathSegment => "empty_path_segment",
+            Self::PathSegmentSeparator { .. } => "path_segment_separator",
+            Self::PathSegmentWhitespace { .. } => "path_segment_whitespace",
+            Self::PathSegmentControlCharacter { .. } => "path_segment_control_character",
+            Self::PathSegmentDotValue => "path_segment_dot_value",
+            Self::UrlPathSegmentReservedCharacter { .. } => "url_path_segment_reserved_character",
+            Self::FallbackViolatesConfig { .. } => "fallback_violates_config",
+            Self::AmbiguousReplacementDelimiter { .. } => "ambiguous_replacement_delimiter",
+            Self::EmptyFallbackSlug => "empty_fallback_slug",
+            Self::InvalidPortableSlug(_) => "invalid_portable_slug",
+            Self::ValueViolatesConfig(_) => "value_violates_config",
+        }
+    }
+
+    /// The rule within the code that the value breaks, where the code covers
+    /// several.
+    #[must_use]
+    pub const fn rule_id(&self) -> Option<&'static str> {
+        match self {
+            Self::InvalidPortableSlug(rule) => Some(rule.name()),
+            Self::ValueViolatesConfig(rule) | Self::FallbackViolatesConfig { rule } => {
+                Some(rule.name())
+            }
+            Self::AmbiguousReplacementDelimiter { conflict, .. } => Some(conflict.name()),
+            _ => None,
+        }
+    }
+
+    /// The character that breaks the rule, where one does.
+    #[must_use]
+    pub const fn character(&self) -> Option<char> {
+        match self {
+            Self::PathSegmentSeparator { character }
+            | Self::PathSegmentWhitespace { character }
+            | Self::PathSegmentControlCharacter { character }
+            | Self::UrlPathSegmentReservedCharacter { character }
+            | Self::AmbiguousReplacementDelimiter {
+                delimiter: character,
+                ..
+            } => Some(*character),
+            Self::InvalidPortableSlug(rule) => rule.character(),
+            Self::ValueViolatesConfig(rule) | Self::FallbackViolatesConfig { rule } => match rule {
+                GeneratedSlugRule::FilteredCharacter { character }
+                | GeneratedSlugRule::NotLowercase { character } => Some(*character),
+                _ => None,
+            },
+            Self::EmptyPathSegment | Self::PathSegmentDotValue | Self::EmptyFallbackSlug => None,
+        }
+    }
+}
+
+/// The error event of a slug failure.
+impl From<&SlugError> for crate::ErrorBuilder {
+    fn from(error: &SlugError) -> Self {
+        let mut builder = crate::json_error(error.code(), &error.to_string()).retryable(false);
+        if let Some(rule_id) = error.rule_id() {
+            builder = builder.field("rule_id", rule_id.into());
+        }
+        // The character is often one a reader cannot see (a zero-width joiner,
+        // a bidi control), so it is named as well as quoted.
+        if let Some(character) = error.character() {
+            builder = builder
+                .field("character", character.to_string().into())
+                .field(
+                    "character_code_point",
+                    format!("U+{:04X}", u32::from(character)).into(),
+                );
+        }
+        builder
+    }
+}
+
 /// Generate a slug from a title or other text using the supplied rules.
 ///
 /// The configuration and its fallback are checked first. The pipeline then
-/// applies transliteration, normalization, casing, character and dot filtering,
+/// applies normalization, casing, character and dot filtering,
 /// delimiter trimming, truncation, empty-output handling and target validation.
 pub fn slugify(input: &str, config: &SlugConfig) -> Result<SlugResult, SlugError> {
     validate_replacement_delimiter(config)?;
     validate_fallback(config)?;
-    let transliterated = apply_transliteration(input, config.transliteration_policy)?;
-    let normalized = normalize(transliterated, config.normalization);
+    let normalized = normalize(Cow::Borrowed(input), config.normalization);
     // Case mapping runs before the filter, not after it. Unicode case mapping
     // is not one scalar for one scalar — `U+0130` lowercases to `i` and a
     // combining dot — so lowercasing filtered output would put scalars in the
@@ -461,13 +546,14 @@ pub fn slugify(input: &str, config: &SlugConfig) -> Result<SlugResult, SlugError
         normalized
     };
     let truncated = truncate(filter_chars(&cased, config), config);
-    let slug = match (&config.empty_output_policy, truncated.is_empty()) {
-        (
+    let slug = if truncated.is_empty() {
+        match &config.empty_output_policy {
+            EmptyOutputPolicy::Reject => return Err(SlugError::EmptyPathSegment),
             EmptyOutputPolicy::UseFallbackSlug(fallback)
-            | EmptyOutputPolicy::UseVerbatimFallbackSlug(fallback),
-            true,
-        ) => fallback.clone(),
-        _ => truncated,
+            | EmptyOutputPolicy::UseVerbatimFallbackSlug(fallback) => fallback.clone(),
+        }
+    } else {
+        truncated
     };
 
     let changed_from_input = slug != input;
@@ -496,9 +582,6 @@ fn normalize(value: Cow<'_, str>, policy: SlugNormalization) -> Cow<'_, str> {
 pub fn validate_generated_slug(value: &str, config: &SlugConfig) -> Result<(), SlugError> {
     validate_replacement_delimiter(config)?;
     validate_fallback(config)?;
-    if let TransliterationPolicy::StaticReplacementMap(map) = config.transliteration_policy {
-        validation::validate_transliteration_map(map)?;
-    }
     validation::validate_generated_grammar(value, config)
         .map_err(SlugError::ValueViolatesConfig)?;
     validate_slug(value, config.validation_policy)
@@ -532,7 +615,7 @@ mod tests {
         SlugConfig {
             max_slug_bytes: None,
             normalization: SlugNormalization::None,
-            allowed_character_set: AllowedCharacterSet::UnicodeAlphanumericCharacters,
+            allowed_character_set: AllowedCharacterSet::UnicodeLettersAndDecimalDigits,
             validation_policy: SlugValidationPolicy::None,
             ..SlugConfig::default()
         }
@@ -547,13 +630,12 @@ mod tests {
             replacement_delimiter: '-',
             lowercase_enabled: true,
             max_slug_chars: None,
-            allowed_character_set: AllowedCharacterSet::UnicodeAlphanumericCharacters,
+            allowed_character_set: AllowedCharacterSet::UnicodeLettersAndDecimalDigits,
             dot_handling_policy: DotHandlingPolicy::ReplaceAllDots,
-            transliteration_policy: TransliterationPolicy::None,
             validation_policy: SlugValidationPolicy::LocalPathSegment,
             max_slug_bytes: None,
             normalization: SlugNormalization::None,
-            empty_output_policy: EmptyOutputPolicy::KeepEmptySlug,
+            empty_output_policy: EmptyOutputPolicy::Reject,
         }
     }
 
@@ -564,11 +646,10 @@ mod tests {
             max_slug_chars: None,
             allowed_character_set: AllowedCharacterSet::UnicodeLettersAndDecimalDigits,
             dot_handling_policy: DotHandlingPolicy::PreserveDotsBetweenDecimalDigits,
-            transliteration_policy: TransliterationPolicy::None,
             validation_policy: SlugValidationPolicy::UrlPathSegment,
             max_slug_bytes: None,
             normalization: SlugNormalization::None,
-            empty_output_policy: EmptyOutputPolicy::KeepEmptySlug,
+            empty_output_policy: EmptyOutputPolicy::Reject,
         }
     }
 
@@ -579,7 +660,6 @@ mod tests {
             max_slug_chars: None,
             allowed_character_set: AllowedCharacterSet::AsciiAlphanumericCharacters,
             dot_handling_policy: DotHandlingPolicy::ReplaceAllDots,
-            transliteration_policy: TransliterationPolicy::None,
             validation_policy: SlugValidationPolicy::LocalPathSegment,
             max_slug_bytes: None,
             normalization: SlugNormalization::None,
@@ -588,17 +668,25 @@ mod tests {
     }
 
     #[test]
-    fn default_config_is_minimal_and_keeps_empty() {
-        let config = unicode_config();
-
-        assert_eq!(
-            slugify("", &config),
-            Ok(SlugResult {
-                slug: GeneratedSlug::Text(String::new()),
-                changed_from_input: false,
-            })
-        );
-        assert_eq!(slug("!!!", &config), Ok(String::new()));
+    fn an_empty_slug_is_refused_under_every_target() {
+        for validation_policy in [
+            SlugValidationPolicy::None,
+            SlugValidationPolicy::LocalPathSegment,
+            SlugValidationPolicy::UrlPathSegment,
+            SlugValidationPolicy::Portable,
+        ] {
+            let config = SlugConfig {
+                validation_policy,
+                ..SlugConfig::default()
+            };
+            for input in ["", "!!!"] {
+                assert_eq!(slug(input, &config), Err(SlugError::EmptyPathSegment));
+            }
+            assert_eq!(
+                validate_generated_slug("", &config),
+                Err(SlugError::ValueViolatesConfig(GeneratedSlugRule::Empty))
+            );
+        }
     }
 
     #[test]
@@ -638,14 +726,6 @@ mod tests {
             Err(SlugError::InvalidPortableSlug(
                 PortableSlugRule::ReservedDeviceName
             ))
-        );
-    }
-
-    #[test]
-    fn local_path_segment_validation_rejects_empty_slug_after_keep_empty() {
-        assert_eq!(
-            slug("!!!", &unicode_local_path_config()),
-            Err(SlugError::EmptyPathSegment)
         );
     }
 
@@ -744,110 +824,17 @@ mod tests {
     }
 
     #[test]
-    fn unicode_alphanumeric_keeps_letter_numbers() {
-        let config = SlugConfig {
-            allowed_character_set: AllowedCharacterSet::UnicodeAlphanumericCharacters,
-            ..unicode_config()
-        };
-
-        assert_eq!(
-            slug("Chapter \u{2163}", &config),
-            Ok("chapter-\u{2173}".to_string())
-        );
-    }
-
-    #[test]
-    fn static_transliteration_runs_before_filtering() {
-        static MAP: &[(&str, &str)] = &[("Æ", "AE"), ("東京", "Tokyo")];
-        let config = SlugConfig {
-            allowed_character_set: AllowedCharacterSet::AsciiAlphanumericCharacters,
-            transliteration_policy: TransliterationPolicy::StaticReplacementMap(MAP),
-            ..unicode_config()
-        };
-
-        assert_eq!(slug("Æther 東京", &config), Ok("aether-tokyo".to_string()));
-    }
-
-    #[test]
-    fn transliteration_prefers_the_longest_match() {
-        static MAP: &[(&str, &str)] = &[("a", "1"), ("ab", "8"), ("abc", "9")];
-        static REVERSED: &[(&str, &str)] = &[("abc", "9"), ("ab", "8"), ("a", "1")];
-
-        for map in [MAP, REVERSED] {
-            let config = SlugConfig {
-                transliteration_policy: TransliterationPolicy::StaticReplacementMap(map),
-                ..unicode_config()
-            };
-            // Unique overlapping patterns retain their longest-match result
-            // regardless of slice order.
-            for (input, expected) in [
-                ("abc", "9"),
-                ("abx", "8x"),
-                ("ax", "1x"),
-                ("界abc終", "界9終"),
-                ("界x終", "界x終"),
-                ("", ""),
-            ] {
-                assert_eq!(slug(input, &config), Ok(expected.to_string()));
-            }
+    fn every_unicode_set_keeps_the_letters_of_the_frozen_table() {
+        // U+088F is a letter since Unicode 17; U+115F is a letter the table
+        // leaves out because it is default-ignorable.
+        for allowed_character_set in [
+            AllowedCharacterSet::Portable,
+            AllowedCharacterSet::UnicodeLettersAndDecimalDigits,
+            AllowedCharacterSet::UnicodeLettersMarksAndDecimalDigits,
+        ] {
+            assert!(keeps('\u{88F}', false, allowed_character_set));
+            assert!(!keeps('\u{115F}', false, allowed_character_set));
         }
-    }
-
-    #[test]
-    fn duplicate_transliteration_patterns_are_rejected_before_input() {
-        static SAME: &[(&str, &str)] = &[("ab", "x"), ("other", "z"), ("ab", "x")];
-        static SAME_REORDERED: &[(&str, &str)] = &[("other", "z"), ("ab", "x"), ("ab", "x")];
-        static CONFLICT: &[(&str, &str)] = &[("ab", "x"), ("ab", "y")];
-        static CONFLICT_REVERSED: &[(&str, &str)] = &[("ab", "y"), ("ab", "x")];
-        for map in [SAME, SAME_REORDERED, CONFLICT, CONFLICT_REVERSED] {
-            let config = SlugConfig {
-                transliteration_policy: TransliterationPolicy::StaticReplacementMap(map),
-                ..unicode_config()
-            };
-            for input in ["", "ordinary", "ab"] {
-                assert_eq!(
-                    slugify(input, &config),
-                    Err(SlugError::DuplicateTransliterationPattern)
-                );
-            }
-        }
-        assert_eq!(
-            SlugError::DuplicateTransliterationPattern.to_string(),
-            "transliteration patterns must be unique"
-        );
-    }
-
-    #[test]
-    fn empty_transliteration_patterns_take_precedence_over_repetitions() {
-        static EMPTY_FIRST: &[(&str, &str)] = &[("", "z"), ("ab", "x"), ("ab", "y")];
-        static EMPTY_LAST: &[(&str, &str)] = &[("ab", "y"), ("ab", "x"), ("", "z")];
-        static EMPTY_REPEATED: &[(&str, &str)] = &[("", "x"), ("", "y")];
-        for map in [EMPTY_FIRST, EMPTY_LAST, EMPTY_REPEATED] {
-            let config = SlugConfig {
-                transliteration_policy: TransliterationPolicy::StaticReplacementMap(map),
-                ..unicode_config()
-            };
-            for input in ["", "ordinary", "ab"] {
-                assert_eq!(
-                    slugify(input, &config),
-                    Err(SlugError::EmptyTransliterationPattern)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn empty_transliteration_pattern_is_rejected() {
-        static MAP: &[(&str, &str)] = &[("", "x")];
-        let config = SlugConfig {
-            transliteration_policy: TransliterationPolicy::StaticReplacementMap(MAP),
-            ..unicode_config()
-        };
-
-        assert_eq!(
-            slugify("anything", &config),
-            Err(SlugError::EmptyTransliterationPattern)
-        );
     }
 
     #[test]
@@ -1205,8 +1192,8 @@ mod tests {
         for (delimiter, named) in [
             ('\u{301}', "replacement delimiter U+0301 is ambiguous"),
             (
-                '\u{3164}',
-                "replacement delimiter `\u{3164}` (U+3164) is ambiguous",
+                '\u{4e16}',
+                "replacement delimiter `世` (U+4E16) is ambiguous",
             ),
             ('a', "replacement delimiter `a` (U+0061) is ambiguous"),
         ] {
@@ -1307,24 +1294,18 @@ mod tests {
 
     #[test]
     fn only_the_marks_set_keeps_words_written_with_combining_marks_whole() {
-        let alphanumeric = unicode_config();
         let letters_digits = SlugConfig {
             allowed_character_set: AllowedCharacterSet::UnicodeLettersAndDecimalDigits,
             ..unicode_config()
         };
         let marks = marks_config();
-        // Thai and Lao tone marks, a Devanagari virama, a Tamil pulli: none of
-        // them carries the `Alphabetic` property, so only the marks set keeps them.
-        for (input, alphanumeric_slug, letters_digits_slug) in [
-            ("ไม่ใช่", "ไม-ใช", "ไม-ใช"),
-            ("ກ່ອນ", "ກ-ອນ", "ກ-ອນ"),
-            ("नमस्ते", "नमस-ते", "नमस-त"),
-            ("தமிழ்", "தமிழ", "தம-ழ"),
+        // Thai and Lao tone marks, Devanagari and Tamil vowel signs and viramas.
+        for (input, letters_digits_slug) in [
+            ("ไม่ใช่", "ไม-ใช"),
+            ("ກ່ອນ", "ກ-ອນ"),
+            ("नमस्ते", "नमस-त"),
+            ("தமிழ்", "தம-ழ"),
         ] {
-            assert_eq!(
-                slug(input, &alphanumeric),
-                Ok(alphanumeric_slug.to_string())
-            );
             assert_eq!(
                 slug(input, &letters_digits),
                 Ok(letters_digits_slug.to_string())
@@ -1349,7 +1330,10 @@ mod tests {
         let marks = marks_config();
         assert_eq!(slug("\u{301}abc", &marks), Ok("abc".to_string()));
         assert_eq!(slug("a \u{301}b", &marks), Ok("a-b".to_string()));
-        assert_eq!(slug("\u{E48}\u{E48}", &marks), Ok(String::new()));
+        assert_eq!(
+            slug("\u{E48}\u{E48}", &marks),
+            Err(SlugError::EmptyPathSegment)
+        );
         let dots = SlugConfig {
             dot_handling_policy: DotHandlingPolicy::PreserveAllDots,
             ..marks_config()
@@ -1368,15 +1352,13 @@ mod tests {
         assert_eq!(slug("ไม่ใช่", &cut(2)), Ok("ไ".to_string()));
         assert_eq!(slug("ไม่ใช่", &cut(3)), Ok("ไม่".to_string()));
         assert_eq!(slug("ไม่ใช่", &cut(1)), Ok("ไ".to_string()));
-        assert_eq!(slug("\u{E44}\u{E21}\u{E48}", &cut(0)), Ok(String::new()));
+        assert_eq!(
+            slug("\u{E44}\u{E21}\u{E48}", &cut(0)),
+            Err(SlugError::EmptyPathSegment)
+        );
 
-        // The default set keeps Devanagari vowel signs, so it gets the same
-        // protection: न म स - त े cut to five is not `नमस-त`.
-        let default_cut = SlugConfig {
-            max_slug_chars: Some(5),
-            ..unicode_config()
-        };
-        assert_eq!(slug("नमस्ते", &default_cut), Ok("नमस".to_string()));
+        // न म स ् त े cut to five would leave `त` without its vowel sign.
+        assert_eq!(slug("नमस्ते", &cut(5)), Ok("नमस्".to_string()));
     }
 
     #[test]

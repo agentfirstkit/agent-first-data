@@ -1,6 +1,6 @@
 use super::{SkillError, SkillErrorKind, SkillLocation, SkillScope, SkillSpec};
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 pub(super) const SKILL_FILE_NAME: &str = "SKILL.md";
 
@@ -21,7 +21,14 @@ pub(super) fn resolve_targets(
             .into_iter()
             .map(|dir| SkillTarget::new(spec, dir, Some(*scope)))
             .collect(),
-        SkillLocation::Directory(dir) => vec![SkillTarget::new(spec, expand_tilde(dir)?, None)],
+        SkillLocation::Directory(dir) if dir.as_os_str().is_empty() => {
+            return Err(SkillError::new(
+                SkillErrorKind::Usage,
+                "the skills directory must not be empty".to_string(),
+                None,
+            ));
+        }
+        SkillLocation::Directory(dir) => vec![SkillTarget::new(spec, dir.clone(), None)],
     })
 }
 
@@ -48,16 +55,10 @@ const PERSONAL_ONLY_SKILL_FOLDER: &str = ".gemini/config/skills";
 
 pub(super) fn standard_skills_dirs(scope: SkillScope) -> Result<Vec<PathBuf>, SkillError> {
     match scope {
-        SkillScope::Personal => personal_skills_dirs(
-            &std::env::vars_os()
-                .filter_map(|(key, value)| {
-                    Some((key.into_string().ok()?, value.into_string().ok()?))
-                })
-                .collect(),
-        ),
+        SkillScope::Personal => Ok(personal_skills_dirs(&home_dir()?)),
         SkillScope::Workspace => {
             let cwd = std::env::current_dir()
-                .map_err(|e| SkillError::io("resolve current directory", e))?;
+                .map_err(|e| SkillError::io("resolve", Path::new("."), e))?;
             Ok(SHARED_SKILL_FOLDERS
                 .iter()
                 .map(|folder| cwd.join(folder))
@@ -66,58 +67,32 @@ pub(super) fn standard_skills_dirs(scope: SkillScope) -> Result<Vec<PathBuf>, Sk
     }
 }
 
-pub(super) fn personal_skills_dirs(
-    env: &BTreeMap<String, String>,
-) -> Result<Vec<PathBuf>, SkillError> {
-    let home = resolve_home(|name| {
-        env.get(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    })?;
-    Ok(SHARED_SKILL_FOLDERS
+pub(super) fn personal_skills_dirs(home: &Path) -> Vec<PathBuf> {
+    SHARED_SKILL_FOLDERS
         .iter()
         .chain([&PERSONAL_ONLY_SKILL_FOLDER])
         .map(|folder| home.join(folder))
-        .collect())
-}
-
-/// An environment variable naming a directory, ignored when empty or
-/// relative: either would put a personal skill under the current directory.
-fn env_dir(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
+        .collect()
 }
 
 fn home_dir() -> Result<PathBuf, SkillError> {
-    resolve_home(env_dir)
+    resolve_home(|name| std::env::var_os(name))
 }
 
-fn resolve_home(env_dir: impl Fn(&str) -> Option<PathBuf>) -> Result<PathBuf, SkillError> {
-    env_dir("HOME")
-        .or_else(|| env_dir("USERPROFILE"))
+/// The home directory the environment names. An empty or relative one is
+/// ignored: it would put a personal skill under the current directory.
+pub(super) fn resolve_home(
+    variable: impl Fn(&str) -> Option<OsString>,
+) -> Result<PathBuf, SkillError> {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(|name| variable(name).map(PathBuf::from))
+        .find(|path| path.is_absolute())
         .ok_or_else(|| {
             SkillError::new(
-                SkillErrorKind::Usage,
+                SkillErrorKind::HomeNotFound,
                 "cannot determine home directory".to_string(),
-                Some("pass --skills-dir explicitly".to_string()),
+                None,
             )
         })
-}
-
-fn expand_tilde(input: &str) -> Result<PathBuf, SkillError> {
-    if input.is_empty() {
-        return Err(SkillError::new(
-            SkillErrorKind::Usage,
-            "--skills-dir requires a non-empty path".to_string(),
-            None,
-        ));
-    }
-    if input == "~" {
-        return home_dir();
-    }
-    if let Some(rest) = input.strip_prefix("~/") {
-        return Ok(home_dir()?.join(rest));
-    }
-    Ok(PathBuf::from(input))
 }

@@ -1,0 +1,198 @@
+{
+  "description": "What one cli-spec-v2 registry makes of a command line, with declared sources read. A case holds `argv` without the program name, the environment it needs in `env`, and one outcome. `run` is the whole answer for a legal call. `text` is what `--help`, `--version` or `--docs` prints before exit 0: its format and destination (null when the output contract has none), and `contains`, a part of the text. `error` is the code and exit status of a refusal.",
+  "registry": {
+    "$schema": "https://agentfirstkit.com/spec/agent-first-data/cli-spec-v2.schema.json",
+    "name": "console",
+    "version": "1.2.0",
+    "lifecycle_output": {
+      "kind": "protocol",
+      "formats": ["json", "yaml", "plain"],
+      "destinations": ["split", "stdout", "stderr"],
+      "default_format": "json",
+      "default_destination": "split"
+    },
+    "commands": [
+      {"command_path": [], "arguments": [], "combinations": []},
+      {
+        "command_path": ["send"],
+        "about": "Send files",
+        "arguments": [
+          {"argument_id": "file", "syntax": {"kind": "positional", "index": 0}, "value_type": {"kind": "string", "nonempty": true}, "value_name": "FILE", "repeatable": true},
+          {"argument_id": "retries", "syntax": {"kind": "long", "name": "--retries"}, "value_type": {"kind": "integer", "range": [0, 9]}, "value_name": "N", "default": 2},
+          {"argument_id": "timeout_ms", "syntax": {"kind": "long", "name": "--timeout-ms"}, "value_type": {"kind": "number"}, "value_name": "MS"},
+          {"argument_id": "since_epoch_ns", "syntax": {"kind": "long", "name": "--since-epoch-ns"}, "value_type": {"kind": "integer", "range": [0, "9223372036854775807"]}, "value_name": "NS"},
+          {"argument_id": "channel", "syntax": {"kind": "long", "name": "--channel"}, "value_type": {"kind": "enum", "values": ["stable", "beta"]}, "value_name": "CHANNEL"},
+          {"argument_id": "filter", "syntax": {"kind": "long", "name": "--filter"}, "value_type": {"kind": "json"}, "value_name": "JSON"},
+          {"argument_id": "dry_run", "syntax": {"kind": "long", "name": "--dry-run"}, "value_type": {"kind": "flag"}},
+          {"argument_id": "all", "syntax": {"kind": "long", "name": "--all"}, "value_type": {"kind": "flag"}},
+          {"argument_id": "region", "syntax": {"kind": "long", "name": "--region"}, "value_type": {"kind": "string"}, "value_name": "REGION", "source": {"operand": "region", "channel": "argv"}},
+          {"argument_id": "region_env", "syntax": {"kind": "long", "name": "--region-env"}, "value_type": {"kind": "string"}, "value_name": "VAR", "source": {"operand": "region", "channel": "env"}},
+          {"argument_id": "wait_ms_env", "syntax": {"kind": "long", "name": "--wait-ms-env"}, "value_type": {"kind": "string"}, "value_name": "VAR", "source": {"operand": "wait_ms", "channel": "env"}}
+        ],
+        "combinations": [
+          {
+            "combination_id": "send",
+            "action_id": "send",
+            "about": "Send named files",
+            "required": ["file"],
+            "optional": ["retries", "timeout_ms", "since_epoch_ns", "channel", "filter", "dry_run", "region", "region_env", "wait_ms_env"],
+            "groups": [{"members": ["region", "region_env"]}],
+            "output": {
+              "kind": "protocol",
+              "formats": ["json", "yaml", "plain"],
+              "destinations": ["split", "stdout", "stderr"],
+              "default_format": "json",
+              "default_destination": "split"
+            }
+          },
+          {
+            "combination_id": "send-all",
+            "action_id": "send",
+            "about": "Send everything",
+            "required": ["all"],
+            "output": {"kind": "raw"}
+          }
+        ]
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "values, defaults, typed order and output",
+      "argv": ["send", "a", "--dry-run", "b", "--output", "plain", "--output-to", "stdout"],
+      "run": {
+        "command_path": ["send"],
+        "action_id": "send",
+        "combination_id": "send",
+        "values": {"dry_run": true, "file": ["a", "b"], "retries": 2},
+        "argument_order": ["file", "dry_run", "file"],
+        "output_format": "plain",
+        "output_to": "stdout"
+      }
+    },
+    {
+      "name": "each kind of value",
+      "argv": ["send", "--timeout-ms", "2.5", "--retries=0", "--since-epoch-ns", "5", "--channel", "beta", "--filter", "{\"a\": 1}", "--", "--odd"],
+      "run": {
+        "command_path": ["send"],
+        "action_id": "send",
+        "combination_id": "send",
+        "values": {
+          "channel": "beta",
+          "dry_run": false,
+          "file": ["--odd"],
+          "filter": "{\"a\": 1}",
+          "retries": 0,
+          "since_epoch_ns": "5",
+          "timeout_ms": 2.5
+        },
+        "argument_order": ["timeout_ms", "retries", "since_epoch_ns", "channel", "filter", "file"],
+        "output_format": "json",
+        "output_to": "split"
+      }
+    },
+    {
+      "name": "a source arrives as the operand it feeds",
+      "argv": ["send", "a", "--region-env", "CONSOLE_REGION"],
+      "env": {"CONSOLE_REGION": "eu\n"},
+      "run": {
+        "command_path": ["send"],
+        "action_id": "send",
+        "combination_id": "send",
+        "values": {"dry_run": false, "file": ["a"], "region": "eu\n", "retries": 2},
+        "argument_order": ["file", "region"],
+        "output_format": "json",
+        "output_to": "split"
+      }
+    },
+    {
+      "name": "raw output has no format or destination",
+      "argv": ["send", "--all"],
+      "run": {
+        "command_path": ["send"],
+        "action_id": "send",
+        "combination_id": "send-all",
+        "values": {"all": true},
+        "argument_order": ["all"],
+        "output_format": null,
+        "output_to": null
+      }
+    },
+    {
+      "name": "help",
+      "argv": ["send", "--help"],
+      "text": {"output_format": "json", "output_to": "split", "contains": "\"code\":\"help\""}
+    },
+    {
+      "name": "plain help on stderr",
+      "argv": ["--help", "--output", "plain", "--output-to", "stderr"],
+      "text": {"output_format": "plain", "output_to": "stderr", "contains": "console send --help"}
+    },
+    {
+      "name": "version",
+      "argv": ["--version"],
+      "text": {"output_format": "json", "output_to": "split", "contains": "\"version\":\"1.2.0\""}
+    },
+    {
+      "name": "docs",
+      "argv": ["--docs"],
+      "text": {"output_format": null, "output_to": null, "contains": "`console send`"}
+    },
+    {
+      "name": "an unknown command",
+      "argv": ["sned"],
+      "error": {"code": "cli_unknown_command", "argument_position": 1, "exit_code": 2}
+    },
+    {
+      "name": "an unknown argument",
+      "argv": ["send", "a", "--force"],
+      "error": {"code": "cli_unknown_argument", "argument_position": 3, "exit_code": 2}
+    },
+    {
+      "name": "an argument without its value",
+      "argv": ["send", "a", "--retries"],
+      "error": {"code": "cli_missing_argument_value", "argument_position": 3, "exit_code": 2}
+    },
+    {
+      "name": "a value outside the range",
+      "argv": ["send", "a", "--retries", "10"],
+      "error": {"code": "cli_invalid_argument_value", "argument_position": 4, "exit_code": 2}
+    },
+    {
+      "name": "a value that does not fit the suffix",
+      "argv": ["send", "a", "--timeout-ms", "5s"],
+      "error": {"code": "cli_invalid_argument_value", "argument_position": 4, "exit_code": 2}
+    },
+    {
+      "name": "a repeated argument",
+      "argv": ["send", "a", "--dry-run", "--dry-run"],
+      "error": {"code": "cli_duplicate_argument", "argument_position": 4, "exit_code": 2}
+    },
+    {
+      "name": "a mixture of two shapes",
+      "argv": ["send", "--all", "--dry-run"],
+      "error": {"code": "cli_unregistered_combination", "exit_code": 2}
+    },
+    {
+      "name": "two sources for one operand",
+      "argv": ["send", "a", "--region", "eu", "--region-env", "CONSOLE_REGION"],
+      "error": {"code": "cli_unregistered_combination", "exit_code": 2}
+    },
+    {
+      "name": "a source that cannot be read",
+      "argv": ["send", "a", "--region-env", "CONSOLE_ABSENT"],
+      "error": {"code": "value_source_unreadable", "exit_code": 1}
+    },
+    {
+      "name": "a source whose value does not fit the operand's name",
+      "argv": ["send", "a", "--wait-ms-env", "CONSOLE_WAIT"],
+      "env": {"CONSOLE_WAIT": "5s"},
+      "error": {"code": "cli_invalid_argument_value", "exit_code": 2}
+    },
+    {
+      "name": "an empty string where one is refused",
+      "argv": ["send", ""],
+      "error": {"code": "cli_invalid_argument_value", "argument_position": 2, "exit_code": 2}
+    }
+  ]
+}

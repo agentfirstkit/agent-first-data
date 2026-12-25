@@ -1,7 +1,13 @@
 [
   {"path":["trace","token_secret"],"input":"canary","expected":"***","secret":true},
-  {"path":[null,"trace","token_secret"],"input":"canary","expected":"canary","secret":false},
   {"path":["trace","vault_secret","item"],"input":null,"expected":"***","secret":true},
   {"path":["trace","token_secret"],"input":null,"expected":null,"secret":true},
-  {"path":["trace","mirror_url",null],"input":"https://user:pass@host.test/","expected":"https://user:***@host.test/","secret":false}
+  {"path":["trace","mirror_url",null],"input":"https://user:pass@host.test/","expected":"https://user:***@host.test/","secret":false},
+  {"options":{"foreign":[["rows",null]]},"path":["rows",null,"token_secret"],"input":"canary","expected":"canary","secret":false},
+  {"options":{"foreign":[["rows",null]]},"path":["rows","token_secret"],"input":"canary","expected":"***","secret":true},
+  {"options":{"foreign":[["rows",null]]},"path":["rows"],"input":[{"token_secret":"canary"}],"expected":[{"token_secret":"canary"}],"secret":false},
+  {"options":{"foreign":[["vault_secret","rows"]]},"path":["vault_secret","rows","item"],"input":"canary","expected":"***","secret":true},
+  {"options":{"foreign":[["mirror_url"]]},"path":["mirror_url","token_secret"],"input":"https://user:pass@host.test/","expected":"https://user:***@host.test/","secret":false},
+  {"path":["contact_url"],"input":"mailto:a@b.example","expected":"mailto:a@b.example","secret":false},
+  {"options":{"foreign":[[]]},"path":["token_secret"],"input":"canary","expected":"canary","secret":false}
 ]

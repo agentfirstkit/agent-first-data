@@ -1,150 +1,139 @@
-use crate::input::json::{JsonInput, emit_parse_error, parse_json_or_jsonl};
-use crate::input::{read_input_or_stdin, read_text, require_compiled_format};
-use crate::output::{build_error_event, document_error_builder};
-use agent_first_data::document::{DocumentError, Format as DocumentFormat};
-use agent_first_data::{
-    ProcessEmitter, ProtocolViolation, json_error, json_result, validate_protocol_event,
-    validate_protocol_stream,
-};
-use serde_json::{Value, json};
-use std::path::Path;
+//! `validate`: records held to one named contract or one local schema.
+//!
+//! What a record is held to and how the input is read are separate choices. The
+//! input is read as `lint` and `render` read theirs, so JSON Lines holds one
+//! record per line here too. An event stream is the one contract about several
+//! records together: the lines are its events, or a document's array is.
+
+use crate::document::CommandError;
+use crate::input::{named_input, read_document, read_records};
+use agent_first_data::cli::{BuiltCliSpec, CliSpec, ProcessEmitter, ValueSource, build_afdata_cli};
+use agent_first_data::document::{Format as DocumentFormat, Records};
+use agent_first_data::schema::{Schema, emit_validation_result};
+use agent_first_data::{Violation, validate_protocol_event, validate_protocol_stream};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+/// The `--contract` spellings.
+pub(super) const CONTRACTS: [&str; 4] = ["event", "event-stream", "cli-spec", "cli-help"];
+
+/// What INPUT is held to.
+pub(super) enum Against {
+    Event,
+    EventStream,
+    CliSpec,
+    CliHelp,
+    Schema(PathBuf),
+}
+
+impl Against {
+    /// The contract one of [`CONTRACTS`] names.
+    pub(super) fn contract(name: &str) -> Option<Self> {
+        Some(match name {
+            "event" => Self::Event,
+            "event-stream" => Self::EventStream,
+            "cli-spec" => Self::CliSpec,
+            "cli-help" => Self::CliHelp,
+            _ => return None,
+        })
+    }
+}
 
 pub(super) fn run(
     input: &Path,
-    schema: Option<&Path>,
-    contract: Option<&str>,
-    strict: bool,
-    per_event: bool,
+    input_format: Option<DocumentFormat>,
+    against: &Against,
     max_bytes: u64,
     emitter: &mut ProcessEmitter,
 ) -> u8 {
-    let text = match read_input_or_stdin(input, max_bytes) {
-        Ok(text) => text,
-        Err(builder) => return emitter.finish(build_error_event(*builder), 1),
-    };
-    let path = (input != Path::new("-")).then_some(input);
-    if (schema.is_some() || contract.is_some())
-        && let Err(error) = require_compiled_format(input)
-    {
-        return emitter.finish(build_error_event(document_error_builder(&error)), 1);
-    }
-    if let Some(schema) = schema {
-        let remaining = max_bytes.saturating_sub(text.len() as u64);
-        // Running out of budget is a fact about the call, not about the schema.
-        let source = match read_text(schema, remaining) {
-            Err(error @ DocumentError::TooLarge { .. }) => {
-                return emitter.finish(build_error_event(document_error_builder(&error)), 1);
-            }
-            source => source,
-        };
-        let result = validate_local_schema(path, &text, source);
-        return agent_first_data::schema::emit_validation_result(result, emitter);
-    }
-    if let Some(contract) = contract {
-        let result = validate_contract(path, &text, contract);
-        return agent_first_data::schema::emit_validation_result(result, emitter);
-    }
-    let parsed = parse_json_or_jsonl(&text);
-    let parsed = match parsed {
-        Ok(parsed) => parsed,
-        Err(err) => return emit_parse_error(err, emitter),
-    };
-    let mut findings = Vec::new();
-    if per_event {
-        match parsed {
-            JsonInput::Single(Value::Array(events)) | JsonInput::Lines(events) => {
-                for (idx, event) in events.iter().enumerate() {
-                    validate_one_event(event, strict, &format!("/{idx}"), &mut findings);
-                }
-            }
-            JsonInput::Single(value) => validate_one_event(&value, strict, "", &mut findings),
-        }
-        return emit_validation(findings, emitter);
-    }
-    match parsed {
-        JsonInput::Single(Value::Array(events)) | JsonInput::Lines(events) => {
-            if let Err(violations) = validate_protocol_stream(&events, strict) {
-                findings.extend(violations);
+    let source = named_input(input);
+    let mut remaining = max_bytes;
+    let schema = match against {
+        Against::Event | Against::EventStream => None,
+        Against::CliSpec => Some(registry_schema()),
+        Against::CliHelp => Some(Schema::from_json(include_str!(
+            "../../spec/cli-help-v3.schema.json"
+        ))),
+        Against::Schema(path) => {
+            let input = named_input(path);
+            match read_schema(&input, &mut remaining) {
+                Ok(schema) => Some(Ok(schema)),
+                Err(error) => return error.finish(Some(&input), emitter),
             }
         }
-        JsonInput::Single(value) => validate_single_input(value, strict, &mut findings),
-    }
-    emit_validation(findings, emitter)
-}
-
-fn validate_local_schema(
-    path: Option<&Path>,
-    text: &str,
-    schema: Result<String, DocumentError>,
-) -> Result<(), agent_first_data::schema::Findings> {
-    use agent_first_data::schema::{Schema, SchemaViolation, parse_input};
-
-    let source = schema.map_err(|error| {
-        vec![SchemaViolation::new(
-            "schema_definition_unreadable",
-            "",
-            format!("Could not read the local schema: {error}"),
-        )]
-    })?;
-    let schema = Schema::standalone(&source).map_err(|error| vec![error])?;
-    let value =
-        parse_input(text, path.and_then(DocumentFormat::detect)).map_err(|error| vec![error])?;
-    schema.validate(&value)
-}
-
-fn validate_contract(
-    path: Option<&Path>,
-    text: &str,
-    contract: &str,
-) -> Result<(), agent_first_data::schema::Findings> {
-    use agent_first_data::schema::{Schema, parse_input};
-
-    let source = match contract {
-        "cli-spec" => include_str!("../../spec/cli-spec-v1.schema.json"),
-        _ => include_str!("../../spec/cli-help-v2.schema.json"),
     };
-    let schema = Schema::from_json(source).map_err(|error| vec![error])?;
-    let value =
-        parse_input(text, path.and_then(DocumentFormat::detect)).map_err(|error| vec![error])?;
-    schema.validate(&value)
-}
-
-fn validate_single_input(value: Value, strict: bool, findings: &mut Vec<ProtocolViolation>) {
-    let kind = value.get("kind").and_then(Value::as_str);
-    if matches!(kind, Some("log" | "progress")) {
-        if let Err(vs) = validate_protocol_stream(&[value], strict) {
-            findings.extend(vs);
+    let schema = match schema.transpose() {
+        Ok(schema) => schema,
+        Err(violation) => return emit_validation_result(Err(vec![violation]), &source, emitter),
+    };
+    let records = match read_records(input, input_format, remaining) {
+        Ok((records, _)) => records,
+        Err(event) => return emitter.finish(*event, 1),
+    };
+    let result = match (against, &schema) {
+        (Against::EventStream, _) => check_stream(records),
+        (Against::CliSpec, Some(schema)) => {
+            records.check(|record| build_registry(read_registry(schema, record)?).map(|_| ()))
         }
-        return;
-    }
-    validate_one_event(&value, strict, "", findings);
+        (_, Some(schema)) => records.check(|record| schema.validate(record)),
+        (_, None) => records
+            .check(|record| validate_protocol_event(record).map_err(|violation| vec![violation])),
+    };
+    emit_validation_result(result, &source, emitter)
 }
 
-fn validate_one_event(
-    value: &Value,
-    strict: bool,
-    pointer: &str,
-    findings: &mut Vec<ProtocolViolation>,
-) {
-    if let Err(mut violation) = validate_protocol_event(value, strict) {
-        violation.pointer.insert_str(0, pointer);
-        findings.push(violation);
-    }
-}
-
-fn emit_validation(violations: Vec<ProtocolViolation>, emitter: &mut ProcessEmitter) -> u8 {
-    if violations.is_empty() {
-        return emitter.finish(json_result(json!({"ok": true, "findings": []})).build(), 0);
-    }
-    let findings: Vec<_> = violations
-        .into_iter()
-        .map(|v| {
-            json!({
-                "rule_id": v.rule, "severity": "error", "pointer": v.pointer, "message": v.message,
-            })
+/// A schema of the caller's own. One that cannot be read or used is no verdict
+/// on INPUT, so it is an error and not a violation.
+fn read_schema(input: &ValueSource, remaining: &mut u64) -> Result<Schema, CommandError> {
+    let document = read_document(input, Some(DocumentFormat::Json), *remaining)?;
+    *remaining = remaining.saturating_sub(document.source().len() as u64);
+    Schema::from_value(document.to_json()?)
+        .and_then(|schema| schema.check_definition().map(|()| schema))
+        .map_err(|violation| {
+            CommandError::runtime("schema_definition_invalid", violation.message)
+                .field("path", violation.pointer)
         })
-        .collect();
-    let error =
-        json_error("validation_failed", "validation failed").fields(json!({"findings": findings}));
-    emitter.finish(build_error_event(error), 1)
+}
+
+pub(crate) fn registry_schema() -> Result<Schema, Violation> {
+    Schema::from_json(include_str!("../../spec/cli-spec-v2.schema.json"))
+}
+
+/// A registry is written by hand, so a member it does not know is a mistake
+/// and not an extension: ignored, a misspelled constraint would constrain
+/// nothing. `cli resolve` runs exactly what passes here.
+pub(crate) fn read_registry(schema: &Schema, record: &Value) -> Result<CliSpec, Vec<Violation>> {
+    schema.validate(record)?;
+    serde_json::from_value(record.clone())
+        .map_err(|error| refused("cli_spec_schema_mismatch", &error.to_string()))
+}
+
+/// What a registry's parts mean together — a combination naming an argument
+/// that exists, one shape per command line — is the compiler's to judge.
+pub(crate) fn build_registry(spec: CliSpec) -> Result<BuiltCliSpec, Vec<Violation>> {
+    build_afdata_cli(spec).map_err(|error| refused(error.rule, &error.message))
+}
+
+fn refused(rule: &str, message: &str) -> Vec<Violation> {
+    vec![Violation::new(rule, "", message)]
+}
+
+fn check_stream(records: Records) -> Result<(), Vec<Violation>> {
+    let events = match records {
+        Records::Lines(events) | Records::Document(Value::Array(events)) => events,
+        Records::Document(_) => {
+            let mut violation = Violation::new(
+                "stream_not_a_sequence",
+                "",
+                "an event stream is JSON Lines or an array of events, and this is one document",
+            );
+            violation.hint = Some(
+                "pass --input-format jsonl for one event per line, or --contract event for one \
+                 event"
+                    .to_owned(),
+            );
+            return Err(vec![violation]);
+        }
+    };
+    validate_protocol_stream(&events)
 }

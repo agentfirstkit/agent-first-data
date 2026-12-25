@@ -1,7 +1,7 @@
-use crate::input::{read_cli_file, read_input_or_stdin};
-use crate::output::{build_error_event, document_error_builder};
-use agent_first_data::document::{DocumentError, SymlinkPolicy};
-use agent_first_data::{ErrorBuilder, ProcessEmitter, json_error, json_result};
+use crate::output::{about, build_error_event, file_error, source_error};
+use agent_first_data::cli::{ProcessEmitter, ValueSource};
+use agent_first_data::file::{FileError, SymlinkPolicy, Unsupported, read_capped_file};
+use agent_first_data::{ErrorBuilder, json_error};
 use serde_json::json;
 use std::path::Path;
 
@@ -40,9 +40,9 @@ pub(super) const BUNDLED_SKILL: agent_first_data::skill::SkillSpec =
                 ),
             },
             agent_first_data::skill::SkillAsset {
-                path: "references/suffix-registry-v1.json",
+                path: "references/suffix-registry-v2.json",
                 contents: include_str!(
-                    "../../skills/agent-first-data/references/suffix-registry-v1.json"
+                    "../../skills/agent-first-data/references/suffix-registry-v2.json"
                 ),
             },
             agent_first_data::skill::SkillAsset {
@@ -52,22 +52,22 @@ pub(super) const BUNDLED_SKILL: agent_first_data::skill::SkillSpec =
                 ),
             },
             agent_first_data::skill::SkillAsset {
-                path: "references/cli-help-v2.schema.json",
+                path: "references/cli-help-v3.schema.json",
                 contents: include_str!(
-                    "../../skills/agent-first-data/references/cli-help-v2.schema.json"
+                    "../../skills/agent-first-data/references/cli-help-v3.schema.json"
                 ),
             },
             agent_first_data::skill::SkillAsset {
-                path: "references/cli-spec-v1.schema.json",
+                path: "references/cli-spec-v2.schema.json",
                 contents: include_str!(
-                    "../../skills/agent-first-data/references/cli-spec-v1.schema.json"
+                    "../../skills/agent-first-data/references/cli-spec-v2.schema.json"
                 ),
             },
         ],
     };
 #[cfg(feature = "skill")]
 pub(super) fn run_skill_validate(input: &Path, max_bytes: u64, emitter: &mut ProcessEmitter) -> u8 {
-    let (text, expected_name, display_path) = match read_skill_input(input, max_bytes) {
+    let (text, expected_name, source) = match read_skill_input(input, max_bytes) {
         Ok(value) => value,
         Err(builder) => return emitter.finish(build_error_event(*builder), 1),
     };
@@ -77,77 +77,84 @@ pub(super) fn run_skill_validate(input: &Path, max_bytes: u64, emitter: &mut Pro
     };
     let metadata = match validation {
         Ok(metadata) => metadata,
-        Err(error) => {
-            let event = build_error_event(
-                json_error("skill_invalid", error.message())
-                    .hint("make SKILL.md front matter conform to the Agent Skills specification"),
-            );
+        Err(violations) => {
+            let error = json_error("skill_invalid", "SKILL.md front matter is not valid")
+                .field("violations", json!(violations))
+                .hint("make SKILL.md front matter conform to the Agent Skills specification")
+                .retryable(false);
+            // INPUT may be a directory, so the file judged is worth naming.
+            let event = build_error_event(about(error, Some(&source)));
             return emitter.finish(event, 1);
         }
     };
-    let event = json_result(json!({
+    let mut result = json!({
         "code": "skill_valid",
-        "path": display_path,
         "name": metadata.name,
         "description": metadata.description,
         "license": metadata.license,
         "compatibility": metadata.compatibility,
         "metadata": metadata.metadata,
         "allowed_tools": metadata.allowed_tools,
-        "disable_model_invocation": metadata.disable_model_invocation,
-        "user_invocable": metadata.user_invocable,
-    }))
-    .build();
-    emitter.finish(event, 0)
+        "extensions": metadata.extensions,
+    });
+    let (name, value) = source.event_field();
+    result[name] = value.into();
+    emitter.finish_result(result)
 }
 
 #[cfg(feature = "skill")]
 fn read_skill_input(
     input: &Path,
     max_bytes: u64,
-) -> Result<(String, Option<String>, String), Box<ErrorBuilder>> {
+) -> Result<(String, Option<String>, ValueSource), Box<ErrorBuilder>> {
     if input == Path::new("-") {
-        return read_input_or_stdin(input, max_bytes)
-            .map(|text| (text, None, "<stdin>".to_string()));
+        return ValueSource::Stdin
+            .read_capped("input", max_bytes)
+            .map(|text| (text, None, ValueSource::Stdin))
+            .map_err(|error| Box::new(source_error(&error)));
     }
-    let read_failed = |detail| Box::new(document_error_builder(&DocumentError::IoError { detail }));
-    let input_metadata = std::fs::symlink_metadata(input)
-        .map_err(|error| read_failed(format!("failed to inspect {}: {error}", input.display())))?;
+    let failed = |error: FileError| Box::new(file_error(&error));
+    let input_metadata =
+        std::fs::symlink_metadata(input).map_err(|error| failed(inspecting(input, error)))?;
     if input_metadata.file_type().is_symlink() {
-        return Err(read_failed(format!(
-            "refusing to validate symlinked skill input at {}",
-            input.display()
-        )));
+        return Err(failed(FileError::Unsupported {
+            path: input.to_path_buf(),
+            reason: Unsupported::Symlink,
+        }));
     }
 
     let (skill_path, expected_name) = if input_metadata.is_dir() {
-        let name = path_file_name(input).map_err(read_failed)?;
+        let name = path_file_name(input).map_err(failed)?;
         (input.join("SKILL.md"), Some(name))
-    } else if input_metadata.is_file() {
+    } else {
         let expected_name = if input.file_name().and_then(|name| name.to_str()) == Some("SKILL.md")
         {
             input
                 .parent()
                 .map(path_file_name)
                 .transpose()
-                .map_err(read_failed)?
+                .map_err(failed)?
         } else {
             None
         };
         (input.to_path_buf(), expected_name)
-    } else {
-        return Err(read_failed(format!(
-            "skill input is not a regular file or directory: {}",
-            input.display()
-        )));
     };
 
-    let text = read_cli_file(&skill_path, max_bytes, SymlinkPolicy::NoFollow)?;
-    Ok((text, expected_name, skill_path.display().to_string()))
+    let text = read_capped_file(&skill_path, max_bytes, SymlinkPolicy::NoFollow).map_err(failed)?;
+    Ok((text, expected_name, ValueSource::File(skill_path)))
 }
 
 #[cfg(feature = "skill")]
-fn path_file_name(path: &Path) -> Result<String, String> {
+fn inspecting(path: &Path, source: std::io::Error) -> FileError {
+    FileError::Io {
+        action: "inspect",
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+#[cfg(feature = "skill")]
+fn path_file_name(path: &Path) -> Result<String, FileError> {
     let resolved;
     let path = if path.file_name().is_some() {
         path
@@ -157,13 +164,16 @@ fn path_file_name(path: &Path) -> Result<String, String> {
         } else {
             path
         })
-        .map_err(|error| format!("failed to resolve directory {}: {error}", path.display()))?;
+        .map_err(|error| inspecting(path, error))?;
         &resolved
     };
     path.file_name()
         .and_then(|name| name.to_str())
         .map(str::to_string)
-        .ok_or_else(|| format!("path has no UTF-8 directory name: {}", path.display()))
+        .ok_or_else(|| {
+            let unnamed = std::io::Error::other("it has no UTF-8 directory name");
+            inspecting(path, unnamed)
+        })
 }
 #[cfg(all(test, feature = "skill"))]
 mod skill_tests {
@@ -175,7 +185,7 @@ mod skill_tests {
         let parsed = cli
             .resolve_from(["afdata", "skill", "validate", "skills/agent-first-data"])
             .unwrap();
-        let agent_first_data::CliOutcome::Run(invocation) = parsed else {
+        let agent_first_data::cli::CliOutcome::Run(invocation) = parsed else {
             panic!("expected a resolved skill validation");
         };
         assert_eq!(invocation.action_id(), "skill_validate");
@@ -197,7 +207,7 @@ mod skill_tests {
         let parsed = cli
             .resolve_from(["afdata", "skill", "status", "--scope", "workspace"])
             .unwrap();
-        let agent_first_data::CliOutcome::Run(invocation) = parsed else {
+        let agent_first_data::cli::CliOutcome::Run(invocation) = parsed else {
             panic!("expected a resolved skill status");
         };
         assert_eq!(invocation.combination_id(), "skill-status-standard");

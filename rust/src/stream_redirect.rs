@@ -4,7 +4,8 @@
 //! redirects stdout and/or stderr to caller-provided files without converting
 //! diagnostics such as Rust panic output into JSON.
 
-use std::ffi::{OsStr, OsString};
+use crate::file::{EntryKind, FileError, Unsupported};
+use crate::{ErrorBuilder, json_error};
 use std::fs::{File, OpenOptions};
 use std::io;
 #[cfg(unix)]
@@ -17,8 +18,8 @@ pub const STDOUT_FILE_ARG: &str = "--stdout-file";
 /// Canonical CLI argument for redirecting stderr.
 pub const STDERR_FILE_ARG: &str = "--stderr-file";
 
-/// Resolved process stream redirection configuration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Which process streams go to a file; none by default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StreamRedirectConfig {
     /// File receiving stdout bytes, if stdout redirection is enabled.
     pub stdout_file: Option<PathBuf>,
@@ -26,23 +27,92 @@ pub struct StreamRedirectConfig {
     pub stderr_file: Option<PathBuf>,
 }
 
-impl StreamRedirectConfig {
-    /// Build a config from explicit stdout/stderr file paths.
-    pub fn new(
-        stdout_file: Option<impl Into<PathBuf>>,
-        stderr_file: Option<impl Into<PathBuf>>,
-    ) -> io::Result<Option<Self>> {
-        let stdout_file = stdout_file.map(Into::into);
-        let stderr_file = stderr_file.map(Into::into);
-        validate_optional_file(STDOUT_FILE_ARG, stdout_file.as_deref())?;
-        validate_optional_file(STDERR_FILE_ARG, stderr_file.as_deref())?;
-        if stdout_file.is_none() && stderr_file.is_none() {
-            return Ok(None);
+/// A process stream that can go to a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirectedStream {
+    Stdout,
+    Stderr,
+}
+
+impl RedirectedStream {
+    /// The id of the argument that names this stream's file.
+    #[must_use]
+    pub const fn argument_id(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout_file",
+            Self::Stderr => "stderr_file",
         }
-        Ok(Some(Self {
-            stdout_file,
-            stderr_file,
-        }))
+    }
+}
+
+/// Why process streams could not be redirected. They are left as they were.
+#[derive(Debug)]
+pub enum StreamRedirectError {
+    /// The file for `stream` could not be opened for appending.
+    File {
+        stream: RedirectedStream,
+        error: FileError,
+    },
+    /// This process already redirects its streams.
+    AlreadyInstalled,
+    /// Streams are redirected on Unix only.
+    UnsupportedPlatform,
+    /// The system refused to exchange the descriptors.
+    Descriptor(io::Error),
+}
+
+impl StreamRedirectError {
+    /// The stable error code; that of a file is the one it has everywhere else.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::File { error, .. } => error.code(),
+            Self::AlreadyInstalled | Self::UnsupportedPlatform | Self::Descriptor(_) => {
+                "output_setup_failed"
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for StreamRedirectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File { error, .. } => error.fmt(f),
+            Self::AlreadyInstalled => f.write_str("stream redirection already installed"),
+            Self::UnsupportedPlatform => {
+                f.write_str("stream redirection is only supported on Unix platforms")
+            }
+            Self::Descriptor(error) => write!(f, "redirect the process streams: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StreamRedirectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::File { error, .. } => Some(error),
+            Self::Descriptor(error) => Some(error),
+            Self::AlreadyInstalled | Self::UnsupportedPlatform => None,
+        }
+    }
+}
+
+impl From<io::Error> for StreamRedirectError {
+    fn from(error: io::Error) -> Self {
+        Self::Descriptor(error)
+    }
+}
+
+/// The error event of a failed redirection. For a file it is that of the file,
+/// with `argument_id` saying which of the two it was.
+impl From<&StreamRedirectError> for ErrorBuilder {
+    fn from(error: &StreamRedirectError) -> Self {
+        match error {
+            StreamRedirectError::File { stream, error } => {
+                Self::from(error).field("argument_id", stream.argument_id().into())
+            }
+            _ => json_error(error.code(), &error.to_string()),
+        }
     }
 }
 
@@ -93,182 +163,80 @@ impl Drop for InstalledStreamRedirect {
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 
-/// Resolve raw CLI argv into a config (the single blessed entry).
+/// Install stdout/stderr redirection from a resolved [`crate::cli::OutputPlan`].
 ///
-/// This parser intentionally has no CLI-parser dependency so callers can install
-/// redirection before help/version handling emits early output. It recognizes
-/// `--stdout-file VALUE`, `--stdout-file=VALUE`, `--stderr-file VALUE`, and
-/// `--stderr-file=VALUE`. Pair it with [`install`] when you need the config
-/// first; otherwise use [`install_from_raw_args`] directly.
-pub fn config_from_raw_args<I, S>(args: I) -> io::Result<Option<StreamRedirectConfig>>
-where
-    I: IntoIterator<Item = S>,
-    S: Into<OsString>,
-{
-    let raw = parse_raw_args(args)?;
-    StreamRedirectConfig::new(raw.stdout_file, raw.stderr_file)
-}
-
-/// Install stdout/stderr redirection from raw CLI argv.
-pub fn install_from_raw_args<I, S>(args: I) -> io::Result<Option<InstalledStreamRedirect>>
-where
-    I: IntoIterator<Item = S>,
-    S: Into<OsString>,
-{
-    match config_from_raw_args(args)? {
-        Some(config) => install(&config).map(Some),
-        None => Ok(None),
-    }
-}
-
-/// Install stdout/stderr redirection from a resolved [`crate::OutputPlan`].
-///
-/// The registry-based counterpart to [`install_from_raw_args`], and the one to
-/// prefer when the application has a `CliSpec`: the plan already carries the
-/// file sinks, so this needs no second pass over argv. `install_from_raw_args`
-/// exists for applications that must install redirection *before* any parser
-/// runs, which a registry application does not.
+/// The registry has already judged the command line, so the plan carries the
+/// file sinks and nothing reads argv a second time.
 ///
 /// Returns `Ok(None)` when the plan names no file sink.
 #[cfg(feature = "cli")]
-pub fn install_from_plan(plan: &crate::OutputPlan) -> io::Result<Option<InstalledStreamRedirect>> {
-    let config = StreamRedirectConfig::new(
-        plan.stdout_file().map(std::path::Path::to_path_buf),
-        plan.stderr_file().map(std::path::Path::to_path_buf),
-    )?;
-    match config {
-        Some(config) => install(&config).map(Some),
-        None => Ok(None),
+pub fn install_from_plan(
+    plan: &crate::cli::OutputPlan,
+) -> Result<Option<InstalledStreamRedirect>, StreamRedirectError> {
+    let config = StreamRedirectConfig {
+        stdout_file: plan.stdout_file().map(Path::to_path_buf),
+        stderr_file: plan.stderr_file().map(Path::to_path_buf),
+    };
+    if config == StreamRedirectConfig::default() {
+        return Ok(None);
     }
+    install(&config).map(Some)
 }
 
 /// Install stdout/stderr redirection for a resolved config.
 #[cfg(unix)]
-pub fn install(config: &StreamRedirectConfig) -> io::Result<InstalledStreamRedirect> {
+pub fn install(
+    config: &StreamRedirectConfig,
+) -> Result<InstalledStreamRedirect, StreamRedirectError> {
     unix::install(config)
 }
 
 /// Install stdout/stderr redirection for a resolved config.
 #[cfg(not(unix))]
-pub fn install(config: &StreamRedirectConfig) -> io::Result<InstalledStreamRedirect> {
+pub fn install(
+    config: &StreamRedirectConfig,
+) -> Result<InstalledStreamRedirect, StreamRedirectError> {
     let _ = config;
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "stream redirection is only supported on Unix platforms",
-    ))
+    Err(StreamRedirectError::UnsupportedPlatform)
 }
 
-fn invalid_input(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-
-fn validate_optional_file(arg_name: &str, path: Option<&Path>) -> io::Result<()> {
-    let Some(path) = path else {
-        return Ok(());
-    };
-    if path.as_os_str() == OsStr::new("") {
-        return Err(invalid_input(&format!("{arg_name} must not be empty")));
-    }
-    Ok(())
-}
-
-// On non-Unix targets `install` returns Unsupported without ever calling this,
-// but it stays compiled so `File`/`OpenOptions` remain used there.
+// On non-Unix targets `install` returns before ever calling this, but it stays
+// compiled so `File`/`OpenOptions` remain used there.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn open_append(path: &Path) -> io::Result<File> {
+fn open_append(path: &Path) -> Result<File, FileError> {
+    let opening = |error| FileError::io("open", path, error);
+    let mut options = OpenOptions::new();
+    options.append(true);
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => match EntryKind::of(metadata.file_type()) {
+            EntryKind::File => {}
+            EntryKind::Symlink => return Err(FileError::unsupported(path, Unsupported::Symlink)),
+            EntryKind::Directory => {
+                return Err(FileError::unsupported(path, Unsupported::Directory));
+            }
+            EntryKind::Special => {
+                return Err(FileError::unsupported(path, Unsupported::SpecialFile));
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            options.create_new(true);
+        }
+        Err(error) => return Err(opening(error)),
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                let file_type = metadata.file_type();
-                if file_type.is_symlink() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "stream redirection target must not be a symbolic link",
-                    ));
-                }
-                if !file_type.is_file() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "stream redirection target must be a regular file",
-                    ));
-                }
-                OpenOptions::new()
-                    .append(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(path)
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => OpenOptions::new()
-                .append(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(path),
-            Err(err) => Err(err),
-        }
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    #[cfg(not(unix))]
-    {
-        OpenOptions::new().create(true).append(true).open(path)
-    }
-}
-
-#[derive(Debug, Default)]
-struct RawStreamRedirectArgs {
-    stdout_file: Option<PathBuf>,
-    stderr_file: Option<PathBuf>,
-}
-
-fn parse_raw_args<I, S>(args: I) -> io::Result<RawStreamRedirectArgs>
-where
-    I: IntoIterator<Item = S>,
-    S: Into<OsString>,
-{
-    let mut parsed = RawStreamRedirectArgs::default();
-    let mut iter = args.into_iter().map(Into::into).peekable();
-
-    while let Some(arg) = iter.next() {
-        if arg == OsStr::new("--") {
-            break;
-        }
-        let Some(arg_str) = arg.to_str() else {
-            continue;
-        };
-
-        if arg_str == STDOUT_FILE_ARG {
-            parsed.stdout_file = Some(PathBuf::from(take_raw_value(&mut iter, STDOUT_FILE_ARG)?));
-        } else if let Some(value) = arg_str.strip_prefix("--stdout-file=") {
-            parsed.stdout_file = Some(PathBuf::from(value));
-        } else if arg_str == STDERR_FILE_ARG {
-            parsed.stderr_file = Some(PathBuf::from(take_raw_value(&mut iter, STDERR_FILE_ARG)?));
-        } else if let Some(value) = arg_str.strip_prefix("--stderr-file=") {
-            parsed.stderr_file = Some(PathBuf::from(value));
-        }
-    }
-
-    Ok(parsed)
-}
-
-fn take_raw_value<I>(iter: &mut std::iter::Peekable<I>, arg_name: &str) -> io::Result<OsString>
-where
-    I: Iterator<Item = OsString>,
-{
-    let Some(value) = iter.next() else {
-        return Err(invalid_input(&format!("{arg_name} requires a value")));
-    };
-    if value
-        .to_str()
-        .is_some_and(|value| value.starts_with("--") && value != "--")
-    {
-        return Err(invalid_input(&format!("{arg_name} requires a value")));
-    }
-    Ok(value)
+    options.open(path).map_err(opening)
 }
 
 #[cfg(unix)]
 mod unix {
-    use super::{InstalledStreamRedirect, PathBuf, StreamRedirectConfig, Write, io, open_append};
+    use super::{
+        InstalledStreamRedirect, PathBuf, RedirectedStream, StreamRedirectConfig,
+        StreamRedirectError, Write, io, open_append,
+    };
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -277,15 +245,12 @@ mod unix {
 
     static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-    pub(super) fn install(config: &StreamRedirectConfig) -> io::Result<InstalledStreamRedirect> {
+    pub(super) fn install(
+        config: &StreamRedirectConfig,
+    ) -> Result<InstalledStreamRedirect, StreamRedirectError> {
         INSTALLED
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "stream redirection already installed",
-                )
-            })?;
+            .map_err(|_| StreamRedirectError::AlreadyInstalled)?;
 
         match install_once(config) {
             Ok(installed) => Ok(installed),
@@ -296,15 +261,17 @@ mod unix {
         }
     }
 
-    fn install_once(config: &StreamRedirectConfig) -> io::Result<InstalledStreamRedirect> {
+    fn install_once(
+        config: &StreamRedirectConfig,
+    ) -> Result<InstalledStreamRedirect, StreamRedirectError> {
         let mut stdout_target = prepare_target(
             STDOUT_FD,
-            super::STDOUT_FILE_ARG,
+            RedirectedStream::Stdout,
             config.stdout_file.as_ref(),
         )?;
         let mut stderr_target = prepare_target(
             STDERR_FD,
-            super::STDERR_FILE_ARG,
+            RedirectedStream::Stderr,
             config.stderr_file.as_ref(),
         )?;
 
@@ -319,7 +286,7 @@ mod unix {
             if let Some(stdout_target) = &stdout_target {
                 let _ = redirect_fd(STDOUT_FD, stdout_target.restore.as_raw_fd());
             }
-            return Err(err);
+            return Err(err.into());
         }
 
         Ok(InstalledStreamRedirect {
@@ -335,20 +302,16 @@ mod unix {
         restore: OwnedFd,
     }
 
-    /// Open the sink for `arg_name`. A failure names the flag and the path:
-    /// an OS error alone ("No such file or directory") does not say which of
-    /// two sinks failed, nor where it was looked for.
     fn prepare_target(
         target_fd: RawFd,
-        arg_name: &str,
+        stream: RedirectedStream,
         path: Option<&PathBuf>,
-    ) -> io::Result<Option<PreparedTarget>> {
+    ) -> Result<Option<PreparedTarget>, StreamRedirectError> {
         let Some(path) = path else {
             return Ok(None);
         };
-        let file = open_append(path).map_err(|err| {
-            io::Error::new(err.kind(), format!("{arg_name} {}: {err}", path.display()))
-        })?;
+        let file =
+            open_append(path).map_err(|error| StreamRedirectError::File { stream, error })?;
         let restore = dup_fd(target_fd)?;
         Ok(Some(PreparedTarget { file, restore }))
     }
@@ -404,116 +367,27 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    /// Test helper: resolve a config from explicit paths and install it, the
-    /// path-based install the public surface no longer exposes as its own
-    /// function (callers now build a `StreamRedirectConfig` or use raw argv).
+    /// Test helper: install a redirection to explicit paths.
     #[cfg(unix)]
     fn install_paths(
-        stdout_file_arg: Option<PathBuf>,
-        stderr_file_arg: Option<PathBuf>,
-    ) -> io::Result<Option<InstalledStreamRedirect>> {
-        match StreamRedirectConfig::new(stdout_file_arg, stderr_file_arg)? {
-            Some(config) => install(&config).map(Some),
-            None => Ok(None),
-        }
-    }
-
-    #[test]
-    fn config_builds_optional_paths() {
-        let config =
-            StreamRedirectConfig::new(Some("/tmp/afdata-out.jsonl"), Some("/tmp/afdata.err"))
-                .expect("valid config")
-                .expect("redirection should be enabled");
-        assert_eq!(
-            config.stdout_file,
-            Some(PathBuf::from("/tmp/afdata-out.jsonl"))
-        );
-        assert_eq!(config.stderr_file, Some(PathBuf::from("/tmp/afdata.err")));
-    }
-
-    #[test]
-    fn config_without_files_disables_redirection() {
-        let config = StreamRedirectConfig::new(None::<PathBuf>, None::<PathBuf>)
-            .expect("valid empty config");
-        assert_eq!(config, None);
-    }
-
-    #[test]
-    fn raw_args_support_space_separated_values() {
-        let config = config_from_raw_args([
-            "agent-cli",
-            "--stdout-file",
-            "/tmp/agent-cli.out",
-            "--stderr-file",
-            "/tmp/agent-cli.err",
-            "ping",
-        ])
-        .expect("valid raw args")
-        .expect("stream redirection should be enabled");
-        assert_eq!(
-            config.stdout_file,
-            Some(PathBuf::from("/tmp/agent-cli.out"))
-        );
-        assert_eq!(
-            config.stderr_file,
-            Some(PathBuf::from("/tmp/agent-cli.err"))
-        );
-    }
-
-    #[test]
-    fn raw_args_support_equals_values() {
-        let config = config_from_raw_args([
-            "agent-cli",
-            "--stdout-file=/tmp/agent-cli.out",
-            "--stderr-file=/tmp/agent-cli.err",
-            "ping",
-        ])
-        .expect("valid raw args")
-        .expect("stream redirection should be enabled");
-        assert_eq!(
-            config.stdout_file,
-            Some(PathBuf::from("/tmp/agent-cli.out"))
-        );
-        assert_eq!(
-            config.stderr_file,
-            Some(PathBuf::from("/tmp/agent-cli.err"))
-        );
-    }
-
-    #[test]
-    fn raw_args_accept_single_stream() {
-        let config = config_from_raw_args(["agent-cli", "--stderr-file", "/tmp/agent-cli.err"])
-            .expect("valid raw args")
-            .expect("stderr-only redirection should be enabled");
-        assert_eq!(config.stdout_file, None);
-        assert_eq!(
-            config.stderr_file,
-            Some(PathBuf::from("/tmp/agent-cli.err"))
-        );
-    }
-
-    #[test]
-    fn raw_args_reject_missing_values() {
-        assert!(config_from_raw_args(["agent-cli", "--stdout-file"]).is_err());
-        assert!(config_from_raw_args(["agent-cli", "--stderr-file", "--help"]).is_err());
-    }
-
-    #[test]
-    fn raw_args_disable_redirection_without_file_flags() {
-        assert_eq!(
-            config_from_raw_args(["agent-cli", "ping"]).expect("valid raw args without file flags"),
-            None
-        );
+        stdout_file: Option<PathBuf>,
+        stderr_file: Option<PathBuf>,
+    ) -> Result<InstalledStreamRedirect, StreamRedirectError> {
+        install(&StreamRedirectConfig {
+            stdout_file,
+            stderr_file,
+        })
     }
 
     #[cfg(not(unix))]
     #[test]
     fn install_reports_unsupported_on_non_unix() {
-        let config = StreamRedirectConfig::new(Some("stdout.log"), None::<PathBuf>)
-            .expect("valid config")
-            .expect("redirection should be enabled");
+        let config = StreamRedirectConfig {
+            stdout_file: Some(PathBuf::from("stdout.log")),
+            stderr_file: None,
+        };
         let err = install(&config).expect_err("non-unix install must be unsupported");
-        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(matches!(err, StreamRedirectError::UnsupportedPlatform));
         assert!(err.to_string().contains("only supported on Unix"));
     }
 
@@ -580,11 +454,19 @@ mod tests {
         fs::write(&real_file, "").expect("create real file");
         symlink(&real_file, &symlink_file).expect("create symlink");
 
-        let err = install_paths(Some(symlink_file), None::<PathBuf>)
-            .expect_err("symlink target must be rejected");
+        let err =
+            install_paths(Some(symlink_file), None).expect_err("symlink target must be rejected");
         assert!(
-            err.to_string().contains("symbolic link")
-                || err.to_string().contains("Too many levels"),
+            matches!(
+                err,
+                StreamRedirectError::File {
+                    stream: RedirectedStream::Stdout,
+                    error: FileError::Unsupported {
+                        reason: Unsupported::Symlink,
+                        ..
+                    }
+                }
+            ),
             "{err}"
         );
         let _ = fs::remove_dir_all(dir);
@@ -683,9 +565,8 @@ mod tests {
             PathBuf::from(env::var_os("AFDATA_STREAM_REDIRECT_STDOUT").expect("stdout path"));
         let stderr_file =
             PathBuf::from(env::var_os("AFDATA_STREAM_REDIRECT_STDERR").expect("stderr path"));
-        let _redirect = install_paths(Some(stdout_file), Some(stderr_file))
-            .expect("install stream redirect")
-            .expect("stream redirect enabled");
+        let _redirect =
+            install_paths(Some(stdout_file), Some(stderr_file)).expect("install stream redirect");
         io::stdout()
             .write_all(b"stdout bytes\n")
             .expect("write stdout bytes");
@@ -702,9 +583,7 @@ mod tests {
         }
         let stdout_file =
             PathBuf::from(env::var_os("AFDATA_STREAM_REDIRECT_STDOUT").expect("stdout path"));
-        let redirect = install_paths(Some(stdout_file), None::<PathBuf>)
-            .expect("install stream redirect")
-            .expect("stream redirect enabled");
+        let redirect = install_paths(Some(stdout_file), None).expect("install stream redirect");
         io::stdout()
             .write_all(b"redirected before drop\n")
             .expect("write redirected stdout bytes");
@@ -725,25 +604,21 @@ mod tests {
             PathBuf::from(env::var_os("AFDATA_STREAM_REDIRECT_STDOUT").expect("stdout path"));
         let stderr_file =
             PathBuf::from(env::var_os("AFDATA_STREAM_REDIRECT_STDERR").expect("stderr path"));
-        let first = install_paths(Some(stdout_file), None::<PathBuf>)
-            .expect("install first stream redirect")
-            .expect("first stream redirect enabled");
+        let first = install_paths(Some(stdout_file), None).expect("install first stream redirect");
         io::stdout()
             .write_all(b"first redirect still usable\n")
             .expect("write first redirected stdout bytes");
 
-        let err = install_paths(None::<PathBuf>, Some(stderr_file.clone()))
+        let err = install_paths(None, Some(stderr_file.clone()))
             .expect_err("second install must report an active redirect");
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert!(
-            err.to_string().contains("already installed"),
-            "unexpected error message: {err}"
+            matches!(err, StreamRedirectError::AlreadyInstalled),
+            "{err}"
         );
 
         drop(first);
-        let second = install_paths(None::<PathBuf>, Some(stderr_file))
-            .expect("install second stream redirect after drop")
-            .expect("second stream redirect enabled");
+        let second = install_paths(None, Some(stderr_file))
+            .expect("install second stream redirect after drop");
         io::stderr()
             .write_all(b"stderr after reinstall\n")
             .expect("write reinstalled stderr bytes");

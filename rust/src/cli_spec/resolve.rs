@@ -1,20 +1,63 @@
 use super::error::{
     InvocationReadError, InvocationReadProblem, duplicate_error, invalid_value, missing_value,
 };
-use super::help::{HelpCatalog, argument_key, combination_usage};
+use super::help::{argument_key, combination_usage};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Validated registry used for resolution and help generation.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct BuiltCliSpec {
     pub(super) spec: CliSpec,
     pub(super) hidden_help_defaults: BTreeMap<Vec<String>, BTreeSet<String>>,
+    pub(super) value_contract: Option<ValueContract>,
+}
+
+/// Two registries are equal when they declare the same thing. The value
+/// contract is how a host reads a declaration, not part of one.
+impl PartialEq for BuiltCliSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.spec == other.spec && self.hidden_help_defaults == other.hidden_help_defaults
+    }
 }
 
 impl BuiltCliSpec {
+    /// Hold every value to `contract`: those argv supplies, and those the
+    /// registry itself declares, which are checked now.
+    pub(crate) fn hold_values_to(&mut self, contract: ValueContract) -> Result<(), CliSpecError> {
+        for argument in self.spec.commands.iter().flat_map(|c| &c.arguments) {
+            let declared = match &argument.value_type {
+                ArgValueType::Enum { values } => {
+                    values.iter().cloned().map(CliValue::String).collect()
+                }
+                ArgValueType::Integer { range: Some(range) } => range.map(CliValue::Integer).into(),
+                ArgValueType::Number { range: Some(range) } => range.map(CliValue::Number).into(),
+                _ => Vec::new(),
+            };
+            for value in argument.default.iter().cloned().chain(declared) {
+                if let Some(requirement) = (contract.unmet)(argument, &value) {
+                    return Err(CliSpecError::new(
+                        "value_contradicts_name",
+                        format!(
+                            "a value declared for `{}` {requirement}",
+                            argument.argument_id
+                        ),
+                    ));
+                }
+            }
+        }
+        self.value_contract = Some(contract);
+        Ok(())
+    }
+
+    fn synthetic_value(&self, argument: &ArgSpec) -> String {
+        self.value_contract
+            .and_then(|contract| (contract.example)(argument))
+            .unwrap_or_else(|| synthetic_value(argument))
+    }
+
     pub(crate) fn hide_help_defaults(&mut self, hide: impl Fn(&ArgSpec) -> bool) {
         self.hidden_help_defaults = self
             .spec
@@ -51,6 +94,31 @@ impl BuiltCliSpec {
     pub fn synthetic_invocations(&self) -> Vec<SyntheticInvocation> {
         let mut fixtures = Vec::new();
         for command in &self.spec.commands {
+            // A descriptor is read once, so each option that takes one gets its
+            // own, counted from the lowest it allows.
+            let descriptors: Vec<&str> = command
+                .arguments
+                .iter()
+                .filter(|argument| {
+                    argument
+                        .source
+                        .as_ref()
+                        .is_some_and(|binding| binding.channel == SourceChannel::Fd)
+                })
+                .map(|argument| argument.argument_id.as_str())
+                .collect();
+            let example = |argument: &ArgSpec| {
+                let position = descriptors
+                    .iter()
+                    .position(|id| *id == argument.argument_id);
+                match (position, &argument.value_type) {
+                    (Some(position), ArgValueType::Integer { range }) => {
+                        let [lowest, _] = range.unwrap_or([3, 0]);
+                        (lowest + position as i64).to_string()
+                    }
+                    _ => self.synthetic_value(argument),
+                }
+            };
             for combination in &command.combinations {
                 let mut variants = vec![vec![self.spec.name.clone()]];
                 for part in &command.command_path {
@@ -67,7 +135,7 @@ impl BuiltCliSpec {
                             .iter()
                             .any(|id| id == &argument.argument_id)
                         {
-                            vec![synthetic_value(argument)]
+                            vec![example(argument)]
                         } else {
                             continue;
                         };
@@ -83,15 +151,17 @@ impl BuiltCliSpec {
                 }
                 for group in combination.groups.iter().filter(|group| group.required) {
                     for argument in group
-                        .key
-                        .iter()
+                        .keys
+                        .first()
+                        .into_iter()
                         .chain(group.members.first())
                         .filter_map(|id| {
                             command.arguments.iter().find(|arg| arg.argument_id == *id)
                         })
                     {
                         for argv in &mut variants {
-                            append_synthetic_argument(argv, argument, &synthetic_value(argument));
+                            let value = example(argument);
+                            append_synthetic_argument(argv, argument, &value);
                         }
                     }
                 }
@@ -111,13 +181,13 @@ impl BuiltCliSpec {
     /// tooling — an offline reference renderer, for example — needs the whole
     /// registry, and this is how it consumes it without a full-spec dump on
     /// the agent's discovery path.
-    pub fn help(&self, command_path: &[String]) -> Option<CliHelpV2> {
+    pub fn help(&self, command_path: &[String]) -> Option<CliHelp> {
         let command = self
             .spec
             .commands
             .iter()
             .find(|candidate| candidate.command_path == command_path)?;
-        Some(self.help_catalog(command, true).into_help_model())
+        Some(self.help_model(command, true))
     }
 
     /// Check exact action coverage and return an executable binding.
@@ -160,29 +230,48 @@ impl BuiltCliSpec {
 
     fn resolve_os(&self, raw: &[OsString]) -> Result<CliOutcome, CliError> {
         let mut utf8 = Vec::with_capacity(raw.len());
-        for token in raw {
+        for (index, token) in raw.iter().enumerate() {
             let Some(token) = token.to_str() else {
-                return Err(CliError::new(
+                let error = CliError::new(
                     CliErrorRule::InvalidUtf8,
                     self.spec.name.clone(),
                     "argv contains a token that is not valid UTF-8",
-                ));
+                );
+                // The program name is no argument.
+                return Err(match index.checked_sub(1) {
+                    Some(index) => error.at(index),
+                    None => error,
+                });
             };
             utf8.push(token.to_string());
         }
         let argv = if utf8.is_empty() { &[][..] } else { &utf8[1..] };
         let (command, consumed) = self.select_command(argv)?;
         let command_path = self.display_command_path(command);
+        let mut index = 0;
         let parsed = tokenize(
             command,
             &argv[consumed..],
+            &mut index,
             &command_path,
             &self.spec.commands,
-        )?;
+            self.value_contract,
+        )
+        .map_err(|error| error.at(consumed + index))?;
 
         if parsed.control_count() > 0 {
             if parsed.control_count() != 1 || !parsed.application_values.is_empty() {
-                return Err(CliError::unregistered(command_path));
+                let control = if parsed.help {
+                    "--help"
+                } else if parsed.version {
+                    "--version"
+                } else {
+                    "--docs"
+                };
+                return Err(CliError::unregistered(
+                    command_path,
+                    format!("{control} cannot be combined with other arguments"),
+                ));
             }
             // `--docs` renders the whole registry, which is raw bytes, not
             // protocol events. It therefore gets its own contract instead of
@@ -194,7 +283,7 @@ impl BuiltCliSpec {
                 // one, `tokenize` bound the token to that argument and never
                 // set this flag at all.
                 if !command.command_path.is_empty() {
-                    return Err(CliError::unregistered(command_path));
+                    return Err(root_only(command_path, "--docs"));
                 }
                 let contract = OutputSpec::raw()
                     .file_sinks(self.spec.lifecycle_output.file_sinks_ref().to_vec());
@@ -208,17 +297,24 @@ impl BuiltCliSpec {
                 resolve_output(&self.spec.lifecycle_output, &parsed.output, &command_path)?;
             if parsed.help {
                 return Ok(CliOutcome::Help(ResolvedHelp {
-                    model: self.help_catalog(command, true).into_help_model(),
+                    model: self.help_model(command, true),
                     output,
                 }));
             }
             if parsed.version {
+                let Some(version) = self.spec.version.clone() else {
+                    return Err(CliError::new(
+                        CliErrorRule::UnknownArgument,
+                        command_path,
+                        "this program declares no version",
+                    ));
+                };
                 if !command.command_path.is_empty() {
-                    return Err(CliError::unregistered(command_path));
+                    return Err(root_only(command_path, "--version"));
                 }
                 return Ok(CliOutcome::Version(ResolvedVersion {
                     name: self.spec.name.clone(),
-                    version: self.spec.version.clone(),
+                    version,
                     display_name: self.spec.display_name.clone(),
                     build: self.spec.build.clone(),
                     output,
@@ -226,6 +322,9 @@ impl BuiltCliSpec {
             }
         }
 
+        if command.combinations.is_empty() {
+            return Err(CliError::subcommand_required(command_path));
+        }
         let matching: Vec<&Combination> = command
             .combinations
             .iter()
@@ -239,12 +338,8 @@ impl BuiltCliSpec {
                     .then(|| group_violation(command, combination, &parsed))
                     .flatten()
             });
-            return Err(match broken {
-                Some(reason) => {
-                    CliError::new(CliErrorRule::UnregisteredCombination, command_path, reason)
-                }
-                None => CliError::unregistered(command_path),
-            });
+            let reason = broken.unwrap_or_else(|| mismatch(command, &parsed));
+            return Err(CliError::unregistered(command_path, reason));
         };
         if matching.len() != 1 {
             return Err(CliError::new(
@@ -253,6 +348,7 @@ impl BuiltCliSpec {
                 "arguments match more than one registered CLI combination",
             ));
         }
+        refuse_shared_stream(command, &parsed, &command_path)?;
         let output = resolve_output(&combination.output, &parsed.output, &command_path)?;
         let projected = project_values(command, combination, &parsed);
         Ok(CliOutcome::Run(ResolvedInvocation {
@@ -293,15 +389,17 @@ impl BuiltCliSpec {
                     CliErrorRule::UnknownCommand,
                     self.display_command_path(command),
                     "unknown command",
-                ));
+                )
+                .at(command.command_path.len()));
             }
             return Ok((command, command.command_path.len()));
         }
-        Err(CliError::new(
+        let error = CliError::new(
             CliErrorRule::UnknownCommand,
             self.spec.name.clone(),
             "unknown command",
-        ))
+        );
+        Err(if argv.is_empty() { error } else { error.at(0) })
     }
 
     fn display_command_path(&self, command: &CommandSpec) -> String {
@@ -329,15 +427,10 @@ impl BuiltCliSpec {
             .collect()
     }
 
-    pub(crate) fn help_catalog(
-        &self,
-        command: &CommandSpec,
-        include_output_usage: bool,
-    ) -> HelpCatalog {
+    pub(crate) fn help_model(&self, command: &CommandSpec, include_output_usage: bool) -> CliHelp {
         let command_path = self.display_command_path(command);
         let mut shapes = Vec::new();
         let mut notes = BTreeMap::new();
-        let mut shape_defaults = Vec::new();
         let hidden_defaults = self.hidden_help_defaults.get(&command.command_path);
         for combination in &command.combinations {
             let (usage, shape_notes, defaults) = combination_usage(
@@ -357,26 +450,27 @@ impl BuiltCliSpec {
                     combination.about.clone()
                 },
                 usage,
+                defaults,
             });
             notes.extend(shape_notes);
-            shape_defaults.push(defaults);
         }
-        let defaults: BTreeMap<_, _> = shape_defaults
+        // What every shape says is said once, for the command.
+        let mut defaults = shapes
             .first()
-            .into_iter()
-            .flatten()
-            .filter(|(name, value)| {
-                shape_defaults
-                    .iter()
-                    .all(|defaults| defaults.get(*name) == Some(*value))
-            })
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
-        for specific in &mut shape_defaults {
-            specific.retain(|name, _| !defaults.contains_key(name));
+            .map(|shape: &CliShape| shape.defaults.clone())
+            .unwrap_or_default();
+        defaults.retain(|name, value| {
+            shapes
+                .iter()
+                .all(|shape| shape.defaults.get(name) == Some(&*value))
+        });
+        for shape in &mut shapes {
+            shape
+                .defaults
+                .retain(|name, _| !defaults.contains_key(name));
         }
-        let model = CliHelpV2 {
-            schema: "cli-help-v2".to_string(),
+        CliHelp {
+            schema: CLI_HELP_SCHEMA.to_string(),
             command_path,
             // The root command has no description of its own — the registry's
             // does double duty, and without this fallback an agent's first
@@ -392,10 +486,6 @@ impl BuiltCliSpec {
             subcommands: self.child_help_commands(command),
             notes,
             defaults,
-        };
-        HelpCatalog {
-            model,
-            shape_defaults,
         }
     }
 }
@@ -639,7 +729,7 @@ pub struct Occurrence<'a> {
 }
 
 /// What the matched combination declares about one argument id.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct DeclaredArgument {
     pub(super) value_type: ArgValueType,
     pub(super) repeatable: bool,
@@ -651,8 +741,8 @@ pub(super) struct DeclaredArgument {
 pub(super) enum InvocationValue {
     Bool(bool),
     String(String),
-    I64(i64),
-    FiniteF64(f64),
+    Integer(i64),
+    Number(f64),
     Json(String),
     List(Vec<InvocationValue>),
 }
@@ -674,14 +764,16 @@ impl InvocationValue {
 
     fn as_i64(&self) -> Option<i64> {
         match self {
-            Self::I64(value) => Some(*value),
+            Self::Integer(value) => Some(*value),
             _ => None,
         }
     }
 
     fn as_f64(&self) -> Option<f64> {
         match self {
-            Self::FiniteF64(value) => Some(*value),
+            Self::Number(value) => Some(*value),
+            // A default a registry spells without a fraction.
+            Self::Integer(value) => Some(*value as f64),
             _ => None,
         }
     }
@@ -707,20 +799,76 @@ impl From<CliValue> for InvocationValue {
         match value {
             CliValue::Bool(value) => Self::Bool(value),
             CliValue::String(value) => Self::String(value),
-            CliValue::I64(value) => Self::I64(value),
-            CliValue::FiniteF64(value) => Self::FiniteF64(value),
+            CliValue::Integer(value) => Self::Integer(value),
+            CliValue::Number(value) => Self::Number(value),
             CliValue::Json(value) => Self::Json(value),
             CliValue::List(items) => Self::List(items.into_iter().map(Self::from).collect()),
         }
     }
 }
 
-/// The value types a text read accepts: every type whose value is a string.
-const TEXT_TYPES: &[ArgValueType] = &[ArgValueType::String, ArgValueType::Enum, ArgValueType::Uuid];
+impl From<&InvocationValue> for CliValue {
+    fn from(value: &InvocationValue) -> Self {
+        match value {
+            InvocationValue::Bool(value) => Self::Bool(*value),
+            InvocationValue::String(value) => Self::String(value.clone()),
+            InvocationValue::Integer(value) => Self::Integer(*value),
+            InvocationValue::Number(value) => Self::Number(*value),
+            InvocationValue::Json(value) => Self::Json(value.clone()),
+            InvocationValue::List(items) => Self::List(items.iter().map(Self::from).collect()),
+        }
+    }
+}
+
+/// Whether a typed read accepts an argument's declared type.
+type Accepts = fn(&ArgValueType) -> bool;
+
+/// Every type whose value is a string.
+const TEXT: Accepts = |ty| matches!(ty, ArgValueType::String { .. } | ArgValueType::Enum { .. });
+const FLAG: Accepts = |ty| matches!(ty, ArgValueType::Flag);
+const JSON: Accepts = |ty| matches!(ty, ArgValueType::Json);
+const INTEGER: Accepts = |ty| matches!(ty, ArgValueType::Integer { .. });
+const NUMBER: Accepts = |ty| matches!(ty, ArgValueType::Number { .. });
 
 impl ResolvedInvocation {
     pub fn command_path(&self) -> &[String] {
         &self.command_path
+    }
+
+    /// Every value the matched combination supplies, defaults included, for
+    /// handing the whole invocation to a program outside this process. A
+    /// handler reads through the typed accessors instead. A
+    /// [wide integer](ArgValueType::Integer) is a decimal string here.
+    pub fn values(&self) -> BTreeMap<String, CliValue> {
+        self.values
+            .iter()
+            .map(|(id, value)| (id.clone(), self.outside(id, value)))
+            .collect()
+    }
+
+    /// A value as a program outside this process reads it.
+    fn outside(&self, argument_id: &str, value: &InvocationValue) -> CliValue {
+        let value = CliValue::from(value);
+        match self.declared.get(argument_id) {
+            Some(declared) => declared.value_type.written(value),
+            None => value,
+        }
+    }
+
+    /// Each argument the caller typed, one entry per occurrence in command-line
+    /// order. The companion of [`values`](Self::values): order and explicitness
+    /// are what a map of values cannot say.
+    pub fn given(&self) -> Vec<(&str, CliValue)> {
+        self.argument_order
+            .iter()
+            .filter_map(|(id, position)| {
+                let value = match self.values.get(id)? {
+                    InvocationValue::List(items) => items.get(*position)?,
+                    value => value,
+                };
+                Some((id.as_str(), self.outside(id, value)))
+            })
+            .collect()
     }
 
     pub fn action_id(&self) -> &str {
@@ -751,26 +899,26 @@ impl ResolvedInvocation {
         self.declared.contains_key(argument_id)
     }
 
-    /// A string, enum or UUID value the combination always supplies: required,
-    /// fixed, or defaulted.
+    /// A string or enum value the combination always supplies: required, fixed,
+    /// or defaulted.
     pub fn text(&self, argument_id: &str) -> Result<&str, InvocationReadError> {
-        let value = self.single(argument_id, TEXT_TYPES, "text")?;
+        let value = self.single(argument_id, TEXT, "text")?;
         self.required_value(argument_id, value, "text")?
             .as_str()
             .ok_or_else(|| self.refuse(argument_id, "text", InvocationReadProblem::WrongType))
     }
 
-    /// A string, enum or UUID value the caller may omit.
+    /// A string or enum value the caller may omit.
     pub fn optional_text(&self, argument_id: &str) -> Result<Option<&str>, InvocationReadError> {
         Ok(self
-            .single(argument_id, TEXT_TYPES, "optional text")?
+            .single(argument_id, TEXT, "optional text")?
             .and_then(InvocationValue::as_str))
     }
 
-    /// Every value of a repeatable string, enum or UUID argument, in argv order.
+    /// Every value of a repeatable string or enum argument, in argv order.
     pub fn texts(&self, argument_id: &str) -> Result<Vec<&str>, InvocationReadError> {
         Ok(self
-            .list(argument_id, TEXT_TYPES, "repeated text")?
+            .list(argument_id, TEXT, "repeated text")?
             .iter()
             .filter_map(InvocationValue::as_str)
             .collect())
@@ -806,13 +954,13 @@ impl ResolvedInvocation {
     /// Whether a flag was given. An absent flag the combination declares is a
     /// legitimate `false`; an undeclared one is a read error, never `false`.
     pub fn flag(&self, argument_id: &str) -> Result<bool, InvocationReadError> {
-        let value = self.single(argument_id, &[ArgValueType::Flag], "flag")?;
+        let value = self.single(argument_id, FLAG, "flag")?;
         Ok(value.and_then(InvocationValue::as_bool).unwrap_or(false))
     }
 
     /// The raw source text of a `json` argument the combination always supplies.
     pub fn json_text(&self, argument_id: &str) -> Result<&str, InvocationReadError> {
-        let value = self.single(argument_id, &[ArgValueType::Json], "json text")?;
+        let value = self.single(argument_id, JSON, "json text")?;
         self.required_value(argument_id, value, "json text")?
             .as_json_str()
             .ok_or_else(|| self.refuse(argument_id, "json text", InvocationReadProblem::WrongType))
@@ -824,18 +972,18 @@ impl ResolvedInvocation {
         argument_id: &str,
     ) -> Result<Option<&str>, InvocationReadError> {
         Ok(self
-            .single(argument_id, &[ArgValueType::Json], "optional json text")?
+            .single(argument_id, JSON, "optional json text")?
             .and_then(InvocationValue::as_json_str))
     }
 
     /// An `i64` argument converted to the integer type the handler works in.
     ///
     /// A value that does not fit `T` is a read error: the registry's
-    /// [`ArgSpec::range`] is where the bound belongs, so the caller gets a
+    /// [`ArgSpec::integer_in`] is where the bound belongs, so the caller gets a
     /// usage error at exit 2 instead of a handler-side check.
     pub fn integer<T: TryFrom<i64>>(&self, argument_id: &str) -> Result<T, InvocationReadError> {
         let expected = integer_read("integer", std::any::type_name::<T>());
-        let value = self.single(argument_id, &[ArgValueType::I64], &expected)?;
+        let value = self.single(argument_id, INTEGER, &expected)?;
         let number = self
             .required_value(argument_id, value, &expected)?
             .as_i64()
@@ -844,14 +992,14 @@ impl ResolvedInvocation {
             .map_err(|_| self.refuse(argument_id, &expected, InvocationReadProblem::OutOfRange))
     }
 
-    /// An `i64` argument the caller may omit, converted as [`integer`](Self::integer).
+    /// An integer argument the caller may omit, converted as [`integer`](Self::integer).
     pub fn optional_integer<T: TryFrom<i64>>(
         &self,
         argument_id: &str,
     ) -> Result<Option<T>, InvocationReadError> {
         let expected = integer_read("optional integer", std::any::type_name::<T>());
         let Some(number) = self
-            .single(argument_id, &[ArgValueType::I64], &expected)?
+            .single(argument_id, INTEGER, &expected)?
             .and_then(InvocationValue::as_i64)
         else {
             return Ok(None);
@@ -861,14 +1009,14 @@ impl ResolvedInvocation {
             .map_err(|_| self.refuse(argument_id, &expected, InvocationReadProblem::OutOfRange))
     }
 
-    /// Every value of a repeatable `i64` argument, each converted as
+    /// Every value of a repeatable integer argument, each converted as
     /// [`integer`](Self::integer).
     pub fn integers<T: TryFrom<i64>>(
         &self,
         argument_id: &str,
     ) -> Result<Vec<T>, InvocationReadError> {
         let expected = integer_read("repeated integers", std::any::type_name::<T>());
-        self.list(argument_id, &[ArgValueType::I64], &expected)?
+        self.list(argument_id, INTEGER, &expected)?
             .iter()
             .filter_map(InvocationValue::as_i64)
             .map(|number| {
@@ -879,70 +1027,25 @@ impl ResolvedInvocation {
             .collect()
     }
 
-    /// A finite `f64` argument the combination always supplies.
+    /// A number argument the combination always supplies.
     pub fn number(&self, argument_id: &str) -> Result<f64, InvocationReadError> {
-        let value = self.single(argument_id, &[ArgValueType::FiniteF64], "number")?;
+        let value = self.single(argument_id, NUMBER, "number")?;
         self.required_value(argument_id, value, "number")?
             .as_f64()
             .ok_or_else(|| self.refuse(argument_id, "number", InvocationReadProblem::WrongType))
     }
 
-    /// A finite `f64` argument the caller may omit.
+    /// A number argument the caller may omit.
     pub fn optional_number(&self, argument_id: &str) -> Result<Option<f64>, InvocationReadError> {
         Ok(self
-            .single(argument_id, &[ArgValueType::FiniteF64], "optional number")?
+            .single(argument_id, NUMBER, "optional number")?
             .and_then(InvocationValue::as_f64))
     }
 
-    /// A `KEY=VALUE` argument the combination always supplies, split at the
-    /// first `=`.
-    pub fn key_value(&self, argument_id: &str) -> Result<(&str, &str), InvocationReadError> {
-        let value = self.single(argument_id, &[ArgValueType::KeyValue], "key-value pair")?;
-        self.required_value(argument_id, value, "key-value pair")?
-            .as_str()
-            .and_then(split_pair)
-            .ok_or_else(|| {
-                self.refuse(
-                    argument_id,
-                    "key-value pair",
-                    InvocationReadProblem::WrongType,
-                )
-            })
-    }
-
-    /// A `KEY=VALUE` argument the caller may omit.
-    pub fn optional_key_value(
-        &self,
-        argument_id: &str,
-    ) -> Result<Option<(&str, &str)>, InvocationReadError> {
-        Ok(self
-            .single(
-                argument_id,
-                &[ArgValueType::KeyValue],
-                "optional key-value pair",
-            )?
-            .and_then(InvocationValue::as_str)
-            .and_then(split_pair))
-    }
-
-    /// Every pair of a repeatable `KEY=VALUE` argument, in argv order.
-    pub fn key_values(&self, argument_id: &str) -> Result<Vec<(&str, &str)>, InvocationReadError> {
-        Ok(self
-            .list(
-                argument_id,
-                &[ArgValueType::KeyValue],
-                "repeated key-value pairs",
-            )?
-            .iter()
-            .filter_map(InvocationValue::as_str)
-            .filter_map(split_pair)
-            .collect())
-    }
-
     /// Where a sourced operand's value is. Nothing has been read: call
-    /// [`ValueSource::read`](crate::value_source) or `read_secret` when the
-    /// value is needed, so a variable or file that does not exist is a failure
-    /// of the command that needed it, not of argv.
+    /// [`ValueSource::read`] with the operand's name, or
+    /// `read_secret`, when the value is needed, so a variable or file that does
+    /// not exist is a failure of the command that needed it, not of argv.
     ///
     /// `operand` is the logical id of a [`SourcedArg`](super::SourcedArg).
     pub fn source(&self, operand: &str) -> Result<ValueSource, InvocationReadError> {
@@ -986,12 +1089,8 @@ impl ResolvedInvocation {
                     Some(InvocationValue::List(values)) => values.get(*index),
                     value => value,
                 };
-                let text = match value {
-                    Some(InvocationValue::I64(number)) => Some(number.to_string()),
-                    value => value.and_then(InvocationValue::as_str).map(str::to_owned),
-                };
                 Some(
-                    ValueSource::from_channel(channel, text.as_deref()).map_err(|_| {
+                    named_source(channel, value).map_err(|_| {
                         self.refuse(operand, "source", InvocationReadProblem::WrongType)
                     }),
                 )
@@ -1009,29 +1108,31 @@ impl ResolvedInvocation {
             .ok_or_else(|| self.refuse(argument_id, expected, InvocationReadProblem::Undeclared))
     }
 
-    /// The value of a non-repeatable, non-sourced argument of one of `types`.
+    /// The value of a non-repeatable, non-sourced argument of a type `accepts`
+    /// takes.
     fn single(
         &self,
         argument_id: &str,
-        types: &[ArgValueType],
+        accepts: Accepts,
         expected: &str,
     ) -> Result<Option<&InvocationValue>, InvocationReadError> {
         let declared = self.declaration(argument_id, expected)?;
-        if declared.repeatable || !types.contains(&declared.value_type) {
+        if declared.repeatable || !accepts(&declared.value_type) {
             return Err(self.refuse(argument_id, expected, InvocationReadProblem::WrongType));
         }
         Ok(self.values.get(argument_id))
     }
 
-    /// The values of a repeatable, non-sourced argument of one of `types`.
+    /// The values of a repeatable, non-sourced argument of a type `accepts`
+    /// takes.
     fn list(
         &self,
         argument_id: &str,
-        types: &[ArgValueType],
+        accepts: Accepts,
         expected: &str,
     ) -> Result<&[InvocationValue], InvocationReadError> {
         let declared = self.declaration(argument_id, expected)?;
-        if !declared.repeatable || !types.contains(&declared.value_type) {
+        if !declared.repeatable || !accepts(&declared.value_type) {
             return Err(self.refuse(argument_id, expected, InvocationReadProblem::WrongType));
         }
         Ok(self
@@ -1079,10 +1180,6 @@ fn integer_read(read: &str, type_name: &str) -> String {
     )
 }
 
-fn split_pair(text: &str) -> Option<(&str, &str)> {
-    text.split_once('=').filter(|(key, _)| !key.is_empty())
-}
-
 /// Where a resolved call's output goes, and in what form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutputPlan {
@@ -1091,7 +1188,6 @@ pub enum OutputPlan {
         stderr_file: Option<PathBuf>,
     },
     Protocol {
-        lifecycle: OutputLifecycle,
         format: OutputFormat,
         destination: OutputTo,
         stdout_file: Option<PathBuf>,
@@ -1158,11 +1254,14 @@ struct ParsedOutput {
     stderr_file: Option<PathBuf>,
 }
 
+/// `index` is the word being read, and on a refusal the one at fault.
 fn tokenize(
     command: &CommandSpec,
     tokens: &[String],
+    index: &mut usize,
     command_path: &str,
     all_commands: &[CommandSpec],
+    contract: Option<ValueContract>,
 ) -> Result<ParsedArgs, CliError> {
     let longs: BTreeMap<&str, &ArgSpec> = command
         .arguments
@@ -1183,14 +1282,13 @@ fn tokenize(
     });
 
     let mut parsed = ParsedArgs::default();
-    let mut index = 0;
     let mut positional_index = 0;
     let mut options_done = false;
-    while index < tokens.len() {
-        let token = &tokens[index];
+    while *index < tokens.len() {
+        let token = &tokens[*index];
         if !options_done && token == "--" {
             options_done = true;
-            index += 1;
+            *index += 1;
             continue;
         }
         if !options_done && token.starts_with("--") {
@@ -1211,7 +1309,7 @@ fn tokenize(
                 } else {
                     Some(take_value(
                         tokens,
-                        &mut index,
+                        index,
                         inline_value,
                         Some(argument),
                         &longs,
@@ -1225,8 +1323,15 @@ fn tokenize(
                     })?,
                     None => InvocationValue::Bool(true),
                 };
-                insert_application(&mut parsed, argument, value, display, command_path)?;
-                index += 1;
+                insert_application(
+                    &mut parsed,
+                    argument,
+                    value,
+                    display,
+                    command_path,
+                    contract,
+                )?;
+                *index += 1;
                 continue;
             }
             match name {
@@ -1247,7 +1352,7 @@ fn tokenize(
                         parsed.output.format.as_ref(),
                         take_value(
                             tokens,
-                            &mut index,
+                            index,
                             inline_value,
                             None,
                             &longs,
@@ -1263,7 +1368,7 @@ fn tokenize(
                         parsed.output.destination.as_ref(),
                         take_value(
                             tokens,
-                            &mut index,
+                            index,
                             inline_value,
                             None,
                             &longs,
@@ -1279,7 +1384,7 @@ fn tokenize(
                         parsed.output.stdout_file.as_ref(),
                         take_value(
                             tokens,
-                            &mut index,
+                            index,
                             inline_value,
                             None,
                             &longs,
@@ -1295,7 +1400,7 @@ fn tokenize(
                         parsed.output.stderr_file.as_ref(),
                         take_value(
                             tokens,
-                            &mut index,
+                            index,
                             inline_value,
                             None,
                             &longs,
@@ -1318,7 +1423,7 @@ fn tokenize(
                     return Err(error);
                 }
             }
-            index += 1;
+            *index += 1;
             continue;
         }
         if !options_done && token.starts_with('-') && token != "-" {
@@ -1353,20 +1458,20 @@ fn tokenize(
                 message,
             ));
         };
-        let value = parse_value(argument, token).map_err(|message| {
-            invalid_value(command_path, argument.argument_id.clone(), &message)
-        })?;
+        let value = parse_value(argument, token)
+            .map_err(|message| invalid_value(command_path, argument_key(argument), &message))?;
         insert_application(
             &mut parsed,
             argument,
             value,
-            argument.argument_id.clone(),
+            argument_key(argument),
             command_path,
+            contract,
         )?;
         if !argument.repeatable {
             positional_index += 1;
         }
-        index += 1;
+        *index += 1;
     }
     Ok(parsed)
 }
@@ -1436,9 +1541,9 @@ fn names_registered_flag(longs: &BTreeMap<&str, &ArgSpec>, token: &str) -> bool 
 /// one (`set n -5`, `--default -1`).
 fn accepts_hyphen_prefixed_value(argument: &ArgSpec, value: &str) -> bool {
     match argument.value_type {
-        ArgValueType::I64 => value.parse::<i64>().is_ok(),
-        ArgValueType::FiniteF64 => value.parse::<f64>().is_ok_and(f64::is_finite),
-        ArgValueType::String => {
+        ArgValueType::Integer { .. } => value.parse::<i64>().is_ok(),
+        ArgValueType::Number { .. } => value.parse::<f64>().is_ok_and(f64::is_finite),
+        ArgValueType::String { .. } => {
             value.parse::<i64>().is_ok() || value.parse::<f64>().is_ok_and(f64::is_finite)
         }
         ArgValueType::Json => serde_json::from_str::<serde::de::IgnoredAny>(value).is_ok(),
@@ -1494,7 +1599,13 @@ fn insert_application(
     value: InvocationValue,
     display: String,
     command_path: &str,
+    contract: Option<ValueContract>,
 ) -> Result<(), CliError> {
+    if let Some(requirement) =
+        contract.and_then(|contract| (contract.unmet)(argument, &CliValue::from(&value)))
+    {
+        return Err(invalid_value(command_path, display, &requirement));
+    }
     let values = parsed
         .application_values
         .entry(argument.argument_id.clone())
@@ -1504,9 +1615,8 @@ fn insert_application(
     }
     if let Some(binding) = &argument.source {
         // Judge the source's spelling once, from argv, without reading it.
-        let number = value.as_i64().map(|number| number.to_string());
-        ValueSource::from_channel(binding.channel, value.as_str().or(number.as_deref()))
-            .map_err(|error| invalid_value(command_path, display.clone(), error.message()))?;
+        named_source(binding.channel, Some(&value))
+            .map_err(|requirement| invalid_value(command_path, display.clone(), requirement))?;
     }
     parsed
         .argument_order
@@ -1518,49 +1628,103 @@ fn insert_application(
     Ok(())
 }
 
+/// The source a channel option names with `value`.
+fn named_source(
+    channel: SourceChannel,
+    value: Option<&InvocationValue>,
+) -> Result<ValueSource, &'static str> {
+    let number = value
+        .and_then(InvocationValue::as_i64)
+        .map(|number| number.to_string());
+    let text = value.and_then(InvocationValue::as_str);
+    ValueSource::from_channel(channel, text.or(number.as_deref()))
+}
+
+/// Refuse a command line that reads one stream for two values. The first read
+/// empties it, so the second would silently get nothing.
+fn refuse_shared_stream(
+    command: &CommandSpec,
+    parsed: &ParsedArgs,
+    command_path: &str,
+) -> Result<(), CliError> {
+    let mut streams: Vec<(ValueSource, &ArgSpec)> = Vec::new();
+    for (id, index) in &parsed.argument_order {
+        let Some(argument) = command
+            .arguments
+            .iter()
+            .find(|argument| argument.argument_id == *id)
+        else {
+            continue;
+        };
+        let value = parsed
+            .application_values
+            .get(id)
+            .and_then(|values| values.get(*index));
+        let source = argument
+            .source
+            .as_ref()
+            .and_then(|binding| named_source(binding.channel, value).ok());
+        let Some(source @ (ValueSource::Stdin | ValueSource::Fd(_))) = source else {
+            continue;
+        };
+        if let Some((_, first)) = streams.iter().find(|(taken, _)| *taken == source) {
+            let (first, second) = (argument_key(first), argument_key(argument));
+            let stream = source.describe();
+            return Err(CliError {
+                rule: CliErrorRule::InvalidArgumentValue,
+                message: if first == second {
+                    format!("`{first}` cannot read {stream} twice")
+                } else {
+                    format!("`{first}` and `{second}` cannot both read {stream}")
+                },
+                hint: format!(
+                    "read one of the values from somewhere else; `{command_path} --help` lists \
+                     the ways each can be given"
+                ),
+                position: None,
+            });
+        }
+        streams.push((source, argument));
+    }
+    Ok(())
+}
+
 fn parse_value(argument: &ArgSpec, raw: &str) -> Result<InvocationValue, String> {
-    match argument.value_type {
+    match &argument.value_type {
         ArgValueType::Flag => Ok(InvocationValue::Bool(true)),
-        ArgValueType::String | ArgValueType::Enum => {
-            if argument.value_type == ArgValueType::Enum
-                && !argument.enum_values.iter().any(|value| value == raw)
-            {
-                return Err(format!(
-                    "expected one of {}",
-                    argument.enum_values.join(", ")
-                ));
+        ArgValueType::String { nonempty: true } if raw.is_empty() => {
+            Err("expected text that is not empty".to_string())
+        }
+        ArgValueType::String { .. } => Ok(InvocationValue::String(raw.to_string())),
+        ArgValueType::Enum { values } => {
+            if !values.iter().any(|value| value == raw) {
+                return Err(format!("expected one of {}", values.join(", ")));
             }
             Ok(InvocationValue::String(raw.to_string()))
         }
-        ArgValueType::KeyValue => match raw.split_once('=') {
-            Some((key, _)) if !key.is_empty() => Ok(InvocationValue::String(raw.to_string())),
-            Some(_) => Err("expected KEY=VALUE with a non-empty KEY".to_string()),
-            None => Err("expected KEY=VALUE".to_string()),
-        },
-        ArgValueType::I64 => {
+        ArgValueType::Integer { range } => {
+            let [minimum, maximum] = range.unwrap_or(ArgValueType::PORTABLE_INTEGERS);
+            match raw.parse::<i64>() {
+                Ok(value) if (minimum..=maximum).contains(&value) => {
+                    Ok(InvocationValue::Integer(value))
+                }
+                Ok(_) => Err(format!("expected an integer in {minimum}..={maximum}")),
+                Err(_) => Err("expected an integer".to_string()),
+            }
+        }
+        ArgValueType::Number { range } => {
             let value = raw
-                .parse::<i64>()
-                .map_err(|_| "expected an i64 integer".to_string())?;
-            if let Some([minimum, maximum]) = argument.range
-                && !(minimum..=maximum).contains(&value)
-            {
-                return Err(format!("expected an integer in {minimum}..={maximum}"));
-            }
-            Ok(InvocationValue::I64(value))
-        }
-        ArgValueType::Uuid => {
-            if is_canonical_uuid(raw) {
-                Ok(InvocationValue::String(raw.to_string()))
-            } else {
-                Err("expected a UUID (8-4-4-4-12 hexadecimal digits)".to_string())
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| "expected a finite number".to_string())?;
+            match range {
+                Some([minimum, maximum]) if !(*minimum..=*maximum).contains(&value) => {
+                    Err(format!("expected a number in {minimum}..={maximum}"))
+                }
+                _ => Ok(InvocationValue::Number(value)),
             }
         }
-        ArgValueType::FiniteF64 => raw
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite())
-            .map(InvocationValue::FiniteF64)
-            .ok_or_else(|| "expected a finite f64 number".to_string()),
         // Validate that `raw` is exactly one JSON value, then keep the source
         // text. `IgnoredAny` checks the grammar without building a
         // `serde_json::Value`, so the core never commits to a number
@@ -1573,33 +1737,38 @@ fn parse_value(argument: &ArgSpec, raw: &str) -> Result<InvocationValue, String>
 
 pub(super) fn validate_value_type(argument: &ArgSpec, value: &CliValue) -> Result<(), String> {
     match (&argument.value_type, value) {
+        (ArgValueType::String { nonempty: true }, CliValue::String(text)) if text.is_empty() => {
+            Err("value is empty, which the argument refuses".to_string())
+        }
         (ArgValueType::Flag, CliValue::Bool(_))
-        | (ArgValueType::String, CliValue::String(_))
+        | (ArgValueType::String { .. }, CliValue::String(_))
         | (ArgValueType::Json, CliValue::Json(_)) => Ok(()),
         // A default or fixed value is held to the same range as one typed on
         // the command line. Checking only the type would let a registry ship a
         // default its own argument rejects — a contradiction nothing downstream
         // could report, because the value never passes through the parser.
-        (ArgValueType::I64, CliValue::I64(number)) => match argument.range {
-            Some([minimum, maximum]) if !(minimum..=maximum).contains(number) => Err(format!(
-                "value {number} is outside the argument's {minimum}..={maximum} range"
-            )),
-            _ => Ok(()),
-        },
-        (ArgValueType::Uuid, CliValue::String(text)) if is_canonical_uuid(text) => Ok(()),
-        (ArgValueType::Uuid, CliValue::String(_)) => {
-            Err("value is not a UUID (8-4-4-4-12 hexadecimal digits)".to_string())
+        (ArgValueType::Integer { range }, CliValue::Integer(number)) => {
+            let [minimum, maximum] = range.unwrap_or(ArgValueType::PORTABLE_INTEGERS);
+            if (minimum..=maximum).contains(number) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "value {number} is outside the argument's {minimum}..={maximum} range"
+                ))
+            }
         }
-        (ArgValueType::FiniteF64, CliValue::FiniteF64(value)) if value.is_finite() => Ok(()),
-        (ArgValueType::KeyValue, CliValue::String(text))
-            if text.split_once('=').is_some_and(|(key, _)| !key.is_empty()) =>
-        {
-            Ok(())
+        (ArgValueType::Number { range }, CliValue::Number(_) | CliValue::Integer(_)) => {
+            let number = value.as_f64().filter(|number| number.is_finite());
+            let [minimum, maximum] = range.unwrap_or([f64::MIN, f64::MAX]);
+            match number {
+                Some(number) if (minimum..=maximum).contains(&number) => Ok(()),
+                Some(number) => Err(format!(
+                    "value {number} is outside the argument's {minimum}..={maximum} range"
+                )),
+                None => Err("value is not a finite number".to_string()),
+            }
         }
-        (ArgValueType::KeyValue, CliValue::String(_)) => {
-            Err("value is not KEY=VALUE with a non-empty KEY".to_string())
-        }
-        (ArgValueType::Enum, CliValue::String(value)) if argument.enum_values.contains(value) => {
+        (ArgValueType::Enum { values }, CliValue::String(value)) if values.contains(value) => {
             Ok(())
         }
         _ => Err("value type does not match the argument".to_string()),
@@ -1612,10 +1781,23 @@ fn combination_matches(
     parsed: &ParsedArgs,
 ) -> bool {
     arguments_match(command, combination, parsed)
+        && !combination
+            .groups
+            .iter()
+            .any(|group| group.required && !group_given(group, parsed))
         && group_violation(command, combination, parsed).is_none()
 }
 
-/// The first group rule argv breaks, worded with the spellings the caller typed.
+fn group_given(group: &ArgGroup, parsed: &ParsedArgs) -> bool {
+    group
+        .members
+        .iter()
+        .any(|id| parsed.explicit_application_ids.contains(id))
+}
+
+/// The first rule argv breaks with a group's arguments that are there, worded
+/// with the spellings the caller typed. That none is there, where one must be,
+/// is for [`mismatch`], since another shape may ask for something else.
 fn group_violation(
     command: &CommandSpec,
     combination: &Combination,
@@ -1635,45 +1817,51 @@ fn group_violation(
         .collect();
     for group in &combination.groups {
         let member = |id: &str| group.members.iter().any(|member| member == id);
-        let alternatives = || {
-            group
-                .members
-                .iter()
+        let key = |id: &str| group.keys.iter().any(|key| key == id);
+        let list = |ids: &[String]| {
+            ids.iter()
                 .map(|id| spell(id))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let alternatives = || list(&group.members);
         let items = order.iter().filter(|id| member(id)).count();
-        if let Some(key) = group.key.as_deref() {
-            let mut previous = None;
+        if !group.keys.is_empty() {
+            let mut introduced = false;
             for id in &order {
-                if previous == Some(key) && !member(id) {
+                if introduced && !member(id) {
                     break;
                 }
-                if member(id) && previous != Some(key) {
+                if member(id) && !introduced {
+                    let one_of = if group.keys.len() > 1 { "one of " } else { "" };
                     return Some(format!(
-                        "each {} must follow {} immediately",
+                        "each {} must follow {one_of}{} immediately",
                         spell(id),
-                        spell(key)
+                        list(&group.keys)
                     ));
                 }
-                previous = Some(*id);
+                introduced = key(id);
             }
-            let dangling = order.iter().enumerate().any(|(position, id)| {
-                *id == key && !order.get(position + 1).is_some_and(|next| member(next))
+            let dangling = order.iter().enumerate().find(|(position, id)| {
+                key(id) && !order.get(position + 1).is_some_and(|next| member(next))
             });
-            if dangling {
+            if let Some((_, id)) = dangling {
                 return Some(format!(
                     "each {} must be followed immediately by one of {}",
-                    spell(key),
+                    spell(id),
                     alternatives()
                 ));
             }
         }
-        if group.required && items == 0 {
-            return Some(format!("one of {} is required", alternatives()));
-        }
-        if !group.repeatable && items > 1 {
+        // A repeatable member gives one item a list of values, so only a second
+        // spelling is a second item. Under a key every occurrence is an item.
+        let given = if !group.keys.is_empty() {
+            items
+        } else {
+            let spellings: BTreeSet<&str> = order.iter().copied().filter(|id| member(id)).collect();
+            spellings.len()
+        };
+        if !group.repeatable && given > 1 {
             return Some(format!("give only one of {}", alternatives()));
         }
     }
@@ -1699,23 +1887,33 @@ fn arguments_match(command: &CommandSpec, combination: &Combination, parsed: &Pa
     {
         return false;
     }
-    combination.fixed.iter().all(|(id, fixed)| {
-        let argument = command
-            .arguments
-            .iter()
-            .find(|argument| argument.argument_id == *id);
-        let effective = parsed
-            .application_values
-            .get(id)
-            .and_then(|values| values.first())
-            .and_then(InvocationValue::as_str)
-            .or_else(|| {
-                argument
-                    .and_then(|arg| arg.default.as_ref())
-                    .and_then(CliValue::as_str)
-            });
-        effective.is_some_and(|value| fixed.values().iter().any(|fixed| fixed == value))
-    })
+    combination
+        .fixed
+        .iter()
+        .all(|(id, fixed)| fixed_value_holds(command, id, fixed, parsed))
+}
+
+/// Whether the given or default value of a fixed argument is one it is fixed to.
+fn fixed_value_holds(
+    command: &CommandSpec,
+    id: &str,
+    fixed: &FixedValue,
+    parsed: &ParsedArgs,
+) -> bool {
+    let effective = parsed
+        .application_values
+        .get(id)
+        .and_then(|values| values.first())
+        .and_then(InvocationValue::as_str)
+        .or_else(|| {
+            command
+                .arguments
+                .iter()
+                .find(|argument| argument.argument_id == id)
+                .and_then(|argument| argument.default.as_ref())
+                .and_then(CliValue::as_str)
+        });
+    effective.is_some_and(|value| fixed.values().iter().any(|fixed| fixed == value))
 }
 
 /// What the matched combination supplies, split by how a handler reads it.
@@ -1795,7 +1993,15 @@ fn resolve_output(
     match spec {
         OutputSpec::Raw { file_sinks } => {
             if parsed.format.is_some() || parsed.destination.is_some() {
-                return Err(CliError::unregistered(command_path.to_string()));
+                let name = if parsed.format.is_some() {
+                    "--output"
+                } else {
+                    "--output-to"
+                };
+                return Err(CliError::unregistered(
+                    command_path.to_string(),
+                    format!("{name} is not accepted: success output is raw bytes"),
+                ));
             }
             ensure_sinks(file_sinks, parsed, command_path)?;
             Ok(OutputPlan::Raw {
@@ -1804,7 +2010,6 @@ fn resolve_output(
             })
         }
         OutputSpec::Protocol {
-            lifecycle,
             formats,
             destinations,
             default_format,
@@ -1869,7 +2074,6 @@ fn resolve_output(
                 return Err(error);
             }
             Ok(OutputPlan::Protocol {
-                lifecycle: *lifecycle,
                 format: output_format,
                 destination: output_to,
                 stdout_file: parsed.stdout_file.clone(),
@@ -1884,12 +2088,174 @@ fn ensure_sinks(
     parsed: &ParsedOutput,
     command_path: &str,
 ) -> Result<(), CliError> {
-    if (parsed.stdout_file.is_some() && !allowed.iter().any(|sink| sink == "stdout"))
-        || (parsed.stderr_file.is_some() && !allowed.iter().any(|sink| sink == "stderr"))
-    {
-        return Err(CliError::unregistered(command_path.to_string()));
+    for (given, sink, name) in [
+        (parsed.stdout_file.is_some(), "stdout", "--stdout-file"),
+        (parsed.stderr_file.is_some(), "stderr", "--stderr-file"),
+    ] {
+        if given && !allowed.iter().any(|allowed| allowed == sink) {
+            return Err(CliError::unregistered(
+                command_path.to_string(),
+                format!("{name} is not accepted here"),
+            ));
+        }
     }
     Ok(())
+}
+
+fn root_only(command_path: String, name: &str) -> CliError {
+    CliError::unregistered(
+        command_path,
+        format!("{name} is answered by the root command only"),
+    )
+}
+
+/// What a shape still needs: arguments, and groups by the arguments any one of
+/// which would do.
+struct Missing<'a> {
+    ids: Vec<&'a str>,
+    groups: Vec<&'a [String]>,
+}
+
+impl Missing<'_> {
+    fn len(&self) -> usize {
+        self.ids.len() + self.groups.len()
+    }
+}
+
+/// Why these arguments select no combination, in registered spellings.
+///
+/// The nearest shape is one that accepts everything the caller gave: what it
+/// lacks is what to add, and shapes that are equally near are alternatives the
+/// caller chooses between. Only when every shape forbids something given are the
+/// arguments themselves in conflict, and then the pair that never meets says so.
+fn mismatch(command: &CommandSpec, parsed: &ParsedArgs) -> String {
+    let find = |id: &str| {
+        command
+            .arguments
+            .iter()
+            .find(|argument| argument.argument_id == id)
+    };
+    let spell = |id: &str| find(id).map_or_else(|| id.to_string(), argument_key);
+    let accepts = |combination: &Combination, id: &str| {
+        combination.fixed.contains_key(id)
+            || combination.required.iter().any(|member| member == id)
+            || combination.optional.iter().any(|member| member == id)
+    };
+    let mut given: Vec<&str> = Vec::new();
+    for (id, _) in &parsed.argument_order {
+        if !given.contains(&id.as_str()) {
+            given.push(id);
+        }
+    }
+
+    let candidates: Vec<(&Combination, Missing)> = command
+        .combinations
+        .iter()
+        .filter(|combination| given.iter().all(|id| accepts(combination, id)))
+        .map(|combination| {
+            let required = combination.required.iter().map(String::as_str);
+            let fixed = combination
+                .fixed
+                .keys()
+                .map(String::as_str)
+                .filter(|id| find(id).is_none_or(|argument| argument.default.is_none()));
+            let missing = Missing {
+                ids: required
+                    .chain(fixed)
+                    .filter(|id| !given.contains(id))
+                    .collect(),
+                groups: combination
+                    .groups
+                    .iter()
+                    .filter(|group| group.required && !group_given(group, parsed))
+                    // A value comes after the key that introduces it.
+                    .map(|group| {
+                        if group.keys.is_empty() {
+                            group.members.as_slice()
+                        } else {
+                            group.keys.as_slice()
+                        }
+                    })
+                    .collect(),
+            };
+            (combination, missing)
+        })
+        .collect();
+    let nearest = candidates.iter().map(|(_, missing)| missing.len()).min();
+    if let Some((combination, missing)) = candidates
+        .iter()
+        .find(|(_, missing)| Some(missing.len()) == nearest)
+    {
+        if missing.len() > 0 {
+            let nearest = || {
+                candidates
+                    .iter()
+                    .map(|(_, missing)| missing)
+                    .filter(|missing| Some(missing.len()) == nearest)
+            };
+            // Any one argument of the list is enough, whether a group offers it
+            // or another shape needs just that one.
+            if nearest().any(|missing| missing.ids.is_empty()) {
+                let mut any: Vec<String> = Vec::new();
+                for missing in nearest() {
+                    let ids: Vec<&str> = match (missing.ids.as_slice(), missing.groups.first()) {
+                        ([], Some(group)) => group.iter().map(String::as_str).collect(),
+                        ([id], None) => vec![id],
+                        _ => continue,
+                    };
+                    for name in ids.into_iter().map(spell) {
+                        if !any.contains(&name) {
+                            any.push(name);
+                        }
+                    }
+                }
+                return match any.as_slice() {
+                    [only] => format!("missing required {only}"),
+                    _ => format!("one of {} is required", any.join(", ")),
+                };
+            }
+            let mut alternatives: Vec<Vec<String>> = Vec::new();
+            for missing in nearest() {
+                let names: Vec<String> = missing.ids.iter().copied().map(spell).collect();
+                if !alternatives.contains(&names) {
+                    alternatives.push(names);
+                }
+            }
+            // A list within a list needs its own word to stay readable.
+            let within = if alternatives.len() > 1 {
+                " and "
+            } else {
+                ", "
+            };
+            let alternatives: Vec<String> = alternatives
+                .iter()
+                .map(|names| names.join(within))
+                .collect();
+            return format!("missing required {}", alternatives.join(" or "));
+        }
+        // Everything is present, so what is wrong is a fixed argument's value.
+        let accepted: Vec<String> = combination
+            .fixed
+            .iter()
+            .filter(|(id, fixed)| !fixed_value_holds(command, id, fixed, parsed))
+            .map(|(id, fixed)| format!("{} {}", spell(id), fixed.values().join("|")))
+            .collect();
+        return format!("these arguments require {}", accepted.join(" "));
+    }
+
+    for (position, left) in given.iter().enumerate() {
+        for right in &given[position + 1..] {
+            if !command
+                .combinations
+                .iter()
+                .any(|combination| accepts(combination, left) && accepts(combination, right))
+            {
+                return format!("{} cannot be used with {}", spell(right), spell(left));
+            }
+        }
+    }
+    let names: Vec<String> = given.into_iter().map(spell).collect();
+    format!("no registered shape accepts all of {}", names.join(", "))
 }
 
 /// Whether `token` names a segment of some registered command path.
@@ -1903,43 +2269,24 @@ fn is_registered_command_segment(token: &str, all_commands: &[CommandSpec]) -> b
         .any(|command| command.command_path.iter().any(|segment| segment == token))
 }
 
-/// Whether `raw` is a canonical 8-4-4-4-12 hexadecimal UUID.
-///
-/// Hand-written rather than pulled from a crate: the check has to be something
-/// another language can reimplement from `cli-spec-v1` alone, and it keeps the
-/// core free of a dependency for one argument shape.
-fn is_canonical_uuid(raw: &str) -> bool {
-    const GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
-    let mut parts = raw.split('-');
-    for width in GROUPS {
-        let Some(part) = parts.next() else {
-            return false;
-        };
-        if part.len() != width || !part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return false;
-        }
-    }
-    parts.next().is_none()
-}
-
 fn synthetic_value(argument: &ArgSpec) -> String {
-    match argument.value_type {
+    match &argument.value_type {
         ArgValueType::Flag => String::new(),
-        ArgValueType::String => {
+        ArgValueType::String { .. } => {
             if argument.sensitive {
                 "synthetic-sensitive".to_string()
             } else {
                 "value".to_string()
             }
         }
-        ArgValueType::I64 => argument
-            .range
-            .map_or_else(|| "1".to_string(), |[minimum, _]| minimum.to_string()),
-        ArgValueType::Uuid => "00000000-0000-0000-0000-000000000000".to_string(),
-        ArgValueType::FiniteF64 => "1.5".to_string(),
-        ArgValueType::Enum => argument.enum_values.first().cloned().unwrap_or_default(),
+        ArgValueType::Integer { range } => {
+            range.map_or_else(|| "1".to_string(), |[minimum, _]| minimum.to_string())
+        }
+        ArgValueType::Number { range } => {
+            range.map_or_else(|| "1.5".to_string(), |[minimum, _]| minimum.to_string())
+        }
+        ArgValueType::Enum { values } => values.first().cloned().unwrap_or_default(),
         ArgValueType::Json => "{}".to_string(),
-        ArgValueType::KeyValue => "key=value".to_string(),
     }
 }
 

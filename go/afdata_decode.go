@@ -14,8 +14,8 @@ import (
 
 // DecodedEvent is a base-validated protocol v1 event decoded from JSON text.
 // It is a sealed interface: the only implementations are *DecodedResult,
-// *DecodedError, *DecodedProgress, and *DecodedLog. Callers type-switch on the
-// concrete type to read fields.
+// *DecodedError, *DecodedData, *DecodedProgress, and *DecodedLog. Callers
+// type-switch on the concrete type to read fields.
 type DecodedEvent interface {
 	isDecodedEvent()
 }
@@ -32,13 +32,21 @@ type DecodedResult struct {
 type DecodedError struct {
 	Code    string
 	Message string
-	// Retryable is nil when the base-profile event omits it.
+	// Retryable is nil when the event does not say.
 	Retryable *bool
 	// Hint is nil when the event omits it.
 	Hint *string
 	// Fields holds extension fields: error payload keys beyond code, message,
 	// retryable, and hint.
 	Fields map[string]any
+	// Trace is the raw trace object, or nil when absent.
+	Trace map[string]any
+}
+
+// DecodedData is a decoded protocol v1 data event.
+type DecodedData struct {
+	// Data is the raw payload value (any JSON value).
+	Data any
 	// Trace is the raw trace object, or nil when absent.
 	Trace map[string]any
 }
@@ -61,22 +69,35 @@ type DecodedLog struct {
 
 func (*DecodedResult) isDecodedEvent()   {}
 func (*DecodedError) isDecodedEvent()    {}
+func (*DecodedData) isDecodedEvent()     {}
 func (*DecodedProgress) isDecodedEvent() {}
 func (*DecodedLog) isDecodedEvent()      {}
 
-// EventDecodeError reports why decode_protocol_event could not decode a line:
-// either the text is not valid JSON, or it does not base-validate as a
-// protocol v1 event.
+// EventDecodeError reports why DecodeProtocolEvent could not decode a line.
 type EventDecodeError struct {
 	msg string
+	// Violation is the protocol rule the event breaks, or nil when the line is
+	// not valid JSON at all.
+	Violation *Violation
 }
 
 func (e *EventDecodeError) Error() string { return e.msg }
 
-// DecodeProtocolEvent parses text as a single protocol v1 JSON line, base-
-// validates it (see ValidateProtocolEvent with strict=false), and returns the
-// typed decoded event. Returns *EventDecodeError on invalid JSON or a
-// base-validation failure.
+// Unwrap returns the violation, if there is one, so errors.As reaches it.
+func (e *EventDecodeError) Unwrap() error {
+	if e.Violation == nil {
+		return nil
+	}
+	return e.Violation
+}
+
+// DecodeProtocolEvent parses text as a single protocol v1 JSON line, validates
+// it (see ValidateProtocolEvent), and returns the typed decoded event. Returns
+// *EventDecodeError on invalid JSON or a validation failure.
+//
+// A top-level field this version does not know is ignored, so an envelope can
+// gain one without breaking its readers. ValidateProtocolEvent, the producer's
+// contract, still refuses it. An unknown kind is an error here too.
 func DecodeProtocolEvent(text string) (DecodedEvent, error) {
 	if err := checkProtocolLine(text); err != nil {
 		return nil, &EventDecodeError{msg: fmt.Sprintf("invalid JSON: %v", err)}
@@ -95,8 +116,17 @@ func DecodeProtocolEvent(text string) (DecodedEvent, error) {
 		return nil, &EventDecodeError{msg: fmt.Sprintf("invalid JSON: trailing data: %v", err)}
 	}
 
-	if err := ValidateProtocolEvent(value, false); err != nil {
-		return nil, &EventDecodeError{msg: err.Error()}
+	if event, ok := value.(map[string]any); ok {
+		if kind, ok := event["kind"].(string); ok {
+			for key := range event {
+				if key != "kind" && key != kind && key != "trace" {
+					delete(event, key)
+				}
+			}
+		}
+	}
+	if v := checkProtocolEvent(value); v != nil {
+		return nil, &EventDecodeError{msg: "invalid protocol event: " + v.Message, Violation: v}
 	}
 
 	obj := value.(map[string]any)
@@ -127,6 +157,11 @@ func DecodeProtocolEvent(text string) (DecodedEvent, error) {
 			Hint:      hint,
 			Fields:    fields,
 			Trace:     trace,
+		}, nil
+	case "data":
+		return &DecodedData{
+			Data:  obj["data"],
+			Trace: trace,
 		}, nil
 	case "progress":
 		return &DecodedProgress{

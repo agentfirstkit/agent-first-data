@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 use super::*;
-use std::io::Cursor;
+use crate::file::ExistingTarget;
 
 fn write_temp(dir: &Path, name: &str, contents: &str) -> PathBuf {
     let path = dir.join(name);
@@ -14,7 +14,7 @@ fn round_trip_open_json() {
     let contents = r#"{"host": "example.com", "port": 993}"#;
     let path = write_temp(dir.path(), "config.json", contents);
 
-    let doc = DocumentFile::open(&path, None).unwrap();
+    let doc = DocumentFile::open(&path, OpenOptions::new()).unwrap();
 
     assert_eq!(doc.format(), Format::Json);
     assert_eq!(
@@ -32,7 +32,7 @@ fn value_at_reads_a_nested_address() {
         "config.json",
         r#"{"database": {"url": "postgres://x"}}"#,
     );
-    let doc = DocumentFile::open(&path, None).unwrap();
+    let doc = DocumentFile::open(&path, OpenOptions::new()).unwrap();
 
     assert_eq!(
         doc.value_at("/database/url").unwrap(),
@@ -45,76 +45,55 @@ fn value_at_reads_a_nested_address() {
 }
 
 #[test]
-fn open_capped_enforces_size_and_regular_file() {
+fn open_enforces_size_and_regular_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_temp(dir.path(), "config.json", r#"{"k": "v"}"#);
 
     // Within the cap: opens normally.
-    assert!(DocumentFile::open_capped(&path, None, 1024).is_ok());
+    assert!(DocumentFile::open(&path, OpenOptions::new().max_bytes(1024)).is_ok());
 
     // Over the cap: rejected without parsing, under its own code so a
     // caller enforcing a size budget need not match on the message.
-    let err = DocumentFile::open_capped(&path, None, 4).unwrap_err();
-    assert_eq!(err.code(), "document_too_large");
+    let err = DocumentFile::open(&path, OpenOptions::new().max_bytes(4)).unwrap_err();
+    assert_eq!(err.code(), "input_too_large");
 
     // A directory is not a regular file, and that is a different failure.
-    let dir_err = DocumentFile::open_capped(dir.path(), Some(Format::Json), 1024).unwrap_err();
-    assert_eq!(dir_err.code(), "document_io_failed");
+    let dir_err =
+        DocumentFile::open(dir.path(), OpenOptions::new().format(Format::Json)).unwrap_err();
+    assert_eq!(dir_err.code(), "file_unsupported_operation");
 
     // Missing is different again — the three must stay distinguishable.
     let missing =
-        DocumentFile::open_capped(dir.path().join("absent.json"), None, 1024).unwrap_err();
-    assert_ne!(missing.code(), "document_too_large");
+        DocumentFile::open(dir.path().join("absent.json"), OpenOptions::new()).unwrap_err();
+    assert_eq!(missing.code(), "file_io_failed");
+    assert!(matches!(
+        &missing,
+        DocumentError::File(FileError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound
+    ));
+
+    // Nothing asked for a limit, and there is one all the same.
+    let large = dir.path().join("large.json");
+    fs::File::create(&large)
+        .unwrap()
+        .set_len(crate::document::DEFAULT_MAX_BYTES + 1)
+        .unwrap();
+    let err = DocumentFile::open(&large, OpenOptions::new()).unwrap_err();
+    assert_eq!(err.code(), "input_too_large");
 }
 
 #[cfg(unix)]
 #[test]
-fn capped_read_uses_the_open_handle_when_the_path_is_replaced() {
-    let dir = tempfile::tempdir().unwrap();
-    let original = r#"{"source":"original"}"#;
-    let path = write_temp(dir.path(), "config.json", original);
-    let handle = open_read_handle(&path, SymlinkPolicy::Follow).unwrap();
-    inspect_capped_source(&handle, &path, 64).unwrap();
-
-    fs::rename(&path, dir.path().join("original.json")).unwrap();
-    fs::write(&path, r#"{"source":"replacement"}"#).unwrap();
-
-    let source = read_capped_contents(handle, &path, 64).unwrap();
-    assert_eq!(source, original);
-}
-
-#[cfg(unix)]
-#[test]
-fn capped_read_rechecks_the_actual_bytes_after_metadata() {
-    use std::io::Write as _;
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = write_temp(dir.path(), "config.json", "{}");
-    let handle = open_read_handle(&path, SymlinkPolicy::Follow).unwrap();
-    inspect_capped_source(&handle, &path, 4).unwrap();
-
-    let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
-    writer.write_all(b"123").unwrap();
-    writer.sync_all().unwrap();
-
-    let error = read_capped_contents(handle, &path, 4).unwrap_err();
-    assert_eq!(error.code(), "document_too_large");
-}
-
-#[cfg(all(unix, feature = "libc"))]
-#[test]
-fn open_capped_can_atomically_refuse_a_symlink() {
+fn open_can_atomically_refuse_a_symlink() {
     let dir = tempfile::tempdir().unwrap();
     let target = write_temp(dir.path(), "target.json", r#"{"k": "v"}"#);
     let link = dir.path().join("link.json");
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
-    assert!(
-        DocumentFile::open_capped_with_policy(&link, None, 1024, SymlinkPolicy::Follow).is_ok()
-    );
-    let error = DocumentFile::open_capped_with_policy(&link, None, 1024, SymlinkPolicy::NoFollow)
+    assert!(DocumentFile::open(&link, OpenOptions::new()).is_ok());
+    let error = DocumentFile::open(&link, OpenOptions::new().symlinks(SymlinkPolicy::NoFollow))
         .unwrap_err();
-    assert_eq!(error.code(), "document_io_failed");
+    assert_eq!(error.code(), "file_unsupported_operation");
 }
 
 #[test]
@@ -129,7 +108,7 @@ fn create_atomic_is_no_clobber_and_returns_a_file_handle() {
 
     let replacement = Document::parse(r#"{"port": 1024}"#, Format::Json).unwrap();
     let error = DocumentFile::create_atomic(&path, replacement, CreateOptions::new()).unwrap_err();
-    assert_eq!(error.code(), "document_target_exists");
+    assert_eq!(error.code(), "file_target_exists");
     assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"port": 993}"#);
 }
 
@@ -139,8 +118,12 @@ fn create_atomic_requires_explicit_replace() {
     let path = write_temp(dir.path(), "config.json", r#"{"port": 993}"#);
     let replacement = Document::parse(r#"{"port": 1024}"#, Format::Json).unwrap();
 
-    let created =
-        DocumentFile::create_atomic(&path, replacement, CreateOptions::new().replace()).unwrap();
+    let created = DocumentFile::create_atomic(
+        &path,
+        replacement,
+        CreateOptions::new().existing_target(ExistingTarget::Replace),
+    )
+    .unwrap();
 
     assert_eq!(created.value_at("/port").unwrap(), Value::Integer(1024));
     assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"port": 1024}"#);
@@ -162,7 +145,12 @@ fn create_atomic_replace_preserves_the_targets_mode_unless_told_otherwise() {
         let path = write_temp(dir.path(), &format!("m{original:o}.json"), r#"{"a": 1}"#);
         fs::set_permissions(&path, fs::Permissions::from_mode(original)).unwrap();
         let replacement = Document::parse(r#"{"a": 2}"#, Format::Json).unwrap();
-        DocumentFile::create_atomic(&path, replacement, CreateOptions::new().replace()).unwrap();
+        DocumentFile::create_atomic(
+            &path,
+            replacement,
+            CreateOptions::new().existing_target(ExistingTarget::Replace),
+        )
+        .unwrap();
         assert_eq!(
             mode_of(&path),
             original,
@@ -177,7 +165,9 @@ fn create_atomic_replace_preserves_the_targets_mode_unless_told_otherwise() {
     DocumentFile::create_atomic(
         &path,
         replacement,
-        CreateOptions::new().replace().unix_mode(0o600),
+        CreateOptions::new()
+            .existing_target(ExistingTarget::Replace)
+            .unix_mode(0o600),
     )
     .unwrap();
     assert_eq!(mode_of(&path), 0o600);
@@ -249,18 +239,21 @@ fn create_atomic_replace_refuses_symlinks_and_hardlinks() {
     let symlink_error = DocumentFile::create_atomic(
         &symlink,
         replacement.clone(),
-        CreateOptions::new().replace(),
+        CreateOptions::new().existing_target(ExistingTarget::Replace),
     )
     .unwrap_err();
-    assert_eq!(symlink_error.code(), "document_unsupported_operation");
+    assert_eq!(symlink_error.code(), "file_unsupported_operation");
     assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"port": 993}"#);
 
     let hardlink = dir.path().join("hardlink.json");
     fs::hard_link(&target, &hardlink).unwrap();
-    let hardlink_error =
-        DocumentFile::create_atomic(&hardlink, replacement, CreateOptions::new().replace())
-            .unwrap_err();
-    assert_eq!(hardlink_error.code(), "document_unsupported_operation");
+    let hardlink_error = DocumentFile::create_atomic(
+        &hardlink,
+        replacement,
+        CreateOptions::new().existing_target(ExistingTarget::Replace),
+    )
+    .unwrap_err();
+    assert_eq!(hardlink_error.code(), "file_unsupported_operation");
     assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"port": 993}"#);
 }
 
@@ -273,10 +266,14 @@ fn create_atomic_replace_refuses_a_dangling_symlink() {
     std::os::unix::fs::symlink(&missing, &symlink).unwrap();
     let replacement = Document::parse(r#"{"port": 1024}"#, Format::Json).unwrap();
 
-    let error = DocumentFile::create_atomic(&symlink, replacement, CreateOptions::new().replace())
-        .unwrap_err();
+    let error = DocumentFile::create_atomic(
+        &symlink,
+        replacement,
+        CreateOptions::new().existing_target(ExistingTarget::Replace),
+    )
+    .unwrap_err();
 
-    assert_eq!(error.code(), "document_unsupported_operation");
+    assert_eq!(error.code(), "file_unsupported_operation");
     assert!(
         fs::symlink_metadata(&symlink)
             .unwrap()
@@ -291,15 +288,19 @@ fn edit_rolls_back_memory_and_disk_when_the_closure_fails() {
     let dir = tempfile::tempdir().unwrap();
     let original = r#"{"port": 993}"#;
     let path = write_temp(dir.path(), "config.json", original);
-    let mut document = DocumentFile::open(&path, None).unwrap();
+    let mut document = DocumentFile::open(&path, OpenOptions::new()).unwrap();
 
     let error = document
-        .edit(|draft| {
-            draft.set("/port", Value::Integer(1024))?;
-            Err(DocumentError::InvalidArgument {
-                detail: "validation failed".to_string(),
-            })
-        })
+        .edit(
+            EditOptions::new(),
+            |draft| {
+                draft.set("/port", Value::Integer(1024))?;
+                Err(DocumentError::InvalidArgument {
+                    detail: "validation failed".to_string(),
+                })
+            },
+            |_| Ok(()),
+        )
         .unwrap_err();
 
     assert_eq!(error.code(), "document_invalid_argument");
@@ -313,7 +314,7 @@ fn typed_get_and_set_enforce_the_stated_type() {
     use crate::document::ValueType;
     let dir = tempfile::tempdir().unwrap();
     let path = write_temp(dir.path(), "config.json", r#"{"port": 8080, "host": "x"}"#);
-    let mut doc = DocumentFile::open(&path, None).unwrap();
+    let mut doc = DocumentFile::open(&path, OpenOptions::new()).unwrap();
 
     // Typed get: matching type returns, wrong type is a caught error, Json
     // matches anything.
@@ -342,7 +343,7 @@ fn typed_get_and_set_enforce_the_stated_type() {
 }
 
 #[test]
-fn decode_and_edit_and_validate_share_one_typed_boundary() {
+fn decode_and_edit_share_one_typed_boundary() {
     #[derive(Debug, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Config {
@@ -352,24 +353,59 @@ fn decode_and_edit_and_validate_share_one_typed_boundary() {
     let dir = tempfile::tempdir().unwrap();
     let original = r#"{"port": 8080}"#;
     let path = write_temp(dir.path(), "config.json", original);
-    let mut document = DocumentFile::open(&path, None).unwrap();
+    let mut document = DocumentFile::open(&path, OpenOptions::new()).unwrap();
 
     assert_eq!(document.decode::<Config>().unwrap().port, 8080);
 
     let error = document
-        .edit_and_validate::<Config>(|draft| {
-            draft.set("/port", Value::String("invalid".to_string()))
-        })
+        .edit(
+            EditOptions::new(),
+            |draft| draft.set("/port", Value::String("invalid".to_string())),
+            Document::decode::<Config>,
+        )
         .unwrap_err();
     assert_eq!(error.code(), "document_type_mismatch");
     assert_eq!(document.source(), original);
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
 
     let config = document
-        .edit_and_validate::<Config>(|draft| draft.set("/port", Value::Unsigned(9090)))
+        .edit(
+            EditOptions::new(),
+            |draft| draft.set("/port", Value::Unsigned(9090)),
+            Document::decode::<Config>,
+        )
         .unwrap();
     assert_eq!(config.port, 9090);
     assert_eq!(document.value_at("/port").unwrap(), Value::Unsigned(9090));
+}
+
+/// An edit keeps the file's permissions unless it names others, and a mode
+/// that is not one is refused with nothing written.
+#[cfg(unix)]
+#[test]
+fn edit_installs_the_requested_mode_or_keeps_the_files_own() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_temp(dir.path(), "config.json", r#"{"port": 1}"#);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    let mut document = DocumentFile::open(&path, OpenOptions::new()).unwrap();
+    let mut set = |options: EditOptions, port: i64| {
+        document.edit(
+            options,
+            |draft| draft.set("/port", Value::Integer(port)),
+            |_| Ok(()),
+        )
+    };
+
+    set(EditOptions::new(), 2).unwrap();
+    assert_eq!(mode(), 0o644);
+    set(EditOptions::new().unix_mode(0o600), 3).unwrap();
+    assert_eq!(mode(), 0o600);
+    let error = set(EditOptions::new().unix_mode(0o1600), 4).unwrap_err();
+    assert_eq!(error.code(), "document_invalid_argument");
+    assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"port": 3}"#);
 }
 
 #[cfg(feature = "toml")]
@@ -379,7 +415,7 @@ fn round_trip_open_toml() {
     let contents = "# leading comment\nhost = \"example.com\"\nport = 993\n";
     let path = write_temp(dir.path(), "config.toml", contents);
 
-    let doc = DocumentFile::open(&path, None).unwrap();
+    let doc = DocumentFile::open(&path, OpenOptions::new()).unwrap();
 
     assert_eq!(doc.format(), Format::Toml);
     assert_eq!(
@@ -395,7 +431,7 @@ fn set_scalar_preserves_toml_comments_and_formatting() {
     let dir = tempfile::tempdir().unwrap();
     let contents = "# leading comment\nhost = \"example.com\"\nport = 993 # inline comment\n";
     let path = write_temp(dir.path(), "config.toml", contents);
-    let mut doc = DocumentFile::open(&path, None).unwrap();
+    let mut doc = DocumentFile::open(&path, OpenOptions::new()).unwrap();
 
     doc.set("/port", Value::Integer(1024)).unwrap();
     doc.save().unwrap();
@@ -598,14 +634,13 @@ fn set_toml_collection_preserves_unchanged_datetime_syntax() {
 
 #[cfg(feature = "toml")]
 #[test]
-fn set_toml_array_of_tables_is_explicitly_refused() {
+fn set_toml_array_of_tables_to_itself_changes_nothing() {
     let contents = "[[servers]]\nname = \"one\"\n[[servers]]\nname = \"two\"\n";
     let mut document = Document::parse(contents, Format::Toml).unwrap();
     let replacement = document.value_at("/servers").unwrap();
 
-    let error = document.set("/servers", replacement).unwrap_err();
+    document.set("/servers", replacement).unwrap();
 
-    assert_eq!(error.code(), "document_unsupported_operation");
     assert_eq!(document.source(), contents);
 }
 
@@ -614,7 +649,7 @@ fn set_toml_array_of_tables_is_explicitly_refused() {
 fn save_writes_source_the_parser_accepts() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_temp(dir.path(), "config.ini", "[db]\nhost=localhost\n");
-    let mut doc = DocumentFile::open(&path, None).unwrap();
+    let mut doc = DocumentFile::open(&path, OpenOptions::new()).unwrap();
 
     doc.set("/db/port", Value::String("5432".to_string()))
         .unwrap();
@@ -626,7 +661,7 @@ fn save_writes_source_the_parser_accepts() {
         fs::read_to_string(&path).unwrap(),
         "[db]\nhost=localhost\nport=5432\n"
     );
-    assert!(DocumentFile::open(&path, None).is_ok());
+    assert!(DocumentFile::open(&path, OpenOptions::new()).is_ok());
 }
 
 #[cfg(unix)]
@@ -637,7 +672,7 @@ fn atomic_save_preserves_file_mode() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_temp(dir.path(), "config.json", r#"{"port": 993}"#);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-    let mut doc = DocumentFile::open(&path, None).unwrap();
+    let mut doc = DocumentFile::open(&path, OpenOptions::new()).unwrap();
 
     doc.set("/port", Value::Integer(1024)).unwrap();
     doc.save().unwrap();
@@ -655,12 +690,15 @@ fn symlink_target_is_rejected_for_mutation() {
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
     // Reading through the symlink is fine.
-    let mut doc = DocumentFile::open(&link, None).unwrap();
+    let mut doc = DocumentFile::open(&link, OpenOptions::new()).unwrap();
 
     // Editing in memory is fine; committing through the symlink is not.
     doc.set("/port", Value::Integer(1024)).unwrap();
     let err = doc.save().unwrap_err();
-    assert!(matches!(err, DocumentError::UnsupportedOperation { .. }));
+    assert!(matches!(
+        err,
+        DocumentError::File(FileError::Unsupported { .. })
+    ));
 
     // The target file was never touched.
     let target_contents = fs::read_to_string(&target).unwrap();
@@ -668,15 +706,24 @@ fn symlink_target_is_rejected_for_mutation() {
 }
 
 #[test]
-fn from_reader_parses_in_memory_cursor() {
-    let cursor = Cursor::new(br#"{"host": "example.com"}"#.to_vec());
-
-    let doc = Document::from_reader(cursor, Format::Json).unwrap();
-
+fn bytes_name_their_origin_when_there_is_no_document_in_them() {
+    let read = |bytes: &[u8]| Document::from_bytes(bytes.to_vec(), Format::Json, "stdin");
     assert_eq!(
-        doc.value().get("host").and_then(Value::as_str),
+        read(br#"{"host": "example.com"}"#)
+            .unwrap()
+            .value()
+            .get("host")
+            .and_then(Value::as_str),
         Some("example.com")
     );
+    assert!(matches!(
+        read(b"").unwrap_err(),
+        DocumentError::EmptyInput { origin } if origin == "stdin"
+    ));
+    assert!(matches!(
+        read(b"\"\xff\"").unwrap_err(),
+        DocumentError::NotUtf8 { origin, valid_up_to: 1 } if origin == "stdin"
+    ));
 }
 
 #[test]
@@ -775,43 +822,19 @@ fn markdown_save_never_reaches_disk() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_temp(dir.path(), "README.md", "# Title\n");
     // `.md` resolves to no format, so the reading has to be named.
-    assert!(DocumentFile::open(&path, None).is_err());
+    assert!(DocumentFile::open(&path, OpenOptions::new()).is_err());
 
-    let doc = DocumentFile::open(&path, Some(Format::Markdown)).unwrap();
+    let doc = DocumentFile::open(&path, OpenOptions::new().format(Format::Markdown)).unwrap();
     // Even an unmodified save, whose bytes would be identical, is refused.
     let error = doc.save().unwrap_err();
     assert_eq!(error.code(), "document_unsupported_operation");
     assert_eq!(fs::read_to_string(&path).unwrap(), "# Title\n");
 }
 
-#[cfg(feature = "yaml")]
-#[test]
-fn yaml_write_rejects_cst_ambiguous_mapping_segments() {
-    let mut numeric = Document::parse("\"123\": value\n", Format::Yaml).unwrap();
-    assert!(
-        numeric
-            .set("/123", Value::String("changed".to_string()))
-            .is_err()
-    );
-    assert!(numeric.unset("/123").is_err());
-
-    let mut bracketed = Document::parse("\"a[0]\": value\n", Format::Yaml).unwrap();
-    assert!(
-        bracketed
-            .set("/a[0]", Value::String("changed".to_string()))
-            .is_err()
-    );
-}
-
 #[test]
 fn add_appends_only_to_an_existing_array_and_keeps_identities_unique() {
-    use crate::document::{Addressing, ArrayIdentity};
+    use crate::document::ArrayIdentity;
     let source = "{\n  \"rows\": [\n    { \"id\": \"01\" }\n  ],\n  \"name\": \"x\"\n}\n";
-    let identities = [ArrayIdentity {
-        at: "/rows",
-        field: "id",
-    }];
-    let identified = Addressing::identified(&identities);
     let row = |id: &str| {
         Value::Object(
             [("id".to_string(), Value::String(id.to_string()))]
@@ -820,25 +843,27 @@ fn add_appends_only_to_an_existing_array_and_keeps_identities_unique() {
         )
     };
     let mut doc = Document::parse(source, Format::Json).unwrap();
+    doc.declare_identities([ArrayIdentity::new("/rows", "id")]);
     for (path, item, code) in [
         ("/absent", row("a"), "document_path_not_found"),
-        ("/name", row("a"), "document_not_container"),
+        ("/name", row("a"), "document_type_mismatch"),
         ("/rows", row("01"), "document_identity_exists"),
         ("/rows", Value::Null, "document_identity_invalid"),
     ] {
-        let error = doc.add_addressed(path, item, identified).unwrap_err();
+        let error = doc.add(path, item).unwrap_err();
         assert_eq!(error.code(), code, "{path}");
         assert_eq!(doc.source(), source, "{path}");
     }
-    doc.add_addressed("/rows", row("a"), identified).unwrap();
+    doc.add("/rows", row("a")).unwrap();
+    assert_eq!(doc.value_at("/rows/a").unwrap(), row("a"));
     // Changing an identity into one another element holds is refused.
     let error = doc
-        .set_addressed("/rows/a/id", Value::String("01".into()), identified)
+        .set("/rows/a/id", Value::String("01".into()))
         .unwrap_err();
     assert_eq!(error.code(), "document_ambiguous_match");
-    assert!(doc.unset_addressed("/rows/01", identified).unwrap());
-    assert!(!doc.unset_addressed("/rows/01", identified).unwrap());
-    assert!(doc.unset_addressed("/name/x", identified).is_err());
+    assert!(doc.unset("/rows/01").unwrap());
+    assert!(!doc.unset("/rows/01").unwrap());
+    assert!(doc.unset("/name/x").is_err());
     assert_eq!(
         doc.value_at_typed("/rows", crate::document::ValueType::Json)
             .unwrap(),

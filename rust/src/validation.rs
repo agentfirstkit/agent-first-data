@@ -1,10 +1,11 @@
 /// Normalize a fixed UTC offset string to AFDATA canonical form.
 ///
 /// Returns `"UTC"` for zero offset. Non-zero offsets return `+HH:MM` or
-/// `-HH:MM`. This helper handles fixed offsets only; IANA timezone names and
-/// DST rules are intentionally out of scope.
+/// `-HH:MM`. ASCII whitespace around the offset is ignored. This helper handles
+/// fixed offsets only; IANA timezone names and DST rules are intentionally out
+/// of scope.
 pub fn normalize_utc_offset(s: &str) -> Option<String> {
-    let s = s.trim();
+    let s = s.trim_ascii();
     if s.eq_ignore_ascii_case("utc") || s.eq_ignore_ascii_case("z") {
         return Some("UTC".to_string());
     }

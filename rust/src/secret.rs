@@ -557,11 +557,11 @@ mod tests {
     #[cfg(feature = "schemars")]
     #[test]
     fn a_secret_has_the_schema_of_a_string() {
-        let required = crate::Schema::of::<SecretString>("urn:test:secret").unwrap();
+        let required = crate::schema::Schema::of::<SecretString>("urn:test:secret").unwrap();
         assert!(required.validate(&serde_json::json!("p")).is_ok());
         assert!(required.validate(&serde_json::json!(12345)).is_err());
         assert!(required.validate(&serde_json::Value::Null).is_err());
-        let optional = crate::Schema::of::<Option<SecretString>>("urn:test:maybe").unwrap();
+        let optional = crate::schema::Schema::of::<Option<SecretString>>("urn:test:maybe").unwrap();
         assert!(optional.validate(&serde_json::json!("t")).is_ok());
         assert!(optional.validate(&serde_json::Value::Null).is_ok());
     }

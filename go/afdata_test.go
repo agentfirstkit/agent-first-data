@@ -43,17 +43,32 @@ func loadFixtureObject(name string) map[string]any {
 	return result
 }
 
+// routeOf reads a fixture route: a string is an object key, null an array element.
+func routeOf(steps []any) []*string {
+	route := make([]*string, len(steps))
+	for i, step := range steps {
+		if step != nil {
+			key := step.(string)
+			route[i] = &key
+		}
+	}
+	return route
+}
+
+func keyRoute(keys ...string) []*string {
+	steps := make([]any, len(keys))
+	for i, key := range keys {
+		steps[i] = key
+	}
+	return routeOf(steps)
+}
+
 func redactorFromCase(tc map[string]any) Redactor {
 	opts, _ := tc["options"].(map[string]any)
 	redactor := Redactor{}
-	if policy, ok := opts["policy"].(string); ok {
-		switch policy {
-		case "TraceOnly":
-			redactor.Policy = RedactionTraceOnly
-		case "Off":
-			redactor.Policy = RedactionOff
-		default:
-			panic(fmt.Sprintf("unknown redaction policy: %s", policy))
+	if routes, ok := opts["foreign"].([]any); ok {
+		for _, route := range routes {
+			redactor.ForeignAt = append(redactor.ForeignAt, routeOf(route.([]any)))
 		}
 	}
 	if names, ok := opts["secret_names"].([]any); ok {
@@ -66,9 +81,9 @@ func redactorFromCase(tc map[string]any) Redactor {
 			redactor.URLNames = append(redactor.URLNames, name.(string))
 		}
 	}
-	if names, ok := opts["reveal_names"].([]any); ok {
-		for _, name := range names {
-			redactor.RevealNames = append(redactor.RevealNames, name.(string))
+	if routes, ok := opts["reveal_at"].([]any); ok {
+		for _, route := range routes {
+			redactor.RevealAt = append(redactor.RevealAt, routeOf(route.([]any)))
 		}
 	}
 	return redactor
@@ -180,7 +195,7 @@ func TestRedactURLFragmentHonorsSecretNames(t *testing.T) {
 		"https://h/cb#token=***&page=2")
 }
 
-// --- One policy meaning across value, argv, url ---
+// --- One redaction meaning across value, argv, url ---
 
 func scopedSecretValue() map[string]any {
 	return map[string]any{
@@ -214,8 +229,8 @@ func assertArgvEqual(t *testing.T, got, want []string) {
 	}
 }
 
-func TestAllPolicyRedactsEveryPath(t *testing.T) {
-	redactor := Redactor{Policy: RedactionAll}
+func TestDefaultRedactorRedactsEveryPath(t *testing.T) {
+	redactor := Redactor{}
 	assertValueEqual(t, redactor.Value(scopedSecretValue()), map[string]any{
 		"result": map[string]any{"api_key_secret": "***"},
 		"trace":  map[string]any{"api_key_secret": "***"},
@@ -226,28 +241,120 @@ func TestAllPolicyRedactsEveryPath(t *testing.T) {
 		"https://u:***@h/cb?token_secret=***")
 }
 
-func TestTraceOnlyScopesAValueButRedactsArgvAndURLInFull(t *testing.T) {
-	redactor := Redactor{Policy: RedactionTraceOnly}
-	// Scoped input: only the trace half is scrubbed.
+func TestForeignRegionScopesAValueButNotArgvOrURL(t *testing.T) {
+	for _, route := range [][]*string{keyRoute("result"), {}} {
+		redactor := Redactor{ForeignAt: [][]*string{route}}
+		// A command line and a bare URL take no regions.
+		assertArgvEqual(t, redactor.Argv(secretArgv()), []string{"tool", "--api-key-secret=***"})
+		assertEqual(t,
+			redactor.URL("https://u:pw@h/cb?token_secret=abc"),
+			"https://u:***@h/cb?token_secret=***")
+		assertEqual(t,
+			redactor.URLsInText("see https://u:pw@h/"),
+			"see https://u:***@h/")
+	}
+	redactor := Redactor{ForeignAt: [][]*string{keyRoute("result")}}
 	assertValueEqual(t, redactor.Value(scopedSecretValue()), map[string]any{
 		"result": map[string]any{"api_key_secret": "sk-result"},
 		"trace":  map[string]any{"api_key_secret": "***"},
 	})
-	// Unscoped input: a command line and a bare URL have no non-trace half to
-	// leave alone, so they are redacted like All.
-	assertArgvEqual(t, redactor.Argv(secretArgv()), []string{"tool", "--api-key-secret=***"})
-	assertEqual(t,
-		redactor.URL("https://u:pw@h/cb?token_secret=abc"),
-		"https://u:***@h/cb?token_secret=***")
 }
 
-func TestOffPolicyDisablesEveryPath(t *testing.T) {
-	redactor := Redactor{Policy: RedactionOff}
-	assertValueEqual(t, redactor.Value(scopedSecretValue()), scopedSecretValue())
-	assertArgvEqual(t, redactor.Argv(secretArgv()), secretArgv())
-	assertEqual(t,
-		redactor.URL("https://u:pw@h/cb?token_secret=abc"),
-		"https://u:pw@h/cb?token_secret=abc")
+func TestNamesInsideAForeignRegionAreNotRead(t *testing.T) {
+	redactor := Redactor{ForeignAt: [][]*string{
+		keyRoute("rows"), keyRoute("vault_secret", "rows"), keyRoute("link_url"),
+	}}
+	if redactor.IsSecretPath(keyRoute("rows", "key_secret")) {
+		t.Error("a name inside a region was read")
+	}
+	if !redactor.IsSecretPath(keyRoute("key_secret")) ||
+		!redactor.IsSecretPath(keyRoute("vault_secret", "rows", "a")) {
+		t.Error("a name on the route to a region lost its meaning")
+	}
+	assertValueEqual(t, redactor.Value(map[string]any{
+		"rows":         []any{map[string]any{"key_secret": "k", "home_url": "https://u:p@h/"}},
+		"vault_secret": map[string]any{"rows": 1},
+		"link_url":     map[string]any{"key_secret": "https://u:p@h/"},
+	}), map[string]any{
+		"rows":         []any{map[string]any{"key_secret": "k", "home_url": "https://u:p@h/"}},
+		"vault_secret": "***",
+		"link_url":     map[string]any{"key_secret": "https://u:***@h/"},
+	})
+}
+
+func TestForeignRegionHasNoRedactionDepthBound(t *testing.T) {
+	// A route below the whole-value bound is cut; the same route inside a
+	// region is not cut by the walk.
+	steps := make([]any, maxDepth+4)
+	for i := range steps {
+		steps[i] = "k"
+	}
+	route := routeOf(steps)
+	if got := (Redactor{}).ValueAt(route, "leaf"); got != maxDepthMarker {
+		t.Errorf("outside a region: %v", got)
+	}
+	if got := (Redactor{ForeignAt: [][]*string{keyRoute("k")}}).ValueAt(route, "leaf"); got != "leaf" {
+		t.Errorf("inside a region: %v", got)
+	}
+}
+
+func TestARoutedNodeEqualsTheSameNodeInTheRedactedWhole(t *testing.T) {
+	document := func() map[string]any {
+		return map[string]any{
+			"name":         "console",
+			"endpoint_url": "https://reviewer:pw@h/?token_secret=t&page=2",
+			"mirror_url": []any{
+				"https://u:pw@a/",
+				map[string]any{"nested": "https://u:pw@b/", "key_secret": "k", "plain": "mailto:x@y.z"},
+			},
+			"vault_secret":  map[string]any{"inner": map[string]any{"leaf": "x"}, "list": []any{1, 2}, "gone": nil},
+			"absent_secret": nil,
+			"api_token":     "configured-name",
+			"servers": []any{
+				map[string]any{"name": "api_secret", "port": 1, "password_secret": "p", "hook_url": "https://u:pw@d/"},
+			},
+			"trace":        map[string]any{"session_secret": "s", "callback_url": "https://u:pw@c/", "step": 3},
+			"shown_secret": "visible",
+		}
+	}
+	var compare func(r Redactor, raw, shown any, route []*string)
+	compare = func(r Redactor, raw, shown any, route []*string) {
+		// ValueAt may redact its argument's copy; raw stays as written.
+		if got := r.ValueAt(route, raw); !deepEqual(got, shown) {
+			t.Errorf("route of %d steps: got %#v, want %#v", len(route), got, shown)
+		}
+		switch node := raw.(type) {
+		case map[string]any:
+			for key, child := range node {
+				key := key
+				next := shown
+				if m, ok := shown.(map[string]any); ok {
+					next = m[key]
+				}
+				compare(r, child, next, append(route[:len(route):len(route)], &key))
+			}
+		case []any:
+			for i, child := range node {
+				next := shown
+				if list, ok := shown.([]any); ok {
+					next = list[i]
+				}
+				compare(r, child, next, append(route[:len(route):len(route)], nil))
+			}
+		}
+	}
+	regions := [][]any{
+		{"nowhere", nil}, {"trace"}, {"servers", nil}, {"vault_secret", "inner"},
+		{"mirror_url"}, {"mirror_url", nil}, {},
+	}
+	for _, region := range regions {
+		redactor := Redactor{
+			SecretNames: []string{"api_token"},
+			RevealAt:    [][]*string{keyRoute("shown_secret")},
+			ForeignAt:   [][]*string{routeOf(region)},
+		}
+		compare(redactor, document(), redactor.Value(document()), nil)
+	}
 }
 
 func TestRedactFixtures(t *testing.T) {
@@ -275,10 +382,6 @@ func TestRedactionOptionsFixtures(t *testing.T) {
 		name := tc["name"].(string)
 		t.Run(name, func(t *testing.T) {
 			options := redactorFromCase(tc)
-			outputOptions := OutputOptions{
-				Redaction: options,
-				Style:     PlainStyleReadable,
-			}
 			expected := tc["expected"]
 
 			got := options.Value(tc["input"])
@@ -288,7 +391,7 @@ func TestRedactionOptionsFixtures(t *testing.T) {
 				t.Errorf("redacted value got %s, want %s", gotJSON, expJSON)
 			}
 
-			jsonLine := Render(tc["input"], OutputFormatJson, outputOptions)
+			jsonLine := Render(tc["input"], OutputFormatJSON, options)
 			var gotOutput any
 			if err := json.Unmarshal([]byte(jsonLine), &gotOutput); err != nil {
 				t.Fatalf("invalid JSON output: %v (%s)", err, jsonLine)
@@ -299,12 +402,12 @@ func TestRedactionOptionsFixtures(t *testing.T) {
 			}
 
 			if expectedYAML, ok := tc["expected_yaml"].(string); ok {
-				if got := Render(tc["input"], OutputFormatYaml, outputOptions); got != expectedYAML {
+				if got := Render(tc["input"], OutputFormatYAML, options); got != expectedYAML {
 					t.Errorf("yaml got %q, want %q", got, expectedYAML)
 				}
 			}
 			if expectedPlain, ok := tc["expected_plain"].(string); ok {
-				if got := Render(tc["input"], OutputFormatPlain, outputOptions); got != expectedPlain {
+				if got := Render(tc["input"], OutputFormatPlain, options); got != expectedPlain {
 					t.Errorf("plain got %q, want %q", got, expectedPlain)
 				}
 			}
@@ -318,7 +421,6 @@ func TestSecurityFixtures(t *testing.T) {
 		name := tc["name"].(string)
 		t.Run("redaction/"+name, func(t *testing.T) {
 			options := redactorFromCase(tc)
-			outputOptions := OutputOptions{Redaction: options, Style: PlainStyleReadable}
 			expected := tc["expected"]
 			got := options.Value(tc["input"])
 			gotJSON, _ := json.Marshal(got)
@@ -327,9 +429,9 @@ func TestSecurityFixtures(t *testing.T) {
 				t.Fatalf("redacted value got %s, want %s", gotJSON, expJSON)
 			}
 			outputs := []string{
-				Render(tc["input"], OutputFormatJson, outputOptions),
-				Render(tc["input"], OutputFormatYaml, outputOptions),
-				Render(tc["input"], OutputFormatPlain, outputOptions),
+				Render(tc["input"], OutputFormatJSON, options),
+				Render(tc["input"], OutputFormatYAML, options),
+				Render(tc["input"], OutputFormatPlain, options),
 			}
 			for _, output := range outputs {
 				for _, needle := range stringSliceFromAny(t, tc["must_contain"]) {
@@ -388,7 +490,7 @@ func TestProtocolFixtures(t *testing.T) {
 		name := tc["name"].(string)
 		t.Run(name, func(t *testing.T) {
 			if invalid, ok := tc["invalid"]; ok {
-				if err := ValidateProtocolEvent(invalid, false); err == nil {
+				if err := ValidateProtocolEvent(invalid); err == nil {
 					t.Fatalf("invalid event unexpectedly passed")
 				}
 				return
@@ -402,14 +504,14 @@ func TestProtocolFixtures(t *testing.T) {
 				event := NewJSONResult(args["result"]).Build()
 				result = event.Value()
 			case "result_trace":
-				event := NewJSONResult(args["result"]).Trace(args["trace"]).Build()
+				event := NewJSONResult(args["result"]).Trace(args["trace"].(map[string]any)).Build()
 				result = event.Value()
 			case "error":
 				event, _ := NewJSONError(args["code"].(string), args["message"].(string)).Build()
 				result = event.Value()
 			case "error_trace":
 				event, _ := NewJSONError(args["code"].(string), args["message"].(string)).
-					Trace(args["trace"]).Build()
+					Trace(args["trace"].(map[string]any)).Build()
 				result = event.Value()
 			case "error_hint":
 				hint := ""
@@ -425,13 +527,17 @@ func TestProtocolFixtures(t *testing.T) {
 					retryable = r
 				}
 				event, _ := NewJSONError(args["code"].(string), args["message"].(string)).
-					RetryableIf(retryable).Build()
+					Retryable(retryable).Build()
 				result = event.Value()
 			case "error_extension_fields":
 				fields := args["fields"].(map[string]any)
 				event, _ := NewJSONError(args["code"].(string), args["message"].(string)).
 					Fields(fields).Build()
 				result = event.Value()
+			case "data":
+				result = NewJSONData(args["data"]).Build().Value()
+			case "data_trace":
+				result = NewJSONData(args["data"]).Trace(args["trace"].(map[string]any)).Build().Value()
 			case "progress":
 				payload := map[string]any{"message": args["message"]}
 				if fields, ok := args["fields"].(map[string]any); ok {
@@ -450,7 +556,7 @@ func TestProtocolFixtures(t *testing.T) {
 				t.Fatalf("unknown type: %s", typ)
 			}
 
-			if err := ValidateProtocolEvent(result, true); err != nil {
+			if err := ValidateProtocolEvent(result); err != nil {
 				t.Fatalf("invalid event: %v", err)
 			}
 			if expected, ok := tc["expected"]; ok {
@@ -472,7 +578,7 @@ func TestProtocolStreamFixtures(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			valid := tc["valid"].(bool)
 			events := tc["events"].([]any)
-			err := ValidateProtocolStream(events, false)
+			err := ValidateProtocolStream(events)
 			if valid && err != nil {
 				t.Fatalf("valid stream failed: %v", err)
 			}
@@ -483,11 +589,61 @@ func TestProtocolStreamFixtures(t *testing.T) {
 	}
 }
 
-func TestProtocolStrictFixtures(t *testing.T) {
-	for _, tc := range loadFixture("protocol_strict.json") {
+func TestViolationsMatchSharedFixtures(t *testing.T) {
+	for _, tc := range loadFixture("protocol_violations.json") {
+		name := tc["name"].(string)
 		events := tc["events"].([]any)
-		if got := ValidateProtocolStream(events, true) == nil; got != tc["valid"].(bool) {
-			t.Errorf("%s: valid=%v", tc["name"], got)
+		expected := tc["violations"].([]any)
+
+		found := []any{}
+		if err := ValidateProtocolStream(events); err != nil {
+			var violations Violations
+			if !errors.As(err, &violations) || len(violations) == 0 {
+				t.Fatalf("%s: not Violations: %#v", name, err)
+			}
+			var first *Violation
+			if !errors.As(err, &first) || first != violations[0] {
+				t.Errorf("%s: errors.As did not reach the first violation", name)
+			}
+			for _, v := range violations {
+				found = append(found, []any{v.RuleID, v.Pointer, v.Message})
+			}
+		}
+		if !deepEqual(found, expected) {
+			t.Errorf("%s: got %v, want %v", name, found, expected)
+		}
+
+		for index, event := range events {
+			prefix := fmt.Sprintf("/%d", index)
+			var want []any
+			for _, item := range expected {
+				pair := item.([]any)
+				if !strings.HasPrefix(pair[0].(string), "stream_") && strings.HasPrefix(pair[1].(string), prefix) {
+					want = pair
+					break
+				}
+			}
+			var alone []any
+			if err := ValidateProtocolEvent(event); err != nil {
+				v, ok := err.(*Violation)
+				if !ok || v == nil || v.Error() != v.Message {
+					t.Fatalf("%s: not a *Violation: %#v", name, err)
+				}
+				alone = []any{v.RuleID, prefix + v.Pointer, v.Message}
+			}
+			if !deepEqual(alone, want) {
+				t.Errorf("%s: event %d alone: got %v, want %v", name, index, alone, want)
+			}
+		}
+	}
+}
+
+func TestUnexpectedFieldViolationIsDeterministic(t *testing.T) {
+	event := map[string]any{"kind": "result", "result": 1, "zeta": 1, "alpha": 1, "mid": 1}
+	for i := 0; i < 50; i++ {
+		var v *Violation
+		if !errors.As(ValidateProtocolEvent(event), &v) || v.Pointer != "/alpha" {
+			t.Fatalf("got %#v", v)
 		}
 	}
 }
@@ -512,45 +668,6 @@ func TestHelperFixtures(t *testing.T) {
 		cases := tc["cases"].([]any)
 
 		switch name {
-		case "format_bytes_human":
-			for _, c := range cases {
-				pair := c.([]any)
-				input := uint64(pair[0].(float64))
-				expected := pair[1].(string)
-				t.Run(fmt.Sprintf("bytes_%d", input), func(t *testing.T) {
-					got := formatBytesHuman(input)
-					if got != expected {
-						t.Errorf("formatBytesHuman(%d) = %q, want %q", input, got, expected)
-					}
-				})
-			}
-		case "format_with_commas":
-			for _, c := range cases {
-				pair := c.([]any)
-				input := uint64(pair[0].(float64))
-				expected := pair[1].(string)
-				t.Run(fmt.Sprintf("commas_%d", input), func(t *testing.T) {
-					got := formatWithCommas(input)
-					if got != expected {
-						t.Errorf("formatWithCommas(%d) = %q, want %q", input, got, expected)
-					}
-				})
-			}
-		case "extract_currency_code":
-			for _, c := range cases {
-				pair := c.([]any)
-				input := pair[0].(string)
-				var expected string
-				if pair[1] != nil {
-					expected = pair[1].(string)
-				}
-				t.Run(fmt.Sprintf("currency_%s", input), func(t *testing.T) {
-					got := extractCurrencyCode(input)
-					if got != expected {
-						t.Errorf("extractCurrencyCode(%q) = %q, want %q", input, got, expected)
-					}
-				})
-			}
 		case "normalize_utc_offset":
 			for _, c := range cases {
 				pair := c.([]any)
@@ -617,6 +734,8 @@ func TestHelperFixtures(t *testing.T) {
 					}
 				})
 			}
+		default:
+			t.Fatalf("unknown helper: %s", name)
 		}
 	}
 }
@@ -629,7 +748,7 @@ func TestOutputFormatFixtures(t *testing.T) {
 			expectedJSON := tc["expected_json"]
 			expectedYAML := tc["expected_yaml"].(string)
 
-			jsonLine := Render(input, OutputFormatJson, OutputOptions{})
+			jsonLine := Render(input, OutputFormatJSON, Redactor{})
 			var gotJSON any
 			if err := json.Unmarshal([]byte(jsonLine), &gotJSON); err != nil {
 				t.Fatalf("invalid JSON output: %v (%s)", err, jsonLine)
@@ -643,11 +762,11 @@ func TestOutputFormatFixtures(t *testing.T) {
 				t.Errorf("json text mismatch: got %q, want %q", jsonLine, expectedText)
 			}
 
-			if got := Render(input, OutputFormatYaml, OutputOptions{}); got != expectedYAML {
+			if got := Render(input, OutputFormatYAML, Redactor{}); got != expectedYAML {
 				t.Errorf("yaml mismatch: got %q, want %q", got, expectedYAML)
 			}
 			if expectedPlain, ok := tc["expected_plain"].(string); ok {
-				if got := Render(input, OutputFormatPlain, OutputOptions{}); got != expectedPlain {
+				if got := Render(input, OutputFormatPlain, Redactor{}); got != expectedPlain {
 					t.Errorf("plain mismatch: got %q, want %q", got, expectedPlain)
 				}
 			}
@@ -655,11 +774,8 @@ func TestOutputFormatFixtures(t *testing.T) {
 	}
 }
 
-func TestOutputYamlRawKeepsSuffixKeysAndStructure(t *testing.T) {
-	options := OutputOptions{
-		Redaction: Redactor{Policy: RedactionTraceOnly},
-		Style:     PlainStyleRaw,
-	}
+func TestOutputYamlKeepsSuffixKeysAndStructure(t *testing.T) {
+	options := Redactor{ForeignAt: [][]*string{keyRoute("rows")}}
 	out := Render(map[string]any{
 		"code": "result",
 		"rows": []any{map[string]any{
@@ -667,7 +783,7 @@ func TestOutputYamlRawKeepsSuffixKeysAndStructure(t *testing.T) {
 			"duration_ms":    int64(42),
 		}},
 		"trace": map[string]any{"request_secret": "top-secret"},
-	}, OutputFormatYaml, options)
+	}, OutputFormatYAML, options)
 
 	assertContains(t, out, "rows:\n  -")
 	assertContains(t, out, `api_key_secret: "sk-live-1"`)
@@ -676,25 +792,21 @@ func TestOutputYamlRawKeepsSuffixKeysAndStructure(t *testing.T) {
 	assertNotContains(t, out, `duration: "42ms"`)
 }
 
-func TestOutputPlainRawKeepsSuffixKeysAndRedactsTrace(t *testing.T) {
-	options := OutputOptions{
-		Redaction: Redactor{Policy: RedactionTraceOnly},
-		Style:     PlainStyleRaw,
-	}
+func TestOutputPlainKeepsSuffixKeysAndRedactsTrace(t *testing.T) {
+	options := Redactor{ForeignAt: [][]*string{keyRoute("result")}}
 	out := Render(map[string]any{
 		"duration_ms": int64(42),
+		"result":      map[string]any{"api_key_secret": "sk-live-1"},
 		"trace":       map[string]any{"request_secret": "top-secret"},
 	}, OutputFormatPlain, options)
 
-	assertContains(t, out, "duration_ms=42")
-	assertContains(t, out, "trace.request_secret=***")
-	assertNotContains(t, out, "duration=42ms")
+	assertEqual(t, out, `duration_ms=42 result.api_key_secret="sk-live-1" trace.request_secret="***"`)
 }
 
 // --- Output JSON tests ---
 
 func TestOutputJsonSingleLine(t *testing.T) {
-	got := Render(map[string]any{"a": 1, "b": 2}, OutputFormatJson, OutputOptions{})
+	got := Render(map[string]any{"a": 1, "b": 2}, OutputFormatJSON, Redactor{})
 	if got[0] != '{' || got[len(got)-1] != '}' {
 		t.Errorf("expected JSON object, got %s", got)
 	}
@@ -706,50 +818,42 @@ func TestOutputJsonSingleLine(t *testing.T) {
 }
 
 func TestOutputJsonSecretsRedacted(t *testing.T) {
-	got := Render(map[string]any{"api_key_secret": "sk-123", "name": "alice"}, OutputFormatJson, OutputOptions{})
+	got := Render(map[string]any{"api_key_secret": "sk-123", "name": "alice"}, OutputFormatJSON, Redactor{})
 	assertContains(t, got, `"api_key_secret":"***"`)
 	assertContains(t, got, `"name":"alice"`)
 }
 
 func TestOutputJsonOriginalKeys(t *testing.T) {
-	got := Render(map[string]any{"latency_ms": 150}, OutputFormatJson, OutputOptions{})
+	got := Render(map[string]any{"latency_ms": 150}, OutputFormatJSON, Redactor{})
 	assertContains(t, got, `"latency_ms"`)
 }
 
 func TestOutputJsonRawValues(t *testing.T) {
-	got := Render(map[string]any{"latency_ms": 1500}, OutputFormatJson, OutputOptions{})
+	got := Render(map[string]any{"latency_ms": 1500}, OutputFormatJSON, Redactor{})
 	assertContains(t, got, `"latency_ms":1500`)
 }
 
 func TestOutputJsonNonStringSecretRedacted(t *testing.T) {
-	got := Render(map[string]any{"count_secret": 42}, OutputFormatJson, OutputOptions{})
+	got := Render(map[string]any{"count_secret": 42}, OutputFormatJSON, Redactor{})
 	assertContains(t, got, `"count_secret":"***"`)
 }
 
 func TestOutputJsonNestedSecretsRedacted(t *testing.T) {
 	got := Render(map[string]any{
 		"trace": map[string]any{"api_key_secret": "sk-123", "duration_ms": 150},
-	}, OutputFormatJson, OutputOptions{})
+	}, OutputFormatJSON, Redactor{})
 	assertContains(t, got, `"api_key_secret":"***"`)
 	assertContains(t, got, `"duration_ms":150`)
 }
 
-func TestOutputJsonWithTraceOnlyRedactsTraceOnly(t *testing.T) {
+func TestOutputJsonLeavesAForeignRegionAsWritten(t *testing.T) {
 	got := Render(map[string]any{
 		"code":   "ok",
 		"result": map[string]any{"api_key_secret": "sk-live-123"},
 		"trace":  map[string]any{"request_secret": "top-secret"},
-	}, OutputFormatJson, OutputOptionsForPolicy(RedactionTraceOnly))
+	}, OutputFormatJSON, Redactor{ForeignAt: [][]*string{keyRoute("result")}})
 	assertContains(t, got, `"request_secret":"***"`)
 	assertContains(t, got, `"api_key_secret":"sk-live-123"`)
-}
-
-func TestOutputJsonWithNoneKeepsSecrets(t *testing.T) {
-	got := Render(map[string]any{
-		"api_key_secret": "sk-live-123",
-	}, OutputFormatJson, OutputOptionsForPolicy(RedactionOff))
-	assertContains(t, got, `"api_key_secret":"sk-live-123"`)
-	assertNotContains(t, got, `"***"`)
 }
 
 func TestRedactedValueReturnsSafeCopy(t *testing.T) {
@@ -785,7 +889,7 @@ func TestMaxDepthMarkerIsNotSecretRedactionMarker(t *testing.T) {
 	for i := 0; i < 300; i++ {
 		input = map[string]any{"next": input}
 	}
-	out := Render(input, OutputFormatJson, OutputOptions{})
+	out := Render(input, OutputFormatJSON, Redactor{})
 	if !strings.Contains(out, `<afdata:max-depth>`) && !strings.Contains(out, `\u003cafdata:max-depth\u003e`) {
 		t.Fatalf("missing max-depth marker: %s", out)
 	}
@@ -802,7 +906,7 @@ func TestOutputJsonUnsupportedValueDoesNotCollapseToNull(t *testing.T) {
 			"api_key_secret": "sk-live-123",
 			"bad":            func() {},
 		},
-	}, OutputFormatJson, OutputOptions{})
+	}, OutputFormatJSON, Redactor{})
 
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(got), &parsed); err != nil {
@@ -837,7 +941,7 @@ func TestOutputJsonStructWithUnsupportedFieldDoesNotLeakSecrets(t *testing.T) {
 			APIKeySecret: "sk-live-123",
 			Fn:           func() {},
 		},
-	}, OutputFormatJson, OutputOptions{})
+	}, OutputFormatJSON, Redactor{})
 
 	assertNotContains(t, got, "sk-live-123")
 
@@ -865,7 +969,7 @@ func TestOutputYamlUnsupportedStructDoesNotLeakSecrets(t *testing.T) {
 
 	got := Render(map[string]any{
 		"meta": badMeta{APIKeySecret: "sk-live-123", Fn: func() {}},
-	}, OutputFormatYaml, OutputOptions{})
+	}, OutputFormatYAML, Redactor{})
 
 	assertContains(t, got, "<unsupported:")
 	assertNotContains(t, got, "sk-live-123")
@@ -880,7 +984,7 @@ func TestOutputPlainUnsupportedStructDoesNotLeakSecrets(t *testing.T) {
 
 	got := Render(map[string]any{
 		"meta": badMeta{APIKeySecret: "sk-live-123", Fn: func() {}},
-	}, OutputFormatPlain, OutputOptions{})
+	}, OutputFormatPlain, Redactor{})
 
 	assertContains(t, got, "<unsupported:")
 	assertNotContains(t, got, "sk-live-123")
@@ -888,7 +992,7 @@ func TestOutputPlainUnsupportedStructDoesNotLeakSecrets(t *testing.T) {
 }
 
 func TestOutputPlainUnsupportedStringerDoesNotLeakSecrets(t *testing.T) {
-	got := Render(map[string]any{"meta": secretStringFunc(func() {})}, OutputFormatPlain, OutputOptions{})
+	got := Render(map[string]any{"meta": secretStringFunc(func() {})}, OutputFormatPlain, Redactor{})
 
 	assertContains(t, got, "<unsupported:")
 	assertNotContains(t, got, "sk-live-123")
@@ -898,7 +1002,7 @@ func TestOutputJsonCircularReferenceMapDoesNotCrash(t *testing.T) {
 	v := map[string]any{}
 	v["self"] = v
 
-	got := Render(v, OutputFormatJson, OutputOptions{})
+	got := Render(v, OutputFormatJSON, Redactor{})
 
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(got), &parsed); err != nil {
@@ -915,7 +1019,7 @@ func TestOutputJsonCircularReferenceStillRedactsSecrets(t *testing.T) {
 	}
 	v["self"] = v
 
-	got := Render(v, OutputFormatJson, OutputOptions{})
+	got := Render(v, OutputFormatJSON, Redactor{})
 	assertNotContains(t, got, "sk-live-123")
 
 	var parsed map[string]any
@@ -933,16 +1037,16 @@ func TestOutputJsonCircularReferenceStillRedactsSecrets(t *testing.T) {
 // --- Output YAML tests ---
 
 func TestOutputYamlStartsWithSeparator(t *testing.T) {
-	got := Render(map[string]any{"a": 1}, OutputFormatYaml, OutputOptions{})
+	got := Render(map[string]any{"a": 1}, OutputFormatYAML, Redactor{})
 	if len(got) < 3 || got[:3] != "---" {
 		t.Errorf("expected YAML to start with ---, got %s", got)
 	}
 }
 
-// YAML never strips AFDATA suffixes or renames keys: unlike `plain`, it is
-// structure-preserving, the same semantics as `json`.
+// YAML is structure-preserving, the same semantics as `json`: keys and values
+// are never renamed or reformatted.
 
-func TestOutputYamlKeepsSuffixKeysUnstripped(t *testing.T) {
+func TestOutputYamlKeepsSuffixKeys(t *testing.T) {
 	got := Render(map[string]any{
 		"latency_ms":         150,
 		"ttl_s":              3600,
@@ -965,7 +1069,7 @@ func TestOutputYamlKeepsSuffixKeysUnstripped(t *testing.T) {
 		"expires_rfc3339":    "2026-02-14T10:30:00Z",
 		"api_key_secret":     "sk-123",
 		"user_name":          "alice",
-	}, OutputFormatYaml, OutputOptions{})
+	}, OutputFormatYAML, Redactor{})
 	for _, key := range []string{
 		"latency_ms", "ttl_s", "pause_ns", "query_us", "file_bytes",
 		"cpu_percent", "balance_msats", "withdrawn_sats", "reserve_btc",
@@ -983,25 +1087,25 @@ func TestOutputYamlKeepsSuffixKeysUnstripped(t *testing.T) {
 }
 
 func TestOutputYamlNoSuffixKeysPassThrough(t *testing.T) {
-	got := Render(map[string]any{"user_id": 123, "config_path": "a.yml"}, OutputFormatYaml, OutputOptions{})
+	got := Render(map[string]any{"user_id": 123, "config_path": "a.yml"}, OutputFormatYAML, Redactor{})
 	assertContains(t, got, "user_id: 123")
 	assertContains(t, got, `config_path: "a.yml"`)
 }
 
-func TestOutputYamlUppercaseSecretKeyUnstripped(t *testing.T) {
-	got := Render(map[string]any{"API_KEY_SECRET": "sk-123"}, OutputFormatYaml, OutputOptions{})
+func TestOutputYamlUppercaseSecretKey(t *testing.T) {
+	got := Render(map[string]any{"API_KEY_SECRET": "sk-123"}, OutputFormatYAML, Redactor{})
 	assertContains(t, got, `API_KEY_SECRET: "***"`)
 	assertNotContains(t, got, "sk-123")
 }
 
-func TestOutputYamlUppercaseSuffixKeyUnstripped(t *testing.T) {
-	got := Render(map[string]any{"CACHE_TTL_S": 3600}, OutputFormatYaml, OutputOptions{})
+func TestOutputYamlUppercaseSuffixKey(t *testing.T) {
+	got := Render(map[string]any{"CACHE_TTL_S": 3600}, OutputFormatYAML, Redactor{})
 	assertContains(t, got, "CACHE_TTL_S: 3600")
 }
 
 // --- YAML value formatting tests ---
-// Every one of these values would be reformatted into a human string by
-// `plain`; YAML must keep them as plain JSON-equivalent numbers/strings.
+// Suffixed values stay JSON-equivalent numbers and strings, never
+// human-readable renderings of them.
 
 func TestOutputYamlNumbersStayRawNotFormatted(t *testing.T) {
 	got := Render(map[string]any{
@@ -1021,7 +1125,7 @@ func TestOutputYamlNumbersStayRawNotFormatted(t *testing.T) {
 		"timeout_minutes":    30,
 		"validity_hours":     24,
 		"cert_days":          365,
-	}, OutputFormatYaml, OutputOptions{})
+	}, OutputFormatYAML, Redactor{})
 	assertContains(t, got, "latency_ms: 1280")
 	assertContains(t, got, "ttl_s: 3600")
 	assertContains(t, got, "pause_ns: 450000")
@@ -1052,7 +1156,7 @@ func TestOutputYamlEpochAndRfc3339StayAsWrittenNotReformatted(t *testing.T) {
 		"created_epoch_ms": float64(1738886400000),
 		"cached_epoch_s":   float64(1707868800),
 		"expires_rfc3339":  "2026-02-14T10:30:00Z",
-	}, OutputFormatYaml, OutputOptions{})
+	}, OutputFormatYAML, Redactor{})
 	assertContains(t, got, "created_epoch_ms: 1738886400000")
 	assertContains(t, got, "cached_epoch_s: 1707868800")
 	assertContains(t, got, `expires_rfc3339: "2026-02-14T10:30:00Z"`)
@@ -1061,65 +1165,46 @@ func TestOutputYamlEpochAndRfc3339StayAsWrittenNotReformatted(t *testing.T) {
 }
 
 func TestOutputYamlFmtBtc(t *testing.T) {
-	got := Render(map[string]any{"reserve_btc": 0.5}, OutputFormatYaml, OutputOptions{})
+	got := Render(map[string]any{"reserve_btc": 0.5}, OutputFormatYAML, Redactor{})
 	assertContains(t, got, "reserve_btc: 0.5")
 }
 
 func TestOutputYamlFmtSecret(t *testing.T) {
-	got := Render(map[string]any{"api_key_secret": "sk-123"}, OutputFormatYaml, OutputOptions{})
+	got := Render(map[string]any{"api_key_secret": "sk-123"}, OutputFormatYAML, Redactor{})
 	assertContains(t, got, `"***"`)
 	assertNotContains(t, got, "sk-123")
 }
 
 func TestOutputYamlFmtRfc3339Passthrough(t *testing.T) {
-	got := Render(map[string]any{"expires_rfc3339": "2026-02-14T10:30:00Z"}, OutputFormatYaml, OutputOptions{})
+	got := Render(map[string]any{"expires_rfc3339": "2026-02-14T10:30:00Z"}, OutputFormatYAML, Redactor{})
 	assertContains(t, got, "2026-02-14T10:30:00Z")
 }
 
 func TestOutputYamlStringsQuoted(t *testing.T) {
-	got := Render(map[string]any{"name": "alice"}, OutputFormatYaml, OutputOptions{})
+	got := Render(map[string]any{"name": "alice"}, OutputFormatYAML, Redactor{})
 	assertContains(t, got, `"alice"`)
 }
 
 func TestOutputYamlNumbersUnquoted(t *testing.T) {
-	got := Render(map[string]any{"count": 42}, OutputFormatYaml, OutputOptions{})
+	got := Render(map[string]any{"count": 42}, OutputFormatYAML, Redactor{})
 	assertContains(t, got, "count: 42")
 }
 
 func TestOutputYamlNestedKeysNotStripped(t *testing.T) {
 	got := Render(map[string]any{
 		"trace": map[string]any{"duration_ms": 1500, "source": "db"},
-	}, OutputFormatYaml, OutputOptions{})
+	}, OutputFormatYAML, Redactor{})
 	assertContains(t, got, "trace:")
 	assertContains(t, got, "  duration_ms: 1500")
 	assertContains(t, got, `  source: "db"`)
-}
-
-func TestOutputYamlIgnoresPlainStyle(t *testing.T) {
-	// Unlike `plain`, YAML renders identically regardless of PlainStyle: it
-	// is always structure-preserving.
-	value := map[string]any{"duration_ms": 42, "name": "alice"}
-	readable := Render(value, OutputFormatYaml, OutputOptions{
-		Redaction: Redactor{Policy: RedactionOff},
-		Style:     PlainStyleReadable,
-	})
-	raw := Render(value, OutputFormatYaml, OutputOptions{
-		Redaction: Redactor{Policy: RedactionOff},
-		Style:     PlainStyleRaw,
-	})
-	if readable != raw {
-		t.Errorf("readable and raw yaml differ:\nreadable: %q\nraw: %q", readable, raw)
-	}
-	assertContains(t, readable, "duration_ms: 42")
-	assertNotContains(t, readable, "42ms")
 }
 
 func TestOutputYamlStreamOfRecordsHasStableSeparatorFraming(t *testing.T) {
 	// Simulates how a CLI streams multiple AFDATA records: each record is
 	// rendered independently and concatenated. `---` framing must stay
 	// stable and each record's raw keys must stay intact and in order.
-	first := Render(map[string]any{"kind": "log", "duration_ms": 1}, OutputFormatYaml, OutputOptions{})
-	second := Render(map[string]any{"kind": "result", "duration_ms": 2}, OutputFormatYaml, OutputOptions{})
+	first := Render(map[string]any{"kind": "log", "duration_ms": 1}, OutputFormatYAML, Redactor{})
+	second := Render(map[string]any{"kind": "result", "duration_ms": 2}, OutputFormatYAML, Redactor{})
 	stream := first + "\n" + second + "\n"
 
 	if got := strings.Count(stream, "---"); got != 2 {
@@ -1138,7 +1223,7 @@ func TestOutputYamlStreamOfRecordsHasStableSeparatorFraming(t *testing.T) {
 // --- Collision tests ---
 
 func TestOutputYamlCollisionKeepsOriginals(t *testing.T) {
-	got := Render(map[string]any{"response_ms": 150, "response_bytes": 1024}, OutputFormatYaml, OutputOptions{})
+	got := Render(map[string]any{"response_ms": 150, "response_bytes": 1024}, OutputFormatYAML, Redactor{})
 	assertContains(t, got, "response_ms:")
 	assertContains(t, got, "response_bytes:")
 	// Values should be raw, not formatted
@@ -1146,16 +1231,10 @@ func TestOutputYamlCollisionKeepsOriginals(t *testing.T) {
 	assertContains(t, got, "response_bytes: 1024")
 }
 
-func TestOutputPlainCollisionKeepsOriginals(t *testing.T) {
-	got := Render(map[string]any{"response_ms": 150, "response_bytes": 1024}, OutputFormatPlain, OutputOptions{})
-	assertContains(t, got, "response_ms=150")
-	assertContains(t, got, "response_bytes=1024")
-}
-
 // --- Output Plain tests ---
 
 func TestOutputPlainSingleLine(t *testing.T) {
-	got := Render(map[string]any{"a": 1, "b": 2}, OutputFormatPlain, OutputOptions{})
+	got := Render(map[string]any{"a": 1, "b": 2}, OutputFormatPlain, Redactor{})
 	for _, c := range got {
 		if c == '\n' {
 			t.Error("OutputPlain should be single-line")
@@ -1164,111 +1243,104 @@ func TestOutputPlainSingleLine(t *testing.T) {
 }
 
 func TestOutputPlainKeyValuePair(t *testing.T) {
-	got := Render(map[string]any{"name": "alice"}, OutputFormatPlain, OutputOptions{})
-	assertEqual(t, got, "name=alice")
+	got := Render(map[string]any{"name": "alice"}, OutputFormatPlain, Redactor{})
+	assertEqual(t, got, `name="alice"`)
 }
 
 func TestOutputPlainSortedKeys(t *testing.T) {
-	got := Render(map[string]any{"z": 1, "a": 2, "m": 3}, OutputFormatPlain, OutputOptions{})
+	got := Render(map[string]any{"z": 1, "a": 2, "m": 3}, OutputFormatPlain, Redactor{})
 	assertEqual(t, got, "a=2 m=3 z=1")
 }
 
 func TestOutputPlainDotNotation(t *testing.T) {
 	got := Render(map[string]any{
 		"trace": map[string]any{"source": "db"},
-	}, OutputFormatPlain, OutputOptions{})
-	assertContains(t, got, "trace.source=db")
+	}, OutputFormatPlain, Redactor{})
+	assertContains(t, got, `trace.source="db"`)
 }
 
 func TestOutputPlainQuotedSpaces(t *testing.T) {
-	got := Render(map[string]any{"message": "hello world"}, OutputFormatPlain, OutputOptions{})
+	got := Render(map[string]any{"message": "hello world"}, OutputFormatPlain, Redactor{})
 	assertContains(t, got, `message="hello world"`)
 }
 
-func TestOutputPlainArraysCommaJoined(t *testing.T) {
-	got := Render(map[string]any{"fields": []any{"email", "age"}}, OutputFormatPlain, OutputOptions{})
-	assertContains(t, got, "fields=email,age")
+func TestOutputPlainArraysAreCompactJSON(t *testing.T) {
+	got := Render(map[string]any{"fields": []any{"email", "age", []any{}}}, OutputFormatPlain, Redactor{})
+	assertEqual(t, got, `fields=["email","age",[]]`)
 }
 
-func TestOutputPlainNullEmpty(t *testing.T) {
-	got := Render(map[string]any{"value": nil}, OutputFormatPlain, OutputOptions{})
-	assertContains(t, got, "value=")
+func TestOutputPlainNull(t *testing.T) {
+	got := Render(map[string]any{"value": nil, "empty": "", "text": "null"}, OutputFormatPlain, Redactor{})
+	assertEqual(t, got, `empty="" text="null" value=null`)
 }
 
-func TestOutputPlainKeyStrippingAndFormatting(t *testing.T) {
-	got := Render(map[string]any{"latency_ms": 1500}, OutputFormatPlain, OutputOptions{})
-	assertContains(t, got, "latency=1.5s")
+func TestOutputPlainRootsWithoutPaths(t *testing.T) {
+	for _, tc := range []struct {
+		value any
+		want  string
+	}{
+		{"a b", `"a b"`},
+		{nil, "null"},
+		{3.0, "3"},
+		{[]any{map[string]any{"b": 1.0, "a": "x"}}, `[{"a":"x","b":1}]`},
+		{[]any{}, "[]"},
+		{map[string]any{}, "{}"},
+	} {
+		assertEqual(t, Render(tc.value, OutputFormatPlain, Redactor{}), tc.want)
+	}
 }
 
 func TestOutputPlainSecretsRedacted(t *testing.T) {
-	got := Render(map[string]any{"api_key_secret": "sk-123", "name": "alice"}, OutputFormatPlain, OutputOptions{})
-	assertContains(t, got, "api_key=***")
-	assertNotContains(t, got, "sk-123")
+	got := Render(map[string]any{"api_key_secret": "sk-123", "name": "alice"}, OutputFormatPlain, Redactor{})
+	assertEqual(t, got, `api_key_secret="***" name="alice"`)
 }
 
 func TestOutputPlainEmptyObject(t *testing.T) {
-	got := Render(map[string]any{}, OutputFormatPlain, OutputOptions{})
+	got := Render(map[string]any{}, OutputFormatPlain, Redactor{})
 	assertEqual(t, got, "{}")
 }
 
 func TestOutputPlainBoolUnquoted(t *testing.T) {
-	got := Render(map[string]any{"enabled": true}, OutputFormatPlain, OutputOptions{})
+	got := Render(map[string]any{"enabled": true}, OutputFormatPlain, Redactor{})
 	assertContains(t, got, "enabled=true")
 }
 
 func TestOutputPlainNestedSecrets(t *testing.T) {
 	got := Render(map[string]any{
 		"trace": map[string]any{"api_key_secret": "sk-123", "duration_ms": 150},
-	}, OutputFormatPlain, OutputOptions{})
-	assertContains(t, got, "trace.api_key=***")
+	}, OutputFormatPlain, Redactor{})
+	assertContains(t, got, `trace.api_key_secret="***"`)
 	assertNotContains(t, got, "sk-123")
 }
 
-// --- `_secret` stripping follows redaction ---
-
-func plainWithPolicy(value any, policy RedactionPolicy) string {
-	return Render(value, OutputFormatPlain, OutputOptionsForPolicy(policy))
+func TestOutputPlainKeepsSecretKeys(t *testing.T) {
+	for _, key := range []string{"api_key_secret", "API_KEY_SECRET"} {
+		input := map[string]any{key: "sk-live-xxx"}
+		assertEqual(t, Render(input, OutputFormatPlain, Redactor{}), key+`="***"`)
+	}
 }
 
-func TestOutputPlainStripsSecretSuffixOnceTheValueIsRedacted(t *testing.T) {
-	assertEqual(t,
-		plainWithPolicy(map[string]any{"api_key_secret": "sk-live-xxx"}, RedactionAll),
-		"api_key=***")
+func TestOutputPlainKeepsNamesInAForeignRegion(t *testing.T) {
+	options := Redactor{ForeignAt: [][]*string{keyRoute("result")}}
+	input := map[string]any{
+		"result": map[string]any{"api_key_secret": "sk-live-xxx", "age_ms": 7},
+		"trace":  map[string]any{"request_secret": "top-secret"},
+	}
+	want := `result.age_ms=7 result.api_key_secret="sk-live-xxx" trace.request_secret="***"`
+	assertEqual(t, Render(input, OutputFormatPlain, options), want)
+	// An empty route marks the whole value.
+	options.ForeignAt = [][]*string{{}}
+	assertEqual(t, Render(input, OutputFormatPlain, options),
+		`result.age_ms=7 result.api_key_secret="sk-live-xxx" trace.request_secret="top-secret"`)
 }
 
-func TestOutputPlainKeepsSecretSuffixWhenRedactionIsOff(t *testing.T) {
-	// Stripping here would hand a live credential to a reader under a name that
-	// no longer says it is one.
-	assertEqual(t,
-		plainWithPolicy(map[string]any{"api_key_secret": "sk-live-xxx"}, RedactionOff),
-		"api_key_secret=sk-live-xxx")
-	assertEqual(t,
-		plainWithPolicy(map[string]any{"API_KEY_SECRET": "sk-live-xxx"}, RedactionOff),
-		"API_KEY_SECRET=sk-live-xxx")
-}
-
-func TestOutputPlainKeepsSecretSuffixOutsideTraceUnderTraceOnly(t *testing.T) {
-	assertEqual(t, plainWithPolicy(map[string]any{
-		"api_key_secret": "sk-live-xxx",
-		"trace":          map[string]any{"request_secret": "top-secret"},
-	}, RedactionTraceOnly), "api_key_secret=sk-live-xxx trace.request=***")
-}
-
-func TestOutputPlainKeepsSecretSuffixOnAnUnredactedSubtree(t *testing.T) {
+func TestOutputPlainSecretSubtree(t *testing.T) {
 	subtree := func() map[string]any {
 		return map[string]any{"db_secret": map[string]any{"password": "hunter2"}}
 	}
-	assertEqual(t, plainWithPolicy(subtree(), RedactionOff), "db_secret.password=hunter2")
-	assertEqual(t, plainWithPolicy(subtree(), RedactionAll), "db=***")
-}
-
-func TestOutputPlainUnstrippedSecretKeyDoesNotCollideWithItsStem(t *testing.T) {
-	// Keeping the suffix also means no collision to fall back from: both fields
-	// keep their own name and value.
-	assertEqual(t, plainWithPolicy(map[string]any{
-		"api_key":        "public",
-		"api_key_secret": "sk-live-xxx",
-	}, RedactionOff), "api_key=public api_key_secret=sk-live-xxx")
+	foreign := Redactor{ForeignAt: [][]*string{{}}}
+	assertEqual(t, Render(subtree(), OutputFormatPlain, foreign), `db_secret.password="hunter2"`)
+	assertEqual(t, Render(subtree(), OutputFormatPlain, Redactor{}), `db_secret="***"`)
 }
 
 // --- Test helpers ---
@@ -1304,7 +1376,7 @@ func TestNormalizePreservesLargeIntegers(t *testing.T) {
 		SizeBytes      uint64 `json:"size_bytes"`
 	}
 	in := event{CreatedEpochNs: 1707868800123456789, SizeBytes: 18446744073709551615}
-	got := Render(in, OutputFormatJson, OutputOptions{})
+	got := Render(in, OutputFormatJSON, Redactor{})
 	want := `{"created_epoch_ns":1707868800123456789,"size_bytes":18446744073709551615}`
 	assertEqual(t, got, want)
 }
@@ -1317,52 +1389,9 @@ func deepEqualIgnoringTrace(a, b any) bool {
 	return string(aJSON) == string(bJSON)
 }
 
-// A float64 outside int64's range used to convert with a saturated result, so
-// an `_jpy` amount of 1e21 rendered as ¥9,223,372,036,854,775,807 — a wrong
-// number presented as a real one. Out of range must fall through to the raw
-// value, the way Rust does, rather than invent a plausible amount.
-func TestOutOfRangeFloatsFallThroughInsteadOfSaturating(t *testing.T) {
-	ranges := map[string][]float64{
-		"amount_jpy":      {1e21, -1e21, 9223372036854775808.0, -9223372036854777856.0},
-		"price_usd_cents": {1e21, -1e21, 9223372036854775808.0, -9223372036854777856.0},
-		// Bytes cover the unsigned 64-bit range, which ends at 2^64.
-		"size_bytes": {1e21, -1, 18446744073709551616.0},
-	}
-	for key, values := range ranges {
-		for _, value := range values {
-			got := Render(map[string]any{key: value}, OutputFormatPlain, OutputOptions{})
-			if !strings.HasPrefix(got, key+"=") {
-				t.Errorf("%s=%v: formatted an out-of-range value as %q; expected the raw fallback", key, value, got)
-			}
-			if strings.Contains(got, "9,223,372,036,854,775,807") {
-				t.Errorf("%s=%v: saturated to MaxInt64: %q", key, value, got)
-			}
-		}
-	}
-}
-
-// The boundary itself still formats: 2^63-1 is in range, 2^63 is not.
-func TestInt64BoundaryStillFormats(t *testing.T) {
-	got := Render(map[string]any{"amount_jpy": int64(math.MaxInt64)}, OutputFormatPlain, OutputOptions{})
-	if got != "amount=¥9,223,372,036,854,775,807" {
-		t.Errorf("MaxInt64 should format: got %q", got)
-	}
-	got = Render(map[string]any{"amount_usd_cents": int64(math.MinInt64)}, OutputFormatPlain, OutputOptions{})
-	if got != "amount=-$92233720368547758.08" {
-		t.Errorf("MinInt64 signed fiat should format without overflow: got %q", got)
-	}
-	// The nearest float64 at or above 2^63 is 2^63 exactly, which is out of range.
-	got = Render(map[string]any{"amount_jpy": 9223372036854775808.0}, OutputFormatPlain, OutputOptions{})
-	if !strings.HasPrefix(got, "amount_jpy=") {
-		t.Errorf("2^63 should fall through: got %q", got)
-	}
-}
-
-// An out-of-range integer literal must reach Render as a json.Number, not a
-// float64. Decoded as a float64 it rounds to exactly -2^63 and would format as
-// a plausible but wrong amount, so this pins the decoder setting the whole
-// number-fidelity path depends on rather than the formatter it protects.
-func TestOutOfRangeFiatLiteralSurvivesDecodeAsRawValue(t *testing.T) {
+// An integer literal beyond int64 reaches Render as a json.Number and Plain
+// writes its digits, never a float64 rounding of them.
+func TestIntegerLiteralsSurviveDecodeInPlain(t *testing.T) {
 	for _, literal := range []string{
 		"-9223372036854775809",
 		"-9223372036854776832",
@@ -1375,22 +1404,11 @@ func TestOutOfRangeFiatLiteralSurvivesDecodeAsRawValue(t *testing.T) {
 		if err := dec.Decode(&decoded); err != nil {
 			t.Fatalf("decode %s: %v", literal, err)
 		}
-		got := Render(decoded, OutputFormatPlain, OutputOptions{})
+		got := Render(decoded, OutputFormatPlain, Redactor{})
 		want := "chargeback_usd_cents=" + literal
 		if got != want {
-			t.Errorf("out-of-range %s must fall through: got %q want %q", literal, got, want)
+			t.Errorf("%s lost digits: got %q want %q", literal, got, want)
 		}
-	}
-
-	// The in-range boundary still formats through the same path.
-	dec := json.NewDecoder(strings.NewReader(`{"chargeback_usd_cents": -9223372036854775808}`))
-	dec.UseNumber()
-	var decoded map[string]any
-	if err := dec.Decode(&decoded); err != nil {
-		t.Fatalf("decode boundary: %v", err)
-	}
-	if got := Render(decoded, OutputFormatPlain, OutputOptions{}); got != "chargeback=-$92233720368547758.08" {
-		t.Errorf("i64::MIN should format: got %q", got)
 	}
 }
 
@@ -1399,7 +1417,7 @@ func TestOutOfRangeFiatLiteralSurvivesDecodeAsRawValue(t *testing.T) {
 func TestJSONOutputDoesNotHTMLEscape(t *testing.T) {
 	input := map[string]any{"url": "https://example.test/a?b=1&c=<2>"}
 	want := `{"url":"https://example.test/a?b=1&c=<2>"}`
-	if got := Render(input, OutputFormatJson, OutputOptions{}); got != want {
+	if got := Render(input, OutputFormatJSON, Redactor{}); got != want {
 		t.Errorf("Render json = %s, want %s", got, want)
 	}
 	line, err := NewJSONResult(input).Build().MarshalJSON()
@@ -1412,18 +1430,10 @@ func TestJSONOutputDoesNotHTMLEscape(t *testing.T) {
 }
 
 func TestStructuralRouteRedaction(t *testing.T) {
-	redactor := Redactor{Policy: RedactionTraceOnly}
 	for _, tc := range loadFixture("redacted_value_at.json") {
-		var path []*string
-		for _, step := range tc["path"].([]any) {
-			if step == nil {
-				path = append(path, nil)
-			} else {
-				field := step.(string)
-				path = append(path, &field)
-			}
-		}
-		if got := redactor.ValueAt(path, tc["input"]); got != tc["expected"] {
+		redactor := redactorFromCase(tc)
+		path := routeOf(tc["path"].([]any))
+		if got := redactor.ValueAt(path, tc["input"]); !deepEqual(got, tc["expected"]) {
 			t.Errorf("%v: got %v, want %v", tc["path"], got, tc["expected"])
 		}
 		if got := redactor.IsSecretPath(path); got != tc["secret"].(bool) {
@@ -1450,8 +1460,8 @@ func TestNativeValuesNormalizeBeforeRendering(t *testing.T) {
 	if got := RedactedValue(value); !deepEqual(got, want) {
 		t.Errorf("got %#v, want %#v", got, want)
 	}
-	for _, format := range []OutputFormat{OutputFormatJson, OutputFormatYaml, OutputFormatPlain} {
-		got := Render(value, format, OutputOptions{})
+	for _, format := range []OutputFormat{OutputFormatJSON, OutputFormatYAML, OutputFormatPlain} {
+		got := Render(value, format, Redactor{})
 		if !strings.Contains(got, "a\ufffdb") || !strings.Contains(got, "key\ufffd") {
 			t.Errorf("%s: %q", format, got)
 		}

@@ -2,51 +2,200 @@
 //! separates a printable value from a credential.
 //!
 //! Which sources a command offers is declared in the CLI core, one option per
-//! channel ([`crate::cli_spec::SourcedArg`]). This is the other half: doing the
+//! channel ([`crate::cli::SourcedArg`]). This is the other half: doing the
 //! read, and deciding what may then be done with the result.
 //!
 //! Nothing about a source is specific to secrets. What differs is what may be
 //! done with the result, and that difference is carried by the *return type*
 //! rather than by a flag someone can forget:
 //!
-//! - [`ValueSource::read`] answers a [`String`].
-//! - [`ValueSource::read_secret`] answers a
+//! - [`ValueSource::read`](crate::cli::ValueSource::read) answers a [`String`]
+//!   that fits what the operand's name declares, as the parser holds a value on
+//!   argv to it.
+//! - [`ValueSource::read_secret`](crate::cli::ValueSource::read_secret) answers a
 //!   [`SecretString`](crate::secret::SecretString), which cannot be
 //!   printed, logged, or serialized without calling `expose_secret` or
 //!   `serialize_exposed`.
 //!
-//! Every source yields UTF-8 text verbatim. Selecting a value inside a document
+//! Every value is UTF-8 text, verbatim. Selecting a value inside a document
 //! is the document layer's job, not a source's. Every read is capped: an
 //! unbounded read of a caller-named path is a denial of service regardless of
 //! what the bytes turn out to be.
 
-use crate::cli_spec::{SourceError, ValueSource};
+use crate::cli_spec::{CliErrorRule, ValueSource};
+use crate::document::DEFAULT_MAX_BYTES;
+use crate::file::SymlinkPolicy;
+use crate::file::{FileError, INPUT_NOT_UTF8, INPUT_TOO_LARGE, io_reason};
+use crate::open_file::{read_capped_file, read_capped_file_bytes};
 use crate::secret::SecretString;
+use crate::{ErrorBuilder, json_error};
+use std::io;
 use zeroize::Zeroize as _;
 
-/// 16 MiB read limit for file-backed value sources, and the CLI's default
-/// document budget.
-///
-/// Library callers of [`DocumentFile::open_capped`] choose their own budget.
-pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Credential streams and prompts retain their smaller bound.
 const MAX_STREAM_BYTES: usize = 1024 * 1024;
 
 type Result<T> = std::result::Result<T, SourceError>;
 
+/// A value that could not be obtained. `origin` is what
+/// [`ValueSource::describe`] says; no variant holds any of the value.
+#[derive(Debug)]
+pub enum SourceError {
+    /// The file it is in could not be read.
+    File(FileError),
+    /// The source holds more than the caller allows.
+    TooLarge { origin: String, max_bytes: u64 },
+    /// The source is not UTF-8 from byte `valid_up_to` on.
+    NotUtf8 { origin: String, valid_up_to: usize },
+    /// The value is not what the operand's name declares.
+    Unfit {
+        operand: String,
+        origin: String,
+        /// What it must be, never what it is.
+        requirement: String,
+    },
+    /// The source gave no value: an unset variable, a closed descriptor, no
+    /// terminal to ask on. `action` names the step the system refused.
+    Unreadable {
+        action: &'static str,
+        origin: String,
+        source: io::Error,
+    },
+}
+
+impl SourceError {
+    /// The stable error code: that of the file for a file, that of a refused
+    /// argument for a value its name rules out, `value_source_unreadable` for a
+    /// source that gave no value.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::File(error) => error.code(),
+            Self::TooLarge { .. } => INPUT_TOO_LARGE,
+            Self::NotUtf8 { .. } => INPUT_NOT_UTF8,
+            Self::Unfit { .. } => CliErrorRule::InvalidArgumentValue.code(),
+            Self::Unreadable { .. } => "value_source_unreadable",
+        }
+    }
+
+    fn unreadable(action: &'static str, origin: &str, source: io::Error) -> Self {
+        Self::Unreadable {
+            action,
+            origin: origin.to_string(),
+            source,
+        }
+    }
+
+    fn too_large(origin: &str, max_bytes: u64) -> Self {
+        Self::TooLarge {
+            origin: origin.to_string(),
+            max_bytes,
+        }
+    }
+}
+
+impl From<FileError> for SourceError {
+    fn from(error: FileError) -> Self {
+        Self::File(error)
+    }
+}
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File(error) => error.fmt(f),
+            Self::TooLarge { origin, max_bytes } => {
+                write!(f, "{origin} holds more than the {max_bytes} bytes allowed")
+            }
+            Self::NotUtf8 {
+                origin,
+                valid_up_to,
+            } => write!(
+                f,
+                "{origin} is not UTF-8 (valid through byte {valid_up_to})"
+            ),
+            Self::Unfit {
+                operand,
+                origin,
+                requirement,
+            } => write!(f, "`{operand}`, read from {origin}, {requirement}"),
+            Self::Unreadable {
+                action,
+                origin,
+                source,
+            } => write!(f, "{action} {origin}: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for SourceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::File(error) => error.source(),
+            Self::Unreadable { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// The error event of a value that could not be obtained. `source` names where
+/// it was to come from; a file is named by `file`, as in every file failure.
+impl From<&SourceError> for ErrorBuilder {
+    fn from(error: &SourceError) -> Self {
+        let builder = |origin: &str| {
+            json_error(error.code(), &error.to_string()).field("source", origin.into())
+        };
+        match error {
+            SourceError::File(error) => error.into(),
+            SourceError::TooLarge { origin, max_bytes } => builder(origin)
+                .retryable(false)
+                .field("max_bytes", (*max_bytes).into()),
+            SourceError::NotUtf8 {
+                origin,
+                valid_up_to,
+            } => builder(origin)
+                .retryable(false)
+                .field("valid_bytes", (*valid_up_to).into()),
+            SourceError::Unfit {
+                operand, origin, ..
+            } => builder(origin)
+                .retryable(false)
+                .field("argument_id", operand.as_str().into()),
+            SourceError::Unreadable { origin, source, .. } => {
+                builder(origin).field("reason", io_reason(source).into())
+            }
+        }
+    }
+}
+
 impl ValueSource {
-    /// Read the value.
-    ///
-    pub fn read(&self) -> Result<String> {
-        self.read_capped(MAX_FILE_BYTES)
+    /// Read the value of `operand`, held to what that name declares: text for
+    /// `timeout_ms` that is not a number is refused here, as the parser refuses
+    /// it on argv.
+    pub fn read(&self, operand: &str) -> Result<String> {
+        self.read_capped(operand, DEFAULT_MAX_BYTES)
     }
 
-    /// Read a printable value with a caller-selected byte limit.
-    pub fn read_capped(&self, max_bytes: u64) -> Result<String> {
-        read_with(self, max_bytes, max_bytes)
+    /// [`read`](Self::read) with a caller-selected byte limit.
+    pub fn read_capped(&self, operand: &str, max_bytes: u64) -> Result<String> {
+        let text = text_with(self, max_bytes, max_bytes)?;
+        match crate::lint::unmet_by_text(operand, &text) {
+            None => Ok(text),
+            Some(requirement) => Err(SourceError::Unfit {
+                operand: operand.to_string(),
+                origin: self.describe(),
+                requirement,
+            }),
+        }
     }
 
-    /// Read the value as a secret.
+    /// Read what the source holds as bytes, for contents that need not be text
+    /// and are no operand's value, such as a document.
+    pub fn read_bytes_capped(&self, max_bytes: u64) -> Result<Vec<u8>> {
+        bytes_with(self, max_bytes, max_bytes)
+    }
+
+    /// Read the value as a secret, which is all a secret's name declares.
     ///
     /// The result cannot be printed without [`SecretString::expose_secret`],
     /// and streams and prompts keep a 1 MiB bound.
@@ -57,65 +206,64 @@ impl ValueSource {
     /// copied from, the argument vector a literal came from, and an earlier
     /// allocation left behind when a growing read buffer was reallocated.
     pub fn read_secret(&self) -> Result<SecretString> {
-        read_with(self, MAX_FILE_BYTES, MAX_STREAM_BYTES as u64).map(SecretString::new)
+        text_with(self, DEFAULT_MAX_BYTES, MAX_STREAM_BYTES as u64).map(SecretString::new)
+    }
+}
+
+fn text_with(source: &ValueSource, max_bytes: u64, stream_bytes: u64) -> Result<String> {
+    match source {
+        // What is wrong with a file is a file error.
+        ValueSource::File(path) => Ok(read_capped_file(path, max_bytes, SymlinkPolicy::Follow)?),
+        _ => utf8_or_wipe(
+            bytes_with(source, max_bytes, stream_bytes)?,
+            &source.describe(),
+        ),
     }
 }
 
 /// `stream_bytes` bounds what arrives over a pipe or descriptor.
-fn read_with(source: &ValueSource, max_bytes: u64, stream_bytes: u64) -> Result<String> {
-    let value = match source {
-        ValueSource::Literal(value) => Ok(value.clone()),
-        ValueSource::Env(name) => std::env::var(name).map_err(|error| {
-            let reason = match error {
-                std::env::VarError::NotPresent => "is unset",
-                std::env::VarError::NotUnicode(_) => "is not valid UTF-8",
-            };
-            SourceError::unreadable(format!("environment variable `{name}` {reason}"))
-        }),
-        ValueSource::File(path) => crate::document::file::read_capped_file(
-            path,
-            max_bytes,
-            crate::document::SymlinkPolicy::Follow,
-        )
-        .map_err(|error| match error {
-            crate::document::DocumentError::TooLarge { .. } => {
-                SourceError::too_large(error.redacted_message())
+fn bytes_with(source: &ValueSource, max_bytes: u64, stream_bytes: u64) -> Result<Vec<u8>> {
+    let origin = source.describe();
+    let mut value = match source {
+        ValueSource::Literal(value) => value.clone().into_bytes(),
+        ValueSource::Env(name) => match std::env::var_os(name) {
+            Some(value) => value.into_encoded_bytes(),
+            None => {
+                let unset = io::Error::new(io::ErrorKind::NotFound, "it is not set");
+                return Err(SourceError::unreadable("read", &origin, unset));
             }
-            _ => SourceError::unreadable(error.redacted_message()),
-        }),
+        },
+        ValueSource::File(path) => read_capped_file_bytes(path, max_bytes, SymlinkPolicy::Follow)?,
         ValueSource::Stdin => {
-            read_stream_with_limit(std::io::stdin().lock(), "stdin", stream_bytes)
+            read_stream_with_limit(std::io::stdin().lock(), &origin, stream_bytes)?
         }
-        ValueSource::Fd(number) => read_fd(*number, stream_bytes),
-        ValueSource::Prompt => read_prompt(),
-    }?;
+        ValueSource::Fd(number) => read_fd(*number, &origin, stream_bytes)?,
+        ValueSource::Prompt => read_prompt()?.into_bytes(),
+    };
     if value.len() as u64 > max_bytes {
-        let mut value = value;
         value.zeroize();
-        return Err(SourceError::too_large(format!(
-            "source value exceeds {max_bytes} bytes"
-        )));
+        return Err(SourceError::too_large(&origin, max_bytes));
     }
     Ok(value)
 }
 
 /// Bytes a failed read received are wiped before the error is reported: the
 /// same read serves [`ValueSource::read_secret`].
-fn utf8_or_wipe(bytes: Vec<u8>, message: impl FnOnce() -> SourceError) -> Result<String> {
+fn utf8_or_wipe(bytes: Vec<u8>, origin: &str) -> Result<String> {
     String::from_utf8(bytes).map_err(|error| {
+        let valid_up_to = error.utf8_error().valid_up_to();
         error.into_bytes().zeroize();
-        message()
+        SourceError::NotUtf8 {
+            origin: origin.to_string(),
+            valid_up_to,
+        }
     })
 }
 
 /// Verbatim, including any trailing newline: a value may legitimately end in
 /// whitespace, and this crate cannot tell that from a shell that added one.
 /// Use `printf '%s'` rather than `echo`.
-fn read_stream_with_limit<R: std::io::Read>(
-    reader: R,
-    source: &str,
-    max_bytes: u64,
-) -> Result<String> {
+fn read_stream_with_limit<R: io::Read>(reader: R, origin: &str, max_bytes: u64) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
     if let Err(error) = reader
@@ -123,59 +271,66 @@ fn read_stream_with_limit<R: std::io::Read>(
         .read_to_end(&mut bytes)
     {
         bytes.zeroize();
-        return Err(SourceError::unreadable(format!(
-            "read from {source}: {error}"
-        )));
+        return Err(SourceError::unreadable("read", origin, error));
     }
     if bytes.len() as u64 > max_bytes {
         bytes.zeroize();
-        return Err(SourceError::too_large(format!(
-            "{source} exceeds {max_bytes} bytes"
-        )));
+        return Err(SourceError::too_large(origin, max_bytes));
     }
-    utf8_or_wipe(bytes, || {
-        SourceError::unreadable(format!("{source} must carry valid UTF-8"))
-    })
+    Ok(bytes)
 }
 
 #[cfg(unix)]
-fn read_fd(number: i32, max_bytes: u64) -> Result<String> {
-    #[cfg(feature = "libc")]
-    let file = {
-        use std::os::fd::FromRawFd;
+fn read_fd(number: i32, origin: &str, max_bytes: u64) -> Result<Vec<u8>> {
+    use std::os::fd::FromRawFd;
 
-        // Duplicate the caller-owned descriptor: `read(&self)` must not close
-        // a handle it did not create, and leaving the number in `ValueSource`
-        // after closing it could make a later call read an unrelated descriptor
-        // that the process reused.
-        // SAFETY: `dup` accepts any integer and reports an invalid descriptor as
-        // `-1`. `from_raw_fd` is called only for the new descriptor it returned.
-        let duplicated = unsafe { libc::dup(number) };
-        if duplicated < 0 {
-            return Err(SourceError::unreadable(format!(
-                "open file descriptor {number}: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        // SAFETY: `duplicated` is a fresh owned descriptor from successful
-        // `dup`, transferred exactly once into `File`.
-        unsafe { std::fs::File::from_raw_fd(duplicated) }
-    };
-    #[cfg(not(feature = "libc"))]
-    let file = std::fs::File::open(format!("/dev/fd/{number}")).map_err(|error| {
-        SourceError::unreadable(format!("open file descriptor {number}: {error}"))
-    })?;
-    read_stream_with_limit(file, "file descriptor", max_bytes)
+    // Duplicate the caller-owned descriptor: `read(&self)` must not close
+    // a handle it did not create, and leaving the number in `ValueSource`
+    // after closing it could make a later call read an unrelated descriptor
+    // that the process reused.
+    // SAFETY: `dup` accepts any integer and reports an invalid descriptor as
+    // `-1`. `from_raw_fd` is called only for the new descriptor it returned.
+    let duplicated = unsafe { libc::dup(number) };
+    if duplicated < 0 {
+        let error = io::Error::last_os_error();
+        return Err(SourceError::unreadable("open", origin, error));
+    }
+    // SAFETY: `duplicated` is a fresh owned descriptor from successful
+    // `dup`, transferred exactly once into `File`.
+    let file = unsafe { std::fs::File::from_raw_fd(duplicated) };
+    read_stream_with_limit(file, origin, max_bytes)
 }
 
 #[cfg(not(unix))]
-fn read_fd(_number: i32, _max_bytes: u64) -> Result<String> {
-    Err(SourceError::unreadable(
-        "the `fd` source is unsupported on this platform",
+fn read_fd(_number: i32, origin: &str, _max_bytes: u64) -> Result<Vec<u8>> {
+    Err(SourceError::unreadable("open", origin, no_such_source()))
+}
+
+#[cfg(not(unix))]
+fn no_such_source() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this platform has no such source",
+    )
+}
+
+/// How a prompt names itself in an error; also what
+/// [`ValueSource::describe`] says of one.
+const PROMPT: &str = "prompt";
+
+/// A step of asking on the terminal that failed.
+fn prompt_failed(action: &'static str) -> impl Fn(io::Error) -> SourceError {
+    move |error| SourceError::unreadable(action, PROMPT, error)
+}
+
+fn no_answer() -> SourceError {
+    prompt_failed("read")(io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "the terminal closed before a value was entered",
     ))
 }
 
-#[cfg(all(unix, feature = "libc"))]
+#[cfg(unix)]
 fn read_prompt() -> Result<String> {
     use std::io::Write;
 
@@ -183,25 +338,21 @@ fn read_prompt() -> Result<String> {
         .read(true)
         .write(true)
         .open("/dev/tty")
-        .map_err(|error| {
-            SourceError::unreadable(format!("open the controlling terminal: {error}"))
-        })?;
-    let restore_tty = tty.try_clone().map_err(|error| {
-        SourceError::unreadable(format!("prepare terminal echo restoration: {error}"))
-    })?;
+        .map_err(prompt_failed("open the terminal for"))?;
+    let restore_tty = tty
+        .try_clone()
+        .map_err(prompt_failed("prepare to restore the echo after"))?;
     // Armed before the terminal changes and dropped after it is put back, so no
     // interrupt can leave it silent.
     let _interrupts = terminal_attributes(&tty)
         .and_then(|original| InterruptGuard::arm(&tty, original))
-        .map_err(|error| SourceError::unreadable(format!("prepare for interrupts: {error}")))?;
-    let original = disable_terminal_echo(&tty)
-        .map_err(|error| SourceError::unreadable(format!("disable terminal echo: {error}")))?;
+        .map_err(prompt_failed("prepare for interrupts during"))?;
+    let original = disable_terminal_echo(&tty).map_err(prompt_failed("disable the echo for"))?;
     let _echo = EchoGuard {
         tty: restore_tty,
         original,
     };
-    write!(tty, "Value: ")
-        .map_err(|error| SourceError::unreadable(format!("write the prompt: {error}")))?;
+    write!(tty, "Value: ").map_err(prompt_failed("write"))?;
     let value = read_terminal_line(
         &mut tty,
         original.c_cc[libc::VERASE],
@@ -211,16 +362,6 @@ fn read_prompt() -> Result<String> {
     // The newline the person typed is the terminator, not part of the value.
     let _ = writeln!(tty);
     value
-}
-
-// Reading a secret with the echo still on is not a degraded read, it is the
-// wrong one — the value ends up on the screen and in whatever recorded it. So a
-// build that cannot turn echo off refuses the source instead.
-#[cfg(all(unix, not(feature = "libc")))]
-fn read_prompt() -> Result<String> {
-    Err(SourceError::unreadable(
-        "the `prompt` source needs Cargo feature `libc` to turn terminal echo off",
-    ))
 }
 
 #[cfg(windows)]
@@ -236,26 +377,24 @@ fn read_prompt() -> Result<String> {
         .read(true)
         .write(true)
         .open("CONIN$")
-        .map_err(|error| SourceError::unreadable(format!("open the console input: {error}")))?;
+        .map_err(prompt_failed("open the console input for"))?;
     let mut output = std::fs::OpenOptions::new()
         .write(true)
         .open("CONOUT$")
-        .map_err(|error| SourceError::unreadable(format!("open the console output: {error}")))?;
-    let restore_console = input.try_clone().map_err(|error| {
-        SourceError::unreadable(format!("prepare console echo restoration: {error}"))
-    })?;
-    let restore_output = output.try_clone().map_err(|error| {
-        SourceError::unreadable(format!("prepare console echo restoration: {error}"))
-    })?;
-    let original = disable_console_echo(&input)
-        .map_err(|error| SourceError::unreadable(format!("disable console echo: {error}")))?;
+        .map_err(prompt_failed("open the console output for"))?;
+    let restore_console = input
+        .try_clone()
+        .map_err(prompt_failed("prepare to restore the echo after"))?;
+    let restore_output = output
+        .try_clone()
+        .map_err(prompt_failed("prepare to restore the echo after"))?;
+    let original = disable_console_echo(&input).map_err(prompt_failed("disable the echo for"))?;
     let _echo = EchoGuard {
         console: restore_console,
         output: restore_output,
         original,
     };
-    write!(output, "Value: ")
-        .map_err(|error| SourceError::unreadable(format!("write the prompt: {error}")))?;
+    write!(output, "Value: ").map_err(prompt_failed("write"))?;
     let value = read_console_line(&input);
     // The newline the person typed is the terminator, not part of the value.
     // With echo off the console printed nothing for it either, so the cursor is
@@ -266,9 +405,7 @@ fn read_prompt() -> Result<String> {
 
 #[cfg(all(not(unix), not(windows)))]
 fn read_prompt() -> Result<String> {
-    Err(SourceError::unreadable(
-        "the `prompt` source is unsupported on this platform",
-    ))
+    Err(prompt_failed("write")(no_such_source()))
 }
 
 /// The console API this needs, declared rather than depended on.
@@ -365,7 +502,8 @@ fn read_console_line(console: &std::fs::File) -> Result<String> {
     // is in bytes, and the extra units cover CRLF.
     let mut buffer = vec![0u16; MAX_STREAM_BYTES + 4];
     let units_to_read = u32::try_from(buffer.len())
-        .map_err(|_| SourceError::unreadable("the console read buffer does not fit a request"))?;
+        .map_err(io::Error::other)
+        .map_err(prompt_failed("read"))?;
     let mut units_read = 0u32;
     // SAFETY: `console` is a live open handle, `buffer` is a writable
     // allocation of exactly `units_to_read` `u16`s, and `units_read` is a
@@ -380,23 +518,24 @@ fn read_console_line(console: &std::fs::File) -> Result<String> {
         )
     };
     let text = if status == 0 {
-        Err(SourceError::unreadable(format!(
-            "read from the console: {}",
-            std::io::Error::last_os_error()
-        )))
+        Err(io::Error::last_os_error())
     } else {
         buffer
             .get(..units_read as usize)
-            .ok_or_else(|| SourceError::unreadable("the console reported reading past its buffer"))
+            .ok_or_else(|| io::Error::other("the console reported reading past its buffer"))
             .and_then(|units| {
-                String::from_utf16(units)
-                    .map_err(|_| SourceError::unreadable("the console answered malformed UTF-16"))
+                String::from_utf16(units).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the console answered malformed UTF-16",
+                    )
+                })
             })
     };
     // The UTF-16 units are a copy of the answer; so is the decoded text once
     // the line reader has produced its own.
     buffer.zeroize();
-    let mut text = text?;
+    let mut text = text.map_err(prompt_failed("read"))?;
     // The same cap and the same line ending handling as every other prompt.
     let value = read_prompt_line(std::io::Cursor::new(text.as_bytes()));
     text.zeroize();
@@ -411,7 +550,7 @@ fn read_console_line(console: &std::fs::File) -> Result<String> {
 /// the screen depend on a program being installed. `tcsetattr` also reports
 /// success when it applied only some of what was asked, so what it did is read
 /// back and checked rather than assumed.
-#[cfg(all(unix, feature = "libc"))]
+#[cfg(unix)]
 fn disable_terminal_echo(tty: &std::fs::File) -> std::io::Result<libc::termios> {
     let original = terminal_attributes(tty)?;
     let mut quiet = original;
@@ -431,7 +570,7 @@ fn disable_terminal_echo(tty: &std::fs::File) -> std::io::Result<libc::termios> 
     Ok(original)
 }
 
-#[cfg(all(unix, feature = "libc"))]
+#[cfg(unix)]
 fn terminal_attributes(tty: &std::fs::File) -> std::io::Result<libc::termios> {
     use std::os::fd::AsRawFd as _;
 
@@ -446,7 +585,7 @@ fn terminal_attributes(tty: &std::fs::File) -> std::io::Result<libc::termios> {
     Ok(unsafe { attributes.assume_init() })
 }
 
-#[cfg(all(unix, feature = "libc"))]
+#[cfg(unix)]
 fn set_terminal_attributes(tty: &std::fs::File, attributes: &libc::termios) -> std::io::Result<()> {
     use std::os::fd::AsRawFd as _;
 
@@ -464,7 +603,7 @@ fn set_terminal_attributes(tty: &std::fs::File, attributes: &libc::termios) -> s
 /// One line typed at a terminal that is in neither echo nor canonical mode, with
 /// the editing keys that mode would have honoured. Input past the cap is still
 /// consumed to the end of the line, so none of it reaches whatever reads next.
-#[cfg(all(unix, feature = "libc"))]
+#[cfg(unix)]
 fn read_terminal_line<R: std::io::Read>(
     mut reader: R,
     erase: u8,
@@ -480,17 +619,13 @@ fn read_terminal_line<R: std::io::Read>(
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => {
                 line.zeroize();
-                return Err(SourceError::unreadable(format!(
-                    "read from the terminal: {error}"
-                )));
+                return Err(prompt_failed("read")(error));
             }
         };
         let byte = byte[0];
         if read == 0 || byte == end {
             if line.is_empty() {
-                return Err(SourceError::unreadable(
-                    "the terminal closed before a value was entered",
-                ));
+                return Err(no_answer());
             }
             break;
         }
@@ -513,31 +648,27 @@ fn read_terminal_line<R: std::io::Read>(
     }
     if too_long {
         line.zeroize();
-        return Err(SourceError::unreadable(format!(
-            "prompt exceeds {MAX_STREAM_BYTES} bytes"
-        )));
+        return Err(SourceError::too_large(PROMPT, MAX_STREAM_BYTES as u64));
     }
-    utf8_or_wipe(line, || {
-        SourceError::unreadable("the terminal answer must be valid UTF-8")
-    })
+    utf8_or_wipe(line, PROMPT)
 }
 
 /// The terminal an interrupt has to put back, and how it was.
-#[cfg(all(unix, feature = "libc"))]
+#[cfg(unix)]
 static ASKING: std::sync::atomic::AtomicPtr<(libc::c_int, libc::termios)> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 /// Restores the terminal when a signal that would end the process arrives while
 /// a question is open: no destructor runs then. Only signals left at their
 /// default action are taken over; a program that handles one itself keeps it.
-#[cfg(all(unix, feature = "libc"))]
+#[cfg(unix)]
 struct InterruptGuard {
     saved: Box<(libc::c_int, libc::termios)>,
     replaced: Vec<(libc::c_int, libc::sigaction)>,
     _one_question: std::sync::MutexGuard<'static, ()>,
 }
 
-#[cfg(all(unix, feature = "libc"))]
+#[cfg(unix)]
 extern "C" fn restore_terminal_and_die(signal: libc::c_int) {
     let saved = ASKING.load(std::sync::atomic::Ordering::SeqCst);
     // SAFETY: a non-null pointer is the live allocation an armed guard owns;
@@ -551,7 +682,7 @@ extern "C" fn restore_terminal_and_die(signal: libc::c_int) {
     }
 }
 
-#[cfg(all(unix, feature = "libc"))]
+#[cfg(unix)]
 impl InterruptGuard {
     fn arm(tty: &std::fs::File, original: libc::termios) -> std::io::Result<Self> {
         use std::os::fd::AsRawFd as _;
@@ -592,7 +723,7 @@ impl InterruptGuard {
     }
 }
 
-#[cfg(all(unix, feature = "libc"))]
+#[cfg(unix)]
 impl Drop for InterruptGuard {
     fn drop(&mut self) {
         for (signal, previous) in &self.replaced {
@@ -615,15 +746,11 @@ fn read_prompt_line<R: std::io::BufRead>(reader: R) -> Result<String> {
         Ok(read) => read,
         Err(error) => {
             value.zeroize();
-            return Err(SourceError::unreadable(format!(
-                "read from the terminal: {error}"
-            )));
+            return Err(prompt_failed("read")(error));
         }
     };
     if read == 0 {
-        return Err(SourceError::unreadable(
-            "the terminal closed before a value was entered",
-        ));
+        return Err(no_answer());
     }
     // Truncated in place rather than copied, so the answer has one buffer.
     let ending = match value.strip_suffix('\n') {
@@ -633,21 +760,19 @@ fn read_prompt_line<R: std::io::BufRead>(reader: R) -> Result<String> {
     value.truncate(value.len() - ending);
     if value.len() > MAX_STREAM_BYTES {
         value.zeroize();
-        return Err(SourceError::unreadable(format!(
-            "prompt exceeds {MAX_STREAM_BYTES} bytes"
-        )));
+        return Err(SourceError::too_large(PROMPT, MAX_STREAM_BYTES as u64));
     }
     Ok(value)
 }
 
 /// Puts terminal echo back however the read ended, including on a panic.
-#[cfg(all(unix, feature = "libc"))]
+#[cfg(unix)]
 struct EchoGuard {
     tty: std::fs::File,
     original: libc::termios,
 }
 
-#[cfg(all(unix, feature = "libc"))]
+#[cfg(unix)]
 impl Drop for EchoGuard {
     fn drop(&mut self) {
         use std::io::Write as _;
@@ -716,17 +841,19 @@ mod tests {
         let text = format!("{{\"text\":\"{}\"}}\n", "x".repeat(1300 * 1024));
         std::fs::write(&path, &text).expect("write source");
         assert_eq!(
-            ValueSource::File(path).read().expect("read complete file"),
+            ValueSource::File(path)
+                .read("request")
+                .expect("read complete file"),
             text
         );
         assert!(
             ValueSource::File(directory.path().to_owned())
-                .read()
+                .read("request")
                 .is_err()
         );
     }
 
-    #[cfg(all(unix, feature = "libc"))]
+    #[cfg(unix)]
     #[test]
     fn terminal_echo_control_goes_to_the_terminal_not_to_a_program() {
         use std::io::Write as _;
@@ -759,7 +886,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(unix, feature = "libc"))]
+    #[cfg(unix)]
     #[test]
     fn a_failed_restore_is_reported_rather_than_swallowed() {
         // The guard writes its warning to the terminal it was handed. Dropping
@@ -880,22 +1007,73 @@ mod tests {
     fn an_unset_environment_source_names_what_it_tried() {
         const ABSENT: &str = "AFDATA_TEST_ABSENT_VALUE_SOURCE";
         let error = ValueSource::Env(ABSENT.to_string())
-            .read()
+            .read("name")
             .expect_err("unset");
         assert_eq!(error.code(), "value_source_unreadable");
-        assert!(error.message().contains(ABSENT), "{error}");
+        assert!(error.to_string().contains(ABSENT), "{error}");
+        assert!(matches!(
+            error,
+            SourceError::Unreadable { source, .. } if source.kind() == io::ErrorKind::NotFound
+        ));
+    }
+
+    /// The operand's name decides, not the channel, and the value is never
+    /// repeated. (The parser holds a value on argv to the name already.)
+    #[test]
+    fn every_source_holds_the_value_to_the_operands_name() {
+        let directory = tempfile::tempdir().expect("temporary source directory");
+        let file = |name: &str, text: &[u8]| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, text).expect("write source");
+            ValueSource::File(path)
+        };
+        for (operand, fits, unfit) in [
+            ("timeout_ms", "5000", "5s-CANARY"),
+            ("created_rfc3339", "2026-01-02T03:04:05Z", "CANARY"),
+            ("case_slug", "a-name", "CANARY/x"),
+        ] {
+            for source in [
+                ValueSource::Literal(fits.to_string()),
+                file("fits", fits.as_bytes()),
+            ] {
+                assert_eq!(source.read(operand).expect(operand), fits);
+            }
+            for source in [
+                ValueSource::Literal(unfit.to_string()),
+                file("unfit", unfit.as_bytes()),
+            ] {
+                let error = source.read(operand).expect_err(operand);
+                assert_eq!(error.code(), "cli_invalid_argument_value");
+                assert!(error.to_string().contains(operand), "{error}");
+                assert!(!format!("{error} {error:?}").contains("CANARY"), "{error}");
+            }
+        }
+        // A name that declares nothing takes any text.
+        assert!(file("any", b"5s").read("timeout").is_ok());
+        // Contents are no operand's value, and need not be text.
+        assert_eq!(
+            file("bytes", b"\xff").read_bytes_capped(8).expect("bytes"),
+            b"\xff"
+        );
+        assert_eq!(
+            file("text", b"ok\xff").read("text").unwrap_err().code(),
+            "input_not_utf8"
+        );
     }
 
     #[test]
     fn a_stream_is_read_verbatim_and_capped() {
         assert_eq!(
-            read_stream_with_limit(" v \n".as_bytes(), "test", 64).as_deref(),
-            Ok(" v \n")
+            read_stream_with_limit(" v \n".as_bytes(), "test", 64).unwrap(),
+            b" v \n"
         );
         let oversized = vec![b'x'; MAX_STREAM_BYTES + 1];
         let error = read_stream_with_limit(oversized.as_slice(), "test", MAX_STREAM_BYTES as u64)
             .expect_err("over the cap");
-        assert!(error.message().contains("exceeds"), "{error}");
+        assert!(
+            matches!(error, SourceError::TooLarge { max_bytes, .. } if max_bytes == MAX_STREAM_BYTES as u64),
+            "{error}"
+        );
     }
 
     #[test]
@@ -925,7 +1103,10 @@ mod tests {
         );
         let oversized = format!("{}\n", "x".repeat(MAX_STREAM_BYTES + 1));
         let error = read_prompt_line(std::io::Cursor::new(oversized)).expect_err("over the cap");
-        assert!(error.message().contains("exceeds"), "{error}");
+        assert!(
+            matches!(error, SourceError::TooLarge { max_bytes, .. } if max_bytes == MAX_STREAM_BYTES as u64),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]
@@ -937,7 +1118,7 @@ mod tests {
         let path = temp_file("fd", "descriptor value");
         let mut file = std::fs::File::open(&path).expect("open test descriptor");
         let source = ValueSource::Fd(file.as_raw_fd());
-        assert_eq!(source.read().as_deref(), Ok("descriptor value"));
+        assert_eq!(source.read("value").unwrap(), "descriptor value");
 
         file.rewind()
             .expect("the caller still owns an open descriptor");

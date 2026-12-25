@@ -1,4 +1,4 @@
-use agent_first_data::{CliStop, ResolvedInvocation};
+use agent_first_data::cli::{CliStop, ResolvedInvocation};
 
 pub(super) fn optional_string(
     invocation: &ResolvedInvocation,
@@ -16,18 +16,4 @@ pub(super) fn repeated_strings(
         .into_iter()
         .map(str::to_owned)
         .collect())
-}
-
-/// A text value that must not be empty, a constraint the registry's types do
-/// not express.
-pub(super) fn nonempty_text<'a>(
-    invocation: &'a ResolvedInvocation,
-    id: &str,
-    message: &str,
-    hint: &str,
-) -> Result<&'a str, CliStop> {
-    match invocation.text(id)? {
-        "" => Err(CliStop::invalid_argument(message, hint)),
-        text => Ok(text),
-    }
 }

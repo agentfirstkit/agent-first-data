@@ -1,5 +1,5 @@
 //! The standard `skill status` / `skill install` / `skill uninstall` commands,
-//! ready to mount on a program's own [`CliSpec`](crate::CliSpec).
+//! ready to mount on a program's own [`CliSpec`](crate::cli::CliSpec).
 //!
 //! [`run_skill_admin`](crate::skill::run_skill_admin) does the filesystem
 //! work, but a CLI also has to register the three verbs, declare which
@@ -14,7 +14,7 @@
 //!
 //! ```no_run
 //! use agent_first_data::skill::{SKILL_CLI_ACTIONS, SkillCliRequest, SkillSpec, skill_cli_commands};
-//! use agent_first_data::{CliHandler, CliMain, CliSpec, CliStop, CommandSpec, OutputSpec, ResolvedInvocation};
+//! use agent_first_data::cli::{CliHandler,CliMain, CliSpec, CliStop, CommandSpec, OutputSpec, ResolvedInvocation};
 //!
 //! const SKILL: SkillSpec = SkillSpec {
 //!     name: "agent-first-widget",
@@ -29,7 +29,7 @@
 //!     SkillCliRequest::from_invocation(invocation)
 //! }
 //!
-//! let output = OutputSpec::protocol_finite(["json"], ["split"], "json", "split");
+//! let output = OutputSpec::protocol(["json"], ["split"], "json", "split");
 //! let mut spec = CliSpec::new("afwidget", "1.0.0")
 //!     .lifecycle_output(output.clone())
 //!     .command(CommandSpec::root());
@@ -41,14 +41,15 @@
 //! # let _ = || main.run(std::env::args_os(), |request, _, emitter| Ok(request.run(&SKILL, emitter)));
 //! ```
 
-use crate::skill::{
-    SkillAction, SkillError, SkillErrorKind, SkillLocation, SkillOptions, SkillReport, SkillScope,
-    SkillSpec, run_skill_admin,
-};
-use crate::{
+use crate::cli::{
     ArgSpec, CliEmitter, CliStop, Combination, CommandSpec, OutputSpec, ResolvedInvocation,
-    cli_invocation_invalid_event, json_error, json_result,
+    cli_invocation_invalid_event,
 };
+use crate::skill::{
+    SkillAction, SkillError, SkillErrorKind, SkillLocation, SkillOptions, SkillRefusal,
+    SkillRefusalReason, SkillReport, SkillScope, SkillSpec, run_skill_admin,
+};
+use crate::{json_error, json_result};
 
 /// The action ids [`skill_cli_commands`] registers, in verb order. Bind each
 /// to a handler that calls [`SkillCliRequest::from_invocation`].
@@ -123,13 +124,14 @@ fn verb_command(spec: &SkillSpec, verb: Verb, output: &OutputSpec) -> CommandSpe
     let mut command = CommandSpec::new(["skill", verb.command])
         .about(about)
         .arg(
-            ArgSpec::option_enum("--scope", SCOPES.iter().map(|(name, _)| *name))
-                .value_name("SCOPE")
+            ArgSpec::option("--scope", "SCOPE")
+                .one_of(SCOPES.iter().map(|(name, _)| *name))
                 .default("personal")
                 .about("Standard folders under the home directory (personal) or the current directory (workspace)"),
         )
         .arg(
             ArgSpec::option("--skills-dir", "PATH")
+                .nonempty()
                 .about("One skills directory to use instead of the standard folders"),
         );
     let mut standard_optional = vec!["scope"];
@@ -192,7 +194,7 @@ impl SkillCliRequest {
             .ok_or_else(|| defect(&format!("action `{action_id}` is not a skill action")))?;
         let action = verb.action;
         let location = if invocation.declares("skills_dir") {
-            SkillLocation::Directory(invocation.text("skills_dir")?.to_string())
+            SkillLocation::Directory(invocation.text("skills_dir")?.into())
         } else {
             SkillLocation::Standard(
                 lookup(&SCOPES, invocation.text("scope")?, "--scope")
@@ -278,9 +280,10 @@ impl SkillCliOutcome {
                 ),
             },
             Err(error) => {
-                let status = match error.kind {
-                    SkillErrorKind::Usage => 2,
-                    _ => 1,
+                let status = if matches!(error.kind, SkillErrorKind::Usage) {
+                    2
+                } else {
+                    1
                 };
                 emitter.finish(skill_error_event(&error), status)
             }
@@ -300,15 +303,39 @@ fn lookup<T: Copy>(table: &[(&str, T)], value: &str, flag: &str) -> Result<T, St
         .ok_or_else(|| format!("{flag} value `{value}` is not registered"))
 }
 
+/// The library's error event, with the option of these commands that answers it.
 fn skill_error_event(error: &SkillError) -> crate::Event {
-    let mut builder =
-        json_error(error.kind.code(), &error.message).hint_if_some(error.hint.as_deref());
-    if let Some(report) = error.partial_report.as_ref()
-        && let Ok(value) = serde_json::to_value(report)
-    {
-        builder = builder.field("partial_report", value);
+    let hint = match &error.kind {
+        SkillErrorKind::HomeNotFound => Some("pass --skills-dir explicitly".to_string()),
+        SkillErrorKind::Refused(refusals) => Some(refusal_hint(refusals)),
+        _ => None,
+    };
+    build_error(crate::ErrorBuilder::from(error).hint(hint.as_deref()))
+}
+
+/// What to do about each reason that occurs, once.
+fn refusal_hint(refusals: &[SkillRefusal]) -> String {
+    let has = |reasons: &[SkillRefusalReason]| {
+        refusals
+            .iter()
+            .any(|refusal| reasons.contains(&refusal.reason))
+    };
+    let mut advice = Vec::new();
+    if has(&[SkillRefusalReason::Unmanaged, SkillRefusalReason::Symlink]) {
+        advice.push("pass --force to replace or remove unmanaged files and symlinks");
     }
-    build_error(builder)
+    if has(&[SkillRefusalReason::NotRegular]) {
+        advice.push("move away what is not a regular file");
+    }
+    // `--force` is not permission to leave the skills directory, so this must
+    // not read like it.
+    if has(&[SkillRefusalReason::OutsideSkillsDir]) {
+        advice.push(
+            "replace a link that leads out of the skills directory with a real directory, \
+             or pass --skills-dir; --force does not permit following it",
+        );
+    }
+    advice.join("; ")
 }
 
 fn build_error(builder: crate::ErrorBuilder) -> crate::Event {
@@ -320,7 +347,7 @@ fn build_error(builder: crate::ErrorBuilder) -> crate::Event {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CliOutcome, CliSpec, build_afdata_cli};
+    use crate::cli::{BuiltCliSpec, CliHandler, CliOutcome, CliSpec, build_afdata_cli};
 
     const SPEC: SkillSpec = SkillSpec {
         name: "agent-first-widget",
@@ -330,8 +357,8 @@ mod tests {
         assets: &[],
     };
 
-    fn cli() -> crate::BuiltCliSpec {
-        let output = OutputSpec::protocol_finite(["json"], ["split"], "json", "split");
+    fn cli() -> BuiltCliSpec {
+        let output = OutputSpec::protocol(["json"], ["split"], "json", "split");
         let mut spec = CliSpec::new("afwidget", "1.0.0")
             .lifecycle_output(output.clone())
             .command(CommandSpec::root());
@@ -358,12 +385,8 @@ mod tests {
 
     #[test]
     fn every_action_is_registered_once() {
-        let handlers = SKILL_CLI_ACTIONS.map(|action| {
-            (
-                action,
-                (|_: &ResolvedInvocation| Ok(())) as crate::CliHandler<()>,
-            )
-        });
+        let handlers = SKILL_CLI_ACTIONS
+            .map(|action| (action, (|_: &ResolvedInvocation| Ok(())) as CliHandler<()>));
         assert!(cli().bind_actions(handlers).is_ok());
     }
 
@@ -419,7 +442,7 @@ mod tests {
             assert_eq!(action, verb.action);
             assert_eq!(
                 options.location,
-                SkillLocation::Directory("/tmp/skills".to_string())
+                SkillLocation::Directory("/tmp/skills".into())
             );
             let mut with_scope = args.to_vec();
             with_scope.extend(["--scope", "personal"]);
@@ -451,7 +474,7 @@ mod tests {
         assert_eq!(install.action(), SkillAction::Install);
         assert_eq!(
             install.options().location,
-            SkillLocation::Directory(dir_text.clone())
+            SkillLocation::Directory(dir_text.clone().into())
         );
         let installed = install.execute(&SPEC);
         assert!(matches!(
@@ -470,11 +493,30 @@ mod tests {
         );
         let refused = install.execute(&SPEC);
         assert!(refused.report().is_none());
-        assert_eq!(
-            refused.error().map(|error| error.kind),
-            Some(SkillErrorKind::Refused)
-        );
+        assert!(matches!(
+            refused.error().map(|error| &error.kind),
+            Some(SkillErrorKind::Refused(_))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refusal_hint_answers_every_reason_and_never_offers_force_for_an_escape() {
+        let refusal = |reason| SkillRefusal {
+            path: "x".into(),
+            reason,
+        };
+        let escape = refusal_hint(&[refusal(SkillRefusalReason::OutsideSkillsDir)]);
+        assert!(!escape.contains("pass --force"), "{escape}");
+        let both = refusal_hint(&[
+            refusal(SkillRefusalReason::Unmanaged),
+            refusal(SkillRefusalReason::OutsideSkillsDir),
+        ]);
+        assert!(both.contains("pass --force to replace"), "{both}");
+        assert!(
+            both.contains("--force does not permit following it"),
+            "{both}"
+        );
     }
 
     #[test]

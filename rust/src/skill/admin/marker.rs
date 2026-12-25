@@ -1,4 +1,5 @@
 use super::{SkillSpec, validate_asset_path};
+use crate::document::yaml_frontmatter;
 
 const FNV1A64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A64_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -84,23 +85,19 @@ pub(super) fn stale_asset_paths(spec: &SkillSpec, recorded: Vec<String>) -> Vec<
 }
 pub(super) fn managed_skill_contents(spec: &SkillSpec) -> String {
     let block = managed_marker_block(spec);
-    let mut lines = spec.source.lines();
+    let closing_line = yaml_frontmatter(spec.source)
+        .ok()
+        .map(|parts| parts.pre.lines().count() + parts.frontmatter.lines().count());
     let mut output = String::new();
-    let mut inserted = false;
-    if let Some(first) = lines.next() {
-        output.push_str(first);
-        output.push('\n');
-    }
-    for line in lines {
+    for (index, line) in spec.source.lines().enumerate() {
         output.push_str(line);
         output.push('\n');
-        if !inserted && line.trim() == "---" {
+        if Some(index) == closing_line {
             output.push_str(&block);
             output.push_str("\n\n");
-            inserted = true;
         }
     }
-    if !inserted {
+    if closing_line.is_none() {
         output.push_str(&block);
         output.push('\n');
     }

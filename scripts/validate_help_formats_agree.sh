@@ -1,5 +1,5 @@
 #!/bin/bash
-# Assert that CLI help-v2 JSON and plain render the same registered shapes.
+# Assert that CLI help-v3 JSON and plain render the same registered shapes.
 #
 # Walks every command reachable from the root through the JSON help's
 # `subcommands`, and for each one requires that the plain help carries the same
@@ -32,6 +32,10 @@ fi
 tool_name="${binary##*/}"
 tool_name="${tool_name%.*}"
 TOOL_PREFIX="$tool_name "
+
+# `$id`, `$defs` and `$schema` are literal JSON keys, not shell expansions.
+# shellcheck disable=SC2016
+HELP_SCHEMA_URL="$(afdata_cli value "$ROOTPATH/spec/cli-help-v3.schema.json" '/$id')"'#/$defs/help'
 
 afdata_mktemp -d WORK
 
@@ -76,7 +80,8 @@ while [ "${#PENDING[@]}" -gt 0 ]; do
   # shellcheck disable=SC2086
   load_help $command_path
 
-  afdata_into head_fields values "$WORK/help.json" /kind /result/code /result/help/schema \
+  # shellcheck disable=SC2016
+  afdata_into head_fields values "$WORK/help.json" /kind /result/code '/result/help/$schema' \
     /result/help/command_path --default-text '' </dev/null || disagree "help for [$command_path] is unreadable"
   kind="${head_fields[0]}"
   code="${head_fields[1]}"
@@ -84,7 +89,7 @@ while [ "${#PENDING[@]}" -gt 0 ]; do
   model_path="${head_fields[3]}"
   [ "$kind" = result ] || disagree "help for [$command_path] is not a result event"
   [ "$code" = help ] || disagree "help for [$command_path] has code '$code'"
-  [ "$schema" = cli-help-v2 ] || disagree "help for [$command_path] has schema '$schema'"
+  [ "$schema" = "$HELP_SCHEMA_URL" ] || disagree "help for [$command_path] has schema '$schema'"
 
   plain="$(cat "$WORK/help.txt")"
   help_keys_into shape_indexes /result/help/shapes

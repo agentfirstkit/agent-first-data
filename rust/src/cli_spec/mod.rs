@@ -25,8 +25,8 @@
 //!
 //! `crate::cli_afdata` is the adapter that turns [`ResolvedHelp`],
 //! [`ResolvedVersion`] and [`CliError`] into AFDATA events and owns the
-//! `_secret` policy. `scripts/validate_cli_core_boundary.sh` enforces the
-//! rules above.
+//! `_secret` policy and what every other suffix requires of a value.
+//! `scripts/validate_cli_core_boundary.sh` enforces the rules above.
 
 mod build;
 mod error;
@@ -40,17 +40,31 @@ mod tests;
 use super::output::{OutputFormat, OutputTo};
 
 pub use error::{CliError, CliErrorRule, InvocationReadError, InvocationReadProblem};
-pub use help::{CliHelpV2, CliShape, ResolvedDocs, ResolvedHelp, ResolvedVersion};
+pub use help::{CLI_HELP_SCHEMA, CliHelp, CliShape, ResolvedDocs, ResolvedHelp, ResolvedVersion};
 pub(crate) use help::{argument_key, display_help_default};
 pub use resolve::{
     BoundCliSpec, BoundInvocation, BoundOutcome, BuiltCliSpec, CliOutcome, Occurrence, OutputPlan,
     ResolvedInvocation, SyntheticInvocation,
 };
-pub use sources::{SourceBinding, SourceChannel, SourceError, SourcedArg, ValueSource};
+pub use sources::{SourceBinding, SourceChannel, SourcedArg, ValueSource};
 pub use spec::{
-    ArgGroup, ArgSpec, ArgSyntax, ArgValueType, CliSpec, CliSpecError, CliValue, Combination,
-    CommandSpec, ExitCodeSpec, FixedValue, OutputLifecycle, OutputSpec,
+    ArgGroup, ArgSpec, ArgSyntax, ArgValueType, CLI_SPEC_SCHEMA, CliSpec, CliSpecError, CliValue,
+    Combination, CommandSpec, ExitCodeSpec, FixedValue, OutputSpec,
 };
+
+/// What a host's naming convention requires of an argument's value.
+///
+/// The core judges types, ranges and enum members; a host may know more from
+/// the argument's name. It supplies that knowledge here, so a value the name
+/// rules out is a usage error like any other.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ValueContract {
+    /// What the value must be, when it is not that already. The message must
+    /// not repeat the value.
+    pub(crate) unmet: fn(&ArgSpec, &CliValue) -> Option<String>,
+    /// A value that satisfies the contract, for synthetic argv.
+    pub(crate) example: fn(&ArgSpec) -> Option<String>,
+}
 
 /// Names AFDATA parses at every command, so no command may declare them.
 pub(crate) const RESERVED_ARGUMENTS: &[&str] = &[
@@ -75,9 +89,13 @@ pub(crate) const ROOT_RESERVED_ARGUMENTS: &[&str] = &["--version", "--docs"];
 ///
 /// Reservation follows injection: a name is unavailable exactly where AFDATA
 /// would parse it, never merely because AFDATA parses it somewhere.
-fn is_reserved_long(command_path: &[String], name: &str) -> bool {
+/// A program that declares no version (`versioned` is false) answers no
+/// `--version`, so that name stays its own even at the root.
+fn is_reserved_long(command_path: &[String], versioned: bool, name: &str) -> bool {
     RESERVED_ARGUMENTS.contains(&name)
-        || (command_path.is_empty() && ROOT_RESERVED_ARGUMENTS.contains(&name))
+        || (command_path.is_empty()
+            && ROOT_RESERVED_ARGUMENTS.contains(&name)
+            && (versioned || name != "--version"))
 }
 
 fn nonempty(value: String) -> Option<String> {
@@ -95,9 +113,11 @@ fn is_snake_case(value: &str) -> bool {
 }
 
 fn is_canonical_long(value: &str) -> bool {
-    let Some(name) = value.strip_prefix("--") else {
-        return false;
-    };
+    value.strip_prefix("--").is_some_and(is_command_name)
+}
+
+/// The spelling of a command, and of a long option after its `--`.
+fn is_command_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
         && name

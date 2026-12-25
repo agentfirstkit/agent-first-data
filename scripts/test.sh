@@ -1,6 +1,8 @@
 #!/bin/bash
 # Run checks for all agent-first-data language implementations.
-
+#
+# The mode is assigned by the AFDATA argument parser.
+# shellcheck disable=SC2154
 set -euo pipefail
 # Force Python UTF-8 mode so scripts reading source files / fixtures / subprocess
 # output decode as UTF-8 regardless of OS locale. Windows defaults to cp1252 and
@@ -24,19 +26,57 @@ case "$(uname -s)" in
 esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTPATH="$(cd "$SCRIPT_DIR/.." && pwd)"
-MODE="${1:-all}"
 PYTOOL=python3
+
+# Build this tree's afdata and export it as AFDATA_BIN, so this script and every
+# helper it runs use this code rather than an installed release (or nothing, on a
+# machine with no afdata on PATH). Windows names the binary afdata.exe. They run a
+# copy: the tests build target/debug/afdata again with fewer features, and a
+# binary without its commands would take this script down with it.
+build_afdata() {
+  local target_dir="${CARGO_TARGET_DIR:-$ROOTPATH/target}" name=afdata
+  (cd "$ROOTPATH" && cargo build --quiet --bin afdata)
+  [ ! -x "$target_dir/debug/afdata.exe" ] || name=afdata.exe
+  mkdir -p "$target_dir/gate"
+  "$target_dir/debug/$name" file copy "$target_dir/debug/$name" "$target_dir/gate/$name" \
+    --under "$target_dir" --replace >/dev/null
+  export AFDATA_BIN="$target_dir/gate/$name"
+}
+build_afdata
+
+# Every script here sources its Bash kit from that binary, so a kit that cannot
+# be exported or does not parse would fail them all with errors that name the
+# script, not the cause. Say so here, once. The kit cannot report on itself.
+_AFDATA_BASH_SOURCE="$("$AFDATA_BIN" shell bash)" || {
+  echo "afdata shell bash failed: the Bash kit cannot be exported" >&2
+  exit 1
+}
+if ! bash -n <<<"$_AFDATA_BASH_SOURCE"; then
+  echo "afdata shell bash emitted a kit that does not parse" >&2
+  exit 1
+fi
+# shellcheck source=/dev/stdin
+source /dev/stdin <<<"$_AFDATA_BASH_SOURCE"
+unset _AFDATA_BASH_SOURCE
+
+afdata_args_begin "scripts/test.sh [MODE]"
+afdata_args_positional mode MODE "static, go, unit, e2e, bench, or all (the default)" optional
+afdata_args_parse "$@"
+mode="${mode:-all}"
+case "$mode" in
+  static | go | unit | e2e | bench | all) ;;
+  *)
+    afdata_error invalid_test_mode "MODE must be static, go, unit, e2e, bench, or all" || exit 2
+    ;;
+esac
+
 AFDATA_NPM_CACHE="${AFDATA_NPM_CACHE:-${TMPDIR:-/tmp}/agent-first-data-npm-cache}"
 export NPM_CONFIG_CACHE="${NPM_CONFIG_CACHE:-$AFDATA_NPM_CACHE}"
 mkdir -p "$NPM_CONFIG_CACHE"
 
-usage() {
-  echo "Usage: $0 [static|go|unit|e2e|bench|all]" >&2
-}
-
 ensure_typescript_deps() {
   if [ ! -d "$ROOTPATH/typescript/node_modules" ]; then
-    (cd "$ROOTPATH/typescript" && npm ci --ignore-scripts)
+    (cd "$ROOTPATH/typescript" && afdata_run npm ci --ignore-scripts)
   fi
 }
 
@@ -54,7 +94,7 @@ ensure_python_test_deps() {
   local py
   py="$(venv_python "$venv")"
   if ! "$py" -c 'import pytest, build, twine, setuptools' >/dev/null 2>&1; then
-    echo "Provisioning Python venv at $venv (pytest, build, twine, setuptools)..."
+    afdata_log info "Provisioning a Python venv with the test tools" --field path --text="$venv"
     python3 -m venv "$venv"
     py="$(venv_python "$venv")"
     "$py" -m pip install -q --upgrade pip pytest build twine setuptools
@@ -92,34 +132,7 @@ bash_sources() {
 # analyzer inherited the caller's stdin, so `-x` following a script's
 # `source=/dev/stdin` waits on a terminal that never closes.
 run_shellcheck() {
-  "$SCRIPT_DIR/install-shellcheck.sh" --check "$ROOTPATH"
-}
-
-# Build this tree's afdata and export it as AFDATA_BIN, so every helper script
-# below runs this code rather than an installed release (or nothing, on a
-# machine with no afdata on PATH). Windows names the binary afdata.exe.
-build_afdata() {
-  (cd "$ROOTPATH" && cargo build --quiet --bin afdata)
-  if [ -x "$ROOTPATH/target/debug/afdata.exe" ]; then
-    AFDATA_BIN="$ROOTPATH/target/debug/afdata.exe"
-  else
-    AFDATA_BIN="$ROOTPATH/target/debug/afdata"
-  fi
-  export AFDATA_BIN
-  # Every helper script sources its Bash kit from this binary, so a kit that
-  # does not parse would fail them all with errors that name the helper, not the
-  # cause. Say so here, once, before any of them runs.
-  local kit
-  kit="$("$AFDATA_BIN" shell bash)" || {
-    echo "afdata shell bash failed: the Bash kit cannot be exported" >&2
-    return 1
-  }
-  if ! bash -n <<<"$kit"; then
-    echo "afdata shell bash emitted a kit that does not parse" >&2
-    return 1
-  fi
-  # shellcheck source=/dev/stdin
-  source /dev/stdin <<<"$kit"
+  afdata_call "$SCRIPT_DIR/install-shellcheck.sh" --check "$ROOTPATH"
 }
 
 # Markdown teaches the assign-then-test form: a command substitution that is
@@ -130,9 +143,8 @@ check_doc_afdata_substitutions() {
   hits="$(grep -rnE '"\$\(afdata ' --include='*.md' "$ROOTPATH/docs" "$ROOTPATH/skills" \
     | grep -vE '[A-Za-z_][A-Za-z0-9_]*="\$\(afdata ' || true)"
   if [ -n "$hits" ]; then
-    echo "Markdown substitutes the afdata CLI outside an assignment; assign first, then test:" >&2
-    printf '%s\n' "$hits" >&2
-    return 1
+    afdata_error doc_afdata_substitution "Markdown substitutes the afdata CLI outside an assignment" \
+      "assign first, then test" --field matches --text="$hits" || return 1
   fi
 }
 
@@ -153,26 +165,23 @@ check_doc_afdata_here_string_loops() {
     done <<<"$vars"
   done < <(find "$ROOTPATH/docs" "$ROOTPATH/skills" -name '*.md')
   if [ -n "$hits" ]; then
-    echo "Markdown feeds a loop from an afdata values/keys/paths variable with <<<; use afdata_into or a file:" >&2
-    printf '%s' "$hits" >&2
-    return 1
+    afdata_error doc_afdata_here_string "Markdown feeds a loop from an afdata values/keys/paths variable with <<<" \
+      "use afdata_into or a file" --field matches --text="$hits" || return 1
   fi
 }
 
 run_static() {
-  (cd "$ROOTPATH" && python3 scripts/generate_slug_table.py --check)
-  echo "[1/6] Rust (fmt + clippy)"
-  (cd "$ROOTPATH" && cargo fmt --all --check)
-  (cd "$ROOTPATH" && cargo clippy --all-targets --all-features -- -D warnings)
+  (cd "$ROOTPATH" && afdata_run python3 scripts/generate_slug_table.py --check)
+  afdata_log info "Rust (fmt + clippy)"
+  (cd "$ROOTPATH" && afdata_run cargo fmt --all --check)
+  (cd "$ROOTPATH" && afdata_run cargo clippy --all-targets --all-features -- -D warnings)
   # Half of the CLI core's dependency direction, proved by the compiler rather
   # than by convention: with `cli` off, neither the compiler nor its adapter is
   # linked, so this only builds while the rest of the crate depends on neither.
   # The other half — the core not reaching back into AFDATA — is
   # validate_cli_core_boundary.sh.
-  (cd "$ROOTPATH" && cargo clippy --quiet --no-default-features -- -D warnings)
-
-  echo ""
-  echo "[2/6] Bash (syntax + ShellCheck)"
+  (cd "$ROOTPATH" && afdata_run cargo clippy --quiet --no-default-features -- -D warnings)
+  afdata_log info "Bash (syntax + ShellCheck)"
   # The kit advertises Bash 3.2+, so check it against the oldest bash present
   # rather than whichever one is first on PATH. On macOS /bin/bash is 3.2 while
   # a Homebrew bash 5 usually shadows it, and 5 accepts constructs 3.2 rejects —
@@ -183,127 +192,102 @@ run_static() {
   while IFS= read -r script; do
     "${OLDEST_BASH:-/bin/bash}" -n "$script"
   done < <(bash_sources)
-  # The ShellCheck installer is itself an AFDATA script, so this tree's afdata
-  # has to exist before it runs.
-  build_afdata
   run_shellcheck
   check_doc_afdata_substitutions
   check_doc_afdata_here_string_loops
   # The gate must finish even when its caller keeps stdin open, which is what a
   # terminal does. Scripts here declare `source=/dev/stdin` for the generated
   # Bash kit, and ShellCheck follows that under `-x`.
-  (cd "$ROOTPATH" && bash scripts/validate_shellcheck_stdin.sh)
-
-  echo ""
-  echo "[3/6] Spec registry"
-  (cd "$ROOTPATH" && bash scripts/validate_registry.sh)
-  (cd "$ROOTPATH" && python3 scripts/validate_doc_examples.py)
-  (cd "$ROOTPATH" && python3 scripts/validate_protocol_docs.py)
-  (cd "$ROOTPATH" && python3 scripts/validate_protocol_schema.py)
-  (cd "$ROOTPATH" && python3 scripts/validate_api_surface.py)
-  (cd "$ROOTPATH" && bash scripts/validate_cli_core_boundary.sh)
-  (cd "$ROOTPATH" && bash scripts/validate_cli_spec_schema.sh)
-  (cd "$ROOTPATH" && bash scripts/validate_versions.sh)
-  (cd "$ROOTPATH" && bash scripts/sync_offline_assets.sh --check)
-  (cd "$ROOTPATH" && bash scripts/validate_no_binaries.sh)
-
-  echo ""
-  echo "[4/6] Go (gofmt + compile)"
+  afdata_call "$SCRIPT_DIR/validate_shellcheck_stdin.sh"
+  afdata_log info "Spec registry"
+  afdata_call "$SCRIPT_DIR/validate_registry.sh"
+  (cd "$ROOTPATH" && afdata_run python3 scripts/validate_doc_examples.py)
+  (cd "$ROOTPATH" && afdata_run python3 scripts/validate_protocol_docs.py)
+  (cd "$ROOTPATH" && afdata_run python3 scripts/validate_protocol_schema.py)
+  (cd "$ROOTPATH" && afdata_run python3 scripts/validate_api_surface.py)
+  afdata_call "$SCRIPT_DIR/validate_cli_core_boundary.sh"
+  afdata_call "$SCRIPT_DIR/validate_cli_spec_schema.sh"
+  afdata_call "$SCRIPT_DIR/validate_versions.sh"
+  afdata_call "$SCRIPT_DIR/sync_offline_assets.sh" --check
+  afdata_call "$SCRIPT_DIR/validate_no_binaries.sh"
+  afdata_log info "Go (gofmt + compile)"
   unformatted_go="$(
     cd "$ROOTPATH/go" &&
       find . -name '*.go' -type f -print0 | xargs -0 gofmt -l
   )"
   if [ -n "$unformatted_go" ]; then
-    echo "Go files need formatting:" >&2
-    printf '%s\n' "$unformatted_go" >&2
-    exit 1
+    afdata_error go_unformatted "Go files need formatting" "run gofmt -w on them" \
+      --field files --text="$unformatted_go" || exit 1
   fi
-  (cd "$ROOTPATH/go" && go test -run '^$' ./...)
-
-  echo ""
-  echo "[5/6] Python (syntax)"
-  (cd "$ROOTPATH/python" && python3 -m compileall agent_first_data tests >/dev/null)
-
-  echo ""
-  echo "[6/6] TypeScript (typecheck)"
+  (cd "$ROOTPATH/go" && afdata_run go test -run '^$' ./...)
+  afdata_log info "Python (syntax)"
+  (cd "$ROOTPATH/python" && afdata_run --quiet python3 -m compileall agent_first_data tests)
+  afdata_log info "TypeScript (typecheck)"
   ensure_typescript_deps
-  (cd "$ROOTPATH/typescript" && npx tsc --noEmit)
+  (cd "$ROOTPATH/typescript" && afdata_run npx tsc --noEmit)
 }
 
 run_unit() {
-  echo "[1/4] Rust (tests)"
-  (cd "$ROOTPATH" && cargo test --lib --tests)
+  afdata_log info "Rust (tests)"
+  (cd "$ROOTPATH" && afdata_run cargo test --lib --tests)
   # The library's own tests must respect the same feature boundary as downstream
   # consumers. This catches tests that accidentally import CLI-only APIs while
   # `default-features = false`, instead of proving only that the library builds.
-  (cd "$ROOTPATH" && cargo test --lib --test libc_feature --no-default-features)
-  (cd "$ROOTPATH" && cargo test --lib --no-default-features --features cli)
-  (cd "$ROOTPATH" && cargo test --lib --no-default-features --features tracing)
-  # `libc` must work as a standalone capability, and `stream-redirect` must
-  # continue to imply it. The integration target exercises the public
-  # NoFollow behavior on both sides of the feature boundary.
-  (cd "$ROOTPATH" && cargo test --lib --test libc_feature --no-default-features --features libc)
-  (cd "$ROOTPATH" && cargo test --lib --test libc_feature --no-default-features --features stream-redirect)
-  (cd "$ROOTPATH" && cargo test --all-features)
-  (cd "$ROOTPATH" && cargo test --example agent_cli --no-default-features --features cli)
+  (cd "$ROOTPATH" && afdata_run cargo test --lib --test document_symlinks --no-default-features)
+  (cd "$ROOTPATH" && afdata_run cargo test --lib --no-default-features --features cli)
+  (cd "$ROOTPATH" && afdata_run cargo test --lib --no-default-features --features tracing)
+  (cd "$ROOTPATH" && afdata_run cargo test --lib --no-default-features --features stream-redirect)
+  (cd "$ROOTPATH" && afdata_run cargo test --all-features)
+  (cd "$ROOTPATH" && afdata_run cargo test --example agent_cli --no-default-features --features cli)
 
   # Each document backend is a standalone downstream capability. Check only
   # its feature boundary rather than expanding the test matrix into combinations.
   local backend
-  for backend in yaml toml dotenv ini markdown schema-validate schemars; do
-    echo "[Rust backend] $backend"
-    (cd "$ROOTPATH" && cargo check --no-default-features --features "$backend")
+  for backend in file slug yaml toml dotenv ini markdown plist skill skill-admin schema-validate schemars; do
+    afdata_log info "Rust feature alone" --field feature --text="$backend"
+    (cd "$ROOTPATH" && afdata_run cargo clippy --quiet --no-default-features --features "$backend" -- -D warnings)
   done
-
-  echo ""
-  echo "[2/4] Go"
+  afdata_log info "Go (tests)"
   # Shared fixtures live outside the Go module, so Go's test cache does not
   # reliably invalidate when only those inputs change.
-  (cd "$ROOTPATH/go" && go test -count=1 -v ./...)
-
-  echo ""
-  echo "[3/4] Python"
-  (cd "$ROOTPATH/python" && PYTHONPATH=. "$PYTOOL" -m pytest tests/ -v)
-
-  echo ""
-  echo "[4/4] TypeScript"
+  (cd "$ROOTPATH/go" && afdata_run go test -count=1 -v ./...)
+  afdata_log info "Python (tests)"
+  (cd "$ROOTPATH/python" && PYTHONPATH=. afdata_run "$PYTOOL" -m pytest tests/ -v)
+  afdata_log info "TypeScript (tests)"
   ensure_typescript_deps
   # Load the transformer directly: the tsx CLI also opens an IPC listener for
   # its process supervisor, which these finite Node tests do not need.
-  (cd "$ROOTPATH/typescript" && npm test)
+  (cd "$ROOTPATH/typescript" && afdata_run npm test)
 }
 
 run_package() {
-  # The package step's scratch space comes from the kit, which build_afdata loads.
-  declare -F afdata_mktemp >/dev/null || build_afdata
-  echo ""
-  echo "[package] Rust"
+  afdata_log info "Rust (package)"
   rust_package_list="$(cd "$ROOTPATH" && cargo package --allow-dirty --no-verify --list)"
   for asset in \
     bash/afdata.sh \
-    spec/suffix-registry-v1.json \
+    spec/suffix-registry-v2.json \
     spec/slug-character-table-v1.json \
     spec/protocol-v1-event.schema.json \
-    spec/cli-help-v2.schema.json \
-    spec/cli-spec-v1.schema.json \
+    spec/cli-help-v3.schema.json \
+    spec/cli-spec-v2.schema.json \
     skills/agent-first-data/SKILL.md \
     skills/agent-first-data/references/bash.md \
     skills/agent-first-data/references/cli-protocol.md \
     skills/agent-first-data/references/documents.md \
     skills/agent-first-data/references/naming-output.md \
-    skills/agent-first-data/references/suffix-registry-v1.json \
+    skills/agent-first-data/references/suffix-registry-v2.json \
     skills/agent-first-data/references/protocol-v1-event.schema.json \
-    skills/agent-first-data/references/cli-help-v2.schema.json \
-    skills/agent-first-data/references/cli-spec-v1.schema.json
+    skills/agent-first-data/references/cli-help-v3.schema.json \
+    skills/agent-first-data/references/cli-spec-v2.schema.json
   do
     if ! grep -qx "$asset" <<<"$rust_package_list"; then
-      echo "Rust package missing offline asset: $asset" >&2
-      exit 1
+      afdata_error package_asset_missing "the Rust package lacks an offline asset" \
+        --field asset --text="$asset" || exit 1
     fi
   done
   rust_smoke=""
   afdata_mktemp -d rust_smoke
-  (cd "$ROOTPATH" && cargo install --path . --root "$rust_smoke/cargo-root" --locked --features skill-admin >/dev/null)
+  (cd "$ROOTPATH" && afdata_run --quiet cargo install --path . --root "$rust_smoke/cargo-root" --locked --features skill-admin)
   if [ -x "$rust_smoke/cargo-root/bin/afdata.exe" ]; then
     afdata_bin="$rust_smoke/cargo-root/bin/afdata.exe"
   else
@@ -326,8 +310,8 @@ run_package() {
   while IFS= read -r src_file; do
     rel="${src_file#"$ROOTPATH/skills/agent-first-data/"}"
     if [ ! -f "$rust_smoke/skills/agent-first-data/$rel" ]; then
-      echo "skill install did not bundle: $rel" >&2
-      exit 1
+      afdata_error skill_asset_missing "skill install did not bundle a file" \
+        --field path --text="$rel" || exit 1
     fi
   done < <(find "$ROOTPATH/skills/agent-first-data" -type f)
   mkdir -p "$rust_smoke/lib/src"
@@ -355,16 +339,14 @@ RS
   # `$rust_smoke` (which houses `$afdata_bin` itself) is removed at the end of
   # this function instead of here, so the later Python/TypeScript/Go cleanups
   # below can keep reusing the same installed binary to guard themselves.
-
-  echo ""
-  echo "[package] Python"
+  afdata_log info "Python (package)"
   py_out=""
   afdata_mktemp -d py_out
   had_py_build=0
   had_py_egg=0
   [ -d "$ROOTPATH/python/build" ] && had_py_build=1
   compgen -G "$ROOTPATH/python/*.egg-info" >/dev/null && had_py_egg=1
-  (cd "$ROOTPATH/python" && "$PYTOOL" -m build --no-isolation --outdir "$py_out")
+  (cd "$ROOTPATH/python" && afdata_run "$PYTOOL" -m build --no-isolation --outdir "$py_out")
   # The release's registry dry-run checks the same artifacts; fail here first.
   "$PYTOOL" -m twine check "$py_out"/*
   "$PYTOOL" - "$py_out" <<'PY'
@@ -374,11 +356,9 @@ from pathlib import Path
 
 wheel = next(Path(sys.argv[1]).glob("*.whl"))
 required = {
-    "agent_first_data/assets/suffix-registry-v1.json",
+    "agent_first_data/assets/suffix-registry-v2.json",
     "agent_first_data/assets/slug-character-table-v1.json",
     "agent_first_data/assets/protocol-v1-event.schema.json",
-    "agent_first_data/assets/cli-help-v2.schema.json",
-    "agent_first_data/assets/cli-spec-v1.schema.json",
 }
 with zipfile.ZipFile(wheel) as archive:
     names = set(archive.namelist())
@@ -400,13 +380,11 @@ event = build_cli_error("smoke")
 assert event.to_dict()["kind"] == "error"
 assert is_valid_slug("Café") and not is_valid_slug("nul.txt")
 assets = files("agent_first_data") / "assets"
-assert (assets / "suffix-registry-v1.json").is_file()
+assert (assets / "suffix-registry-v2.json").is_file()
 assert (assets / "protocol-v1-event.schema.json").is_file()
-assert (assets / "cli-help-v2.schema.json").is_file()
-assert (assets / "cli-spec-v1.schema.json").is_file()
 PY
   if [ "$had_py_build" -eq 0 ]; then
-    afdata_remove path "$ROOTPATH/python/build" --under "$ROOTPATH"
+    afdata_cli file remove "$ROOTPATH/python/build" --under "$ROOTPATH/python" >/dev/null
   fi
   if [ "$had_py_egg" -eq 0 ]; then
     # One guarded call per match: the guard takes exactly one VALUE, which is
@@ -414,12 +392,10 @@ PY
     # partially-read one.
     for egg_info in "$ROOTPATH/python"/*.egg-info; do
       [ -e "$egg_info" ] || continue
-      afdata_remove path "$egg_info" --under "$ROOTPATH"
+      afdata_cli file remove "$egg_info" --under "$ROOTPATH/python" >/dev/null
     done
   fi
-
-  echo ""
-  echo "[package] TypeScript"
+  afdata_log info "TypeScript (package)"
   ensure_typescript_deps
   ts_pack_json="$(cd "$ROOTPATH/typescript" && npm run build >/dev/null && npm pack --dry-run --json)"
   # JavaScript source is intentionally single-quoted shell text.
@@ -428,11 +404,9 @@ PY
 const pack = JSON.parse(process.argv[1])[0];
 const files = new Set(pack.files.map((file) => file.path));
 const required = [
-  "assets/suffix-registry-v1.json",
+  "assets/suffix-registry-v2.json",
   "assets/slug-character-table-v1.json",
   "assets/protocol-v1-event.schema.json",
-  "assets/cli-help-v2.schema.json",
-  "assets/cli-spec-v1.schema.json",
 ];
 const missing = required.filter((file) => !files.has(file));
 if (missing.length) {
@@ -458,18 +432,15 @@ if (!isValidSlug("Café") || isValidSlug("nul.txt")) throw new Error("isValidSlu
 const distIndex = fileURLToPath(import.meta.resolve("agent-first-data"));
 const root = dirname(dirname(distIndex));
 for (const file of [
-  "assets/suffix-registry-v1.json",
+  "assets/suffix-registry-v2.json",
   "assets/slug-character-table-v1.json",
   "assets/protocol-v1-event.schema.json",
-  "assets/cli-help-v2.schema.json",
-  "assets/cli-spec-v1.schema.json",
 ]) {
   if (!existsSync(join(root, file))) throw new Error(`missing ${file}`);
 }
 JS
   )
-  echo ""
-  echo "[package] Go"
+  afdata_log info "Go (package)"
   go_smoke=""
   afdata_mktemp -d go_smoke
   mkdir -p "$go_smoke"
@@ -496,47 +467,38 @@ func TestSmoke(t *testing.T) {
 }
 GO
   (cd "$go_smoke" && go test ./...)
-  test -f "$ROOTPATH/go/assets/suffix-registry-v1.json"
+  test -f "$ROOTPATH/go/assets/suffix-registry-v2.json"
   test -f "$ROOTPATH/go/assets/protocol-v1-event.schema.json"
-  test -f "$ROOTPATH/go/assets/cli-help-v2.schema.json"
-  test -f "$ROOTPATH/go/assets/cli-spec-v1.schema.json"
   return 0
 }
 
 run_e2e() {
-  echo "[e2e] Closed-world afdata CLI"
+  afdata_log info "Closed-world afdata CLI"
   ensure_typescript_deps
-  (cd "$ROOTPATH" && AFDATA_PYTOOL="$PYTOOL" "$PYTOOL" tests/cli_e2e.py)
-
-  echo ""
-  echo "[e2e] Closed reader is success in every SDK"
-  AFDATA_PYTOOL="$PYTOOL" bash "$ROOTPATH/tests/closed_reader_e2e.sh"
-
-  echo ""
-  echo "[e2e] Bash authoring kit"
-  build_afdata
+  (cd "$ROOTPATH" && AFDATA_PYTOOL="$PYTOOL" afdata_run "$PYTOOL" tests/cli_e2e.py)
+  afdata_log info "Closed reader is success in every SDK"
+  AFDATA_PYTOOL="$PYTOOL" afdata_call "$ROOTPATH/tests/closed_reader_e2e.sh"
+  afdata_log info "Bash authoring kit"
   bash "$ROOTPATH/tests/bash_e2e.sh"
-
-  echo ""
-  echo "[e2e] Help formats describe one surface"
-  (cd "$ROOTPATH" && bash scripts/validate_help_formats_agree.sh "$AFDATA_BIN")
+  afdata_log info "Help formats describe one surface"
+  afdata_call "$SCRIPT_DIR/validate_help_formats_agree.sh" "$AFDATA_BIN"
 }
 
 run_bench() {
-  echo "[bench] Rust formatter/redaction baselines"
-  (cd "$ROOTPATH" && cargo run --release --example afdata_bench --quiet)
+  afdata_log info "Rust formatter/redaction baselines"
+  (cd "$ROOTPATH" && afdata_run cargo run --release --example afdata_bench --quiet)
 }
 
 remove_ts_dist=false
-if [ "$MODE" = "unit" ] || [ "$MODE" = "e2e" ] || [ "$MODE" = "all" ]; then
+if [ "$mode" = "unit" ] || [ "$mode" = "e2e" ] || [ "$mode" = "all" ]; then
   # Tests and packaging both build dist. Clean up only a directory this run creates.
   [ -d "$ROOTPATH/typescript/dist" ] || remove_ts_dist=true
   ensure_python_test_deps
 fi
 
-case "$MODE" in
+case "$mode" in
   go)
-    (cd "$ROOTPATH/go" && go test -count=1 ./...)
+    (cd "$ROOTPATH/go" && afdata_run go test -count=1 ./...)
     ;;
   static)
     run_static
@@ -553,25 +515,13 @@ case "$MODE" in
     ;;
   all)
     run_static
-    echo ""
     run_unit
     run_package
-    echo ""
     run_e2e
-    ;;
-  --help|-h|help)
-    usage
-    exit 0
-    ;;
-  *)
-    usage
-    exit 2
     ;;
 esac
 
 if [ "$remove_ts_dist" = true ] && [ -d "$ROOTPATH/typescript/dist" ]; then
-  afdata_remove path "$ROOTPATH/typescript/dist" --under "$ROOTPATH"
+  afdata_cli file remove "$ROOTPATH/typescript/dist" --under "$ROOTPATH/typescript" >/dev/null
 fi
-
-echo ""
-echo "All checks passed for agent-first-data [$MODE]!"
+afdata_result "All checks passed [$mode]"

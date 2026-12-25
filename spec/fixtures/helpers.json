@@ -1,96 +1,5 @@
 [
   {
-    "name": "format_bytes_human",
-    "cases": [
-      [
-        0,
-        "0B"
-      ],
-      [
-        512,
-        "512B"
-      ],
-      [
-        1024,
-        "1.0KiB"
-      ],
-      [
-        456789,
-        "446.1KiB"
-      ],
-      [
-        5242880,
-        "5.0MiB"
-      ],
-      [
-        2147483648,
-        "2.0GiB"
-      ]
-    ]
-  },
-  {
-    "name": "format_with_commas",
-    "cases": [
-      [
-        0,
-        "0"
-      ],
-      [
-        999,
-        "999"
-      ],
-      [
-        1000,
-        "1,000"
-      ],
-      [
-        1500,
-        "1,500"
-      ],
-      [
-        1000000,
-        "1,000,000"
-      ]
-    ]
-  },
-  {
-    "name": "extract_currency_code",
-    "cases": [
-      [
-        "fare_thb_cents",
-        "thb"
-      ],
-      [
-        "price_usd_cents",
-        "usd"
-      ],
-      [
-        "deposit_usdt_cents",
-        "usdt"
-      ],
-      [
-        "_cents",
-        null
-      ],
-      [
-        "total_amount_cents",
-        null
-      ],
-      [
-        "fare_thb_cents",
-        "thb"
-      ],
-      [
-        "deposit_usdt_cents",
-        "usdt"
-      ],
-      [
-        "x_usdtx_cents",
-        null
-      ]
-    ]
-  },
-  {
     "name": "normalize_utc_offset",
     "cases": [
       [
@@ -112,6 +21,26 @@
       [
         " +00:00 ",
         "UTC"
+      ],
+      [
+        "\t+8\r\n",
+        "+08:00"
+      ],
+      [
+        "z\u001c",
+        null
+      ],
+      [
+        "z\u0085",
+        null
+      ],
+      [
+        "\u00a0z",
+        null
+      ],
+      [
+        "z\ufeff",
+        null
       ],
       [
         "-00:00",

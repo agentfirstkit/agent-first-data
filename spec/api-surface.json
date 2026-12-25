@@ -1,205 +1,96 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Canonical cross-SDK API surface for the shared AFDATA contract (protocol builders/reader, output, redaction, CLI primitives, core types). The closed-world CliSpec compiler and help-v2 are the only lifecycle/help contract; the Rust reference ships first. Skill administration, tracing, stream redirection, and the whole `document` and `secret` modules are Rust-only and outside this manifest, so the checked count is the shared contract, not the crate's full public surface. A null entry means that language has no required top-level export for the group; the note records the idiomatic equivalent or the deliberate contract gap. Reverse export checks still reject undeclared public symbols. Validated by scripts/validate_api_surface.py, wired into scripts/test.sh's static phase.",
+  "description": "The API every AFDATA SDK shares, symbol by symbol, checked against each SDK's real exports by scripts/validate_api_surface.py. `groups` is the shared contract; a group's `members` are the operations of its type, each a method or, where the language spells it that way, a free function. A null is a language with no symbol for it, and the note says why. `language_only` names what one language exports outside the contract, at the top level and per type, so an export is either shared or deliberately not. A Rust name is found at the crate root or in one of its `cli`, `lint`, `schema` and `slug` modules, which group what the other SDKs export flat. Its other modules, such as `document`, `file` and `text`, exist only in Rust and are outside this file, as are items behind optional features.",
+  "language_only": {
+    "rust": [
+      "AllowedCharacterSet",
+      "ArgGroup",
+      "ArgSpec",
+      "ArgSyntax",
+      "ArgValueType",
+      "BoundCliSpec",
+      "BoundInvocation",
+      "BoundOutcome",
+      "BuiltCliSpec",
+      "CLI_HELP_SCHEMA",
+      "CLI_SPEC_SCHEMA",
+      "CliEmitterError",
+      "CliError",
+      "CliErrorRule",
+      "CliHandler",
+      "CliHelp",
+      "CliMain",
+      "CliOutcome",
+      "CliShape",
+      "CliSpec",
+      "CliSpecError",
+      "CliStop",
+      "CliValue",
+      "Combination",
+      "CommandSpec",
+      "DelimiterConflict",
+      "DotHandlingPolicy",
+      "EmptyOutputPolicy",
+      "ExitCodeSpec",
+      "FixedValue",
+      "GeneratedSlug",
+      "GeneratedSlugRule",
+      "InvocationReadError",
+      "InvocationReadProblem",
+      "LintOptions",
+      "Names",
+      "Occurrence",
+      "OutputPlan",
+      "OutputSpec",
+      "PortableSlugRule",
+      "PreparedCli",
+      "ProcessEmitter",
+      "RedactionCanaryError",
+      "ResolvedDocs",
+      "ResolvedHelp",
+      "ResolvedInvocation",
+      "ResolvedVersion",
+      "Schema",
+      "SchemaRegistry",
+      "SlugConfig",
+      "SlugError",
+      "SlugNormalization",
+      "SlugResult",
+      "SlugValidationPolicy",
+      "SlugValue",
+      "SourceBinding",
+      "SourceChannel",
+      "SourceError",
+      "SourcedArg",
+      "SyntheticInvocation",
+      "ValueSource",
+      "assert_no_lint_violations",
+      "assert_redaction_canary_absent",
+      "build_afdata_cli",
+      "cli_error_event",
+      "cli_help_event",
+      "cli_invocation_invalid_event",
+      "cli_output_setup_failed_event",
+      "cli_output_write_failed_event",
+      "cli_version_event",
+      "emit_validation_result",
+      "lint_field_value",
+      "lint_value",
+      "lint_written_value",
+      "render_cli_reference",
+      "run_validate_cli",
+      "run_with_plan",
+      "slugify",
+      "validate_cli_command",
+      "validate_generated_slug",
+      "validate_slug"
+    ],
+    "typescript": [
+      "CliEventWriter",
+      "JsonValue"
+    ]
+  },
   "groups": [
-    {
-      "id": "allowed_character_set",
-      "kind": "type",
-      "rust": "AllowedCharacterSet",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "delimiter_conflict",
-      "kind": "type",
-      "rust": "DelimiterConflict",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "dot_handling_policy",
-      "kind": "type",
-      "rust": "DotHandlingPolicy",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "empty_output_policy",
-      "kind": "type",
-      "rust": "EmptyOutputPolicy",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "generated_slug",
-      "kind": "type",
-      "rust": "GeneratedSlug",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "generated_slug_rule",
-      "kind": "type",
-      "rust": "GeneratedSlugRule",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "portable_slug_rule",
-      "kind": "type",
-      "rust": "PortableSlugRule",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust portable slug diagnostics."
-    },
-    {
-      "id": "slug_config",
-      "kind": "type",
-      "rust": "SlugConfig",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "slug_error",
-      "kind": "type",
-      "rust": "SlugError",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "slug_normalization",
-      "kind": "type",
-      "rust": "SlugNormalization",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "slug_result",
-      "kind": "type",
-      "rust": "SlugResult",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "slug_validation_policy",
-      "kind": "type",
-      "rust": "SlugValidationPolicy",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "slug_value",
-      "kind": "type",
-      "rust": "SlugValue",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "transliteration_policy",
-      "kind": "type",
-      "rust": "TransliterationPolicy",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "slugify",
-      "kind": "function",
-      "rust": "slugify",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "validate_generated_slug",
-      "kind": "function",
-      "rust": "validate_generated_slug",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "validate_slug",
-      "kind": "function",
-      "rust": "validate_slug",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust slug feature."
-    },
-    {
-      "id": "schema",
-      "kind": "type",
-      "rust": "Schema",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust offline JSON Schema validation."
-    },
-    {
-      "id": "schema_registry",
-      "kind": "type",
-      "rust": "SchemaRegistry",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust offline JSON Schema validation."
-    },
-    {
-      "id": "schema_violation",
-      "kind": "type",
-      "rust": "SchemaViolation",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust offline JSON Schema validation."
-    },
-    {
-      "id": "validate_cli_command",
-      "kind": "fn",
-      "rust": "validate_cli_command",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust offline JSON Schema validation."
-    },
-    {
-      "id": "run_validate_cli",
-      "kind": "fn",
-      "rust": "run_validate_cli",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust offline JSON Schema validation."
-    },
     {
       "id": "json_result",
       "kind": "fn",
@@ -215,6 +106,14 @@
       "python": "json_error",
       "typescript": "jsonError",
       "go": "NewJSONError"
+    },
+    {
+      "id": "json_data",
+      "kind": "fn",
+      "rust": "json_data",
+      "python": "json_data",
+      "typescript": "jsonData",
+      "go": "NewJSONData"
     },
     {
       "id": "json_progress",
@@ -233,13 +132,28 @@
       "go": "NewJSONLog"
     },
     {
-      "id": "result_builder",
+      "id": "event_builder",
       "kind": "type",
-      "rust": "ResultBuilder",
-      "python": "ResultBuilder",
-      "typescript": "JsonResultBuilder",
-      "go": "JSONResultBuilder",
+      "rust": "EventBuilder",
+      "python": "EventBuilder",
+      "typescript": "EventBuilder",
+      "go": "EventBuilder",
+      "note": "Builds a result, data, progress or log event, whose payload is any JSON value. It cannot fail; an error event has required fields and a builder of its own.",
       "members": [
+        {
+          "id": "timestamp_now",
+          "rust": "timestamp_now",
+          "python": "timestamp_now",
+          "typescript": "timestampNow",
+          "go": "TimestampNow"
+        },
+        {
+          "id": "timestamp_epoch_ms",
+          "rust": "timestamp_epoch_ms",
+          "python": "timestamp_epoch_ms",
+          "typescript": "timestampEpochMs",
+          "go": "TimestampEpochMs"
+        },
         {
           "id": "trace",
           "rust": "trace",
@@ -261,9 +175,23 @@
       "kind": "type",
       "rust": "ErrorBuilder",
       "python": "ErrorBuilder",
-      "typescript": "JsonErrorBuilder",
-      "go": "JSONErrorBuilder",
+      "typescript": "ErrorBuilder",
+      "go": "ErrorBuilder",
       "members": [
+        {
+          "id": "timestamp_now",
+          "rust": "timestamp_now",
+          "python": "timestamp_now",
+          "typescript": "timestampNow",
+          "go": "TimestampNow"
+        },
+        {
+          "id": "timestamp_epoch_ms",
+          "rust": "timestamp_epoch_ms",
+          "python": "timestamp_epoch_ms",
+          "typescript": "timestampEpochMs",
+          "go": "TimestampEpochMs"
+        },
         {
           "id": "retryable",
           "rust": "retryable",
@@ -272,25 +200,11 @@
           "go": "Retryable"
         },
         {
-          "id": "retryable_if",
-          "rust": "retryable_if",
-          "python": "retryable_if",
-          "typescript": "retryableIf",
-          "go": "RetryableIf"
-        },
-        {
           "id": "hint",
           "rust": "hint",
           "python": "hint",
           "typescript": "hint",
           "go": "Hint"
-        },
-        {
-          "id": "hint_if_some",
-          "rust": "hint_if_some",
-          "python": "hint_if_some",
-          "typescript": "hintIfSome",
-          "go": "HintIfSome"
         },
         {
           "id": "field",
@@ -305,118 +219,6 @@
           "python": "fields",
           "typescript": "fields",
           "go": "Fields"
-        },
-        {
-          "id": "extend",
-          "rust": "extend",
-          "python": "extend",
-          "typescript": "extend",
-          "go": "Extend"
-        },
-        {
-          "id": "trace",
-          "rust": "trace",
-          "python": "trace",
-          "typescript": "trace",
-          "go": "Trace"
-        },
-        {
-          "id": "build",
-          "rust": "build",
-          "python": "build",
-          "typescript": "build",
-          "go": "Build"
-        }
-      ]
-    },
-    {
-      "id": "error_spec",
-      "kind": "type",
-      "rust": "ErrorSpec",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only stable public domain-error declaration. It deliberately has no runtime diagnostic field."
-    },
-    {
-      "id": "error_catalog",
-      "kind": "type",
-      "rust": "ErrorCatalog",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only validated lookup table that builds protocol error events from ErrorSpec by stable code."
-    },
-    {
-      "id": "error_catalog_error",
-      "kind": "type",
-      "rust": "ErrorCatalogError",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only duplicate/unknown/invalid catalog error."
-    },
-    {
-      "id": "progress_builder",
-      "kind": "type",
-      "rust": "ProgressBuilder",
-      "python": "ProgressBuilder",
-      "typescript": "JsonProgressBuilder",
-      "go": "JSONProgressBuilder",
-      "note": "Builders support explicit epoch-millisecond timestamps and current-time timestamps.",
-      "members": [
-        {
-          "id": "timestamp_now",
-          "rust": "timestamp_now",
-          "python": "timestamp_now",
-          "typescript": "timestampNow",
-          "go": "TimestampNow"
-        },
-        {
-          "id": "timestamp_epoch_ms",
-          "rust": "timestamp_epoch_ms",
-          "python": "timestamp_epoch_ms",
-          "typescript": "timestampEpochMs",
-          "go": "TimestampEpochMs"
-        },
-        {
-          "id": "trace",
-          "rust": "trace",
-          "python": "trace",
-          "typescript": "trace",
-          "go": "Trace"
-        },
-        {
-          "id": "build",
-          "rust": "build",
-          "python": "build",
-          "typescript": "build",
-          "go": "Build"
-        }
-      ]
-    },
-    {
-      "id": "log_builder",
-      "kind": "type",
-      "rust": "LogBuilder",
-      "python": "LogBuilder",
-      "typescript": "JsonLogBuilder",
-      "go": "JSONLogBuilder",
-      "note": "Builders support explicit epoch-millisecond timestamps and current-time timestamps.",
-      "members": [
-        {
-          "id": "timestamp_now",
-          "rust": "timestamp_now",
-          "python": "timestamp_now",
-          "typescript": "timestampNow",
-          "go": "TimestampNow"
-        },
-        {
-          "id": "timestamp_epoch_ms",
-          "rust": "timestamp_epoch_ms",
-          "python": "timestamp_epoch_ms",
-          "typescript": "timestampEpochMs",
-          "go": "TimestampEpochMs"
         },
         {
           "id": "trace",
@@ -440,15 +242,25 @@
       "rust": "Event",
       "python": "Event",
       "typescript": "Event",
-      "go": "Event"
-    },
-    {
-      "id": "event_build_error",
-      "kind": "type",
-      "rust": "BuildError",
-      "python": "EventBuildError",
-      "typescript": "EventBuildError",
-      "go": "BuilderError"
+      "go": "Event",
+      "note": "Holds the envelope as it is, secrets included; render masks them.",
+      "members": [
+        {
+          "id": "envelope",
+          "rust": "as_value",
+          "python": "to_dict",
+          "typescript": "toJSON",
+          "go": "Value"
+        }
+      ],
+      "language_only": {
+        "rust": [
+          "into_value"
+        ],
+        "go": [
+          "MarshalJSON"
+        ]
+      }
     },
     {
       "id": "log_level",
@@ -475,13 +287,22 @@
       "go": "ValidateProtocolStream"
     },
     {
-      "id": "protocol_violation",
+      "id": "violation",
       "kind": "type",
-      "rust": "ProtocolViolation",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only typed protocol-validation error (stable rule slug + JSON pointer + message) returned by validate_protocol_event/validate_protocol_stream. Python/TS/Go SDKs still surface validation failures as a plain message (ValueError / Error / error), not yet upgraded to the typed violation — a tracked cross-SDK gap."
+      "rust": "Violation",
+      "python": "Violation",
+      "typescript": "Violation",
+      "go": "Violation",
+      "note": "One broken protocol rule: a stable rule id, a JSON Pointer and a message. Validators, builders, the decoder and the emitter all refuse an event with it. Rust reports lint and schema findings in the same type, since it alone has those checks. spec/fixtures/protocol_violations.json, builder_contract.json and protocol_decode.json fix the ids and pointers for every SDK."
+    },
+    {
+      "id": "stream_violations",
+      "kind": "type",
+      "rust": null,
+      "python": "ProtocolStreamInvalid",
+      "typescript": "ProtocolStreamInvalid",
+      "go": "Violations",
+      "note": "Every violation of a stream, in order, as the one error a call can raise or return. Rust's Result carries a Vec<Violation> directly."
     },
     {
       "id": "build_cli_error",
@@ -498,7 +319,7 @@
       "python": "decode_protocol_event",
       "typescript": "decodeProtocolEvent",
       "go": "DecodeProtocolEvent",
-      "note": "Reads base-profile events; strict validation remains a separate opt-in. DecodedError.retryable is nullable when absent."
+      "note": "DecodedError.retryable is null when the event does not say."
     },
     {
       "id": "event_decode_error",
@@ -506,7 +327,8 @@
       "rust": "EventDecodeError",
       "python": "EventDecodeError",
       "typescript": "EventDecodeError",
-      "go": "EventDecodeError"
+      "go": "EventDecodeError",
+      "note": "Either not JSON, or a protocol event that breaks a rule, whose violation it carries."
     },
     {
       "id": "decoded_event",
@@ -515,7 +337,7 @@
       "python": null,
       "typescript": "DecodedEvent",
       "go": "DecodedEvent",
-      "note": "Rust/TS/Go use a decoded-event enum/union/interface; Python returns one of DecodedResult/DecodedError/DecodedProgress/DecodedLog directly without a wrapping union type."
+      "note": "Rust/TS/Go use a decoded-event enum/union/interface; Python returns one of DecodedResult/DecodedError/DecodedData/DecodedProgress/DecodedLog directly without a wrapping union type."
     },
     {
       "id": "decoded_result",
@@ -532,6 +354,14 @@
       "python": "DecodedError",
       "typescript": "DecodedError",
       "go": "DecodedError"
+    },
+    {
+      "id": "decoded_data",
+      "kind": "type",
+      "rust": "DecodedData",
+      "python": "DecodedData",
+      "typescript": "DecodedData",
+      "go": "DecodedData"
     },
     {
       "id": "decoded_progress",
@@ -556,79 +386,7 @@
       "python": "render",
       "typescript": "render",
       "go": "Render",
-      "note": "The single value × format × options → String entry point. Replaces the former output_json/output_yaml/output_plain (+ _with_options) and cli_output/cli_output_with_options families. Rust/Go take an explicit OutputOptions argument (OutputOptions: Default); Python/TS keep it an optional keyword/parameter."
-    },
-    {
-      "id": "lint_value",
-      "kind": "fn",
-      "rust": "lint_value",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Return deterministic contract violations for a serialized value in the specified input mode."
-    },
-    {
-      "id": "lint_field_value",
-      "kind": "fn",
-      "rust": "lint_field_value",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Check a separately supplied field name and value. JSON Pointers are relative to that value, with an empty root pointer."
-    },
-    {
-      "id": "lint_finding",
-      "kind": "type",
-      "rust": "LintFinding",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "A contract violation with its rule_id, JSON Pointer and message."
-    },
-    {
-      "id": "lint_options",
-      "kind": "type",
-      "rust": "LintOptions",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Typed runtime data by default. schema_properties() selects schema declarations and untyped_text_scalars(bool) selects text scalar semantics."
-    },
-    {
-      "id": "assert_strict_event",
-      "kind": "fn",
-      "rust": "assert_strict_event",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only test helper returning the strict protocol validation result."
-    },
-    {
-      "id": "assert_no_lint_findings",
-      "kind": "fn",
-      "rust": "assert_no_lint_findings",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Return Ok for contract-compliant typed data, or Err with all violations."
-    },
-    {
-      "id": "assert_redaction_canary_absent",
-      "kind": "fn",
-      "rust": "assert_redaction_canary_absent",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only test helper that checks a unique canary is absent from final serialized output."
-    },
-    {
-      "id": "redaction_canary_error",
-      "kind": "type",
-      "rust": "RedactionCanaryError",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only empty/exposed canary error."
+      "note": "The single value × format × redactor → String entry point. Rust/Go take an explicit Redactor; Python/TS keep it an optional keyword/parameter."
     },
     {
       "id": "redacted_value",
@@ -637,24 +395,6 @@
       "python": "redacted_value",
       "typescript": "redactedValue",
       "go": "RedactedValue"
-    },
-    {
-      "id": "redacted_value_at",
-      "kind": "fn",
-      "rust": null,
-      "python": "redacted_value_at",
-      "typescript": "redactedValueAt",
-      "go": null,
-      "note": "Rust Redactor::value_at and Go Redactor.ValueAt implement the same structural route contract. An element step has no index or identifier."
-    },
-    {
-      "id": "is_secret_path",
-      "kind": "fn",
-      "rust": null,
-      "python": "is_secret_path",
-      "typescript": "isSecretPath",
-      "go": null,
-      "note": "Rust Redactor::is_secret_path and Go Redactor.IsSecretPath implement the same path judgment."
     },
     {
       "id": "redact_url_secrets",
@@ -680,40 +420,71 @@
       "python": "redact_argv",
       "typescript": "redactArgv",
       "go": "RedactArgv",
-      "note": "Rust/Go also expose it as a configured Redactor method (.argv()/.Argv()) for custom secret_names/policy; Python/TS take secret_names/policy as keyword arguments, matching redacted_value/redact_url_secrets."
+      "note": "For names of its own, a caller uses the redactor's argv operation; of a redactor, secret_names and url_names apply to a command line, which has no structure for a route."
     },
     {
       "id": "redactor",
       "kind": "type",
       "rust": "Redactor",
-      "python": null,
-      "typescript": null,
+      "python": "Redactor",
+      "typescript": "Redactor",
       "go": "Redactor",
-      "note": "Rust/Go use a configured Redactor value (.value()/.url() or .Value()/.URL()) for custom secret_names/policy; Python/TS take secret_names/policy as keyword arguments directly on redacted_value/redact_url_secrets/OutputOptions instead of a separate type. Exact reveal names: Rust Redactor::reveal_names, Go Redactor.RevealNames, Python reveal_names (OutputOptions/keyword), TypeScript OutputOptions.redaction.revealNames; URL parameters and argv get no exemption."
-    },
-    {
-      "id": "redaction_policy",
-      "kind": "type",
-      "rust": "RedactionPolicy",
-      "python": "RedactionPolicy",
-      "typescript": "RedactionPolicy",
-      "go": "RedactionPolicy"
-    },
-    {
-      "id": "plain_style",
-      "kind": "type",
-      "rust": "PlainStyle",
-      "python": "PlainStyle",
-      "typescript": "PlainStyle",
-      "go": "PlainStyle"
-    },
-    {
-      "id": "output_options",
-      "kind": "type",
-      "rust": "OutputOptions",
-      "python": "OutputOptions",
-      "typescript": "OutputOptions",
-      "go": "OutputOptions"
+      "note": "How a structured value is redacted: listed names, revealed fields and foreign regions. Rust and Go call its methods, Rust by way of a Names value that lint takes too; Python and TypeScript pass it to the free functions.",
+      "members": [
+        {
+          "id": "value",
+          "rust": "value",
+          "python": "redacted_value",
+          "typescript": "redactedValue",
+          "go": "Value"
+        },
+        {
+          "id": "value_at",
+          "rust": "value_at",
+          "python": "redacted_value_at",
+          "typescript": "redactedValueAt",
+          "go": "ValueAt"
+        },
+        {
+          "id": "is_secret_path",
+          "rust": "is_secret_path",
+          "python": "is_secret_path",
+          "typescript": "isSecretPath",
+          "go": "IsSecretPath"
+        },
+        {
+          "id": "url",
+          "rust": "url",
+          "python": "redact_url_secrets",
+          "typescript": "redactUrlSecrets",
+          "go": "URL"
+        },
+        {
+          "id": "urls_in_text",
+          "rust": "urls_in_text",
+          "python": "redact_urls_in_text",
+          "typescript": "redactUrlsInText",
+          "go": "URLsInText"
+        },
+        {
+          "id": "argv",
+          "rust": "argv",
+          "python": "redact_argv",
+          "typescript": "redactArgv",
+          "go": "Argv"
+        }
+      ],
+      "language_only": {
+        "rust": [
+          "is_secret_name",
+          "is_url_name",
+          "names",
+          "new",
+          "redact_in_place",
+          "redact_in_place_at",
+          "reveal_at"
+        ]
+      }
     },
     {
       "id": "normalize_utc_offset",
@@ -749,7 +520,7 @@
     },
     {
       "id": "is_valid_slug",
-      "kind": "function",
+      "kind": "fn",
       "rust": "is_valid_slug",
       "python": "is_valid_slug",
       "typescript": "isValidSlug",
@@ -769,7 +540,21 @@
       "rust": "OutputFormat",
       "python": "OutputFormat",
       "typescript": "OutputFormat",
-      "go": "OutputFormat"
+      "go": "OutputFormat",
+      "members": [
+        {
+          "id": "parse",
+          "rust": "parse",
+          "python": "parse",
+          "typescript": "parseOutputFormat",
+          "go": "ParseOutputFormat"
+        }
+      ],
+      "language_only": {
+        "rust": [
+          "as_str"
+        ]
+      }
     },
     {
       "id": "log_filters",
@@ -811,22 +596,6 @@
       ]
     },
     {
-      "id": "cli_parse_output",
-      "kind": "fn",
-      "rust": "cli_parse_output",
-      "python": "cli_parse_output",
-      "typescript": "cliParseOutput",
-      "go": "CliParseOutput"
-    },
-    {
-      "id": "cli_parse_log_filters",
-      "kind": "fn",
-      "rust": "cli_parse_log_filters",
-      "python": "cli_parse_log_filters",
-      "typescript": "cliParseLogFilters",
-      "go": "CliParseLogFilters"
-    },
-    {
       "id": "cli_emitter",
       "kind": "type",
       "rust": "CliEmitter",
@@ -835,18 +604,18 @@
       "go": "CliEmitter",
       "members": [
         {
-          "id": "stream",
-          "rust": "stream",
-          "python": "stream",
-          "typescript": "stream",
-          "go": "NewCliEmitterStream"
+          "id": "merged",
+          "rust": "merged",
+          "python": "merged",
+          "typescript": "merged",
+          "go": "NewCliEmitterMerged"
         },
         {
-          "id": "finite",
-          "rust": "finite",
-          "python": "finite",
-          "typescript": "finite",
-          "go": "NewCliEmitterFinite"
+          "id": "split",
+          "rust": "split",
+          "python": "split",
+          "typescript": "split",
+          "go": "NewCliEmitterSplit"
         },
         {
           "id": "from_output_to",
@@ -856,18 +625,11 @@
           "go": "NewCliEmitterFromOutputTo"
         },
         {
-          "id": "with_options",
-          "rust": "with_options",
-          "python": "with_options",
-          "typescript": "withOptions",
-          "go": "WithOptions"
-        },
-        {
-          "id": "with_strict_protocol",
-          "rust": "with_strict_protocol",
-          "python": "with_strict_protocol",
-          "typescript": "withStrictProtocol",
-          "go": "WithStrictProtocol"
+          "id": "with_redactor",
+          "rust": "with_redactor",
+          "python": "with_redactor",
+          "typescript": "withRedactor",
+          "go": "WithRedactor"
         },
         {
           "id": "emit",
@@ -896,6 +658,13 @@
           "python": "emit_error",
           "typescript": "emitError",
           "go": "EmitError"
+        },
+        {
+          "id": "emit_data",
+          "rust": "emit_data",
+          "python": "emit_data",
+          "typescript": "emitData",
+          "go": "EmitData"
         },
         {
           "id": "emit_progress",
@@ -940,61 +709,22 @@
           "go": "FinishResult"
         },
         {
-          "id": "finish_document_result",
-          "rust": "finish_document_result",
-          "python": null,
-          "typescript": null,
-          "go": null,
-          "note": "Rust alone exposes the editable document value model and its native YAML numbers."
-        },
-        {
           "id": "exit_code",
           "rust": "exit_code",
           "python": "exit_code",
           "typescript": "exitCode",
           "go": "ExitCode"
-        },
-        {
-          "id": "from_plan",
-          "rust": "from_plan",
-          "python": null,
-          "typescript": null,
-          "go": null,
-          "note": "Rust-only: builds an emitter from a compiled cli-spec-v1 output plan; the other SDKs have no CliSpec compiler yet."
-        },
-        {
-          "id": "set_options",
-          "rust": "set_options",
-          "python": null,
-          "typescript": null,
-          "go": null,
-          "note": "Rust-only: in-place variant of with_options for an emitter held by mutable reference."
-        },
-        {
-          "id": "format",
-          "rust": "format",
-          "python": null,
-          "typescript": null,
-          "go": null,
-          "note": "Rust-only accessor; the other SDKs keep the format private."
-        },
-        {
-          "id": "write_failure",
-          "rust": "write_failure",
-          "python": null,
-          "typescript": null,
-          "go": null,
-          "note": "Rust-only inspection of the remembered failure; every SDK settles it through exit_code."
-        },
-        {
-          "id": "into_inner",
-          "rust": "into_inner",
-          "python": null,
-          "typescript": null,
-          "go": null,
-          "note": "Rust-only: the generic writer is recoverable; the other SDKs hold a writer callback or file-like object the caller already owns."
         }
-      ]
+      ],
+      "language_only": {
+        "rust": [
+          "format",
+          "from_plan",
+          "into_inner",
+          "set_redactor",
+          "write_failure"
+        ]
+      }
     },
     {
       "id": "output_to",
@@ -1002,79 +732,21 @@
       "rust": "OutputTo",
       "python": "OutputTo",
       "typescript": "OutputTo",
-      "go": "OutputTo"
-    },
-    {
-      "id": "parse_output_to",
-      "kind": "fn",
-      "rust": null,
-      "python": null,
-      "typescript": "parseOutputTo",
-      "go": "ParseOutputTo",
-      "note": "Rust/Python expose this as the OutputTo::parse associated function / OutputTo.parse classmethod, not a separate top-level export; Go/TS provide it as a free function."
-    },
-    {
-      "id": "cli_emitter_stream",
-      "kind": "fn",
-      "rust": null,
-      "python": null,
-      "typescript": null,
-      "go": "NewCliEmitterStream",
-      "note": "Go-only free constructor for the event-stream mode (every event, including error, to one writer); Rust/Python/TS construct via CliEmitter::stream / CliEmitter.stream, not separate top-level exports."
-    },
-    {
-      "id": "cli_emitter_finite",
-      "kind": "fn",
-      "rust": null,
-      "python": null,
-      "typescript": null,
-      "go": "NewCliEmitterFinite",
-      "note": "Go-only free constructor for the finite one-shot mode (result and raw bytes to the result writer, error/progress/log to the diagnostic writer); Rust/Python/TS construct via CliEmitter::finite / CliEmitter.finite / CliEmitter.finite, not separate top-level exports."
-    },
-    {
-      "id": "cli_emitter_from_output_to",
-      "kind": "fn",
-      "rust": null,
-      "python": null,
-      "typescript": null,
-      "go": "NewCliEmitterFromOutputTo",
-      "note": "Go-only free constructor that picks finite (split) or stream mode from a parsed OutputTo selector, wired to the process streams; Rust/Python/TS use the from_output_to / fromOutputTo method."
-    },
-    {
-      "id": "output_options_for_policy",
-      "kind": "fn",
-      "rust": null,
-      "python": null,
-      "typescript": "outputOptionsForPolicy",
-      "go": "OutputOptionsForPolicy",
-      "note": "Python exposes this as a classmethod (OutputOptions.for_policy). Rust has no such function: it implements `From<RedactionPolicy> for OutputOptions`, so the equivalent is `OutputOptions::from(policy)` or `policy.into()`."
-    },
-    {
-      "id": "cli_event_writer",
-      "kind": "type",
-      "rust": null,
-      "python": null,
-      "typescript": "CliEventWriter",
-      "go": null,
-      "note": "TS-only structural type for the writer CliEmitter accepts; Rust expresses the equivalent as a generic bound (W: Write), Python/Go accept any writable/file-like object without naming the shape."
-    },
-    {
-      "id": "json_value",
-      "kind": "type",
-      "rust": null,
-      "python": null,
-      "typescript": "JsonValue",
-      "go": null,
-      "note": "TS-only exported type alias for a JSON value. Rust uses serde_json::Value (from the serde_json crate, not this crate's own naming); Python/Go use the host language's dynamic Any/any."
-    },
-    {
-      "id": "cli_emitter_error",
-      "kind": "type",
-      "rust": "CliEmitterError",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only: a typed write-failure error for CliEmitter. Python/TS/Go raise/return the host language's native I/O error instead."
+      "go": "OutputTo",
+      "members": [
+        {
+          "id": "parse",
+          "rust": "parse",
+          "python": "parse",
+          "typescript": "parseOutputTo",
+          "go": "ParseOutputTo"
+        }
+      ],
+      "language_only": {
+        "rust": [
+          "as_str"
+        ]
+      }
     },
     {
       "id": "build_cli_version",
@@ -1083,500 +755,6 @@
       "python": "build_cli_version",
       "typescript": "buildCliVersion",
       "go": "BuildCliVersion"
-    },
-    {
-      "id": "cli_render_version",
-      "kind": "fn",
-      "rust": "cli_render_version",
-      "python": "cli_render_version",
-      "typescript": "cliRenderVersion",
-      "go": "CliRenderVersion"
-    },
-    {
-      "id": "cli_spec",
-      "kind": "type",
-      "rust": "CliSpec",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference compiler for cli-spec-v1; the other SDK compilers are intentionally deferred to the shared-fixture migration."
-    },
-    {
-      "id": "built_cli_spec",
-      "kind": "type",
-      "rust": "BuiltCliSpec",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only validated cli-spec-v1 registry."
-    },
-    {
-      "id": "bound_cli_spec",
-      "kind": "type",
-      "rust": "BoundCliSpec",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only registry with exact action-handler coverage."
-    },
-    {
-      "id": "bound_outcome",
-      "kind": "type",
-      "rust": "BoundOutcome",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only. What an argv resolved to, with the run branch already carrying its handler so dispatch cannot fail."
-    },
-    {
-      "id": "bound_invocation",
-      "kind": "type",
-      "rust": "BoundInvocation",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only. A resolved invocation plus its handler. `run` is infallible because the handler was bound during resolution by the registry that owns it, which is why no caller branches on a dispatch miss."
-    },
-    {
-      "id": "command_spec",
-      "kind": "type",
-      "rust": "CommandSpec",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference cli-spec-v1 command declaration."
-    },
-    {
-      "id": "arg_spec",
-      "kind": "type",
-      "rust": "ArgSpec",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference cli-spec-v1 argument declaration."
-    },
-    {
-      "id": "sourced_arg",
-      "kind": "type",
-      "rust": "SourcedArg",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference declaration of one logical operand and the channels it is offered through."
-    },
-    {
-      "id": "source_channel",
-      "kind": "type",
-      "rust": "SourceChannel",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference value-source channel (argv, env, file, fd, prompt)."
-    },
-    {
-      "id": "source_binding",
-      "kind": "type",
-      "rust": "SourceBinding",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference link from one cli-spec-v1 argument to its operand and channel."
-    },
-    {
-      "id": "arg_group",
-      "kind": "type",
-      "rust": "ArgGroup",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference constraint over how arguments of one combination occur together."
-    },
-    {
-      "id": "occurrence",
-      "kind": "type",
-      "rust": "Occurrence",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference one resolved argument in command-line order."
-    },
-    {
-      "id": "value_source",
-      "kind": "type",
-      "rust": "ValueSource",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference classified value source, read through the value_source module."
-    },
-    {
-      "id": "source_error",
-      "kind": "type",
-      "rust": "SourceError",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference value-source failure: an unacceptable or malformed source, or one that could not be read."
-    },
-    {
-      "id": "arg_syntax",
-      "kind": "type",
-      "rust": "ArgSyntax",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference long-or-positional syntax model."
-    },
-    {
-      "id": "arg_value_type",
-      "kind": "type",
-      "rust": "ArgValueType",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference closed CLI argument type enum."
-    },
-    {
-      "id": "cli_value",
-      "kind": "type",
-      "rust": "CliValue",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference portable resolved CLI value."
-    },
-    {
-      "id": "combination",
-      "kind": "type",
-      "rust": "Combination",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference registered legal invocation shape."
-    },
-    {
-      "id": "fixed_value",
-      "kind": "type",
-      "rust": "FixedValue",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference scalar-or-one_of fixed enum constraint."
-    },
-    {
-      "id": "output_spec",
-      "kind": "type",
-      "rust": "OutputSpec",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference closed raw/protocol output contract."
-    },
-    {
-      "id": "exit_code_spec",
-      "kind": "type",
-      "rust": "ExitCodeSpec",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference cli-spec-v1 declaration of an exit code the CLI defines beyond AFDATA's 0/1/2/4, so the rendered reference documents what the binary returns. Belongs to the CliSpec compiler, which the other SDKs intentionally defer (see cli_spec)."
-    },
-    {
-      "id": "output_lifecycle",
-      "kind": "type",
-      "rust": "OutputLifecycle",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference finite-or-stream lifecycle enum."
-    },
-    {
-      "id": "output_plan",
-      "kind": "type",
-      "rust": "OutputPlan",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only resolved output plan."
-    },
-    {
-      "id": "cli_outcome",
-      "kind": "type",
-      "rust": "CliOutcome",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only closed Run/Help/Version resolution outcome."
-    },
-    {
-      "id": "resolved_invocation",
-      "kind": "type",
-      "rust": "ResolvedInvocation",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only projected typed invocation."
-    },
-    {
-      "id": "resolved_docs",
-      "kind": "type",
-      "rust": "ResolvedDocs",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only resolved `--docs` request; carries the output plan, not rendered bytes."
-    },
-    {
-      "id": "resolved_help",
-      "kind": "type",
-      "rust": "ResolvedHelp",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only help-v2 outcome and output plan."
-    },
-    {
-      "id": "resolved_version",
-      "kind": "type",
-      "rust": "ResolvedVersion",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only version outcome and output plan."
-    },
-    {
-      "id": "cli_help_v2",
-      "kind": "type",
-      "rust": "CliHelpV2",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference cli-help-v2 model."
-    },
-    {
-      "id": "cli_error",
-      "kind": "type",
-      "rust": "CliError",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only structured closed-world CLI error."
-    },
-    {
-      "id": "cli_error_rule",
-      "kind": "type",
-      "rust": "CliErrorRule",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust reference closed CLI error rule enum."
-    },
-    {
-      "id": "cli_spec_error",
-      "kind": "type",
-      "rust": "CliSpecError",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only cli-spec-v1 build error."
-    },
-    {
-      "id": "build_afdata_cli",
-      "kind": "fn",
-      "rust": "build_afdata_cli",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "AFDATA adapter for the Rust reference compiler: the only place a cli-spec outcome becomes a protocol event. Rust-only for the same reason the compiler is."
-    },
-    {
-      "id": "cli_help_event",
-      "kind": "fn",
-      "rust": "cli_help_event",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "AFDATA adapter for the Rust reference compiler: the only place a cli-spec outcome becomes a protocol event. Rust-only for the same reason the compiler is."
-    },
-    {
-      "id": "cli_version_event",
-      "kind": "fn",
-      "rust": "cli_version_event",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "AFDATA adapter for the Rust reference compiler: the only place a cli-spec outcome becomes a protocol event. Rust-only for the same reason the compiler is."
-    },
-    {
-      "id": "cli_error_event",
-      "kind": "fn",
-      "rust": "cli_error_event",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "AFDATA adapter for the Rust reference compiler: the only place a cli-spec outcome becomes a protocol event. Rust-only for the same reason the compiler is."
-    },
-    {
-      "id": "cli_invocation_invalid_event",
-      "kind": "fn",
-      "rust": "cli_invocation_invalid_event",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only. The event for a program that misread its own resolved invocation (an argument id its combination does not declare). Dispatch itself cannot fail; `BoundCliSpec::resolve_from` binds the handler while resolving."
-    },
-    {
-      "id": "cli_shape",
-      "kind": "type",
-      "rust": "CliShape",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "One legal shape inside a cli-help-v2 response. Rust-only, like the compiler that produces it."
-    },
-    {
-      "id": "render_cli_reference",
-      "kind": "fn",
-      "rust": "render_cli_reference",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Offline Markdown reference rendered from a built registry. Deliberately a separate capability rather than a help format, so the agent-facing discovery path stays minimal. Rust-only, like the compiler it reads."
-    },
-    {
-      "id": "synthetic_invocation",
-      "kind": "type",
-      "rust": "SyntheticInvocation",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only compiler-generated type-correct registry fixture."
-    },
-    {
-      "id": "cli_output_setup_failed_event",
-      "kind": "fn",
-      "rust": "cli_output_setup_failed_event",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only standard terminal error for output sink installation failure."
-    },
-    {
-      "id": "cli_output_write_failed_event",
-      "kind": "fn",
-      "rust": "cli_output_write_failed_event",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only standard terminal error for output write failure."
-    },
-    {
-      "id": "atomic_write",
-      "kind": "type",
-      "rust": "AtomicWrite",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only options of the one durable atomic file write: explicit unix mode bits and new-only."
-    },
-    {
-      "id": "atomic_error",
-      "kind": "type",
-      "rust": "AtomicError",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only failure of the atomic file write: the step that failed, plus commit_uncertain and target_exists."
-    },
-    {
-      "id": "atomic_step",
-      "kind": "type",
-      "rust": "AtomicStep",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only name of the atomic-write step an AtomicError reports."
-    },
-    {
-      "id": "write_atomic",
-      "kind": "fn",
-      "rust": "write_atomic",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only default atomic file write: AtomicWrite with no options."
-    },
-    {
-      "id": "cli_main",
-      "kind": "type",
-      "rust": "CliMain",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only registry CLI lifecycle entry: binds actions, resolves argv, runs a pre-sink check and the pure handler projection, installs file sinks, answers help/version/docs, runs the command with a plan-built emitter, and settles write failures. Rust-only, like the compiler it drives."
-    },
-    {
-      "id": "prepared_cli",
-      "kind": "type",
-      "rust": "PreparedCli",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only resolved command and process output sinks, with a separate emitter for each logical request."
-    },
-    {
-      "id": "run_with_plan",
-      "kind": "fn",
-      "rust": "run_with_plan",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only output half of CliMain for a plan resolved outside the registry."
-    },
-    {
-      "id": "cli_stop",
-      "kind": "type",
-      "rust": "CliStop",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only event and exit code that ends a registry CLI run before or instead of its own outcome."
-    },
-    {
-      "id": "cli_handler",
-      "kind": "type",
-      "rust": "CliHandler",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only type of a bound action handler: the pure projection from a resolved invocation to the program's command."
-    },
-    {
-      "id": "process_emitter",
-      "kind": "type",
-      "rust": "ProcessEmitter",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only alias for the process-wired CliEmitter CliMain hands to a command."
-    },
-    {
-      "id": "invocation_read_error",
-      "kind": "type",
-      "rust": "InvocationReadError",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only typed-read refusal on a resolved invocation: a program defect, reported as cli_invocation_invalid."
-    },
-    {
-      "id": "invocation_read_problem",
-      "kind": "type",
-      "rust": "InvocationReadProblem",
-      "python": null,
-      "typescript": null,
-      "go": null,
-      "note": "Rust-only classification of an InvocationReadError."
     }
   ]
 }

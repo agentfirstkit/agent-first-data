@@ -9,8 +9,7 @@ import {
   LogFilters,
   buildCliError,
   buildCliVersion,
-  cliParseLogFilters,
-  cliParseOutput,
+  parseOutputFormat,
   parseOutputTo,
   render,
   jsonResult,
@@ -22,9 +21,8 @@ const fixture = JSON.parse(readFileSync(FIXTURE, "utf-8"));
 describe("cli_primitives fixture", () => {
   it("log filters", () => {
     for (const c of fixture.log_filters) {
-      const filters = cliParseLogFilters(c.entries);
+      const filters = new LogFilters(c.entries);
       assert.deepEqual([...filters.values()], c.normalized, `[${c.name}]`);
-      assert.deepEqual([...new LogFilters(c.entries).values()], c.normalized, `[${c.name}] constructor`);
       for (const [event, expected] of Object.entries(c.enabled)) {
         assert.equal(filters.enabled(event), expected, `[${c.name}] enabled(${JSON.stringify(event)})`);
       }
@@ -34,9 +32,9 @@ describe("cli_primitives fixture", () => {
   it("parse output", () => {
     for (const c of fixture.parse_output) {
       if (c.error !== undefined) {
-        assert.throws(() => cliParseOutput(c.input), { message: c.error }, `[${c.name}]`);
+        assert.throws(() => parseOutputFormat(c.input), { message: c.error }, `[${c.name}]`);
       } else {
-        assert.equal(cliParseOutput(c.input), c.format, `[${c.name}]`);
+        assert.equal(parseOutputFormat(c.input), c.format, `[${c.name}]`);
       }
     }
   });
@@ -66,7 +64,7 @@ describe("cli_primitives fixture", () => {
 describe("CliEmitter convenience emitters", () => {
   it("emitResult/emitError/emitProgress/emitLog frame typed events", () => {
     const lines: string[] = [];
-    const emitter = CliEmitter.stream((line) => lines.push(String(line)), "json");
+    const emitter = CliEmitter.merged((line) => lines.push(String(line)), "json");
     emitter.emitProgress("working");
     emitter.emitLog("info", "hello");
     emitter.emitResult({ ok: true });
@@ -80,12 +78,12 @@ describe("CliEmitter convenience emitters", () => {
 
   it("emitError is terminal", () => {
     const lines: string[] = [];
-    const emitter = CliEmitter.stream((line) => lines.push(String(line)), "json");
+    const emitter = CliEmitter.merged((line) => lines.push(String(line)), "json");
     emitter.emitError("boom", "it broke");
     const event = JSON.parse(lines[0]);
     assert.equal(event.kind, "error");
     assert.equal(event.error.code, "boom");
-    assert.equal(event.error.retryable, false);
+    assert.equal("retryable" in event.error, false);
     assert.throws(() => emitter.emit(jsonResult({}).build()));
   });
 });

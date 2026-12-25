@@ -298,5 +298,20 @@
         "token���"
       ]
     }
+  },
+  {
+    "name": "configured secret name with a non-ASCII character, a malformed escape and a valid one",
+    "input": "https://h/?名%zz%5Fkey=LEAK",
+    "expected": "https://h/?名%zz%5Fkey=***",
+    "options": {
+      "secret_names": [
+        "名%zz_key"
+      ]
+    }
+  },
+  {
+    "name": "nested URL with a non-ASCII character, a malformed escape and valid ones",
+    "input": "https://h/?next=/%zz​%3Ftoken_secret%3DLEAK",
+    "expected": "https://h/?next=***"
   }
 ]

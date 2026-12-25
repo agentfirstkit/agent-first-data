@@ -1,12 +1,17 @@
 #[cfg(feature = "skill-admin")]
 use super::skill::BUNDLED_SKILL;
 use crate::item::{self, Channels};
+use crate::names::{NAMING, with_naming};
+use crate::validate::CONTRACTS;
+use agent_first_data::cli::{
+    ArgSpec, BuiltCliSpec, CliSpec, CliSpecError, Combination, CommandSpec, OutputSpec,
+    SourceChannel, SourcedArg, build_afdata_cli,
+};
+use agent_first_data::document::DEFAULT_MAX_BYTES;
 use agent_first_data::document::Format as DocumentFormat;
-use agent_first_data::value_source::MAX_FILE_BYTES;
-use agent_first_data::{ArgSpec, CliSpec, Combination, CommandSpec, OutputSpec, build_afdata_cli};
 
 fn protocol_output() -> OutputSpec {
-    OutputSpec::protocol_finite(
+    OutputSpec::protocol(
         ["json", "yaml", "plain"],
         ["split", "stdout", "stderr"],
         "json",
@@ -34,6 +39,11 @@ fn positional(id: &str, index: usize, value_name: &str, about: &str) -> ArgSpec 
     ArgSpec::positional(id, index, value_name).about(about)
 }
 
+/// What a command reads or changes: a file, or `-` where `about` says so.
+fn file_positional(id: &str, value_name: &str, about: &str) -> ArgSpec {
+    positional(id, 0, value_name, about).nonempty()
+}
+
 /// The canonical names of the compiled formats that pass `keep`.
 fn format_names(keep: impl Fn(DocumentFormat) -> bool) -> Vec<&'static str> {
     DocumentFormat::compiled()
@@ -41,6 +51,17 @@ fn format_names(keep: impl Fn(DocumentFormat) -> bool) -> Vec<&'static str> {
         .filter(|format| keep(**format))
         .map(|format| format.cli_name())
         .collect()
+}
+
+/// The formats read but never edited.
+fn read_only_formats() -> Vec<&'static str> {
+    format_names(DocumentFormat::is_read_only)
+}
+
+/// The read-only formats whose names are their author's. Markdown's field
+/// names are afdata's own, so a check of the input has nothing to judge there.
+fn authored_read_only_formats() -> Vec<&'static str> {
+    format_names(|format| format.is_read_only() && format.heading_field().is_none())
 }
 
 /// The formats `--to` can write.
@@ -54,15 +75,15 @@ fn input_format_arg(read_only: impl IntoIterator<Item = &'static str>) -> ArgSpe
     // Everything a command can edit, then what only this one reads.
     let mut formats = format_names(|format| !format.is_read_only());
     formats.extend(read_only);
-    ArgSpec::option_enum("--input-format", formats)
-        .value_name("FORMAT")
+    ArgSpec::option("--input-format", "FORMAT")
+        .one_of(formats)
         .about("Document format override")
 }
 
 /// `--to`: the format of a newly written document.
 fn to_arg() -> ArgSpec {
-    ArgSpec::option_enum("--to", writable_formats())
-        .value_name("FORMAT")
+    ArgSpec::option("--to", "FORMAT")
+        .one_of(writable_formats())
         .default("json")
         .about("Format to write; json is one compact line")
 }
@@ -70,46 +91,34 @@ fn to_arg() -> ArgSpec {
 /// `--max-input-bytes`: what one call may read from everything outside argv,
 /// documents, schemas, and value sources together.
 fn max_input_bytes_arg() -> ArgSpec {
-    ArgSpec::option_i64("--max-input-bytes", "BYTES")
-        .range(1, i64::MAX)
-        .default_i64(MAX_FILE_BYTES as i64)
+    ArgSpec::option("--max-input-bytes", "BYTES")
+        .integer_in(1..=ArgSpec::MAX_INTEGER)
+        .default_integer(DEFAULT_MAX_BYTES as i64)
         .about("Bytes this call may read from files, streams, and the environment together")
-}
-
-fn secret_name_arg() -> ArgSpec {
-    ArgSpec::option("--secret-name", "FIELD")
-        .repeatable()
-        .about("Extra exact field name to protect")
 }
 
 fn reveal_secret_arg() -> ArgSpec {
     ArgSpec::flag("--reveal-secret").about("Deliver protected values and URL credentials")
 }
 
+fn replace_arg() -> ArgSpec {
+    ArgSpec::flag("--replace").about("Allow replacing a container with another kind of value")
+}
+
 /// The options every command that addresses a document takes.
-const ADDRESSING: [&str; 5] = [
-    "input_format",
-    "max_input_bytes",
-    "secret_name",
-    "id_at",
-    "id_field",
-];
+const ADDRESSING: [&str; 4] = ["input_format", "max_input_bytes", "id_at", "id_field"];
 
 fn with_addressing(command: CommandSpec, reading: bool) -> CommandSpec {
-    let read_only = [
-        ("markdown", cfg!(feature = "markdown")),
-        ("plist", cfg!(feature = "plist")),
-    ]
-    .into_iter()
-    .filter_map(move |(name, compiled)| (reading && compiled).then_some(name));
-    command
-        .arg(input_format_arg(read_only))
-        .arg(max_input_bytes_arg())
-        .arg(secret_name_arg())
+    let command = command
+        .arg(input_format_arg(
+            read_only_formats().into_iter().filter(|_| reading),
+        ))
+        .arg(max_input_bytes_arg());
+    with_naming(command)
         .arg(
             ArgSpec::option("--id-at", "PATH")
                 .repeatable()
-                .about("An array whose elements --id-field identifies; PATH then names them"),
+                .about("Array whose elements PATH names by --id-field; - is any outer element"),
         )
         .arg(
             ArgSpec::option("--id-field", "FIELD")
@@ -130,6 +139,94 @@ fn with_items(
     command
 }
 
+fn field_arg(about: &str) -> ArgSpec {
+    ArgSpec::option("--field", "NAME").repeatable().about(about)
+}
+
+/// The options every `emit KIND` takes: its `trace`, and how to read names and
+/// input.
+const EVENT: [&str; 3] = ["trace", "timestamp_now", "max_input_bytes"];
+
+fn with_event_options(command: CommandSpec) -> CommandSpec {
+    with_naming(
+        command
+            .arg(ArgSpec::option("--trace", "JSON").json().about(
+                "The event's trace: a JSON object of execution context, such as duration_ms",
+            ))
+            .arg(
+                ArgSpec::flag("--timestamp-now")
+                    .about("Record the current time as timestamp_epoch_ms in the trace, in place of one --trace gives"),
+            ),
+    )
+    .arg(max_input_bytes_arg())
+}
+
+/// The payload members of an `emit KIND` beyond its own arguments: any number
+/// of `--field NAME` and value pairs, spelled as `object` spells them.
+fn with_event_fields(command: CommandSpec, combination: Combination) -> CommandSpec {
+    with_items(
+        with_event_options(command.arg(field_arg(
+            "A literal payload member for the value that follows",
+        )))
+        .combination(
+            combination
+                .optional(NAMING)
+                .optional(EVENT)
+                .group(item::group(Channels::Typed).repeatable().keyed_by("field")),
+        ),
+        0,
+        Channels::Typed,
+        true,
+    )
+}
+
+/// An `emit KIND` whose payload is one value of the caller's own.
+fn with_event_value(command: CommandSpec, combination: Combination) -> CommandSpec {
+    with_items(
+        with_event_options(command).combination(
+            combination
+                .optional(NAMING)
+                .optional(EVENT)
+                .group(item::group(Channels::Open).required()),
+        ),
+        0,
+        Channels::Open,
+        false,
+    )
+}
+
+/// The registry `cli resolve` judges against.
+fn resolve_spec() -> SourcedArg {
+    SourcedArg::new("--spec", [SourceChannel::Argv, SourceChannel::File])
+        .value_name("JSON")
+        .about("The registry")
+}
+
+const RESOLVE_NOTE: &str = "For a program not written in Rust: it keeps one serialized registry \
+and leaves parsing, matching, usage errors, and help to this command.\n\n\
+A legal command line writes one JSON object with `outcome: \"run\"`, `command_path`, `action_id`, \
+`combination_id`, `values` (defaults included), `argument_order` (one id per occurrence), and the \
+`output` plan. `--help`, `--version`, and `--docs` write `outcome: \"text\"` with the `text` to \
+print before exiting 0.\n\n\
+With `--nul` the fields are `text`, format, destination, and the text; or `run`, format, \
+destination, and action id, then `argument_order` as a count and that many ids, then every \
+argument the command declares: its id, `one` or `many`, the number of values, and the values. An \
+argument not given has no value, or `false` for a flag. Format and destination are empty for raw \
+output. A registry that declares `file_sinks` needs the JSON form, as does a value that holds a \
+NUL; without it the call exits 1 with `cli_unframeable`.\n\n\
+A sourced operand arrives as the option that was typed, such as `token_secret_env` with a \
+variable's name, and nothing is read. With `--read-sources` it arrives as `token_secret` with the \
+value itself, read once the whole command line is known to be legal. A value that is not what the \
+operand's name declares is a usage error, as it is on argv. A source that cannot be read exits 1 \
+with `value_source_unreadable`, or for a file with the code of any file failure; pass the registry \
+some other way than stdin when an operand may be read from there. Two operands that name stdin \
+or one descriptor are a usage error, read or not.\n\n\
+Values are written as given, secrets included: the caller already holds them, and needs them.\n\n\
+A command line the registry refuses exits 2 with that program's own usage error on stderr. A \
+registry that cannot be read or is not JSON exits 1 with the error any document gets, and one that \
+`afdata validate --contract cli-spec` refuses exits 1 with `cli_spec_invalid` and the same \
+`violations`: a member the schema does not know is an error, never ignored.";
+
 const FILE_ABOUT: &str =
     "Document file, or - for stdin (read as JSON unless --input-format is given)";
 const PATH_ABOUT: &str = "JSON Pointer such as /server/port; empty or omitted is the root";
@@ -138,7 +235,7 @@ fn reading_command(name: &str, about: &str) -> CommandSpec {
     with_addressing(
         CommandSpec::new([name])
             .about(about)
-            .arg(positional("file", 0, "FILE", FILE_ABOUT)),
+            .arg(file_positional("file", "FILE", FILE_ABOUT)),
         true,
     )
 }
@@ -148,7 +245,7 @@ fn reading(id: &str, action: &str, required: &[&str], optional: &[&str]) -> Comb
     Combination::new(id)
         .action(action)
         .required(required.iter().copied())
-        .optional(ADDRESSING.iter().chain(optional).copied())
+        .optional(ADDRESSING.iter().chain(&NAMING).chain(optional).copied())
 }
 
 /// `keys`, `paths`, and `count`: a root or container question that
@@ -160,8 +257,8 @@ fn container_command(name: &str, about: &str, extra: &[&str], output: &OutputSpe
             ArgSpec::flag("--missing-ok")
                 .about("Answer as for an empty container when PATH is missing or null"),
         );
-    if extra.contains(&"null") {
-        command = command.arg(ArgSpec::flag("--null").about("Use NUL separators"));
+    if extra.contains(&"nul") {
+        command = command.arg(ArgSpec::flag("--nul").about("Use NUL separators"));
     }
     let optional: Vec<&str> = ["path"].iter().chain(extra).copied().collect();
     command
@@ -182,11 +279,9 @@ fn container_command(name: &str, about: &str, extra: &[&str], output: &OutputSpe
         )
 }
 
-pub(super) fn build() -> Result<agent_first_data::BuiltCliSpec, agent_first_data::CliSpecError> {
+pub(super) fn build() -> Result<BuiltCliSpec, CliSpecError> {
     let protocol = protocol_output();
     let raw = raw_output();
-    // Only the feature-gated groups below add to it.
-    #[allow(unused_mut)]
     let mut spec = CliSpec::new("afdata", env!("CARGO_PKG_VERSION"))
         .about(env!("CARGO_PKG_DESCRIPTION"))
         .display_name(env!("DISPLAY_NAME"))
@@ -199,53 +294,47 @@ pub(super) fn build() -> Result<agent_first_data::BuiltCliSpec, agent_first_data
         .lifecycle_output(protocol.clone())
         .command(CommandSpec::root())
         .command(
-            CommandSpec::new(["lint"])
-                .about("Check AFDATA contracts and suggest naming or value improvements")
-                .arg(positional("input", 0, "INPUT", "Input file, or - for stdin"))
-                // Markdown's field names are afdata's own, so there is nothing
-                // to judge in them.
-                .arg(input_format_arg(cfg!(feature = "plist").then_some("plist")))
+            with_naming(CommandSpec::new(["lint"]))
+                .about("Check that every value fits the type its field name declares")
+                .arg(file_positional("input", "INPUT", "Input file, or - for stdin"))
+                .arg(input_format_arg(authored_read_only_formats()))
                 .arg(max_input_bytes_arg())
-                .arg(ArgSpec::flag("--violations-only").about("Check contracts and skip advisory analysis"))
                 .arg(ArgSpec::flag("--schema-document").about("Interpret schema property declarations in the input"))
                 .combination(
                     Combination::new("lint")
                         .action("lint")
                         .required(["input"])
-                        .optional(["input_format", "max_input_bytes", "violations_only", "schema_document"])
+                        .optional(["input_format", "max_input_bytes", "schema_document"])
+                        .optional(NAMING)
                         .output(protocol.clone()),
                 ),
         )
         .command(
             CommandSpec::new(["validate"])
-                .about("Validate a protocol-v1 event stream, or a document against a contract or schema")
-                .arg(positional("input", 0, "INPUT", "Input file, or - for stdin"))
-                .arg(ArgSpec::flag("--strict").about("Enforce the strict protocol profile"))
-                .arg(
-                    ArgSpec::flag("--per-event")
-                        .about("Validate values independently without stream lifecycle rules"),
-                )
+                .about("Validate a document, or every record of JSON Lines, against a contract or schema")
+                .arg(file_positional("input", "INPUT", "Input file, or - for stdin"))
+                .arg(input_format_arg(authored_read_only_formats()))
                 .arg(max_input_bytes_arg())
                 .arg(
-                    ArgSpec::option_enum("--contract", ["cli-spec", "cli-help"])
-                        .value_name("TYPE")
-                        .about("Validate a built-in AFDATA document type"),
+                    ArgSpec::option("--contract", "TYPE")
+                        .one_of(CONTRACTS)
+                        .about(
+                            "event: one protocol-v1 event; event-stream: all events of one invocation, \
+                             as JSON Lines or one array; cli-spec: a cli-spec-v2 registry; \
+                             cli-help: a help result",
+                        ),
                 )
-                .arg(ArgSpec::option("--schema", "FILE").about("Validate using a local JSON Schema"))
-                .combination(
-                    Combination::new("validate")
-                        .about("Validate protocol-v1 events")
-                        .action("validate")
-                        .required(["input"])
-                        .optional(["strict", "per_event", "max_input_bytes"])
-                        .output(protocol.clone()),
+                .arg(
+                    ArgSpec::option("--schema", "FILE")
+                        .nonempty()
+                        .about("A local JSON Schema, or - for stdin"),
                 )
                 .combination(
                     Combination::new("validate-contract")
-                        .about("Validate a built-in document type")
+                        .about("Validate against a built-in contract")
                         .action("validate")
                         .required(["input", "contract"])
-                        .optional(["max_input_bytes"])
+                        .optional(["input_format", "max_input_bytes"])
                         .output(protocol.clone()),
                 )
                 .combination(
@@ -253,82 +342,128 @@ pub(super) fn build() -> Result<agent_first_data::BuiltCliSpec, agent_first_data
                         .about("Validate against a local JSON Schema")
                         .action("validate")
                         .required(["input", "schema"])
-                        .optional(["max_input_bytes"])
+                        .optional(["input_format", "max_input_bytes"])
                         .output(protocol.clone()),
                 ),
         )
         .command(
-            CommandSpec::new(["render"])
-                .about("Render JSON or JSONL through AFDATA redaction and formatting")
-                .reference_note("**Output:** Rendered input values or JSONL, without a `result` envelope. A single value has no final newline. Multi-value JSONL input produces newline-terminated values, separated by YAML document markers in YAML mode. Successful values follow `--output-to`; `split` writes them to stdout.")
-                .arg(positional("input", 0, "INPUT", "Input file, or - for stdin"))
-                .arg(secret_name_arg())
+            with_naming(CommandSpec::new(["render"]))
+                .about("Render a document or JSON Lines through AFDATA redaction and formatting")
+                .reference_note("**Output:** The rendered input, without a `result` envelope. A document has no final newline. Each record of a JSON Lines input ends in one, however many there are, and YAML starts each with a document marker. `split` writes to stdout; `--output-to` moves it.")
+                .arg(file_positional("input", "INPUT", "Input file, or - for stdin"))
+                .arg(input_format_arg(read_only_formats()))
                 .arg(max_input_bytes_arg())
                 .combination(
                     Combination::new("render")
                         .action("render")
                         .required(["input"])
-                        .optional(["secret_name", "max_input_bytes"])
+                        .optional(["input_format", "max_input_bytes"])
+                        .optional(NAMING)
                         .output(protocol.clone()),
                 ),
         )
         .command(CommandSpec::new(["emit"]).about("Emit one AFDATA event"))
-        .command(
+        .command(with_event_fields(
             CommandSpec::new(["emit", "log"])
                 .about("Emit a diagnostic log event")
                 .arg(
-                    ArgSpec::positional_enum(
-                        "level",
-                        0,
-                        "LEVEL",
-                        ["debug", "info", "warn", "error"],
-                    )
-                    .about("debug, info, warn, or error"),
+                    ArgSpec::positional("level", 0, "LEVEL")
+                        .one_of(["debug", "info", "warn", "error"])
+                        .about("debug, info, warn, or error"),
                 )
-                .arg(positional(
-                    "message",
-                    1,
-                    "MESSAGE",
-                    "Human-readable message",
-                ))
-                .combination(
-                    Combination::new("emit-log")
-                        .action("emit_log")
-                        .required(["level", "message"])
-                        .output(protocol.clone()),
-                ),
-        )
-        .command(with_items(
-            CommandSpec::new(["emit", "result"])
-                .about("Emit a terminal result event carrying one value")
-                .arg(secret_name_arg())
-                .arg(max_input_bytes_arg())
-                .combination(
-                    Combination::new("emit-result")
-                        .action("emit_result")
-                        .optional(["secret_name", "max_input_bytes"])
-                        .group(item::group(Channels::Open).required())
-                        .output(protocol.clone()),
-                ),
-            0,
-            Channels::Open,
-            false,
+                .arg(positional("message", 1, "MESSAGE", "Human-readable message").nonempty()),
+            Combination::new("emit-log")
+                .action("emit_log")
+                .required(["level", "message"])
+                .output(protocol.clone()),
         ))
-        .command(
+        .command(with_event_fields(
+            CommandSpec::new(["emit", "progress"])
+                .about("Emit a progress event")
+                .arg(positional("message", 0, "MESSAGE", "Human-readable message").nonempty()),
+            Combination::new("emit-progress")
+                .action("emit_progress")
+                .required(["message"])
+                .output(protocol.clone()),
+        ))
+        .command(with_event_value(
+            CommandSpec::new(["emit", "data"])
+                .about("Emit one part of the output, ahead of the terminal event"),
+            Combination::new("emit-data")
+                .action("emit_data")
+                .output(protocol.clone()),
+        ))
+        .command(with_event_value(
+            CommandSpec::new(["emit", "result"])
+                .about("Emit a terminal result event carrying one value"),
+            Combination::new("emit-result")
+                .action("emit_result")
+                .output(protocol.clone()),
+        ))
+        .command(with_event_fields(
             CommandSpec::new(["emit", "error"])
                 .about("Emit a terminal error event")
-                .arg(positional("code", 0, "CODE", "Stable error code"))
-                .arg(positional("message", 1, "MESSAGE", "Error message"))
-                .arg(ArgSpec::option("--hint", "HINT").about("Suggested corrective action"))
-                .arg(ArgSpec::flag("--retryable").about("Mark the failure safe to retry"))
-                .combination(
-                    Combination::new("emit-error")
-                        .action("emit_error")
-                        .required(["code", "message"])
-                        .optional(["hint", "retryable"])
-                        .output(protocol.clone()),
+                .arg(positional("code", 0, "CODE", "Stable error code").nonempty())
+                .arg(positional("message", 1, "MESSAGE", "Error message").nonempty())
+                .arg(
+                    ArgSpec::option("--hint", "HINT")
+                        .nonempty()
+                        .about("Suggested corrective action"),
+                )
+                .arg(
+                    ArgSpec::option("--retryable", "VALUE")
+                        .one_of(["true", "false"])
+                        .about("Whether repeating the same call can succeed; omit it when unknown"),
                 ),
-        )
+            Combination::new("emit-error")
+                .action("emit_error")
+                .required(["code", "message"])
+                .optional(["hint", "retryable"])
+                .output(protocol.clone()),
+        ))
+        .command(CommandSpec::new(["cli"]).about("Run a cli-spec-v2 registry"))
+        .command({
+            let spec = resolve_spec();
+            CommandSpec::new(["cli", "resolve"])
+                .about("Judge a command line against a cli-spec-v2 registry")
+                .reference_note(RESOLVE_NOTE)
+                .arg(
+                    ArgSpec::positional("arg", 0, "ARG")
+                        .repeatable()
+                        .about("The command line to judge, without the program name; put -- first"),
+                )
+                .sourced(&spec)
+                .arg(
+                    ArgSpec::flag("--nul")
+                        .about("Write NUL-terminated fields for a shell instead of JSON"),
+                )
+                .arg(ArgSpec::flag("--read-sources").about(
+                    "Read each sourced operand and report its value under the operand's own id",
+                ))
+                .arg(
+                    ArgSpec::option("--default-output", "FORMAT")
+                        .one_of(["json", "yaml", "plain"])
+                        .about("Default --output of every shape that offers this format"),
+                )
+                .arg(
+                    ArgSpec::option("--default-output-to", "DESTINATION")
+                        .one_of(["split", "stdout", "stderr"])
+                        .about("Default --output-to of every shape that offers this destination"),
+                )
+                .combination(
+                    Combination::new("cli-resolve")
+                        .action("cli_resolve")
+                        .optional([
+                            "arg",
+                            "nul",
+                            "read_sources",
+                            "default_output",
+                            "default_output_to",
+                        ])
+                        .group(spec.group().required())
+                        .output(raw.clone()),
+                )
+        })
         .command(CommandSpec::new(["shell"]).about("Export a shell authoring kit"))
         .command(
             CommandSpec::new(["shell", "bash"])
@@ -354,7 +489,8 @@ pub(super) fn build() -> Result<agent_first_data::BuiltCliSpec, agent_first_data
             .arg(to_arg())
             .arg(reveal_secret_arg())
             .arg(
-                ArgSpec::option_json("--default", "JSON")
+                ArgSpec::option("--default-json", "JSON")
+                    .json()
                     .about("Value to write instead when PATH is missing or null"),
             )
             .combination(
@@ -366,7 +502,7 @@ pub(super) fn build() -> Result<agent_first_data::BuiltCliSpec, agent_first_data
                 reading(
                     "read-default",
                     "read",
-                    &["file", "path", "default"],
+                    &["file", "path", "default_json"],
                     &["to", "reveal_secret"],
                 )
                 .about("Read the value at PATH, or a default")
@@ -403,7 +539,7 @@ pub(super) fn build() -> Result<agent_first_data::BuiltCliSpec, agent_first_data
                         .about("JSON Pointer to one scalar; with --each, relative to each child"),
                 )
                 .arg(ArgSpec::option("--each", "PARENT").about(
-                    "Read every PATH under each child of the container at PARENT",
+                    "Take each child of the container at PARENT in order, writing every PATH under it",
                 ))
                 .arg(reveal_secret_arg())
                 .arg(
@@ -411,7 +547,7 @@ pub(super) fn build() -> Result<agent_first_data::BuiltCliSpec, agent_first_data
                         .about("Text for a PATH that is missing or null, keeping lines aligned"),
                 )
                 .arg(ArgSpec::flag("--missing-ok").about("Write nothing when PARENT is missing or null"))
-                .arg(ArgSpec::flag("--null").about(
+                .arg(ArgSpec::flag("--nul").about(
                     "Use NUL separators, so values containing newlines are framed intact",
                 ))
                 .combination(
@@ -419,7 +555,7 @@ pub(super) fn build() -> Result<agent_first_data::BuiltCliSpec, agent_first_data
                         "values",
                         "values",
                         &["file", "path"],
-                        &["reveal_secret", "default_text", "null"],
+                        &["reveal_secret", "default_text", "nul"],
                     )
                     .about("Read the named paths")
                     .output(raw.clone()),
@@ -429,7 +565,7 @@ pub(super) fn build() -> Result<agent_first_data::BuiltCliSpec, agent_first_data
                         "values-each",
                         "values",
                         &["file", "path", "each"],
-                        &["reveal_secret", "default_text", "null", "missing_ok"],
+                        &["reveal_secret", "default_text", "nul", "missing_ok"],
                     )
                     .about("Read paths under each child of one container")
                     .output(raw.clone()),
@@ -476,39 +612,35 @@ pub(super) fn build() -> Result<agent_first_data::BuiltCliSpec, agent_first_data
             &raw,
         ))
         .command(with_items(
-            CommandSpec::new(["object"])
+            with_naming(CommandSpec::new(["object"]))
                 .about("Build one object from fields, each followed by its value")
-                .arg(
-                    ArgSpec::option("--field", "NAME")
-                        .repeatable()
-                        .about("A literal key for the value that follows"),
-                )
+                .arg(field_arg("A literal key for the value that follows"))
                 .arg(to_arg())
                 .arg(reveal_secret_arg())
-                .arg(secret_name_arg())
                 .arg(max_input_bytes_arg())
                 .combination(
                     Combination::new("object")
                         .action("object")
-                        .optional(["to", "reveal_secret", "secret_name", "max_input_bytes"])
-                        .group(item::group(Channels::Open).repeatable().keyed_by("field"))
+                        .optional(["to", "reveal_secret", "max_input_bytes"])
+                        .optional(NAMING)
+                        .group(item::group(Channels::Named).repeatable().keyed_by("field"))
                         .output(raw.clone()),
                 ),
             0,
-            Channels::Open,
+            Channels::Named,
             true,
         ))
         .command(with_items(
-            CommandSpec::new(["array"])
+            with_naming(CommandSpec::new(["array"]))
                 .about("Build one array from values, in argument order")
                 .arg(to_arg())
                 .arg(reveal_secret_arg())
-                .arg(secret_name_arg())
                 .arg(max_input_bytes_arg())
                 .combination(
                     Combination::new("array")
                         .action("array")
-                        .optional(["to", "reveal_secret", "secret_name", "max_input_bytes"])
+                        .optional(["to", "reveal_secret", "max_input_bytes"])
+                        .optional(NAMING)
                         .group(item::group(Channels::Open).repeatable())
                         .output(raw.clone()),
                 ),
@@ -516,93 +648,106 @@ pub(super) fn build() -> Result<agent_first_data::BuiltCliSpec, agent_first_data
             Channels::Open,
             true,
         ))
-        .command(
-            CommandSpec::new(["guard"])
-                .about(
-                    "Validate a value against a destructive-verb operand type and print its \
-                     normalized absolute path as raw stdout bytes",
-                )
-                .arg(
-                    ArgSpec::positional_enum("type", 0, "TYPE", ["path", "tmp_path", "cwd_path"])
-                        .about(
-                            "path: no containment beyond the shared reject set; tmp_path: must \
-                             sit strictly under the system temp area; cwd_path: must sit \
-                             strictly under the current directory",
-                        ),
-                )
-                .arg(positional(
-                    "value",
-                    1,
-                    "VALUE",
-                    "Value to validate, e.g. the contents of a shell variable",
-                ))
-                .arg(ArgSpec::option("--under", "ROOT").about(
-                    "Additional containment root VALUE must sit strictly under, for a target \
-                     anchored to a directory the caller knows and the TYPE vocabulary cannot \
-                     name",
-                ))
-                .combination(
-                    Combination::new("guard")
-                        .action("guard")
-                        .required(["type", "value"])
-                        .optional(["under"])
-                        .output(raw.clone()),
-                ),
-        )
         .command(container_command(
             "paths",
             "List each child's full JSON Pointer as lines",
-            &["null"],
+            &["nul"],
             &raw,
         ))
         .command(container_command(
             "keys",
             "List child names as lines, without their parent path",
-            &["null"],
+            &["nul"],
             &raw,
         ))
         .command(with_items(
             with_addressing(
                 CommandSpec::new(["set"])
                     .about("Set one value at a path, creating missing object parents")
-                    .arg(positional("file", 0, "FILE", "Document file to change"))
+                    .arg(file_positional("file", "FILE", "Document file to change"))
                     .arg(positional("path", 1, "PATH", "JSON Pointer to set")),
                 false,
             )
-            .arg(ArgSpec::flag("--replace").about(
-                "Allow putting a different kind of value where a container is",
-            ))
+            .arg(replace_arg())
             .combination(
                 reading("set", "set", &["file", "path"], &["replace"])
-                    .group(item::group(Channels::Protected).required())
+                    .group(item::group(Channels::Named).required())
                     .output(protocol.clone()),
             ),
             2,
-            Channels::Protected,
+            Channels::Named,
             false,
         ))
         .command(with_items(
             with_addressing(
                 CommandSpec::new(["add"])
                     .about("Append one value to an existing array")
-                    .arg(positional("file", 0, "FILE", "Document file to change"))
+                    .arg(file_positional("file", "FILE", "Document file to change"))
                     .arg(positional("path", 1, "PATH", "JSON Pointer to the array")),
                 false,
             )
             .combination(
                 reading("add", "add", &["file", "path"], &[])
-                    .group(item::group(Channels::Open).required())
+                    .group(item::group(Channels::Named).required())
                     .output(protocol.clone()),
             ),
             2,
-            Channels::Open,
+            Channels::Named,
             false,
+        ))
+        .command(with_items(
+            with_addressing(
+                CommandSpec::new(["edit"])
+                    .about("Set, add and unset several values in one atomic write")
+                    .arg(file_positional("file", "FILE", "Document file to change")),
+                false,
+            )
+            .arg(
+                ArgSpec::option("--set", "PATH")
+                    .repeatable()
+                    .about("JSON Pointer to set to the value that follows"),
+            )
+            .arg(
+                ArgSpec::option("--add", "PATH")
+                    .repeatable()
+                    .about("JSON Pointer to the array that the value that follows is appended to"),
+            )
+            .arg(
+                ArgSpec::option("--unset", "PATH")
+                    .repeatable()
+                    .about("JSON Pointer to remove"),
+            )
+            .arg(replace_arg())
+            .reference_note(
+                "Edits run in command-line order, each on what the ones before it left. If one is \
+                 refused, the file keeps its original bytes and the error names that edit's path.",
+            )
+            .combination(
+                reading("edit", "edit", &["file"], &["replace", "unset"])
+                    .about("Set and append values, and remove others")
+                    .group(
+                        item::group(Channels::Assigned)
+                            .required()
+                            .repeatable()
+                            .keyed_by("set")
+                            .keyed_by("add"),
+                    )
+                    .output(protocol.clone()),
+            )
+            .combination(
+                reading("edit-unset", "edit", &["file", "unset"], &[])
+                    .about("Only remove values")
+                    .output(protocol.clone()),
+            ),
+            1,
+            Channels::Assigned,
+            true,
         ))
         .command(
             with_addressing(
                 CommandSpec::new(["unset"])
                     .about("Remove one key, index, or identified element")
-                    .arg(positional("file", 0, "FILE", "Document file to change"))
+                    .arg(file_positional("file", "FILE", "Document file to change"))
                     .arg(positional("path", 1, "PATH", "JSON Pointer to remove")),
                 false,
             )
@@ -610,6 +755,14 @@ pub(super) fn build() -> Result<agent_first_data::BuiltCliSpec, agent_first_data
                 reading("unset", "unset", &["file", "path"], &[]).output(protocol.clone()),
             ),
         );
+
+    for command in super::text::commands(max_input_bytes_arg(), &protocol) {
+        spec = spec.command(command);
+    }
+    #[cfg(feature = "file")]
+    for command in super::file::commands(&raw, &protocol) {
+        spec = spec.command(command);
+    }
 
     // The standard skill verbs bring the `skill` group with them; without
     // them, `skill validate` still needs its parent.
@@ -626,9 +779,8 @@ pub(super) fn build() -> Result<agent_first_data::BuiltCliSpec, agent_first_data
         spec = spec.command(
             CommandSpec::new(["skill", "validate"])
                 .about("Validate an Agent Skill")
-                .arg(positional(
+                .arg(file_positional(
                     "input",
-                    0,
                     "INPUT",
                     "SKILL.md file, directory, or - for stdin",
                 ))
@@ -647,7 +799,7 @@ pub(super) fn build() -> Result<agent_first_data::BuiltCliSpec, agent_first_data
     {
         spec = spec
             .command(CommandSpec::new(["slug"]).about("Generate and validate slug path segments"))
-            .command(super::slug::generate_command(protocol.clone()))
+            .command(super::slug::generate_command(raw))
             .command(super::slug::validate_command(protocol));
     }
     build_afdata_cli(spec)
@@ -665,7 +817,7 @@ mod cli_registry_tests {
         assert!(!fixtures.is_empty());
         for fixture in fixtures {
             let outcome = cli.resolve_from(fixture.argv).unwrap();
-            let agent_first_data::CliOutcome::Run(invocation) = outcome else {
+            let agent_first_data::cli::CliOutcome::Run(invocation) = outcome else {
                 panic!("synthetic afdata fixture did not resolve to Run");
             };
             assert_eq!(invocation.combination_id(), fixture.combination_id);
@@ -698,7 +850,7 @@ mod cli_registry_tests {
             .unwrap_err();
         assert_eq!(
             error.rule,
-            agent_first_data::CliErrorRule::UnregisteredCombination
+            agent_first_data::cli::CliErrorRule::UnregisteredCombination
         );
         assert!(!error.message.contains("VALUE_SECRET"));
     }
@@ -710,7 +862,7 @@ mod cli_registry_tests {
             ("value", &["data.json", "/key"][..]),
             ("paths", &["data.json"][..]),
             ("keys", &["data.json"][..]),
-            ("guard", &["path", "/tmp"][..]),
+            ("file", &["guard", "/tmp"][..]),
         ] {
             let mut argv = vec!["afdata", command];
             argv.extend(rest);
@@ -718,7 +870,7 @@ mod cli_registry_tests {
             let error = cli.resolve_from(argv).unwrap_err();
             assert_eq!(
                 error.rule,
-                agent_first_data::CliErrorRule::UnregisteredCombination
+                agent_first_data::cli::CliErrorRule::UnregisteredCombination
             );
         }
     }

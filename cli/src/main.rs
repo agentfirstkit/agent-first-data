@@ -1,25 +1,25 @@
-mod advisories;
 mod arguments;
 mod command;
 mod document;
-mod guard;
+mod emit;
+#[cfg(feature = "file")]
+mod file;
 mod input;
 mod item;
 mod lint;
-#[path = "../../rust/src/lint_input.rs"]
-mod lint_input;
+mod names;
 mod output;
 mod registry;
 mod render;
+mod resolve;
 #[cfg(feature = "skill")]
 mod skill;
 #[cfg(feature = "slug")]
 mod slug;
-#[path = "../../rust/src/suffix.rs"]
-mod suffix;
+mod text;
 mod validate;
 
-use agent_first_data::CliMain;
+use agent_first_data::cli::CliMain;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

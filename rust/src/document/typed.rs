@@ -3,6 +3,7 @@
 #![allow(clippy::items_after_test_module)]
 
 use crate::document::{DocumentError, DocumentResult, Value};
+use crate::secret::SecretString;
 use serde::{
     Deserializer, Serialize,
     de::{self, DeserializeOwned},
@@ -11,27 +12,147 @@ use serde::{
 
 /// Deserialize a typed configuration from a value view.
 pub fn from_value<T: DeserializeOwned>(value: &Value, path: &str) -> DocumentResult<T> {
-    T::deserialize(ValueDeserializer(value)).map_err(|error| DocumentError::from_serde(path, error))
+    T::deserialize(ValueDeserializer(value)).map_err(|error| DocumentError::Decode {
+        path: path.to_string(),
+        reason: error.reason,
+        detail: SecretString::new(error.detail),
+    })
 }
 
 /// Serialize a typed configuration into the format-independent value view.
 pub fn to_value<T: Serialize>(value: &T) -> DocumentResult<Value> {
     value
         .serialize(ValueSerializer)
-        .map_err(|error| DocumentError::ParseError {
-            format: "serde".to_string(),
-            detail: error.to_string(),
+        .map_err(|error| DocumentError::Encode {
+            reason: error.reason,
+            detail: SecretString::new(error.detail),
         })
+}
+
+/// Why a value does not fit a type. Serde's own error is one text, and that
+/// text quotes the value; here the part that does not is kept apart.
+#[derive(Debug)]
+struct DecodeError {
+    reason: Option<String>,
+    detail: String,
+}
+
+impl DecodeError {
+    fn new(reason: String, detail: impl FnOnce(&str) -> String) -> Self {
+        let detail = detail(&reason);
+        Self {
+            reason: Some(reason),
+            detail,
+        }
+    }
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+impl de::Error for DecodeError {
+    /// A message of the type being decoded, which says what it likes.
+    fn custom<T: std::fmt::Display>(message: T) -> Self {
+        Self {
+            reason: None,
+            detail: message.to_string(),
+        }
+    }
+
+    fn invalid_type(unexpected: de::Unexpected<'_>, expected: &dyn de::Expected) -> Self {
+        Self::new(
+            format!("expected {expected}, got {}", kind_of(&unexpected)),
+            |_| format!("invalid type: {unexpected}, expected {expected}"),
+        )
+    }
+
+    fn invalid_value(unexpected: de::Unexpected<'_>, expected: &dyn de::Expected) -> Self {
+        Self::new(
+            format!("expected {expected}, got another {}", kind_of(&unexpected)),
+            |_| format!("invalid value: {unexpected}, expected {expected}"),
+        )
+    }
+
+    fn invalid_length(length: usize, expected: &dyn de::Expected) -> Self {
+        Self::new(
+            format!("expected {expected}, got length {length}"),
+            str::to_string,
+        )
+    }
+
+    fn unknown_variant(variant: &str, expected: &'static [&'static str]) -> Self {
+        Self::new(format!("expected {}", one_of(expected)), |reason| {
+            format!("unknown variant `{variant}`, {reason}")
+        })
+    }
+
+    fn unknown_field(field: &str, expected: &'static [&'static str]) -> Self {
+        Self::new(
+            format!("unknown field `{field}`, expected {}", one_of(expected)),
+            str::to_string,
+        )
+    }
+
+    fn missing_field(field: &'static str) -> Self {
+        Self::new(format!("missing field `{field}`"), str::to_string)
+    }
+
+    fn duplicate_field(field: &'static str) -> Self {
+        Self::new(format!("duplicate field `{field}`"), str::to_string)
+    }
+}
+
+/// The names a type offers, for a message.
+fn one_of(names: &[&str]) -> String {
+    match names {
+        [] => "none".to_string(),
+        [name] => format!("`{name}`"),
+        names => format!("one of `{}`", names.join("`, `")),
+    }
+}
+
+/// What kind of value serde met. Its own rendering adds the value itself.
+fn kind_of(unexpected: &de::Unexpected<'_>) -> &'static str {
+    use de::Unexpected as Met;
+    match unexpected {
+        Met::Bool(_) => "boolean",
+        Met::Unsigned(_) | Met::Signed(_) => "integer",
+        Met::Float(_) => "float",
+        Met::Char(_) | Met::Str(_) => "string",
+        Met::Unit | Met::Option => "null",
+        Met::Seq => "array",
+        Met::Map => "object",
+        _ => "value",
+    }
 }
 
 struct ValueSerializer;
 
+/// Why a value has no document form, with the text a type wrote about its own
+/// value kept apart as in [`DecodeError`].
 #[derive(Debug)]
-struct SerializeError(String);
+struct SerializeError {
+    reason: Option<String>,
+    detail: String,
+}
+
+impl SerializeError {
+    fn stated(reason: &str) -> Self {
+        Self {
+            reason: Some(reason.to_string()),
+            detail: reason.to_string(),
+        }
+    }
+}
 
 impl std::fmt::Display for SerializeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.detail)
     }
 }
 
@@ -39,7 +160,10 @@ impl std::error::Error for SerializeError {}
 
 impl serde::ser::Error for SerializeError {
     fn custom<T: std::fmt::Display>(message: T) -> Self {
-        Self(message.to_string())
+        Self {
+            reason: None,
+            detail: message.to_string(),
+        }
     }
 }
 
@@ -90,8 +214,8 @@ impl serde::Serializer for ValueSerializer {
         if value.is_finite() {
             Ok(Value::Float(value))
         } else {
-            Err(SerializeError(
-                "non-finite float is not a document value".to_string(),
+            Err(SerializeError::stated(
+                "non-finite float is not a document value",
             ))
         }
     }
@@ -102,8 +226,8 @@ impl serde::Serializer for ValueSerializer {
         Ok(Value::String(value.to_string()))
     }
     fn serialize_bytes(self, _value: &[u8]) -> Result<Value> {
-        Err(SerializeError(
-            "bytes require an explicit string or sequence representation".to_string(),
+        Err(SerializeError::stated(
+            "bytes require an explicit string or sequence representation",
         ))
     }
     fn serialize_none(self) -> Result<Value> {
@@ -263,7 +387,7 @@ impl SerializeMap for MapSerializer {
     type Error = SerializeError;
     fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<()> {
         let Value::String(key) = key.serialize(ValueKeySerializer)? else {
-            return Err(SerializeError("map keys must be strings".to_string()));
+            return Err(SerializeError::stated("map keys must be strings"));
         };
         self.next_key = Some(key);
         Ok(())
@@ -272,7 +396,7 @@ impl SerializeMap for MapSerializer {
         let key = self
             .next_key
             .take()
-            .ok_or_else(|| SerializeError("map value without key".to_string()))?;
+            .ok_or_else(|| SerializeError::stated("map value without key"))?;
         self.values.insert(key, value.serialize(ValueSerializer)?);
         Ok(())
     }
@@ -333,65 +457,65 @@ impl serde::Serializer for ValueKeySerializer {
         Ok(Value::String(value.to_string()))
     }
     fn serialize_bool(self, _: bool) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_i8(self, _: i8) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_i16(self, _: i16) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_i32(self, _: i32) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_i64(self, _: i64) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_u8(self, _: u8) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_u16(self, _: u16) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_u32(self, _: u32) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_u64(self, _: u64) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_f32(self, _: f32) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_f64(self, _: f64) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_char(self, _: char) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_bytes(self, _: &[u8]) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_none(self) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_unit(self) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_unit_struct(self, _: &'static str) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
         self,
         _: &'static str,
         _: &T,
     ) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
         self,
@@ -400,20 +524,20 @@ impl serde::Serializer for ValueKeySerializer {
         _: &'static str,
         _: &T,
     ) -> Result<Value> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_tuple_struct(
         self,
         _: &'static str,
         _: usize,
     ) -> Result<Self::SerializeTupleStruct> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_tuple_variant(
         self,
@@ -422,13 +546,13 @@ impl serde::Serializer for ValueKeySerializer {
         _: &'static str,
         _: usize,
     ) -> Result<Self::SerializeTupleVariant> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
     fn serialize_struct_variant(
         self,
@@ -437,7 +561,7 @@ impl serde::Serializer for ValueKeySerializer {
         _: &'static str,
         _: usize,
     ) -> Result<Self::SerializeStructVariant> {
-        Err(SerializeError("map keys must be strings".to_string()))
+        Err(SerializeError::stated("map keys must be strings"))
     }
 }
 
@@ -446,7 +570,7 @@ impl serde::Serializer for ValueKeySerializer {
 fn visit_number_literal<'de, V: de::Visitor<'de>>(
     text: &str,
     visitor: V,
-) -> Result<V::Value, serde::de::value::Error> {
+) -> Result<V::Value, DecodeError> {
     if let Ok(value) = text.parse::<i64>() {
         return visitor.visit_i64(value);
     }
@@ -467,7 +591,7 @@ impl<'de, 'a> serde::Deserializer<'de> for ValueDeserializer<'a>
 where
     'a: 'de,
 {
-    type Error = serde::de::value::Error;
+    type Error = DecodeError;
 
     fn deserialize_any<V: serde::de::Visitor<'de>>(
         self,
@@ -553,7 +677,7 @@ impl<'de, 'a> serde::de::SeqAccess<'de> for BorrowedSeqAccess<'a>
 where
     'a: 'de,
 {
-    type Error = serde::de::value::Error;
+    type Error = DecodeError;
     fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(
         &mut self,
         seed: T,
@@ -574,7 +698,7 @@ impl<'de, 'a> serde::de::MapAccess<'de> for BorrowedMapAccess<'a>
 where
     'a: 'de,
 {
-    type Error = serde::de::value::Error;
+    type Error = DecodeError;
     fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
         &mut self,
         seed: K,
@@ -609,7 +733,7 @@ impl<'de, 'a> serde::de::EnumAccess<'de> for EnumAccess<'a>
 where
     'a: 'de,
 {
-    type Error = serde::de::value::Error;
+    type Error = DecodeError;
     type Variant = VariantAccess<'a>;
     fn variant_seed<V: serde::de::DeserializeSeed<'de>>(
         self,
@@ -648,6 +772,23 @@ mod tests {
     enum Mode {
         Fast,
         Custom { level: u32 },
+    }
+
+    /// A type may quote its value in the error it raises; printing ours does not.
+    #[test]
+    fn a_value_with_no_document_form_is_named_without_being_quoted() {
+        struct Refusing;
+        impl Serialize for Refusing {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("cannot encode canary"))
+            }
+        }
+        let error = to_value(&Refusing).unwrap_err();
+        assert_eq!(error.code(), "document_unrepresentable");
+        assert!(!format!("{error} {error:?}").contains("canary"));
+
+        let error = to_value(&f64::NAN).unwrap_err();
+        assert!(error.to_string().contains("non-finite"), "{error}");
     }
 
     #[test]
@@ -709,7 +850,7 @@ impl<'de, 'a> serde::de::VariantAccess<'de> for VariantAccess<'a>
 where
     'a: 'de,
 {
-    type Error = serde::de::value::Error;
+    type Error = DecodeError;
     fn unit_variant(self) -> Result<(), Self::Error> {
         if self.value.is_none() {
             Ok(())

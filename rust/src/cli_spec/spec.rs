@@ -3,12 +3,21 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Serializable version-one closed-world CLI registry.
+/// The contract a serialized registry names in `$schema`: its schema's `$id`.
+pub const CLI_SPEC_SCHEMA: &str =
+    "https://agentfirstkit.com/spec/agent-first-data/cli-spec-v2.schema.json";
+
+/// A closed-world CLI registry, serialized as `cli-spec-v2`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CliSpec {
+    /// Always [`CLI_SPEC_SCHEMA`].
+    #[serde(rename = "$schema")]
     pub schema: String,
     pub name: String,
-    pub version: String,
+    /// The program's own version. A program without one, such as a script,
+    /// answers no `--version` and may declare an argument of that name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     /// Human-facing product name, distinct from the binary identity in `name`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -46,17 +55,25 @@ pub struct ExitCodeSpec {
 }
 
 impl CliSpec {
-    /// Start a `cli-spec-v1` registry.
+    /// Start a `cli-spec-v2` registry.
     pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
         Self {
-            schema: "cli-spec-v1".to_string(),
+            version: Some(version.into()),
+            ..Self::unversioned(name)
+        }
+    }
+
+    /// Start a registry for a program that has no version of its own.
+    pub fn unversioned(name: impl Into<String>) -> Self {
+        Self {
+            schema: CLI_SPEC_SCHEMA.to_string(),
             name: name.into(),
-            version: version.into(),
+            version: None,
             display_name: None,
             build: None,
             about: None,
             shared_arguments: Vec::new(),
-            lifecycle_output: OutputSpec::protocol_finite(
+            lifecycle_output: OutputSpec::protocol(
                 ["json", "yaml", "plain"],
                 ["split", "stdout", "stderr"],
                 "json",
@@ -128,11 +145,19 @@ impl CliSpec {
 
     /// Validate and compile the registry.
     pub fn build(mut self) -> Result<BuiltCliSpec, CliSpecError> {
+        for argument in self.shared_arguments.iter_mut().chain(
+            self.commands
+                .iter_mut()
+                .flat_map(|command| &mut command.arguments),
+        ) {
+            argument.read_wide_default();
+        }
         self.splice_shared_arguments()?;
         validate_spec(&self)?;
         Ok(BuiltCliSpec {
             spec: self,
             hidden_help_defaults: Default::default(),
+            value_contract: None,
         })
     }
 
@@ -273,31 +298,140 @@ pub enum ArgSyntax {
     Positional { index: usize },
 }
 
-/// Closed portable value type used by CLI specs and resolved invocations.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// The type of an argument's value, with whatever constrains it.
+///
+/// Declarative on purpose: the registry serializes to `cli-spec-v2`, so a type
+/// has to be something another language can implement from the spec alone.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ArgValueType {
+    /// Present or absent, without a value.
     Flag,
-    String,
-    I64,
-    FiniteF64,
-    Enum,
+    /// Text. With `nonempty` the empty string is refused, which is what an
+    /// unset variable in the caller's command line arrives as.
+    String {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        nonempty: bool,
+    },
+    /// An integer within `range`, both ends included. Without one it lies
+    /// within ±(2^53−1), which every JSON reader keeps exact.
+    ///
+    /// A range that leaves those bounds makes the argument *wide*: outside this
+    /// process its value is always a decimal string, so it does not change
+    /// type as it grows.
+    Integer {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "integer_range"
+        )]
+        range: Option<[i64; 2]>,
+    },
+    /// A finite number within `range`, both ends included.
+    Number {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<[f64; 2]>,
+    },
+    /// One of a closed set of strings.
+    Enum { values: Vec<String> },
+    /// One JSON value, kept as its source text.
     Json,
-    /// A canonical RFC 4122 UUID, kept as its string form.
-    ///
-    /// Declarative on purpose: the registry serializes to `cli-spec-v1`, so a
-    /// value type has to be something another language can implement from the
-    /// spec alone. A host-supplied parser could not survive that trip; this
-    /// can. The value stays a `String` so the core takes no UUID dependency —
-    /// what it buys is that a malformed one is a *usage* error, rejected before
-    /// the command runs, instead of a domain failure the handler has to invent.
-    Uuid,
-    /// A `KEY=VALUE` pair, split at the first `=`; the key must not be empty.
-    ///
-    /// The value may itself contain `=` and may be empty. Kept as its source
-    /// text and split when read, so the pair has one spelling everywhere a
-    /// value is serialized.
-    KeyValue,
+}
+
+impl ArgValueType {
+    /// Any text, the empty string included.
+    pub(super) const TEXT: Self = Self::String { nonempty: false };
+
+    /// What an integer holds when it declares no range of its own.
+    pub(super) const PORTABLE_INTEGERS: [i64; 2] = [-ArgSpec::MAX_INTEGER, ArgSpec::MAX_INTEGER];
+
+    /// Whether this is an integer whose range leaves what every JSON reader
+    /// keeps exact, so that its value is written as a decimal string.
+    pub fn is_wide_integer(&self) -> bool {
+        let [least, greatest] = Self::PORTABLE_INTEGERS;
+        matches!(self, Self::Integer { range: Some([minimum, maximum]) }
+            if *minimum < least || *maximum > greatest)
+    }
+
+    /// `value` as a program outside this process reads it: the decimal digits
+    /// of a wide integer, and any other value as it is.
+    pub(crate) fn written(&self, value: CliValue) -> CliValue {
+        match value {
+            CliValue::Integer(number) if self.is_wide_integer() => {
+                CliValue::String(number.to_string())
+            }
+            CliValue::List(items) => {
+                CliValue::List(items.into_iter().map(|item| self.written(item)).collect())
+            }
+            value => value,
+        }
+    }
+
+    /// The members of an enum; empty for every other type.
+    pub(super) fn enum_values(&self) -> &[String] {
+        match self {
+            Self::Enum { values } => values,
+            _ => &[],
+        }
+    }
+}
+
+fn is_portable(number: i64) -> bool {
+    let [least, greatest] = ArgValueType::PORTABLE_INTEGERS;
+    (least..=greatest).contains(&number)
+}
+
+/// The integer `text` spells in canonical decimal.
+fn canonical_integer(text: &str) -> Option<i64> {
+    text.parse()
+        .ok()
+        .filter(|number: &i64| number.to_string() == text)
+}
+
+/// A JSON integer where every reader keeps it exact, its decimal string
+/// elsewhere.
+fn serialize_integer<S: serde::Serializer>(number: &i64, to: S) -> Result<S::Ok, S::Error> {
+    if is_portable(*number) {
+        to.serialize_i64(*number)
+    } else {
+        to.serialize_str(&number.to_string())
+    }
+}
+
+/// Integer bounds, each in either spelling of an integer.
+mod integer_range {
+    use super::{canonical_integer, serialize_integer};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+
+    #[derive(Serialize)]
+    struct Written(#[serde(serialize_with = "serialize_integer")] i64);
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Read {
+        Number(i64),
+        Text(String),
+    }
+
+    // The signature serde's `with` calls: a reference to the whole field.
+    pub(super) fn serialize<S: Serializer>(
+        range: &Option<[i64; 2]>,
+        to: S,
+    ) -> Result<S::Ok, S::Error> {
+        range.map(|bounds| bounds.map(Written)).serialize(to)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        from: D,
+    ) -> Result<Option<[i64; 2]>, D::Error> {
+        let bound = |read| match read {
+            Read::Number(number) => Ok(number),
+            Read::Text(text) => canonical_integer(&text)
+                .ok_or_else(|| D::Error::custom("a range bound must be a decimal integer")),
+        };
+        let [minimum, maximum] = <[Read; 2]>::deserialize(from)?;
+        Ok(Some([bound(minimum)?, bound(maximum)?]))
+    }
 }
 
 /// A typed value produced by a built CLI registry.
@@ -313,8 +447,9 @@ pub enum ArgValueType {
 pub enum CliValue {
     Bool(bool),
     String(String),
-    I64(i64),
-    FiniteF64(f64),
+    /// Written as a decimal string where a JSON number would not stay exact.
+    Integer(#[serde(serialize_with = "serialize_integer")] i64),
+    Number(f64),
     Json(String),
     List(Vec<CliValue>),
 }
@@ -336,14 +471,16 @@ impl CliValue {
 
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Self::I64(value) => Some(*value),
+            Self::Integer(value) => Some(*value),
             _ => None,
         }
     }
 
+    /// The value as a number. An integer is one: JSON spells `2.0` as `2`.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Self::FiniteF64(value) => Some(*value),
+            Self::Number(value) => Some(*value),
+            Self::Integer(value) => Some(*value as f64),
             _ => None,
         }
     }
@@ -372,28 +509,18 @@ pub struct ArgSpec {
     pub value_type: ArgValueType,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub enum_values: Vec<String>,
-    /// Inclusive bounds for an `I64` argument.
-    ///
-    /// Lets a registry say `1..=1000` without a host-supplied parser, so a
-    /// count that must fit an `i32`, a `usize`, or a `NonZero` is rejected at
-    /// exit 2 with the other usage errors rather than checked again inside the
-    /// handler — where the only honest report left is a domain failure.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub range: Option<[i64; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<CliValue>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub repeatable: bool,
     /// This argument's value must never be echoed back.
     ///
-    /// The core only consumes the bit: it suppresses help defaults, keeps the
-    /// value out of rendered templates, and rejects a serializable default.
-    /// Which arguments deserve it is a host convention — `crate::cli_afdata`
-    /// derives it from AFDATA's `_secret` suffix.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub sensitive: bool,
+    /// Not part of a registry: the adapter derives it from the argument's name,
+    /// so no declaration can disagree with what redaction hides. The core only
+    /// consumes the bit: it suppresses help defaults, keeps the value out of
+    /// rendered templates, and rejects a serializable default.
+    #[serde(skip)]
+    pub(crate) sensitive: bool,
     /// The logical operand this option supplies, and through which channel.
     /// Declared by [`SourcedArg`](super::SourcedArg); a handler reads it with
     /// [`ResolvedInvocation::source`](super::ResolvedInvocation::source).
@@ -404,69 +531,97 @@ pub struct ArgSpec {
 }
 
 impl ArgSpec {
+    /// The largest integer an argument without a range holds, 2^53−1; its
+    /// negation is the smallest. The open end of an
+    /// [`integer_in`](Self::integer_in) range that means to stay portable.
+    pub const MAX_INTEGER: i64 = (1 << 53) - 1;
+
+    /// A long option without a value.
     pub fn flag(long: impl Into<String>) -> Self {
         Self::long(long, ArgValueType::Flag, None::<String>)
     }
 
+    /// A long option that takes a string, until a type below says otherwise.
     pub fn option(long: impl Into<String>, value_name: impl Into<String>) -> Self {
-        Self::long(long, ArgValueType::String, Some(value_name.into()))
+        Self::long(long, ArgValueType::TEXT, Some(value_name.into()))
     }
 
-    pub fn option_i64(long: impl Into<String>, value_name: impl Into<String>) -> Self {
-        Self::long(long, ArgValueType::I64, Some(value_name.into()))
+    /// Take text, and refuse the empty string.
+    ///
+    /// Use it for a path, a name or anything else an empty string never means.
+    #[must_use]
+    pub fn nonempty(mut self) -> Self {
+        self.value_type = ArgValueType::String { nonempty: true };
+        self
     }
 
-    pub fn option_f64(long: impl Into<String>, value_name: impl Into<String>) -> Self {
-        Self::long(long, ArgValueType::FiniteF64, Some(value_name.into()))
+    /// Take an integer within ±[`MAX_INTEGER`](Self::MAX_INTEGER).
+    #[must_use]
+    pub fn integer(mut self) -> Self {
+        self.value_type = ArgValueType::Integer { range: None };
+        self
     }
 
-    pub fn option_json(long: impl Into<String>, value_name: impl Into<String>) -> Self {
-        Self::long(long, ArgValueType::Json, Some(value_name.into()))
+    /// Take an integer within `range`.
+    ///
+    /// Use it for a count that must fit a narrower integer: a value outside it
+    /// is a usage error beside the other argument failures, not a domain
+    /// failure from inside the handler. A range beyond
+    /// ±[`MAX_INTEGER`](Self::MAX_INTEGER) suits a value such as a nanosecond
+    /// instant; see [`ArgValueType::Integer`] for how it is then written.
+    #[must_use]
+    pub fn integer_in(mut self, range: std::ops::RangeInclusive<i64>) -> Self {
+        let range = Some([*range.start(), *range.end()]);
+        self.value_type = ArgValueType::Integer { range };
+        self
     }
 
-    pub fn option_enum<I, S>(long: impl Into<String>, values: I) -> Self
+    /// Take a finite number.
+    #[must_use]
+    pub fn number(mut self) -> Self {
+        self.value_type = ArgValueType::Number { range: None };
+        self
+    }
+
+    /// Take a number within `range`.
+    #[must_use]
+    pub fn number_in(mut self, range: std::ops::RangeInclusive<f64>) -> Self {
+        let range = Some([*range.start(), *range.end()]);
+        self.value_type = ArgValueType::Number { range };
+        self
+    }
+
+    /// Take one JSON value.
+    #[must_use]
+    pub fn json(mut self) -> Self {
+        self.value_type = ArgValueType::Json;
+        self
+    }
+
+    /// Take one of `values`.
+    #[must_use]
+    pub fn one_of<I, S>(mut self, values: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let mut spec = Self::long(long, ArgValueType::Enum, Some("VALUE".to_string()));
-        spec.enum_values = values.into_iter().map(Into::into).collect();
-        spec
-    }
-
-    /// Read this argument as a canonical RFC 4122 UUID.
-    ///
-    /// The resolved value is still a `CliValue::String`; what changes is that a
-    /// malformed one is rejected as a usage error before the command runs.
-    #[must_use]
-    pub fn uuid(mut self) -> Self {
-        self.value_type = ArgValueType::Uuid;
+        let values = values.into_iter().map(Into::into).collect();
+        self.value_type = ArgValueType::Enum { values };
         self
     }
 
-    /// Read this argument as a `KEY=VALUE` pair, split at the first `=`.
-    ///
-    /// An empty key or a missing `=` is a usage error, rejected before the
-    /// command runs. Read it with
-    /// [`ResolvedInvocation::key_value`](crate::cli_spec::ResolvedInvocation::key_value).
-    #[must_use]
-    pub fn key_value(mut self) -> Self {
-        self.value_type = ArgValueType::KeyValue;
-        self
+    /// A serialized registry spells a wide integer's default as a string.
+    fn read_wide_default(&mut self) {
+        if self.value_type.is_wide_integer()
+            && let Some(CliValue::String(text)) = &self.default
+            && let Some(number) = canonical_integer(text)
+        {
+            self.default = Some(CliValue::Integer(number));
+        }
     }
 
-    /// Constrain an `I64` argument to an inclusive range.
-    ///
-    /// Use it for a count that must fit a narrower integer than `i64` — the
-    /// check then reports as a usage error, beside the other argument
-    /// failures, rather than as a domain failure from inside the handler.
-    #[must_use]
-    pub fn range(mut self, minimum: i64, maximum: i64) -> Self {
-        self.value_type = ArgValueType::I64;
-        self.range = Some([minimum, maximum]);
-        self
-    }
-
+    /// The argument at `index` among the bare tokens; a string, until a type
+    /// above says otherwise.
     pub fn positional(
         argument_id: impl Into<String>,
         index: usize,
@@ -475,45 +630,14 @@ impl ArgSpec {
         Self {
             argument_id: argument_id.into(),
             syntax: ArgSyntax::Positional { index },
-            value_type: ArgValueType::String,
+            value_type: ArgValueType::TEXT,
             value_name: nonempty(value_name.into()),
-            enum_values: Vec::new(),
-            range: None,
             default: None,
             repeatable: false,
             sensitive: false,
             source: None,
             about: None,
         }
-    }
-
-    pub fn positional_json(
-        argument_id: impl Into<String>,
-        index: usize,
-        value_name: impl Into<String>,
-    ) -> Self {
-        Self {
-            value_type: ArgValueType::Json,
-            ..Self::positional(argument_id, index, value_name)
-        }
-    }
-
-    pub fn positional_enum<I, S>(
-        argument_id: impl Into<String>,
-        index: usize,
-        value_name: impl Into<String>,
-        values: I,
-    ) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        let mut spec = Self {
-            value_type: ArgValueType::Enum,
-            ..Self::positional(argument_id, index, value_name)
-        };
-        spec.enum_values = values.into_iter().map(Into::into).collect();
-        spec
     }
 
     fn long(long: impl Into<String>, value_type: ArgValueType, value_name: Option<String>) -> Self {
@@ -524,8 +648,6 @@ impl ArgSpec {
             syntax: ArgSyntax::Long { name: long },
             value_type,
             value_name: value_name.and_then(nonempty),
-            enum_values: Vec::new(),
-            range: None,
             default: None,
             repeatable: false,
             sensitive: false,
@@ -544,24 +666,18 @@ impl ArgSpec {
         self
     }
 
-    pub fn default_i64(mut self, value: i64) -> Self {
-        self.default = Some(CliValue::I64(value));
+    pub fn default_integer(mut self, value: i64) -> Self {
+        self.default = Some(CliValue::Integer(value));
         self
     }
 
-    pub fn default_f64(mut self, value: f64) -> Self {
-        self.default = Some(CliValue::FiniteF64(value));
+    pub fn default_number(mut self, value: f64) -> Self {
+        self.default = Some(CliValue::Number(value));
         self
     }
 
     pub fn repeatable(mut self) -> Self {
         self.repeatable = true;
-        self
-    }
-
-    /// Mark this argument's value as one that must never be echoed back.
-    pub fn sensitive(mut self) -> Self {
-        self.sensitive = true;
         self
     }
 
@@ -609,9 +725,12 @@ pub struct Combination {
 
 /// Arguments of one combination that stand for one logical operand.
 ///
-/// Each occurrence of any member is one item. The group says how many items the
-/// call may carry and, when it names a `key`, that every item is introduced by
-/// that argument. It is judged from argv alone, before anything is read.
+/// The members are alternative spellings of one item. Without `repeatable` a
+/// call uses at most one of them; a member that is itself repeatable may still
+/// occur more than once, which gives that one item a list of values. With
+/// `repeatable`, or under `keys`, each occurrence is an item of its own, and one
+/// of the `keys` must introduce every one. It is judged from argv alone, before
+/// anything is read.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArgGroup {
     /// Alternative spellings of one item; all are optional arguments of the
@@ -623,10 +742,11 @@ pub struct ArgGroup {
     /// More than one item may be given.
     #[serde(default, skip_serializing_if = "is_false")]
     pub repeatable: bool,
-    /// An argument that names each item: one occurrence immediately before one
-    /// member occurrence, with no other application argument between them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
+    /// Arguments that introduce an item: one occurrence of one of them
+    /// immediately before one member occurrence, with no other application
+    /// argument between them. Several keys say what each item is for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
 }
 
 impl ArgGroup {
@@ -656,10 +776,11 @@ impl ArgGroup {
         self
     }
 
-    /// Introduce every item with `argument_id`.
+    /// Introduce every item with `argument_id`. Each call adds one key, and an
+    /// item then takes any one of them.
     #[must_use]
     pub fn keyed_by(mut self, argument_id: impl Into<String>) -> Self {
-        self.key = Some(argument_id.into());
+        self.keys.push(argument_id.into());
         self
     }
 }
@@ -674,7 +795,7 @@ impl Combination {
             required: Vec::new(),
             optional: Vec::new(),
             groups: Vec::new(),
-            output: OutputSpec::protocol_finite(
+            output: OutputSpec::protocol(
                 ["json", "yaml", "plain"],
                 ["split", "stdout", "stderr"],
                 "json",
@@ -733,10 +854,10 @@ impl Combination {
         self
     }
 
-    /// Constrain a group of this combination's arguments. Members and the key
-    /// are added to the optional set.
+    /// Constrain a group of this combination's arguments. Members and keys are
+    /// added to the optional set.
     pub fn group(mut self, group: ArgGroup) -> Self {
-        for id in group.members.iter().chain(group.key.iter()) {
+        for id in group.members.iter().chain(&group.keys) {
             if !self.optional.contains(id) {
                 self.optional.push(id.clone());
             }
@@ -751,14 +872,6 @@ impl Combination {
     }
 }
 
-/// Protocol output lifecycle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OutputLifecycle {
-    Finite,
-    Stream,
-}
-
 /// Closed output contract for one combination.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -768,7 +881,6 @@ pub enum OutputSpec {
         file_sinks: Vec<String>,
     },
     Protocol {
-        lifecycle: OutputLifecycle,
         formats: Vec<String>,
         destinations: Vec<String>,
         default_format: String,
@@ -785,7 +897,9 @@ impl OutputSpec {
         }
     }
 
-    pub fn protocol_finite<FI, FS, DI, DS>(
+    /// Protocol events: any number of `log`, `progress` and `data`, then one
+    /// `result` or `error`.
+    pub fn protocol<FI, FS, DI, DS>(
         formats: FI,
         destinations: DI,
         default_format: impl Into<String>,
@@ -798,29 +912,6 @@ impl OutputSpec {
         DS: Into<String>,
     {
         Self::Protocol {
-            lifecycle: OutputLifecycle::Finite,
-            formats: formats.into_iter().map(Into::into).collect(),
-            destinations: destinations.into_iter().map(Into::into).collect(),
-            default_format: default_format.into(),
-            default_destination: default_destination.into(),
-            file_sinks: Vec::new(),
-        }
-    }
-
-    pub fn protocol_stream<FI, FS, DI, DS>(
-        formats: FI,
-        destinations: DI,
-        default_format: impl Into<String>,
-        default_destination: impl Into<String>,
-    ) -> Self
-    where
-        FI: IntoIterator<Item = FS>,
-        FS: Into<String>,
-        DI: IntoIterator<Item = DS>,
-        DS: Into<String>,
-    {
-        Self::Protocol {
-            lifecycle: OutputLifecycle::Stream,
             formats: formats.into_iter().map(Into::into).collect(),
             destinations: destinations.into_iter().map(Into::into).collect(),
             default_format: default_format.into(),

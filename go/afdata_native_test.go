@@ -23,14 +23,14 @@ func TestNativeStructNaNMarksOnlyLeaf(t *testing.T) {
 	}
 }
 
-func TestNativeProgressStructKeepsPayloadAndTimestamp(t *testing.T) {
-	event := NewJSONProgress(nativeProgress{Done: 1, Ratio: math.Inf(1)}).TimestampEpochMs(5).Build()
-	progress, ok := event.Value()["progress"].(map[string]any)
-	if !ok {
-		t.Fatalf("progress = %#v", event.Value()["progress"])
+func TestTimestampLeavesNativePayloadAsGiven(t *testing.T) {
+	payload := nativeProgress{Done: 1, Ratio: 0.5}
+	event := NewJSONProgress(payload).TimestampEpochMs(5).Build().Value()
+	if event["progress"] != any(payload) {
+		t.Fatalf("progress = %#v", event["progress"])
 	}
-	if progress["ratio"] != "<unsupported:number>" || progress["done"] != json.Number("1") || progress["timestamp_epoch_ms"] != int64(5) {
-		t.Fatalf("progress = %#v", progress)
+	if !deepEqual(event["trace"], map[string]any{"timestamp_epoch_ms": 5}) {
+		t.Fatalf("trace = %#v", event["trace"])
 	}
 }
 

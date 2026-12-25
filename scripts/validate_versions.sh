@@ -51,8 +51,8 @@ cargo_lock_self_version() {
     fi
     index=$((index + 1))
   done
-  echo "Cargo.lock: no self entry for $name" >&2
-  return 1
+  afdata_error lock_entry_missing "Cargo.lock has no entry for this package" \
+    --field package --text="$name" || return 1
 }
 
 CANONICAL="$(read_doc Cargo.toml /package/version --input-format toml)"

@@ -2,13 +2,14 @@
 
 #[cfg(any(doc, all(test, feature = "ini")))]
 use super::DocumentFile;
+use super::format::edit_text;
 #[cfg(any(feature = "toml", feature = "yaml"))]
 use super::format::frontmatter::{Delimiter, edit as edit_frontmatter};
 use super::{Addressing, ArrayIdentity, DocumentError, DocumentResult, Format, Value};
 
 /// A format-neutral in-memory document: the original source text, its parsed
 /// [`Value`], and the [`Format`] both came from. Has no file coupling —
-/// construct it from a string or any [`std::io::Read`] the caller supplies,
+/// construct it from a string or from bytes the caller has read,
 /// edit it source-preservingly with [`set`](Document::set) /
 /// [`unset`](Document::unset) / [`add`](Document::add), and read the result
 /// back with
@@ -18,6 +19,7 @@ pub struct Document {
     source: String,
     value: Value,
     format: Format,
+    identities: Vec<ArrayIdentity>,
 }
 
 impl Document {
@@ -32,75 +34,45 @@ impl Document {
             source: source.to_string(),
             value,
             format,
+            identities: Vec::new(),
         })
     }
 
-    /// Read `reader` fully to a `String`, then parse it in the given
-    /// `format`.
+    /// Parse the whole contents of a file, a stream or a message body that the
+    /// caller has read. `origin` names where the bytes came from (`stdin`), for
+    /// the errors about the input as a whole.
     ///
-    /// Reads only from the supplied `reader` — never touches the process's
-    /// own stdin.
-    pub fn from_reader<R: std::io::Read>(
-        mut reader: R,
-        format: Format,
-    ) -> DocumentResult<Document> {
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes)?;
+    /// Every format but a binary property list is UTF-8 text. An input of zero
+    /// bytes is [`DocumentError::EmptyInput`] where the format has no empty
+    /// document, and JSON that opens like a property list names that format:
+    /// neither is a syntax error to go looking for.
+    pub fn from_bytes(bytes: Vec<u8>, format: Format, origin: &str) -> DocumentResult<Document> {
         if let Some(document) = Document::parse_binary(&bytes, format)? {
             return Ok(document);
         }
-        let source = String::from_utf8(bytes)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        Document::parse_labelled(&source, format, "input")
-    }
-
-    /// Parse `source`; when it is zero bytes and the format rejects it, say so
-    /// as `EmptyInput` naming `label` instead of a parser position.
-    /// JSON that fails to parse but opens like an XML property list names
-    /// `--input-format plist` instead of a parser position.
-    fn parse_labelled(source: &str, format: Format, label: &str) -> DocumentResult<Document> {
-        match Document::parse(source, format) {
-            Err(DocumentError::ParseError { .. }) if source.is_empty() => {
-                Err(DocumentError::EmptyInput {
-                    source: label.to_string(),
-                })
-            }
+        let source = String::from_utf8(bytes).map_err(|error| DocumentError::NotUtf8 {
+            origin: origin.to_string(),
+            valid_up_to: error.utf8_error().valid_up_to(),
+        })?;
+        match Document::parse(&source, format) {
+            Err(DocumentError::Parse(_)) if source.is_empty() => Err(DocumentError::EmptyInput {
+                origin: origin.to_string(),
+            }),
             #[cfg(feature = "plist")]
-            Err(DocumentError::ParseError { .. })
+            Err(DocumentError::Parse(_))
                 if format == Format::Json
                     && crate::document::format::plist::looks_like_xml(source.as_bytes()) =>
             {
-                Err(crate::document::format::plist::wrong_format_xml(
-                    format.name(),
-                ))
+                Err(crate::document::format::plist::wrong_format(format.name()))
             }
             other => other,
         }
     }
 
-    /// Parse raw bytes: a binary property list is decoded without UTF-8
-    /// handling, everything else is decoded as UTF-8 text first.
-    pub(super) fn from_bytes(
-        bytes: Vec<u8>,
-        format: Format,
-        label: &str,
-    ) -> DocumentResult<Document> {
-        if let Some(document) = Document::parse_binary(&bytes, format)? {
-            return Ok(document);
-        }
-        let source = String::from_utf8(bytes).map_err(|error| DocumentError::IoError {
-            detail: format!(
-                "read `{label}`: document is not UTF-8 (valid through byte {})",
-                error.utf8_error().valid_up_to()
-            ),
-        })?;
-        Document::parse_labelled(&source, format, label)
-    }
-
     /// Recognise a binary property list from its magic. `Some` carries the
     /// parsed document, whose `source` is empty because plist is read-only and
     /// nothing reads the source of a read-only format; a binary plist read as
-    /// any other format is a parse failure naming `--input-format plist`.
+    /// any other format is a parse failure that says what it is.
     #[cfg(feature = "plist")]
     fn parse_binary(bytes: &[u8], format: Format) -> DocumentResult<Option<Document>> {
         use crate::document::format::plist;
@@ -114,6 +86,7 @@ impl Document {
             source: String::new(),
             value: plist::load_binary(bytes)?,
             format,
+            identities: Vec::new(),
         }))
     }
 
@@ -140,21 +113,25 @@ impl Document {
         self.format
     }
 
-    /// How a path segment resolves against an array in this document: by index,
-    /// plus whatever rule its format has (see [`Format::heading_field`]), with
-    /// no caller-declared identities.
+    /// Say which arrays identify their elements by a field, replacing any
+    /// earlier declaration.
     ///
-    /// Use [`addressing_identified`](Document::addressing_identified) to add those.
-    #[must_use]
-    pub fn addressing(&self) -> Addressing<'static> {
-        Addressing::INDEX_ONLY.with_heading_field(self.format.heading_field())
+    /// A document does not record this about itself. Once declared, every path
+    /// this document takes — [`value_at`](Document::value_at),
+    /// [`locate`](Document::locate), [`set`](Document::set),
+    /// [`add`](Document::add), [`unset`](Document::unset) — names the elements
+    /// of those arrays by identifier, and an edit that would break an identity
+    /// is refused.
+    pub fn declare_identities(&mut self, identities: impl IntoIterator<Item = ArrayIdentity>) {
+        self.identities = identities.into_iter().collect();
     }
 
-    /// [`addressing`](Document::addressing) plus the caller's identities,
-    /// which take precedence over the format rule for the arrays they name.
+    /// How a path segment resolves against an array in this document: by the
+    /// [declared identity](Document::declare_identities) of that array, else by
+    /// index plus whatever rule its format has (see [`Format::heading_field`]).
     #[must_use]
-    pub fn addressing_identified<'a>(&self, identities: &'a [ArrayIdentity<'a>]) -> Addressing<'a> {
-        Addressing::identified(identities).with_heading_field(self.format.heading_field())
+    pub fn addressing(&self) -> Addressing<'_> {
+        Addressing::identified(&self.identities).with_heading_field(self.format.heading_field())
     }
 
     /// Resolve a JSON Pointer `path` against the parsed document and return the value
@@ -170,9 +147,7 @@ impl Document {
 
     /// [`value_at`](Document::value_at) that also returns the structural route
     /// to the value, for showing it with
-    /// [`Redactor::value_at`](crate::Redactor::value_at). With identities, call
-    /// [`locate`](crate::document::locate) with
-    /// [`addressing_identified`](Document::addressing_identified).
+    /// [`Redactor::value_at`](crate::Redactor::value_at).
     pub fn locate(&self, path: &str) -> DocumentResult<crate::document::Located<'_>> {
         crate::document::locate(&self.value, path, self.addressing())
     }
@@ -193,7 +168,6 @@ impl Document {
                 path: path.to_string(),
                 expected: expected.name().to_string(),
                 got: value.kind_name().to_string(),
-                hint: None,
             })
         }
     }
@@ -202,9 +176,21 @@ impl Document {
     ///
     /// This is the convenience form of
     /// [`crate::document::from_value(self.value(), "")`](crate::document::from_value).
-    /// Type errors are returned as content-redactable [`DocumentError`] values.
+    /// A type error never prints the value; see [`DocumentError::Decode`].
     pub fn decode<T: serde::de::DeserializeOwned>(&self) -> DocumentResult<T> {
         crate::document::from_value(self.value(), "")
+    }
+
+    /// [`decode`](Document::decode), once `schema` accepts the document.
+    #[cfg(feature = "schema-validate")]
+    pub fn decode_against<T: serde::de::DeserializeOwned>(
+        &self,
+        schema: &crate::schema::Schema,
+    ) -> DocumentResult<T> {
+        let value = serde_json::Value::try_from(self.value())?;
+        schema
+            .decode(&value)
+            .map_err(DocumentError::SchemaValidation)
     }
 
     /// Build a value from the CLI string `raw` per an explicit
@@ -253,29 +239,23 @@ impl Document {
     /// (scalar or collection) and creates missing intermediate parent objects;
     /// YAML replaces collection blocks while preserving bytes outside the
     /// replaced block; TOML updates arrays, inline tables, and ordinary tables
-    /// in place. Arrays of tables are edited by element; replacing one whole is
-    /// refused. Backends return
+    /// in place, and the tables of an array of tables one by one. Backends return
     /// [`DocumentError::UnsupportedOperation`] when an edit cannot be expressed
     /// source-preservingly.
-    pub fn set(&mut self, key: &str, value: Value) -> DocumentResult<()> {
-        let addressing = self.addressing();
-        self.set_addressed(key, value, addressing)
-    }
-
-    /// [`set`](Document::set) with the caller's own addressing, so a path that
-    /// names an array element by its content — `/identities/me/email` — can be
-    /// written and not merely read.
     ///
     /// The address is canonicalized to indices first (see
-    /// [`crate::document::resolve_path`]); everything below this point, the
-    /// source-preserving backends included, sees only `/identities/0/email`.
-    pub fn set_addressed(
-        &mut self,
-        key: &str,
-        value: Value,
-        addressing: Addressing<'_>,
-    ) -> DocumentResult<()> {
+    /// [`crate::document::resolve_path`]), so a path that names an array
+    /// element by a [declared identity](Document::declare_identities) —
+    /// `/identities/me/email` — reaches the source-preserving backends as
+    /// `/identities/0/email`.
+    pub fn set(&mut self, key: &str, value: Value) -> DocumentResult<()> {
+        self.stage_set(key, value)
+            .map_err(|error| error.in_edit(self.format, "set", key))
+    }
+
+    fn stage_set(&mut self, key: &str, value: Value) -> DocumentResult<()> {
         self.ensure_writable("set")?;
+        let addressing = self.addressing();
         let base = self.set_base();
         let requested = key;
         let key = &crate::document::resolve_path(&base, requested, addressing)?;
@@ -293,36 +273,36 @@ impl Document {
         }
         let target = value;
         #[allow(unreachable_patterns)]
-        let output = match self.format {
-            #[cfg(feature = "toml")]
-            Format::Toml => {
-                crate::document::format::toml::set_preserving(&self.source, key, &target)?
-            }
-            #[cfg(feature = "yaml")]
-            Format::Yaml => {
-                crate::document::format::yaml::set_preserving(&self.source, key, &target)?
-            }
-            Format::Json => {
-                crate::document::format::json::set_preserving(&self.source, key, &target)?
-            }
-            #[cfg(feature = "dotenv")]
-            Format::Dotenv => {
-                crate::document::format::dotenv::set_preserving(&self.source, key, &target)?
-            }
-            #[cfg(feature = "ini")]
-            Format::Ini => {
-                crate::document::format::ini::set_preserving(&self.source, key, &target)?
-            }
-            #[cfg(feature = "toml")]
-            Format::TomlFrontmatter => edit_frontmatter(&self.source, Delimiter::Plus, |body| {
-                crate::document::format::toml::set_preserving(body, key, &target)
-            })?,
-            #[cfg(feature = "yaml")]
-            Format::YamlFrontmatter => edit_frontmatter(&self.source, Delimiter::Dash, |body| {
-                crate::document::format::yaml::set_preserving(body, key, &target)
-            })?,
-            _ => self.format.save(&new_doc)?,
-        };
+        let output = edit_text(&self.source, |source| {
+            Ok(match self.format {
+                #[cfg(feature = "toml")]
+                Format::Toml => {
+                    crate::document::format::toml::set_preserving(source, key, &target)?
+                }
+                #[cfg(feature = "yaml")]
+                Format::Yaml => {
+                    crate::document::format::yaml::set_preserving(source, key, &target)?
+                }
+                Format::Json => {
+                    crate::document::format::json::set_preserving(source, key, &target)?
+                }
+                #[cfg(feature = "dotenv")]
+                Format::Dotenv => {
+                    crate::document::format::dotenv::set_preserving(source, key, &target)?
+                }
+                #[cfg(feature = "ini")]
+                Format::Ini => crate::document::format::ini::set_preserving(source, key, &target)?,
+                #[cfg(feature = "toml")]
+                Format::TomlFrontmatter => edit_frontmatter(source, Delimiter::Plus, |body| {
+                    crate::document::format::toml::set_preserving(body, key, &target)
+                })?,
+                #[cfg(feature = "yaml")]
+                Format::YamlFrontmatter => edit_frontmatter(source, Delimiter::Dash, |body| {
+                    crate::document::format::yaml::set_preserving(body, key, &target)
+                })?,
+                _ => self.format.save(&new_doc)?,
+            })
+        })?;
         self.source = output;
         self.value = new_doc;
         Ok(())
@@ -343,9 +323,11 @@ impl Document {
     #[cfg(feature = "yaml")]
     fn blank_yaml_document(&self) -> bool {
         match self.format {
-            Format::Yaml => crate::document::format::yaml::is_blank_document(&self.source),
+            Format::Yaml => crate::document::format::yaml::is_blank_document(
+                crate::document::format::without_bom(&self.source),
+            ),
             Format::YamlFrontmatter => crate::document::format::frontmatter::split(
-                &self.source,
+                crate::document::format::without_bom(&self.source),
                 crate::document::format::frontmatter::Delimiter::Dash,
             )
             .is_ok_and(|parts| crate::document::format::yaml::is_blank_document(parts.frontmatter)),
@@ -357,43 +339,40 @@ impl Document {
     /// The rest of the source document is preserved.
     ///
     /// Only JSON, YAML, and TOML have a source-preserving collection editor;
-    /// other formats return [`DocumentError::UnsupportedOperation`].
+    /// other formats return [`DocumentError::UnsupportedOperation`]. When an
+    /// identity is declared for the array, the new element must carry one no
+    /// other element has.
     pub fn add(&mut self, path: &str, item: Value) -> DocumentResult<()> {
-        let addressing = self.addressing();
-        self.add_addressed(path, item, addressing)
+        self.stage_add(path, item)
+            .map_err(|error| error.in_edit(self.format, "add", path))
     }
 
-    /// [`add`](Document::add) with the caller's own addressing. When an identity
-    /// is declared for the array, the new element must carry one no other
-    /// element has.
-    pub fn add_addressed(
-        &mut self,
-        path: &str,
-        item: Value,
-        addressing: Addressing<'_>,
-    ) -> DocumentResult<()> {
+    fn stage_add(&mut self, path: &str, item: Value) -> DocumentResult<()> {
         self.ensure_writable("add")?;
+        let addressing = self.addressing();
         let segments = crate::document::parse_path(path)?;
-        let target = crate::document::get_path_ref(&self.value, path, addressing)?;
+        let located = crate::document::locate(&self.value, path, addressing)?;
+        let target = located.value;
         let Value::Array(items) = target else {
-            return Err(DocumentError::NotContainer {
+            return Err(DocumentError::TypeMismatch {
                 path: path.to_string(),
+                expected: "array".to_string(),
                 got: target.kind_name().to_string(),
             });
         };
-        if let Some(identity) = addressing.identity_at(&segments) {
-            let identifiers = crate::document::identifiers(items, identity.field, path)?;
-            let Some(new) = item.get(identity.field).and_then(Value::as_str) else {
+        if let Some(identity) = addressing.identity_at(&segments, &located.steps) {
+            let identifiers = crate::document::identifiers(items, &identity.field, path)?;
+            let Some(new) = crate::document::identity::identifier(&item, &identity.field) else {
                 return Err(DocumentError::IdentityInvalid {
                     at: path.to_string(),
-                    field: identity.field.to_string(),
+                    field: identity.field.clone(),
                     index: items.len(),
                 });
             };
             if identifiers.contains(&new) {
                 return Err(DocumentError::IdentityExists {
                     at: path.to_string(),
-                    identifier: new.to_string(),
+                    identifier: new.into_owned(),
                 });
             }
         }
@@ -409,40 +388,36 @@ impl Document {
         // editor. A build with only JSON has none left to catch, which makes it
         // unreachable there and reachable everywhere else — the arm stays.
         #[allow(unreachable_patterns)]
-        let output: String = match self.format {
-            Format::Json => crate::document::format::json::append_array_item_preserving(
-                &self.source,
-                key,
-                &item,
-            )?,
-            #[cfg(feature = "toml")]
-            Format::Toml => crate::document::format::toml::append_array_item_preserving(
-                &self.source,
-                key,
-                &item,
-            )?,
-            #[cfg(feature = "toml")]
-            Format::TomlFrontmatter => edit_frontmatter(&self.source, Delimiter::Plus, |body| {
-                crate::document::format::toml::append_array_item_preserving(body, key, &item)
-            })?,
-            #[cfg(feature = "yaml")]
-            Format::Yaml => crate::document::format::yaml::append_array_item_preserving(
-                &self.source,
-                key,
-                &item,
-            )?,
-            #[cfg(feature = "yaml")]
-            Format::YamlFrontmatter => edit_frontmatter(&self.source, Delimiter::Dash, |body| {
-                crate::document::format::yaml::append_array_item_preserving(body, key, &item)
-            })?,
-            _ => {
-                return Err(DocumentError::UnsupportedOperation {
-                    format: self.format.name().to_string(),
-                    operation: "add".to_string(),
-                    detail: "this format has no source-preserving collection editor".to_string(),
-                });
-            }
-        };
+        let output = edit_text(&self.source, |source| {
+            Ok(match self.format {
+                Format::Json => {
+                    crate::document::format::json::append_array_item_preserving(source, key, &item)?
+                }
+                #[cfg(feature = "toml")]
+                Format::Toml => {
+                    crate::document::format::toml::append_array_item_preserving(source, key, &item)?
+                }
+                #[cfg(feature = "toml")]
+                Format::TomlFrontmatter => edit_frontmatter(source, Delimiter::Plus, |body| {
+                    crate::document::format::toml::append_array_item_preserving(body, key, &item)
+                })?,
+                #[cfg(feature = "yaml")]
+                Format::Yaml => {
+                    crate::document::format::yaml::append_array_item_preserving(source, key, &item)?
+                }
+                #[cfg(feature = "yaml")]
+                Format::YamlFrontmatter => edit_frontmatter(source, Delimiter::Dash, |body| {
+                    crate::document::format::yaml::append_array_item_preserving(body, key, &item)
+                })?,
+                _ => {
+                    return Err(DocumentError::unsupported(
+                        self.format.cli_name(),
+                        "add",
+                        "this format has no source-preserving collection editor",
+                    ));
+                }
+            })
+        })?;
         self.source = output;
         self.value = value;
         Ok(())
@@ -458,17 +433,13 @@ impl Document {
     /// Structural failures — a path through a scalar, a broken identity — stay
     /// errors, and a read-only format is refused before either answer.
     pub fn unset(&mut self, path: &str) -> DocumentResult<bool> {
-        let addressing = self.addressing();
-        self.unset_addressed(path, addressing)
+        self.stage_unset(path)
+            .map_err(|error| error.in_edit(self.format, "unset", path))
     }
 
-    /// [`unset`](Document::unset) with the caller's own addressing.
-    pub fn unset_addressed(
-        &mut self,
-        path: &str,
-        addressing: Addressing<'_>,
-    ) -> DocumentResult<bool> {
+    fn stage_unset(&mut self, path: &str) -> DocumentResult<bool> {
         self.ensure_writable("unset")?;
+        let addressing = self.addressing();
         let mut value = self.value.clone();
         match crate::document::unset_path(&mut value, path, addressing) {
             Ok(()) => {}
@@ -478,26 +449,28 @@ impl Document {
         crate::document::check_identities(&value, addressing)?;
         let key = &crate::document::resolve_path(&self.value, path, addressing)?;
         #[allow(unreachable_patterns)]
-        let output = match self.format {
-            Format::Json => crate::document::format::json::unset_preserving(&self.source, key)?,
-            #[cfg(feature = "toml")]
-            Format::Toml => crate::document::format::toml::unset_preserving(&self.source, key)?,
-            #[cfg(feature = "yaml")]
-            Format::Yaml => crate::document::format::yaml::unset_preserving(&self.source, key)?,
-            #[cfg(feature = "dotenv")]
-            Format::Dotenv => crate::document::format::dotenv::unset_preserving(&self.source, key)?,
-            #[cfg(feature = "ini")]
-            Format::Ini => crate::document::format::ini::unset_preserving(&self.source, key)?,
-            #[cfg(feature = "toml")]
-            Format::TomlFrontmatter => edit_frontmatter(&self.source, Delimiter::Plus, |body| {
-                crate::document::format::toml::unset_preserving(body, key)
-            })?,
-            #[cfg(feature = "yaml")]
-            Format::YamlFrontmatter => edit_frontmatter(&self.source, Delimiter::Dash, |body| {
-                crate::document::format::yaml::unset_preserving(body, key)
-            })?,
-            _ => self.format.save(&value)?,
-        };
+        let output = edit_text(&self.source, |source| {
+            Ok(match self.format {
+                Format::Json => crate::document::format::json::unset_preserving(source, key)?,
+                #[cfg(feature = "toml")]
+                Format::Toml => crate::document::format::toml::unset_preserving(source, key)?,
+                #[cfg(feature = "yaml")]
+                Format::Yaml => crate::document::format::yaml::unset_preserving(source, key)?,
+                #[cfg(feature = "dotenv")]
+                Format::Dotenv => crate::document::format::dotenv::unset_preserving(source, key)?,
+                #[cfg(feature = "ini")]
+                Format::Ini => crate::document::format::ini::unset_preserving(source, key)?,
+                #[cfg(feature = "toml")]
+                Format::TomlFrontmatter => edit_frontmatter(source, Delimiter::Plus, |body| {
+                    crate::document::format::toml::unset_preserving(body, key)
+                })?,
+                #[cfg(feature = "yaml")]
+                Format::YamlFrontmatter => edit_frontmatter(source, Delimiter::Dash, |body| {
+                    crate::document::format::yaml::unset_preserving(body, key)
+                })?,
+                _ => self.format.save(&value)?,
+            })
+        })?;
         self.source = output;
         self.value = value;
         Ok(true)
@@ -510,7 +483,7 @@ impl Document {
         let reparsed = Document::parse(self.source(), format).map_err(|error| {
             DocumentError::WriteWouldCorrupt {
                 format: format.name().into(),
-                detail: error.redacted_message(),
+                detail: error.to_string(),
             }
         })?;
         if !reparsed.value().equivalent(self.value()) {
@@ -566,7 +539,7 @@ mod tests {
         let original = "[db]\nhost=localhost\n";
         let path = dir.path().join("config.ini");
         std::fs::write(&path, original).unwrap();
-        let mut doc = DocumentFile::open(&path, None).unwrap();
+        let mut doc = DocumentFile::open(&path, crate::document::OpenOptions::new()).unwrap();
         doc.source = "[db]\nhost=localhost\n\n[db]\nport=5432\n".into();
 
         let error = doc.save().unwrap_err();

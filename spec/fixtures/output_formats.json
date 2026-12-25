@@ -1,6 +1,36 @@
 [
   {
-    "name": "plain_escapes_terminal_controls",
+    "name": "plain_paths_and_values_keep_the_structure_apart",
+    "description": "A key that is not ASCII letters, digits, `_` and `-` is a JSON string in the path, so a dotted key and a nested one differ. A string is always quoted, so \"5\" and 5 differ, and so do null, \"null\" and an empty string.",
+    "input": {
+      "": 1,
+      "a": {"b": 2, "c.d": {"e": 3}},
+      "a.b": 4,
+      "n": 5,
+      "none": null,
+      "none_text": "null",
+      "nothing": "",
+      "tags": ["a,b", "c", []],
+      "text": "5",
+      "名": true
+    },
+    "expected_json": {
+      "": 1,
+      "a": {"b": 2, "c.d": {"e": 3}},
+      "a.b": 4,
+      "n": 5,
+      "none": null,
+      "none_text": "null",
+      "nothing": "",
+      "tags": ["a,b", "c", []],
+      "text": "5",
+      "名": true
+    },
+    "expected_yaml": "---\n\"\": 1\na:\n  b: 2\n  c.d:\n    e: 3\na.b: 4\nn: 5\nnone: null\nnone_text: \"null\"\nnothing: \"\"\ntags:\n  - \"a,b\"\n  - \"c\"\n  - []\ntext: \"5\"\n\"名\": true",
+    "expected_plain": "\"\"=1 \"a.b\"=4 \"名\"=true a.\"c.d\".e=3 a.b=2 n=5 none=null none_text=\"null\" nothing=\"\" tags=[\"a,b\",\"c\",[]] text=\"5\""
+  },
+  {
+    "name": "plain_strings_escape_as_json_does",
     "input": {
       "k\u001b": "a\u0000\u0007\u001b[31m\u009f\u2029b"
     },
@@ -8,7 +38,7 @@
       "k\u001b": "a\u0000\u0007\u001b[31m\u009f\u2029b"
     },
     "expected_yaml": "---\n\"k\\u001b\": \"a\\0\\u0007\\u001b[31m\\u009f\\u2029b\"",
-    "expected_plain": "\"k\\u{001b}\"=\"a\\u{0000}\\u{0007}\\u{001b}[31m\\u{009f}\\u{2029}b\""
+    "expected_plain": "\"k\\u001b\"=\"a\\u0000\\u0007\\u001b[31m b\""
   },
   {
     "name": "yaml_escapes_non_printable",
@@ -25,10 +55,10 @@
     "input": {"__proto__":{"token_secret":"hidden","keep":"visible"},"constructor":"kept","toString":"also-kept"},
     "expected_json": {"__proto__":{"token_secret":"***","keep":"visible"},"constructor":"kept","toString":"also-kept"},
     "expected_yaml": "---\n__proto__:\n  keep: \"visible\"\n  token_secret: \"***\"\nconstructor: \"kept\"\ntoString: \"also-kept\"",
-    "expected_plain": "__proto__.keep=visible __proto__.token=*** constructor=kept toString=also-kept"
+    "expected_plain": "__proto__.keep=\"visible\" __proto__.token_secret=\"***\" constructor=\"kept\" toString=\"also-kept\""
   },
   {
-    "name": "basic_suffix_formatting_and_redaction",
+    "name": "keys_and_values_are_kept_and_secrets_masked",
     "input": {
       "api_key_secret": "sk-123",
       "created_at_epoch_ms": 1738886400000,
@@ -42,64 +72,10 @@
       "latency_ms": 1280
     },
     "expected_yaml": "---\napi_key_secret: \"***\"\ncreated_at_epoch_ms: 1738886400000\nfile_size_bytes: 5242880\nlatency_ms: 1280",
-    "expected_plain": "api_key=*** created_at=2025-02-07T00:00:00.000Z file_size=5.0MiB latency=1.28s"
+    "expected_plain": "api_key_secret=\"***\" created_at_epoch_ms=1738886400000 file_size_bytes=5242880 latency_ms=1280"
   },
   {
-    "name": "negative_ms_uses_abs_threshold",
-    "input": {
-      "short_ms": -999,
-      "long_ms": -1500
-    },
-    "expected_json": {
-      "short_ms": -999,
-      "long_ms": -1500
-    },
-    "expected_yaml": "---\nlong_ms: -1500\nshort_ms: -999",
-    "expected_plain": "long=-1.5s short=-999ms"
-  },
-  {
-    "name": "collision_reverts_to_original_keys_and_raw_values",
-    "input": {
-      "response_ms": 150,
-      "response_bytes": 1024
-    },
-    "expected_json": {
-      "response_ms": 150,
-      "response_bytes": 1024
-    },
-    "expected_yaml": "---\nresponse_bytes: 1024\nresponse_ms: 150",
-    "expected_plain": "response_bytes=1024 response_ms=150"
-  },
-  {
-    "name": "negative_epoch_and_bytes_formatting",
-    "input": {
-      "created_epoch_ns": "-1",
-      "delta_bytes": -5242880
-    },
-    "expected_json": {
-      "created_epoch_ns": "-1",
-      "delta_bytes": -5242880
-    },
-    "expected_yaml": "---\ncreated_epoch_ns: \"-1\"\ndelta_bytes: -5242880",
-    "expected_plain": "created=1969-12-31T23:59:59.999Z delta_bytes=-5242880"
-  },
-  {
-    "name": "type_fallthrough_keeps_original_keys",
-    "input": {
-      "cpu_percent": true,
-      "size_bytes": "unknown",
-      "ttl_s": "auto"
-    },
-    "expected_json": {
-      "cpu_percent": true,
-      "size_bytes": "unknown",
-      "ttl_s": "auto"
-    },
-    "expected_yaml": "---\ncpu_percent: true\nsize_bytes: \"unknown\"\nttl_s: \"auto\"",
-    "expected_plain": "cpu_percent=true size_bytes=unknown ttl_s=auto"
-  },
-  {
-    "name": "uppercase_suffixes_are_supported",
+    "name": "an_uppercase_secret_suffix_is_masked",
     "input": {
       "API_KEY_SECRET": "sk-123",
       "CACHE_TTL_S": 3600
@@ -109,10 +85,10 @@
       "CACHE_TTL_S": 3600
     },
     "expected_yaml": "---\nAPI_KEY_SECRET: \"***\"\nCACHE_TTL_S: 3600",
-    "expected_plain": "API_KEY=*** CACHE_TTL=3600s"
+    "expected_plain": "API_KEY_SECRET=\"***\" CACHE_TTL_S=3600"
   },
   {
-    "name": "secret_collision_never_leaks",
+    "name": "a_secret_beside_its_unsuffixed_name_is_masked",
     "input": {
       "api_key": "public",
       "api_key_secret": "sk-live-123"
@@ -122,7 +98,7 @@
       "api_key_secret": "***"
     },
     "expected_yaml": "---\napi_key: \"public\"\napi_key_secret: \"***\"",
-    "expected_plain": "api_key=public api_key_secret=***"
+    "expected_plain": "api_key=\"public\" api_key_secret=\"***\""
   },
   {
     "name": "plain_escaping_special_chars",
@@ -133,7 +109,7 @@
       "message": "hello = \"world\" \\ path\nnext\trow"
     },
     "expected_yaml": "---\nmessage: \"hello = \\\"world\\\" \\\\ path\\nnext\\trow\"",
-    "expected_plain": "message=\"hello = \\\"world\\\" \\\\ path\\u{000a}next\\u{0009}row\""
+    "expected_plain": "message=\"hello = \\\"world\\\" \\\\ path\\nnext\\trow\""
   },
   {
     "name": "integral_floats_render_without_trailing_decimal",
@@ -150,66 +126,7 @@
       "balance_msats": 50000.0
     },
     "expected_yaml": "---\nbalance_msats: 50000\ncpu_percent: 95\nreserve_btc: 3\ntimeout_s: 30",
-    "expected_plain": "balance=50000msats cpu=95% reserve_btc=3 timeout=30s"
-  },
-  {
-    "name": "registry_suffix_coverage",
-    "input": {
-      "cached_epoch_s": 0,
-      "cert_days": 365,
-      "invoice_eur_cents": 12345,
-      "pause_ns": 450000,
-      "query_us": 830,
-      "timeout_minutes": 30,
-      "validity_hours": 24
-    },
-    "expected_json": {
-      "cached_epoch_s": 0,
-      "cert_days": 365,
-      "invoice_eur_cents": 12345,
-      "pause_ns": 450000,
-      "query_us": 830,
-      "timeout_minutes": 30,
-      "validity_hours": 24
-    },
-    "expected_yaml": "---\ncached_epoch_s: 0\ncert_days: 365\ninvoice_eur_cents: 12345\npause_ns: 450000\nquery_us: 830\ntimeout_minutes: 30\nvalidity_hours: 24",
-    "expected_plain": "cached=1970-01-01T00:00:00.000Z cert=\"365 days\" invoice=€123.45 pause=450000ns query=830μs timeout=\"30 minutes\" validity=\"24 hours\""
-  },
-  {
-    "name": "integral_floats_satisfy_integer_required_suffixes",
-    "input": {
-      "price_usd_cents": 999.0,
-      "file_size_bytes": 5242880.0,
-      "fee_jpy": 1500.0,
-      "created_at_epoch_ms": 1738886400000.0
-    },
-    "expected_json": {
-      "price_usd_cents": 999.0,
-      "file_size_bytes": 5242880.0,
-      "fee_jpy": 1500.0,
-      "created_at_epoch_ms": 1738886400000.0
-    },
-    "expected_yaml": "---\ncreated_at_epoch_ms: 1738886400000\nfee_jpy: 1500\nfile_size_bytes: 5242880\nprice_usd_cents: 999",
-    "expected_plain": "created_at=2025-02-07T00:00:00.000Z fee=\u00a51,500 file_size=5.0MiB price=$9.99"
-  },
-  {
-    "name": "signed_fiat_amounts_are_formatted",
-    "input": {
-      "adjustment_eur_cents": -850,
-      "chargeback_usd_cents": -499,
-      "correction_thb_cents": -15050,
-      "credit_usd_micro": -170000,
-      "refund_jpy": -1500
-    },
-    "expected_json": {
-      "adjustment_eur_cents": -850,
-      "chargeback_usd_cents": -499,
-      "correction_thb_cents": -15050,
-      "credit_usd_micro": -170000,
-      "refund_jpy": -1500
-    },
-    "expected_yaml": "---\nadjustment_eur_cents: -850\nchargeback_usd_cents: -499\ncorrection_thb_cents: -15050\ncredit_usd_micro: -170000\nrefund_jpy: -1500",
-    "expected_plain": "adjustment=-\u20ac8.50 chargeback=-$4.99 correction=\"-150.50 THB\" credit=\"-0.170000 USD\" refund=-\u00a51,500"
+    "expected_plain": "balance_msats=50000 cpu_percent=95 reserve_btc=3 timeout_s=30"
   },
   {
     "name": "fractional_floats_render_shortest_round_trip",
@@ -222,92 +139,10 @@
       "amount_btc": 0.5
     },
     "expected_yaml": "---\namount_btc: 0.5\nratio_percent: 99.9",
-    "expected_plain": "amount_btc=0.5 ratio=99.9%"
+    "expected_plain": "amount_btc=0.5 ratio_percent=99.9"
   },
   {
-    "name": "bytes_round_half_to_even",
-    "input": {
-      "a_bytes": 1280,
-      "b_bytes": 3328,
-      "c_bytes": 1310720
-    },
-    "expected_json": {
-      "a_bytes": 1280,
-      "b_bytes": 3328,
-      "c_bytes": 1310720
-    },
-    "expected_yaml": "---\na_bytes: 1280\nb_bytes: 3328\nc_bytes: 1310720",
-    "expected_plain": "a=1.2KiB b=3.2KiB c=1.2MiB"
-  },
-  {
-    "name": "strict_string_suffixes_pass_through",
-    "input": {
-      "language_bcp47": "zh-CN",
-      "folder_slug": "Cargo.toml",
-      "timezone_utc_offset": "+08:00"
-    },
-    "expected_json": {
-      "language_bcp47": "zh-CN",
-      "folder_slug": "Cargo.toml",
-      "timezone_utc_offset": "+08:00"
-    },
-    "expected_yaml": "---\nfolder_slug: \"Cargo.toml\"\nlanguage_bcp47: \"zh-CN\"\ntimezone_utc_offset: \"+08:00\"",
-    "expected_plain": "folder_slug=Cargo.toml language_bcp47=zh-CN timezone_utc_offset=+08:00"
-  },
-  {
-    "name": "rfc3339_date_time_are_strict_strings",
-    "input": {
-      "created_at_rfc3339": "2026-06-13T09:30:00+08:00",
-      "invoice_due_rfc3339_date": "2026-06-13",
-      "market_open_rfc3339_time": "09:30:00"
-    },
-    "expected_json": {
-      "created_at_rfc3339": "2026-06-13T09:30:00+08:00",
-      "invoice_due_rfc3339_date": "2026-06-13",
-      "market_open_rfc3339_time": "09:30:00"
-    },
-    "expected_yaml": "---\ncreated_at_rfc3339: \"2026-06-13T09:30:00+08:00\"\ninvoice_due_rfc3339_date: \"2026-06-13\"\nmarket_open_rfc3339_time: \"09:30:00\"",
-    "expected_plain": "created_at=2026-06-13T09:30:00+08:00 invoice_due_rfc3339_date=2026-06-13 market_open_rfc3339_time=09:30:00"
-  },
-  {
-    "name": "rfc3339_date_time_non_strings_pass_through",
-    "input": {
-      "bad_date_rfc3339_date": 20260613,
-      "bad_time_rfc3339_time": false
-    },
-    "expected_json": {
-      "bad_date_rfc3339_date": 20260613,
-      "bad_time_rfc3339_time": false
-    },
-    "expected_yaml": "---\nbad_date_rfc3339_date: 20260613\nbad_time_rfc3339_time: false",
-    "expected_plain": "bad_date_rfc3339_date=20260613 bad_time_rfc3339_time=false"
-  },
-  {
-    "name": "epoch_ns_decimal_string_current_era",
-    "input": {
-      "created_epoch_ns": "1707868800000000000"
-    },
-    "expected_json": {
-      "created_epoch_ns": "1707868800000000000"
-    },
-    "expected_yaml": "---\ncreated_epoch_ns: \"1707868800000000000\"",
-    "expected_plain": "created=2024-02-14T00:00:00.000Z"
-  },
-  {
-    "name": "bitcoin_units_accept_decimal_integer_strings",
-    "input": {
-      "balance_msats": "9007199254740993",
-      "withdrawn_sats": "9007199254740993"
-    },
-    "expected_json": {
-      "balance_msats": "9007199254740993",
-      "withdrawn_sats": "9007199254740993"
-    },
-    "expected_yaml": "---\nbalance_msats: \"9007199254740993\"\nwithdrawn_sats: \"9007199254740993\"",
-    "expected_plain": "balance=9007199254740993msats withdrawn=9007199254740993sats"
-  },
-  {
-    "name": "container_secret_collision_never_leaks",
+    "name": "a_secret_container_is_masked_whole",
     "input": {
       "creds_secret": {
         "inner": "sk-OBJ-SECRET"
@@ -319,7 +154,7 @@
       "creds": "plain"
     },
     "expected_yaml": "---\ncreds: \"plain\"\ncreds_secret: \"***\"",
-    "expected_plain": "creds=plain creds_secret=***"
+    "expected_plain": "creds=\"plain\" creds_secret=\"***\""
   },
   {
     "name": "plain_array_objects_use_canonical_json",
@@ -344,7 +179,7 @@
       ]
     },
     "expected_yaml": "---\nitems:\n  -\n    a: 1\n  -\n    b_secret: \"***\"",
-    "expected_plain": "items=\"{\\\"a\\\":1},{\\\"b_secret\\\":\\\"***\\\"}\""
+    "expected_plain": "items=[{\"a\":1},{\"b_secret\":\"***\"}]"
   },
   {
     "name": "float_exponent_rendering",
@@ -355,7 +190,7 @@
       "small_percent": 1e-07
     },
     "expected_yaml": "---\nsmall_percent: 1e-7",
-    "expected_plain": "small=1e-7%"
+    "expected_plain": "small_percent=1e-7"
   },
   {
     "name": "native_float_notation_has_one_threshold",
@@ -380,19 +215,6 @@
     "expected_plain": "a=1234567.5 b=0.000015 c=0.000001 d=-2.5e-9 e=1.5e-22 f=123456.789"
   },
   {
-    "name": "out_of_range_epoch_falls_through",
-    "input": {
-      "created_at_epoch_ms": 253402300800000,
-      "ok_epoch_ms": 253402300799999
-    },
-    "expected_json": {
-      "created_at_epoch_ms": 253402300800000,
-      "ok_epoch_ms": 253402300799999
-    },
-    "expected_yaml": "---\ncreated_at_epoch_ms: 253402300800000\nok_epoch_ms: 253402300799999",
-    "expected_plain": "created_at_epoch_ms=253402300800000 ok=9999-12-31T23:59:59.999Z"
-  },
-  {
     "name": "dangerous_keys_are_escaped",
     "input": {
       "k\nadmin: true\nx": "v",
@@ -405,49 +227,27 @@
       "eq=key": "b"
     },
     "expected_yaml": "---\n\"eq=key\": \"b\"\n\"k\\nadmin: true\\nx\": \"v\"\n\"sp ace\": \"a\"",
-    "expected_plain": "\"eq=key\"=b \"k\\u{000a}admin: true\\u{000a}x\"=v \"sp ace\"=a"
+    "expected_plain": "\"eq=key\"=\"b\" \"k\\nadmin: true\\nx\"=\"v\" \"sp ace\"=\"a\""
   },
   {
-    "name": "generic_cents_requires_currency_code",
+    "name": "suffixes_match_in_every_name_style",
     "input": {
-      "fare_thb_cents": 15050,
-      "total_amount_cents": 15050
+      "apiKeySecret": "sk-1",
+      "api-key-secret": "sk-2",
+      "databaseUrl": "postgres://u:pw@h/db",
+      "timeoutMs": 1500
     },
     "expected_json": {
-      "fare_thb_cents": 15050,
-      "total_amount_cents": 15050
+      "apiKeySecret": "***",
+      "api-key-secret": "***",
+      "databaseUrl": "postgres://u:***@h/db",
+      "timeoutMs": 1500
     },
-    "expected_yaml": "---\nfare_thb_cents: 15050\ntotal_amount_cents: 15050",
-    "expected_plain": "fare=\"150.50 THB\" total_amount_cents=15050"
+    "expected_yaml": "---\napi-key-secret: \"***\"\napiKeySecret: \"***\"\ndatabaseUrl: \"postgres://u:***@h/db\"\ntimeoutMs: 1500",
+    "expected_plain": "api-key-secret=\"***\" apiKeySecret=\"***\" databaseUrl=\"postgres://u:***@h/db\" timeoutMs=1500"
   },
   {
-    "name": "currency_micro",
-    "input": {
-      "cost_usd_micro": 170000,
-      "price_cny_micro": 5000000
-    },
-    "expected_json": {
-      "cost_usd_micro": 170000,
-      "price_cny_micro": 5000000
-    },
-    "expected_yaml": "---\ncost_usd_micro: 170000\nprice_cny_micro: 5000000",
-    "expected_plain": "cost=\"0.170000 USD\" price=\"5.000000 CNY\""
-  },
-  {
-    "name": "generic_micro_requires_currency_code",
-    "input": {
-      "fare_thb_micro": 15050,
-      "total_amount_micro": 15050
-    },
-    "expected_json": {
-      "fare_thb_micro": 15050,
-      "total_amount_micro": 15050
-    },
-    "expected_yaml": "---\nfare_thb_micro: 15050\ntotal_amount_micro: 15050",
-    "expected_plain": "fare=\"0.015050 THB\" total_amount_micro=15050"
-  },
-  {
-    "name": "plain_quotes_vt_ff_nbsp",
+    "name": "plain_escapes_vt_and_ff_and_keeps_nbsp",
     "input": {
       "form_feed": "a\fb",
       "nbsp": "a\u00a0b",
@@ -459,7 +259,7 @@
       "vertical_tab": "a\u000bb"
     },
     "expected_yaml": "---\nform_feed: \"a\\fb\"\nnbsp: \"a\u00a0b\"\nvertical_tab: \"a\\vb\"",
-    "expected_plain": "form_feed=\"a\\u{000c}b\" nbsp=\"a\u00a0b\" vertical_tab=\"a\\u{000b}b\""
+    "expected_plain": "form_feed=\"a\\fb\" nbsp=\"a b\" vertical_tab=\"a\\u000bb\""
   },
   {
     "name": "url_params_redacted_not_reformatted",
@@ -472,14 +272,14 @@
       "endpoint_url": "https://h/api?timeout_ms=5000&size_bytes=1048576&token_secret=***&page=2"
     },
     "expected_yaml": "---\nendpoint_url: \"https://h/api?timeout_ms=5000&size_bytes=1048576&token_secret=***&page=2\"\nlatency_ms: 1280",
-    "expected_plain": "endpoint_url=\"https://h/api?timeout_ms=5000&size_bytes=1048576&token_secret=***&page=2\" latency=1.28s"
+    "expected_plain": "endpoint_url=\"https://h/api?timeout_ms=5000&size_bytes=1048576&token_secret=***&page=2\" latency_ms=1280"
   },
   {
     "name": "plain_top_level_string_is_not_empty",
     "input": "hello",
     "expected_json": "hello",
     "expected_yaml": "---\n\"hello\"",
-    "expected_plain": "hello"
+    "expected_plain": "\"hello\""
   },
   {
     "name": "plain_top_level_null_is_not_empty",
@@ -512,8 +312,22 @@
     "name": "plain_top_level_empty_object_is_explicit",
     "input": {},
     "expected_json": {},
-    "expected_yaml": "---",
+    "expected_yaml": "---\n{}",
     "expected_plain": "{}"
+  },
+  {
+    "name": "yaml_top_level_empty_array_is_explicit",
+    "input": [],
+    "expected_json": [],
+    "expected_yaml": "---\n[]",
+    "expected_plain": "[]"
+  },
+  {
+    "name": "yaml_hexadecimal_and_octal_keys_are_quoted",
+    "input": {"0xFF": 1, "0o17": 2, "0o9": 3, "0xg": 4, "0x": 5, "+0x1": 6},
+    "expected_json": {"0xFF": 1, "0o17": 2, "0o9": 3, "0xg": 4, "0x": 5, "+0x1": 6},
+    "expected_yaml": "---\n\"+0x1\": 6\n\"0o17\": 2\n0o9: 3\n0x: 5\n\"0xFF\": 1\n0xg: 4",
+    "expected_plain": "\"+0x1\"=6 0o17=2 0o9=3 0x=5 0xFF=1 0xg=4"
   },
   {
     "name": "yaml_c0_controls_are_escaped",
@@ -538,10 +352,10 @@
       "true": "boolean"
     },
     "expected_yaml": "---\n\"123\": \"number\"\n\"null\": \"null\"\n\"true\": \"boolean\"",
-    "expected_plain": "123=number null=null true=boolean"
+    "expected_plain": "123=\"number\" null=\"null\" true=\"boolean\""
   },
   {
-    "name": "plain_quotes_explicit_whitespace_set",
+    "name": "plain_keeps_unicode_whitespace_as_json_does",
     "input": {
       "ideographic_space": "a\u3000b",
       "nel": "a\u0085b",
@@ -557,7 +371,7 @@
       "unit_separator": "a\u001fb"
     },
     "expected_yaml": "---\nbom: \"a\ufeffb\"\nideographic_space: \"a\u3000b\"\nline_separator: \"a\\u2028b\"\nnel: \"a\\u0085b\"\nunit_separator: \"a\\u001fb\"",
-    "expected_plain": "bom=a\ufeffb ideographic_space=a\u3000b line_separator=\"a\\u{2028}b\" nel=\"a\\u{0085}b\" unit_separator=\"a\\u{001f}b\""
+    "expected_plain": "bom=\"a﻿b\" ideographic_space=\"a　b\" line_separator=\"a b\" nel=\"ab\" unit_separator=\"a\\u001fb\""
   },
   {
     "name": "yaml_numeric_key_grammar",
@@ -593,8 +407,8 @@
       "1e9999": "value",
       "--inf": "value"
     },
-    "expected_yaml": "---\n\"+infinity\": \"value\"\n--inf: \"value\"\n\"-inf\": \"value\"\n\".1\": \"value\"\n0b1: \"value\"\n0x1f: \"value\"\n0x1p-2: \"value\"\n\"1.\": \"value\"\n1_0: \"value\"\n1e: \"value\"\n\"1e3\": \"value\"\n\"1e9999\": \"value\"\n\"inf\": \"value\"\n\"nan\": \"value\"",
-    "expected_plain": "+infinity=value --inf=value -inf=value .1=value 0b1=value 0x1f=value 0x1p-2=value 1.=value 1_0=value 1e=value 1e3=value 1e9999=value inf=value nan=value"
+    "expected_yaml": "---\n\"+infinity\": \"value\"\n--inf: \"value\"\n\"-inf\": \"value\"\n\".1\": \"value\"\n0b1: \"value\"\n\"0x1f\": \"value\"\n0x1p-2: \"value\"\n\"1.\": \"value\"\n1_0: \"value\"\n1e: \"value\"\n\"1e3\": \"value\"\n\"1e9999\": \"value\"\n\"inf\": \"value\"\n\"nan\": \"value\"",
+    "expected_plain": "\"+infinity\"=\"value\" \".1\"=\"value\" \"1.\"=\"value\" --inf=\"value\" -inf=\"value\" 0b1=\"value\" 0x1f=\"value\" 0x1p-2=\"value\" 1_0=\"value\" 1e=\"value\" 1e3=\"value\" 1e9999=\"value\" inf=\"value\" nan=\"value\""
   },
   {
     "name": "html_significant_characters_stay_literal",
@@ -610,7 +424,7 @@
     },
     "expected_json_text": "{\"l\":[{\"k\":\"x&y\u2028\"}],\"s\":\"a\u2028b\u2029c\",\"url\":\"https://example.test/a?b=1&c=<2>\"}",
     "expected_yaml": "---\nl:\n  -\n    k: \"x&y\\u2028\"\ns: \"a\\u2028b\\u2029c\"\nurl: \"https://example.test/a?b=1&c=<2>\"",
-    "expected_plain": "l=\"{\\\"k\\\":\\\"x&y\\u{2028}\\\"}\" s=\"a\\u{2028}b\\u{2029}c\" url=\"https://example.test/a?b=1&c=<2>\""
+    "expected_plain": "l=[{\"k\":\"x&y \"}] s=\"a b c\" url=\"https://example.test/a?b=1&c=<2>\""
   },
   {
     "name": "native_numbers_nested_in_plain_arrays_use_the_canonical_number_form",
@@ -652,7 +466,7 @@
       ]
     },
     "expected_yaml": "---\nm:\n  -\n    - 100000\n    - 1\n    - 0.000001\n    - 10000000000000000\n    - -0\no:\n  -\n    a: 6.022e+23\n    b: 1\n    c: 1e-7",
-    "expected_plain": "m=[100000,1,0.000001,10000000000000000,-0] o=\"{\\\"a\\\":6.022e+23,\\\"b\\\":1,\\\"c\\\":1e-7}\""
+    "expected_plain": "m=[[100000,1,0.000001,10000000000000000,-0]] o=[{\"a\":6.022e+23,\"b\":1,\"c\":1e-7}]"
   },
   {
     "name": "native_integral_floats_beyond_2_53_render_like_any_float",
@@ -676,11 +490,11 @@
       "small": -1e+21
     },
     "expected_yaml": "---\nbig: 1e+21\nedge: 9007199254740992\nlist:\n  - 1e+21\n  - -1e+21\nsmall: -1e+21",
-    "expected_plain": "big=1e+21 edge=9007199254740992 list=1e+21,-1e+21 small=-1e+21"
+    "expected_plain": "big=1e+21 edge=9007199254740992 list=[1e+21,-1e+21] small=-1e+21"
   },
   {
-    "name": "native_integral_floats_take_their_shortest_spelling_on_integer_suffixes",
-    "description": "Integer-required suffixes read a native float through its shortest decimal spelling, the text the canonical number form prints, not its exact binary value. 2^60 as a float64 is spelled 1.152921504606847e+18, so it counts as 1152921504606847000 in every SDK, exactly as a decoded literal of that spelling does.",
+    "name": "native_integral_floats_take_their_shortest_spelling",
+    "description": "A native float renders through its shortest decimal spelling, not its exact binary value. 2^60 as a float64 is spelled 1.152921504606847e+18, so it reads 1152921504606847000 in every SDK, exactly as a decoded literal of that spelling does.",
     "input": {
       "fee_jpy": 1.152921504606847e+18,
       "price_usd_cents": 1.152921504606847e+18,
@@ -692,34 +506,6 @@
       "size_bytes": 1.152921504606847e+18
     },
     "expected_yaml": "---\nfee_jpy: 1152921504606847000\nprice_usd_cents: 1152921504606847000\nsize_bytes: 1152921504606847000",
-    "expected_plain": "fee=¥1,152,921,504,606,847,000 price=$11529215046068470.00 size=1048576.0TiB"
-  },
-  {
-    "name": "ms_seconds_round_exact_ties_half_to_even",
-    "input": {
-      "a_ms": 1062.5,
-      "b_ms": -3312.5
-    },
-    "expected_json": {
-      "a_ms": 1062.5,
-      "b_ms": -3312.5
-    },
-    "expected_yaml": "---\na_ms: 1062.5\nb_ms: -3312.5",
-    "expected_plain": "a=1.062s b=-3.312s"
-  },
-  {
-    "name": "integer_suffixes_require_ascii_digit_strings",
-    "input": {
-      "a_sats": "１２",
-      "b_msats": "١٢",
-      "c_epoch_ns": "١"
-    },
-    "expected_json": {
-      "a_sats": "１２",
-      "b_msats": "١٢",
-      "c_epoch_ns": "١"
-    },
-    "expected_yaml": "---\na_sats: \"１２\"\nb_msats: \"١٢\"\nc_epoch_ns: \"١\"",
-    "expected_plain": "a_sats=１２ b_msats=١٢ c_epoch_ns=١"
+    "expected_plain": "fee_jpy=1152921504606847000 price_usd_cents=1152921504606847000 size_bytes=1152921504606847000"
   }
 ]

@@ -1,4 +1,4 @@
-use agent_first_data::{OutputFormat, OutputOptions, PlainStyle, redacted_value, render};
+use agent_first_data::{OutputFormat, Redactor, redacted_value, render};
 use serde_json::{Value, json};
 use std::hint::black_box;
 use std::io::{self, Write};
@@ -89,31 +89,16 @@ fn run_case(
 }
 
 fn bench_json(value: &Value) -> usize {
-    render(
-        black_box(value),
-        OutputFormat::Json,
-        &OutputOptions::default(),
-    )
-    .len()
+    render(black_box(value), OutputFormat::Json, &Redactor::new()).len()
 }
 
 #[cfg(feature = "yaml")]
 fn bench_yaml(value: &Value) -> usize {
-    render(
-        black_box(value),
-        OutputFormat::Yaml,
-        &OutputOptions::default(),
-    )
-    .len()
+    render(black_box(value), OutputFormat::Yaml, &Redactor::new()).len()
 }
 
 fn bench_plain(value: &Value) -> usize {
-    render(
-        black_box(value),
-        OutputFormat::Plain,
-        &OutputOptions::default(),
-    )
-    .len()
+    render(black_box(value), OutputFormat::Plain, &Redactor::new()).len()
 }
 
 fn bench_redaction(value: &Value) -> usize {
@@ -145,15 +130,12 @@ fn build_input(size: InputSize) -> Value {
         })
         .collect::<Vec<_>>();
 
-    let output_options = OutputOptions {
-        redaction: Default::default(),
-        style: PlainStyle::Readable,
-    };
+    let redactor = Redactor::new();
 
     json!({
         "dataset": size.name,
         "rows": rows,
-        "output_options_debug": format!("{output_options:?}"),
+        "redactor_debug": format!("{redactor:?}"),
         "root_secret": "bench-root-secret"
     })
 }

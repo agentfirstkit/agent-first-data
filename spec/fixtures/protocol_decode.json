@@ -20,24 +20,71 @@
     "valid": false
   },
   {
-    "name": "base_result_without_trace",
+    "name": "unknown_top_level_fields_are_ignored",
+    "description": "An envelope can gain a field without breaking its readers. Validation, the producer's contract, still refuses it.",
+    "input_line": "{\"kind\":\"result\",\"result\":{\"a\":1},\"later\":{\"kind\":\"error\"},\"error\":7}",
+    "valid": true,
+    "expected_result_json": "{\"a\":1}"
+  },
+  {
+    "name": "unknown_kind_is_invalid",
+    "input_line": "{\"kind\":\"metric\",\"metric\":1}",
+    "valid": false,
+    "violation": [
+      "kind_unsupported",
+      "/kind"
+    ]
+  },
+  {
+    "name": "known_fields_are_still_checked_beside_unknown_ones",
+    "input_line": "{\"kind\":\"result\",\"result\":1,\"trace\":3,\"later\":1}",
+    "valid": false,
+    "violation": [
+      "trace_not_object",
+      "/trace"
+    ]
+  },
+  {
+    "name": "result_without_trace",
     "input_line": "{\"kind\":\"result\",\"result\":{\"a\":1}}",
     "valid": true
   },
   {
-    "name": "base_error_without_retryable",
+    "name": "data_event",
+    "input_line": "{\"kind\":\"data\",\"data\":[1,null],\"trace\":{\"page\":1}}",
+    "valid": true
+  },
+  {
+    "name": "data_without_its_payload",
+    "input_line": "{\"kind\":\"data\",\"result\":1}",
+    "valid": false,
+    "violation": [
+      "payload_missing",
+      "/data"
+    ]
+  },
+  {
+    "name": "error_without_retryable",
     "input_line": "{\"kind\":\"error\",\"error\":{\"code\":\"failed\",\"message\":\"Failed\"}}",
     "valid": true
   },
   {
-    "name": "base_error_with_string_retryable",
+    "name": "error_with_string_retryable",
     "input_line": "{\"kind\":\"error\",\"error\":{\"code\":\"failed\",\"message\":\"Failed\",\"retryable\":\"false\"}}",
-    "valid": false
+    "valid": false,
+    "violation": [
+      "error_retryable_invalid",
+      "/error/retryable"
+    ]
   },
   {
-    "name": "base_error_with_null_retryable",
+    "name": "error_with_null_retryable",
     "input_line": "{\"kind\":\"error\",\"error\":{\"code\":\"failed\",\"message\":\"Failed\",\"retryable\":null}}",
-    "valid": false
+    "valid": false,
+    "violation": [
+      "error_retryable_invalid",
+      "/error/retryable"
+    ]
   },
   {
     "name": "nan_is_not_json",

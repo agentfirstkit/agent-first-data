@@ -1,17 +1,20 @@
 //! One logical value per option: the inputs `object`, `array`, `set`, `add`,
-//! and `emit result` share, and the byte budget everything a call reads from
+//! `edit`, and `emit` share, and the byte budget everything a call reads from
 //! outside argv is charged to.
 
 use crate::document::CommandError;
-use agent_first_data::document::{Value as DocumentValue, ValueType, value_from_type};
-use agent_first_data::{ArgGroup, ArgSpec, CliStop, ResolvedInvocation, ValueSource};
+use agent_first_data::cli::{
+    ArgGroup, ArgSpec, ArgValueType, CliStop, ResolvedInvocation, SourceChannel, ValueSource,
+};
+use agent_first_data::document::{
+    Document, Format as DocumentFormat, Value as DocumentValue, ValueType, value_from_type,
+};
 use std::collections::HashSet;
-use std::path::PathBuf;
+
+/// The most one answer typed at a terminal may be.
+const MAX_PROMPT_BYTES: u64 = 1024 * 1024;
 
 /// The bytes one call may still read.
-/// The most one credential from the environment or a terminal may be.
-const MAX_SECRET_BYTES: u64 = 1024 * 1024;
-
 pub(crate) struct Budget {
     remaining: u64,
 }
@@ -33,13 +36,19 @@ impl Budget {
 /// Which spellings of an item a command opens.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Channels {
-    /// Literals, files, and inherited descriptors.
+    /// Literals, files, inherited descriptors, and environment variables.
     Open,
-    /// Also the protected sources, which only an in-place assignment takes.
-    Protected,
+    /// Also the prompt, for a value that lands under a name, which is what
+    /// says it is a secret.
+    Named,
+    /// [`Self::Open`] without the bare TEXT, for a command whose own
+    /// positionals it would be taken for.
+    Typed,
+    /// [`Self::Named`] without the bare TEXT, for the same reason.
+    Assigned,
 }
 
-const OPEN: [&str; 7] = [
+const OPEN: [&str; 9] = [
     "item",
     "text",
     "json",
@@ -47,15 +56,30 @@ const OPEN: [&str; 7] = [
     "json_file",
     "text_fd",
     "json_fd",
+    "text_env",
+    "json_env",
 ];
-const PROTECTED: [&str; 2] = ["text_env", "text_prompt"];
+const PROMPT: &str = "text_prompt";
 
 fn ids(channels: Channels) -> Vec<&'static str> {
     let mut ids = OPEN.to_vec();
-    if channels == Channels::Protected {
-        ids.extend(PROTECTED);
+    if !channels.bare() {
+        ids.retain(|id| *id != "item");
+    }
+    if channels.prompt() {
+        ids.push(PROMPT);
     }
     ids
+}
+
+impl Channels {
+    fn bare(self) -> bool {
+        matches!(self, Self::Open | Self::Named)
+    }
+
+    fn prompt(self) -> bool {
+        matches!(self, Self::Named | Self::Assigned)
+    }
 }
 
 /// The argument ids of an item, for a combination's group.
@@ -65,30 +89,50 @@ pub(crate) fn group(channels: Channels) -> ArgGroup {
 
 /// The arguments that spell one item; the bare TEXT is positional `position`.
 pub(crate) fn args(position: usize, channels: Channels, repeatable: bool) -> Vec<ArgSpec> {
-    let mut args = vec![
-        ArgSpec::positional("item", position, "TEXT").about("A string, taken as written"),
-        ArgSpec::option("--text", "TEXT").about("A string, stating the type"),
-        ArgSpec::option_json("--json", "JSON").about("One JSON value"),
-        ArgSpec::option("--text-file", "FILE").about("A string from a file, or - for stdin"),
-        ArgSpec::option("--json-file", "FILE").about("One JSON value from a file, or - for stdin"),
-        ArgSpec::option_i64("--text-fd", "N")
-            .range(3, i64::from(i32::MAX))
-            .about("A string from an inherited descriptor"),
-        ArgSpec::option_i64("--json-fd", "N")
-            .range(3, i64::from(i32::MAX))
-            .about("One JSON value from an inherited descriptor"),
-    ];
-    if channels == Channels::Protected {
+    let mut args = Vec::new();
+    if channels.bare() {
         args.push(
-            ArgSpec::option("--text-env", "NAME")
-                .about("A secret string from an environment variable"),
+            ArgSpec::positional("item", position, "TEXT").about("A string, taken as written"),
         );
+    }
+    args.extend([
+        ArgSpec::option("--text", "TEXT").about("A string, stating the type"),
+        ArgSpec::option("--json", "JSON")
+            .json()
+            .about("One JSON value"),
+        ArgSpec::option("--text-file", "FILE")
+            .nonempty()
+            .about("A string from a file, or - for stdin"),
+        ArgSpec::option("--json-file", "FILE")
+            .nonempty()
+            .about("One JSON value from a file, or - for stdin"),
+        ArgSpec::option("--text-fd", "N")
+            .integer_in(3..=i64::from(i32::MAX))
+            .about("A string from an inherited descriptor"),
+        ArgSpec::option("--json-fd", "N")
+            .integer_in(3..=i64::from(i32::MAX))
+            .about("One JSON value from an inherited descriptor"),
+        ArgSpec::option("--text-env", "VAR")
+            .nonempty()
+            .about("A string from an environment variable"),
+        ArgSpec::option("--json-env", "VAR")
+            .nonempty()
+            .about("One JSON value from an environment variable"),
+    ]);
+    if channels.prompt() {
         args.push(
             ArgSpec::flag("--text-prompt").about("A secret string asked for on the terminal"),
         );
     }
     if repeatable {
-        args = args.into_iter().map(ArgSpec::repeatable).collect();
+        args = args
+            .into_iter()
+            .map(|arg| match arg.value_type {
+                // A flag holds no list, so it is given at most once.
+                ArgValueType::Flag => arg,
+                _ => arg.repeatable(),
+            })
+            .collect();
     }
     args
 }
@@ -111,12 +155,13 @@ impl Input {
         !matches!(self, Self::Source { .. })
     }
 
-    /// Whether the value comes from a channel that only carries secrets.
-    pub(crate) fn is_protected_source(&self) -> bool {
+    /// Whether the value is asked for without echo, which only a secret
+    /// justifies.
+    pub(crate) fn is_prompt(&self) -> bool {
         matches!(
             self,
             Self::Source {
-                source: ValueSource::Env(_) | ValueSource::Prompt,
+                source: ValueSource::Prompt,
                 ..
             }
         )
@@ -136,36 +181,38 @@ impl Input {
             Self::Json(value) => return Ok(value),
             Self::Source { source, json } => (source, json),
         };
-        let failed = |error: agent_first_data::SourceError| CommandError::Runtime {
-            // Over budget is one fact, whether a document or a value hit it.
-            code: match error.code() {
-                "value_source_too_large" => "document_too_large",
-                code => code,
-            },
-            message: format!("{}: {error}", source.describe()),
-        };
-        // A protected source also keeps the narrower credential bound.
         let limit = match source {
-            ValueSource::Env(_) | ValueSource::Prompt => budget.remaining().min(MAX_SECRET_BYTES),
+            ValueSource::Prompt => budget.remaining().min(MAX_PROMPT_BYTES),
             _ => budget.remaining(),
         };
-        let text = source.read_capped(limit).map_err(failed)?;
-        budget.charge(text.len());
         if !json {
+            // What the value's name declares is judged where it is known.
+            let text = source.read_capped("text", limit)?;
+            budget.charge(text.len());
             return Ok(DocumentValue::String(text));
         }
-        value_from_type(ValueType::Json, Some(&text)).map_err(|_| {
-            // The parser's own words would quote the input.
-            CommandError::Runtime {
-                code: "document_parse_failed",
-                message: format!("{} is not one valid JSON value", source.describe()),
-            }
-        })
+        let bytes = source.read_bytes_capped(limit)?;
+        budget.charge(bytes.len());
+        match Document::from_bytes(bytes, DocumentFormat::Json, &source.describe()) {
+            Ok(document) => Ok(document.value().clone()),
+            Err(error) => Err(CommandError::Value {
+                source,
+                error: Box::new(error),
+            }),
+        }
     }
 }
 
+/// The hint of what the registry has judged already, so that no call gets here.
+const HELP: &str = "run the command with --help";
+
+/// A value the registry requires, found missing.
+pub(crate) fn missing() -> CliStop {
+    refused("one value is required")
+}
+
 fn refused(message: impl Into<String>) -> CliStop {
-    CliStop::invalid_argument(&message.into(), "run the command with --help")
+    CliStop::invalid_argument(&message.into(), HELP)
 }
 
 /// Every item of the call in command-line order, each with the `--field` name
@@ -187,24 +234,19 @@ pub(crate) fn bind(
     let mut streams = HashSet::new();
     for occurrence in invocation.occurrences(&wanted)? {
         let text = occurrence.text.unwrap_or_default();
-        let number = occurrence.integer.and_then(|n| i32::try_from(n).ok());
-        let source = |source, json| Input::Source { source, json };
-        let file = |json| -> Result<Input, CliStop> {
-            Ok(match text {
-                "" => return Err(refused("a file path must not be empty")),
-                "-" => source(ValueSource::Stdin, json),
-                path => source(ValueSource::File(PathBuf::from(path)), json),
-            })
-        };
-        let descriptor = |json| {
-            number
-                .map(|number| source(ValueSource::Fd(number), json))
-                .ok_or_else(|| refused("a descriptor must be a number >= 3"))
+        let number = occurrence.integer.map(|number| number.to_string());
+        let source = |channel, json| -> Result<Input, CliStop> {
+            let source = ValueSource::from_channel(channel, number.as_deref().or(Some(text)))
+                .map_err(refused)?;
+            Ok(Input::Source { source, json })
         };
         let input = match occurrence.argument_id {
             "field" => {
                 if !fields.insert(text.to_string()) {
-                    return Err(refused(format!("field `{text}` is given more than once")));
+                    return Err(CliStop::invalid_argument(
+                        &format!("field `{text}` is given more than once"),
+                        "name each field once; for several values, pass an array with --json",
+                    ));
                 }
                 field = Some(text.to_string());
                 continue;
@@ -215,28 +257,22 @@ pub(crate) fn bind(
                 value_from_type(ValueType::Json, Some(text))
                     .map_err(|_| refused("--json must contain valid JSON"))?,
             ),
-            "text_file" => file(false)?,
-            "json_file" => file(true)?,
-            "text_fd" => descriptor(false)?,
-            "json_fd" => descriptor(true)?,
-            "text_env" => {
-                if text.is_empty() || text.contains(['=', '\0']) {
-                    return Err(refused(
-                        "an environment variable name must be nonempty, without `=`",
-                    ));
-                }
-                source(ValueSource::Env(text.to_string()), false)
-            }
-            _ => source(ValueSource::Prompt, false),
+            "text_file" => source(SourceChannel::File, false)?,
+            "json_file" => source(SourceChannel::File, true)?,
+            "text_fd" => source(SourceChannel::Fd, false)?,
+            "json_fd" => source(SourceChannel::Fd, true)?,
+            "text_env" => source(SourceChannel::Env, false)?,
+            "json_env" => source(SourceChannel::Env, true)?,
+            _ => source(SourceChannel::Prompt, false)?,
         };
         if let Input::Source { source, .. } = &input
             && matches!(source, ValueSource::Stdin | ValueSource::Fd(_))
             && !streams.insert(source.describe())
         {
-            return Err(refused(format!(
-                "{} may only be named once",
-                source.describe()
-            )));
+            return Err(CliStop::invalid_argument(
+                &format!("{} may only be named once", source.describe()),
+                "its first reader empties it; read one of the values from somewhere else",
+            ));
         }
         items.push((field.take(), input));
     }

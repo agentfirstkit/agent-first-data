@@ -1,6 +1,6 @@
 //! Source-preserving dotenv backend.
 
-use crate::document::{DocumentError, DocumentResult, Value};
+use crate::document::{DocumentError, DocumentResult, ParseError, Value};
 use std::collections::BTreeMap;
 
 const MAX_DOTENV_VALUE_BYTES: usize = 1024 * 1024;
@@ -36,12 +36,6 @@ pub fn load(content: &str) -> DocumentResult<Value> {
 }
 
 fn parse_semantic(content: &str) -> DocumentResult<Value> {
-    if content.starts_with('\u{feff}') {
-        return Err(DocumentError::SourceRefused {
-            format: "dotenv".to_string(),
-            detail: "line 1, column 1: unexpected UTF-8 byte-order mark (BOM)".to_string(),
-        });
-    }
     let mut values = BTreeMap::new();
 
     for (line_number, raw_line) in logical_lines(content)? {
@@ -149,8 +143,9 @@ fn logical_lines(content: &str) -> DocumentResult<Vec<(usize, &str)>> {
     }
     if quote.is_some() {
         // Reaching end of input inside a quote means the file is malformed.
-        // Reporting zero keys instead let `value --default` hand a caller its
-        // fallback while the real value sat in the file, unread and unmentioned.
+        // Reporting zero keys instead let `value --default-text` hand a caller
+        // its fallback while the real value sat in the file, unread and
+        // unmentioned.
         return Err(parse_error(quote_opened_at, "unterminated quoted value"));
     }
     if start < content.len() || content.is_empty() {
@@ -223,7 +218,7 @@ fn edit_line(content: &str, key: &str, replacement: Option<&str>) -> DocumentRes
             &format!("`{key}` is not a dotenv variable name"),
         ));
     }
-    let document = DotenvDocument::parse(content).map_err(|error| with_path(error, key))?;
+    let document = DotenvDocument::parse(content)?;
     let mut output = String::with_capacity(content.len());
     let found = document.has_key(key);
     for (line_number, line) in logical_lines(content)? {
@@ -284,7 +279,7 @@ fn edit_line(content: &str, key: &str, replacement: Option<&str>) -> DocumentRes
             return Ok(output);
         }
         return Err(DocumentError::PathNotFound {
-            path: key.to_string(),
+            path: crate::document::join_path(&[key]),
         });
     }
     Ok(output)
@@ -330,11 +325,7 @@ fn encode_value(value: &str) -> String {
 }
 
 fn unsupported(operation: &str, detail: &str) -> DocumentError {
-    DocumentError::UnsupportedOperation {
-        format: "dotenv".to_string(),
-        operation: operation.to_string(),
-        detail: detail.to_string(),
-    }
+    DocumentError::unsupported("dotenv", operation, detail)
 }
 
 fn valid_key(key: &str) -> bool {
@@ -451,21 +442,10 @@ fn parse_unquoted(input: &str) -> DocumentResult<String> {
     Ok(output.trim_end().to_string())
 }
 
-fn parse_error(line_number: usize, detail: &str) -> DocumentError {
-    DocumentError::ParseError {
-        format: "dotenv".to_string(),
-        detail: format!("line {line_number}: {detail}"),
-    }
-}
-
-fn with_path(error: DocumentError, path: &str) -> DocumentError {
-    match error {
-        DocumentError::ParseError { format, detail } => DocumentError::ParseError {
-            format,
-            detail: format!("path `{path}`: {detail}"),
-        },
-        other => other,
-    }
+fn parse_error(line_number: usize, reason: &str) -> DocumentError {
+    ParseError::stated("dotenv", reason)
+        .at_line(line_number)
+        .into()
 }
 
 #[cfg(test)]
@@ -477,7 +457,7 @@ mod tests {
         // The apostrophe in "isn't" follows an `=` earlier on the same comment
         // line. Treating it as an opening quote consumed every later line, so
         // the file parsed to zero keys and reported success — a caller using
-        // `--default` got its fallback while the real value sat in the file.
+        // `--default-text` got its fallback while the real value sat in the file.
         let source =
             "# set KEY=value if it isn't already there\nAPI_HOST=example.com\nAPI_PORT=8080\n";
         let Value::Object(values) = load(source).unwrap() else {

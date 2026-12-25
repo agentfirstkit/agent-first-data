@@ -1,12 +1,12 @@
 #!/bin/bash
-# Keep `cli-spec-v1.schema.json` in step with the Rust types it describes.
+# Keep `cli-spec-v2.schema.json` in step with the Rust types it describes.
 #
-# `cli-spec-v1` is published as a machine-readable contract, and every object in
+# `cli-spec-v2` is published as a machine-readable contract, and every object in
 # it is `additionalProperties: false`. That makes the schema strict in one
 # direction only: adding a field to the Rust structs does not fail any build, it
 # just quietly produces documents that no longer validate against their own
-# published schema. That is precisely how `display_name`, `build`, and
-# `sensitive` drifted out of sync.
+# published schema. That is precisely how `display_name` and `build` drifted out
+# of sync.
 #
 # So this gate compares, field by field, the serde field names of the four
 # serializable spec types against the schema locations that describe them, in
@@ -26,7 +26,7 @@ afdata_args_begin "validate_cli_spec_schema.sh [OPTIONS]"
 afdata_args_parse "$@"
 
 SPEC_RS="$ROOTPATH/rust/src/cli_spec/spec.rs"
-SCHEMA="$ROOTPATH/spec/cli-spec-v1.schema.json"
+SCHEMA="$ROOTPATH/spec/cli-spec-v2.schema.json"
 
 # Rust struct, then the path of the schema object describing its fields.
 STRUCTS=(CliSpec CommandSpec ArgSpec Combination)
@@ -39,17 +39,23 @@ SCHEMA_PATHS=(
   '/$defs/combination/properties'
 )
 
-# The `pub name:` fields of one struct, one per line. The body runs from the
-# struct's opening line to the first line that starts with `}`.
+# The serialized names of one struct's `pub name:` fields, one per line: the
+# `#[serde(rename = "...")]` above a field when it has one, else the field's own
+# name. The body runs from the struct's opening line to the first line that
+# starts with `}`.
 rust_fields() {
   awk -v header="pub struct $1 {" '
     $0 == header { inside = 1; next }
     inside && /^}/ { exit }
+    inside && match($0, /rename = "[^"]+"/) {
+      renamed = substr($0, RSTART + 10, RLENGTH - 11)
+    }
     inside && match($0, /^[ \t]*pub [a-z_][a-z0-9_]*[ \t]*:/) {
       field = substr($0, RSTART, RLENGTH)
       sub(/^[ \t]*pub /, "", field)
       sub(/[ \t]*:$/, "", field)
-      print field
+      print (renamed != "" ? renamed : field)
+      renamed = ""
     }
   ' "$SPEC_RS"
 }
@@ -90,18 +96,18 @@ while [ "$index" -lt "${#STRUCTS[@]}" ]; do
   where="${path#/}"
   for name in ${declared[@]+"${declared[@]}"}; do
     if ! in_array "$name" ${described[@]+"${described[@]}"}; then
-      FAILURES="$FAILURES  - \`$struct.$name\` has no \`$where/$name\` in cli-spec-v1: a spec carrying it fails its own schema (additionalProperties is false)"$'\n'
+      FAILURES="$FAILURES  - \`$struct.$name\` has no \`$where/$name\` in cli-spec-v2: a spec carrying it fails its own schema (additionalProperties is false)"$'\n'
     fi
   done
   for name in ${described[@]+"${described[@]}"}; do
     if ! in_array "$name" ${declared[@]+"${declared[@]}"}; then
-      FAILURES="$FAILURES  - cli-spec-v1 describes \`$where/$name\`, but \`$struct\` has no such field"$'\n'
+      FAILURES="$FAILURES  - cli-spec-v2 describes \`$where/$name\`, but \`$struct\` has no such field"$'\n'
     fi
   done
 done
 
 if [ -n "$FAILURES" ]; then
-  afdata_error cli_spec_schema_drift "cli-spec-v1 schema drift:"$'\n'"${FAILURES%$'\n'}" || exit 1
+  afdata_error cli_spec_schema_drift "cli-spec-v2 schema drift:"$'\n'"${FAILURES%$'\n'}" || exit 1
 fi
 
-afdata_result "cli-spec-v1 schema ok: $TOTAL fields across ${#STRUCTS[@]} types"
+afdata_result "cli-spec-v2 schema ok: $TOTAL fields across ${#STRUCTS[@]} types"

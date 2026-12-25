@@ -1,7 +1,7 @@
 """Policy test: runtime sources must not write to stderr outside the emitter's sink.
 
 The spec's CLI Event Framing sanctions one path to stderr — the emitter's own
-formatted diagnostic sink (``CliEmitter.finite`` / ``CliEmitter.from_output_to``
+formatted diagnostic sink (``CliEmitter.split`` / ``CliEmitter.from_output_to``
 hand ``sys.stderr`` to the emitter, which routes ``error``/``progress``/``log``
 through it). Merely referencing ``sys.stderr`` to pass it as that sink is allowed.
 What stays forbidden is *ad-hoc* stderr writes that bypass the formatter:
@@ -40,9 +40,9 @@ def test_no_ad_hoc_stderr_writes_in_runtime_sources() -> None:
 
 def test_policy_permits_emitter_sink_but_forbids_ad_hoc_writes() -> None:
     # Sanctioned: handing sys.stderr to the emitter as its diagnostic sink.
-    assert not DISALLOWED.search("return cls.finite(sys.stdout, sys.stderr, format)")
+    assert not DISALLOWED.search("return cls.split(sys.stdout, sys.stderr, format)")
     assert not DISALLOWED.search(
-        "return cls.stream(sys.stderr, format, output_options, log_fields)"
+        "return cls.merged(sys.stderr, format, output_options, log_fields)"
     )
     assert not DISALLOWED.search("CliEmitter.from_output_to(OutputTo.SPLIT, fmt)")
     # Forbidden: ad-hoc stderr writes that bypass the emitter.

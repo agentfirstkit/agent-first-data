@@ -16,12 +16,16 @@
 //! gate.
 
 use agent_first_data::document::{
-    Addressing, ArrayIdentity, Document, DocumentError, Format, Value, get_path, set_path,
+    Addressing, ArrayIdentity, Document, DocumentError, Format, OpenOptions, Value, get_path,
+    set_path,
 };
 use std::collections::BTreeMap;
 
-fn identified<'a>(at: &'a str, field: &'a str) -> [ArrayIdentity<'a>; 1] {
-    [ArrayIdentity { at, field }]
+/// A document whose array at `at` identifies its elements by `field`.
+fn identified(source: &str, format: Format, at: &str, field: &str) -> Document {
+    let mut document = Document::parse(source, format).unwrap();
+    document.declare_identities([ArrayIdentity::new(at, field)]);
+    document
 }
 
 fn object(fields: &[(&str, &str)]) -> Value {
@@ -85,7 +89,7 @@ mod preserving {
     backend!(dotenv, Format::Dotenv, "dotenv");
 }
 
-#[cfg(all(unix, feature = "libc"))]
+#[cfg(unix)]
 #[test]
 fn a_saved_document_refuses_a_target_replaced_by_a_fifo() {
     use agent_first_data::document::DocumentFile;
@@ -93,7 +97,7 @@ fn a_saved_document_refuses_a_target_replaced_by_a_fifo() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.json");
     std::fs::write(&path, "{\"a\":1}").unwrap();
-    let mut document = DocumentFile::open(&path, None).unwrap();
+    let mut document = DocumentFile::open(&path, OpenOptions::new()).unwrap();
     document.set("/a", Value::Integer(2)).unwrap();
     std::fs::remove_file(&path).unwrap();
     let fifo_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
@@ -169,21 +173,22 @@ fn source_edits_read_back_the_staged_value_across_container_shapes() {
 #[test]
 fn yaml_sequence_edits_through_an_alias_never_rewrite_the_anchor() {
     let source = "base: &items\n  - id: one\nother: *items\n";
-    let ids = identified("/other", "id");
-    let addressing = Addressing::identified(&ids);
     let item = object(&[("id", "two")]);
     let mut failed = Vec::new();
     for verb in ["set", "unset", "add", "set-identified", "unset-identified"] {
-        let mut document = Document::parse(source, Format::Yaml).unwrap();
+        let mut document = match verb {
+            "set" | "unset" => Document::parse(source, Format::Yaml).unwrap(),
+            _ => identified(source, Format::Yaml, "/other", "id"),
+        };
         let before = document.value().clone();
         let result = match verb {
             "set" => document.set("/other/0", item.clone()),
             "unset" => document.unset("/other/0").map(|_| ()),
-            "add" => document.add_addressed("/other", item.clone(), addressing),
-            "set-identified" => document.set_addressed("/other/one", item.clone(), addressing),
-            _ => document
-                .unset_addressed("/other/one", addressing)
-                .map(|_| ()),
+            "add" => document.add("/other", item.clone()),
+            // The refusal must come from the alias, not from an identity the
+            // replacement would change.
+            "set-identified" => document.set("/other/one", object(&[("id", "one"), ("n", "1")])),
+            _ => document.unset("/other/one").map(|_| ()),
         };
         if result.is_ok() || document.source() != source || document.value() != &before {
             failed.push((verb, result, document.source().to_string()));
@@ -193,20 +198,6 @@ fn yaml_sequence_edits_through_an_alias_never_rewrite_the_anchor() {
         failed.is_empty(),
         "alias edits must refuse without changes: {failed:?}"
     );
-}
-
-#[cfg(feature = "toml")]
-#[test]
-fn replacing_an_array_of_tables_reports_the_requested_operation() {
-    let source = "[[items]]\nid = 'one'\n";
-    let mut document = Document::parse(source, Format::Toml).unwrap();
-    let error = document
-        .set("/items", Value::Array(Vec::new()))
-        .unwrap_err();
-    assert!(
-        matches!(error, DocumentError::UnsupportedOperation { operation, .. } if operation == "set")
-    );
-    assert_eq!(document.source(), source);
 }
 
 #[cfg(feature = "yaml")]
@@ -713,11 +704,9 @@ fn test_yaml_golden_flow_tag_anchor_and_alias_untouched() {
 #[test]
 fn test_yaml_keyed_collection_edit_preserves_unrelated_source() {
     let source = "# keep\nitems:\n  - id: a\n    name: A\nkeep: 1.0\n";
-    let ids = identified("/items", "id");
-    let addressing = Addressing::identified(&ids);
-    let mut document = Document::parse(source, Format::Yaml).unwrap();
+    let mut document = identified(source, Format::Yaml, "/items", "id");
     document
-        .add_addressed("/items", object(&[("id", "b"), ("name", "B")]), addressing)
+        .add("/items", object(&[("id", "b"), ("name", "B")]))
         .unwrap();
     let added = document.source().to_string();
     assert!(added.contains("keep: 1.0"));
@@ -727,13 +716,13 @@ fn test_yaml_keyed_collection_edit_preserves_unrelated_source() {
     assert_eq!(items[1].get("id").and_then(Value::as_str), Some("b"));
     assert_eq!(items[1].get("name").and_then(Value::as_str), Some("B"));
     assert!(parsed.get("name").is_none());
-    assert!(document.unset_addressed("/items/b", addressing).unwrap());
+    assert!(document.unset("/items/b").unwrap());
     assert_eq!(document.source(), source);
 }
 
 #[cfg(feature = "yaml")]
 #[test]
-fn test_yaml_cst_numeric_path_adapter_and_unsupported_escaped_keys() {
+fn yaml_segments_are_indices_in_a_sequence_and_keys_in_a_mapping() {
     let source = "items:\n  - name: first\n  - name: second\nkeep: 1.0\n";
     let edited = preserving::yaml::set(
         source,
@@ -743,13 +732,13 @@ fn test_yaml_cst_numeric_path_adapter_and_unsupported_escaped_keys() {
     .unwrap();
     assert!(edited.contains("name: changed"));
     assert!(edited.contains("keep: 1.0"));
-    let error = preserving::yaml::set(
-        "map:\n  x: 1\n",
-        "/map/key.with.dot",
-        &Value::String("x".to_string()),
-    )
-    .unwrap_err();
-    assert!(matches!(error, DocumentError::UnsupportedOperation { .. }));
+    for (path, expected) in [
+        ("/map/key.with.dot", "map:\n  x: 1\n  key.with.dot: v\n"),
+        ("/map/1", "map:\n  x: 1\n  \"1\": v\n"),
+    ] {
+        let edited = preserving::yaml::set("map:\n  x: 1\n", path, &Value::String("v".to_string()));
+        assert_eq!(edited.unwrap(), expected);
+    }
 }
 
 #[cfg(feature = "yaml")]
@@ -774,29 +763,30 @@ fn test_yaml_uses_strict_yaml_1_2_parsing() {
 
 #[test]
 fn test_keyed_list_add_and_remove() {
-    let ids = identified("/identities", "identity");
-    let addressing = Addressing::identified(&ids);
-    let mut document = Document::parse("{\"identities\": []}", Format::Json).unwrap();
+    let mut document = identified(
+        "{\"identities\": []}",
+        Format::Json,
+        "/identities",
+        "identity",
+    );
 
     document
-        .add_addressed(
+        .add(
             "/identities",
             object(&[
                 ("identity", "alice"),
                 ("email", "alice@example.com"),
                 ("name", "Alice"),
             ]),
-            addressing,
         )
         .unwrap();
-    let alice_email = get_path(document.value(), "/identities/alice/email", addressing).unwrap();
+    let alice_email = document.value_at("/identities/alice/email").unwrap();
     assert_eq!(alice_email.as_str().unwrap(), "alice@example.com");
 
     document
-        .add_addressed(
+        .add(
             "/identities",
             object(&[("identity", "bob"), ("email", "bob@example.com")]),
-            addressing,
         )
         .unwrap();
     let count = |document: &Document| {
@@ -810,30 +800,24 @@ fn test_keyed_list_add_and_remove() {
     };
     assert_eq!(count(&document), 2);
 
-    assert!(
-        document
-            .unset_addressed("/identities/alice", addressing)
-            .unwrap()
-    );
+    assert!(document.unset("/identities/alice").unwrap());
     assert_eq!(count(&document), 1);
-    let bob_email = get_path(document.value(), "/identities/bob/email", addressing).unwrap();
+    let bob_email = document.value_at("/identities/bob/email").unwrap();
     assert_eq!(bob_email.as_str().unwrap(), "bob@example.com");
 }
 
 #[test]
 fn test_document_edits_a_root_json_keyed_list() {
     let source = "[\n  {\"id\": \"a\", \"name\": \"\\u0041\"}\n]\n";
-    let ids = identified("", "id");
-    let addressing = Addressing::identified(&ids);
-    let mut document = Document::parse(source, Format::Json).unwrap();
+    let mut document = identified(source, Format::Json, "", "id");
 
     document
-        .add_addressed("", object(&[("id", "b"), ("name", "B")]), addressing)
+        .add("", object(&[("id", "b"), ("name", "B")]))
         .unwrap();
     assert_eq!(document.value().as_array().unwrap().len(), 2);
     assert!(document.source().contains(r#""name": "\u0041""#));
 
-    assert!(document.unset_addressed("/b", addressing).unwrap());
+    assert!(document.unset("/b").unwrap());
     assert_eq!(document.value().as_array().unwrap().len(), 1);
     assert_eq!(document.source(), source);
 }
@@ -842,18 +826,16 @@ fn test_document_edits_a_root_json_keyed_list() {
 #[test]
 fn test_document_edits_a_root_yaml_keyed_list() {
     let source = "# keep\n- id: a\n  name: 'A'\n";
-    let ids = identified("", "id");
-    let addressing = Addressing::identified(&ids);
-    let mut document = Document::parse(source, Format::Yaml).unwrap();
+    let mut document = identified(source, Format::Yaml, "", "id");
 
     document
-        .add_addressed("", object(&[("id", "b"), ("name", "B")]), addressing)
+        .add("", object(&[("id", "b"), ("name", "B")]))
         .unwrap();
     assert_eq!(document.value().as_array().unwrap().len(), 2);
     assert!(document.source().contains("# keep"));
     assert!(document.source().contains("name: 'A'"));
 
-    assert!(document.unset_addressed("/b", addressing).unwrap());
+    assert!(document.unset("/b").unwrap());
     assert_eq!(document.value().as_array().unwrap().len(), 1);
     assert_eq!(document.source(), source);
 }
@@ -875,7 +857,7 @@ fn test_escaped_keyed_list_prefix_routes_consistently() {
     let mut root = Format::Json
         .load(r#"{"group.list/a":{"items":[{"id":"one.two/three","name":"first"}]}}"#)
         .unwrap();
-    let ids = identified("/group.list~1a/items", "id");
+    let ids = [ArrayIdentity::new("/group.list~1a/items", "id")];
     let addressing = Addressing::identified(&ids);
     let path = "/group.list~1a/items/one.two~1three/name";
     assert_eq!(
@@ -1307,20 +1289,14 @@ fn test_toml_numeric_boundary_matrix() {
 #[test]
 fn test_error_on_nonexistent_slug() {
     let source = "{\"identities\": []}";
-    let ids = identified("/identities", "identity");
-    let addressing = Addressing::identified(&ids);
-    let mut document = Document::parse(source, Format::Json).unwrap();
+    let mut document = identified(source, Format::Json, "/identities", "identity");
 
-    let error = get_path(document.value(), "/identities/nonexistent", addressing).unwrap_err();
+    let error = document.value_at("/identities/nonexistent").unwrap_err();
     assert!(
         matches!(error, DocumentError::IdentityNotFound { .. }),
         "{error:?}"
     );
-    assert!(
-        !document
-            .unset_addressed("/identities/nonexistent", addressing)
-            .unwrap()
-    );
+    assert!(!document.unset("/identities/nonexistent").unwrap());
     assert_eq!(document.source(), source);
 }
 
@@ -1709,7 +1685,7 @@ fn test_document_file_stages_edits_until_save() {
         "{\n  \"imap\": {\n    \"host\": \"old\",\n    \"password_secret_env\": \"OLD\"\n  }\n}\n";
     fs::write(&path, initial).unwrap();
 
-    let mut doc = DocumentFile::open(&path, Some(Format::Json)).unwrap();
+    let mut doc = DocumentFile::open(&path, OpenOptions::new().format(Format::Json)).unwrap();
     // Two staged edits in a config-set shape: replace a scalar and clear
     // a mutually-exclusive sibling.
     doc.set("/imap/host", Value::String("new".to_string()))
@@ -1838,14 +1814,16 @@ fn a_known_but_unbuilt_format_names_the_missing_feature() {
     let file = dir.join("config.toml");
     std::fs::write(&file, "a = 1\n").unwrap();
 
-    let error = agent_first_data::document::DocumentFile::open(&file, None).unwrap_err();
+    let error =
+        agent_first_data::document::DocumentFile::open(&file, OpenOptions::new()).unwrap_err();
     assert_eq!(error.code(), "document_unsupported_operation", "{error:?}");
     assert!(error.to_string().contains("toml"), "{error}");
 
     // An extension afdata genuinely does not know stays unknown.
     let alien = dir.join("config.xyz");
     std::fs::write(&alien, "x").unwrap();
-    let unknown = agent_first_data::document::DocumentFile::open(&alien, None).unwrap_err();
+    let unknown =
+        agent_first_data::document::DocumentFile::open(&alien, OpenOptions::new()).unwrap_err();
     assert_eq!(unknown.code(), "document_format_unknown", "{unknown:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1883,15 +1861,12 @@ fn frontmatter_keyed_lists_are_editable_like_a_standalone_yaml_file() {
     // The list also starts empty, which the CST's append cannot anchor
     // indentation on.
     let source = "---\n# managed by hand\nkind: contact\nidentities: []\n---\n\nBody stays.\n";
-    let ids = identified("/identities", "identity");
-    let addressing = Addressing::identified(&ids);
-    let mut document = Document::parse(source, Format::YamlFrontmatter).unwrap();
+    let mut document = identified(source, Format::YamlFrontmatter, "/identities", "identity");
 
     document
-        .add_addressed(
+        .add(
             "/identities",
             object(&[("identity", "work"), ("label", "Work")]),
-            addressing,
         )
         .unwrap();
     let added = document.source().to_string();
@@ -1899,11 +1874,7 @@ fn frontmatter_keyed_lists_are_editable_like_a_standalone_yaml_file() {
     assert!(added.ends_with("---\n\nBody stays.\n"), "{added}");
     assert!(added.contains("identity: work"), "{added}");
 
-    assert!(
-        document
-            .unset_addressed("/identities/work", addressing)
-            .unwrap()
-    );
+    assert!(document.unset("/identities/work").unwrap());
     assert_eq!(document.source(), source);
 }
 
@@ -1938,7 +1909,7 @@ fn append_path_is_array_only_and_numeric_indices_still_require_an_element() {
     ));
     assert_eq!(
         document.add("/object", Value::Null).unwrap_err().code(),
-        "document_not_container"
+        "document_type_mismatch"
     );
     assert_eq!(document.source(), before);
 }
@@ -1969,8 +1940,11 @@ fn array_append_preserves_source_and_comments() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config");
         std::fs::write(&path, source).unwrap();
-        let mut document =
-            agent_first_data::document::DocumentFile::open(&path, Some(format)).unwrap();
+        let mut document = agent_first_data::document::DocumentFile::open(
+            &path,
+            OpenOptions::new().format(format),
+        )
+        .unwrap();
         document
             .add("/features", Value::String("c".into()))
             .unwrap();
@@ -2012,15 +1986,15 @@ fn yaml_creates_missing_mapping_chain_and_distinguishes_missing_paths() {
         yaml::unset(source, "/missing/key"),
         Err(DocumentError::PathNotFound { .. })
     ));
-    assert!(matches!(
-        yaml::set("{a: 1}\n", "/new/deep/key", &Value::String("v".into())),
-        Err(DocumentError::UnsupportedOperation { .. })
-    ));
+    assert_eq!(
+        yaml::set("{a: 1}\n", "/new/deep/key", &Value::String("v".into())).unwrap(),
+        "{a: 1, new: {deep: {key: v}}}\n"
+    );
 }
 
 #[test]
 fn public_atomic_writer_replaces_bytes_preserves_permissions_and_refuses_links() {
-    use agent_first_data::{AtomicStep, write_atomic};
+    use agent_first_data::file::write_atomic;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.json");
     write_atomic(&path, b"first").unwrap();
@@ -2044,21 +2018,15 @@ fn public_atomic_writer_replaces_bytes_preserves_permissions_and_refuses_links()
         );
         let link = dir.path().join("link");
         symlink(&path, &link).unwrap();
-        assert_eq!(
-            write_atomic(&link, b"bad").unwrap_err().step,
-            AtomicStep::Guard
-        );
+        let refused = write_atomic(&link, b"bad").unwrap_err();
+        assert_eq!(refused.reason(), Some("symlink"));
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
     }
-    assert_eq!(
-        write_atomic(dir.path(), b"bad").unwrap_err().step,
-        AtomicStep::Guard
-    );
-    assert!(
-        !write_atomic(&dir.path().join("missing/state"), b"bad")
-            .unwrap_err()
-            .commit_uncertain()
-    );
+    let refused = write_atomic(dir.path(), b"bad").unwrap_err();
+    assert_eq!(refused.reason(), Some("directory"));
+    let missing = write_atomic(&dir.path().join("missing/state"), b"bad").unwrap_err();
+    assert_eq!(missing.reason(), Some("not_found"));
+    assert!(!missing.commit_uncertain());
 }
 
 #[test]
@@ -2177,23 +2145,26 @@ fn an_invalid_dotenv_name_blames_the_path_not_the_file() {
 fn binary_plist_parses_like_xml_and_has_no_source() {
     use agent_first_data::document::DocumentFile;
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/plist/");
-    let xml = DocumentFile::open(format!("{dir}Info.plist"), None).unwrap();
+    let xml = DocumentFile::open(format!("{dir}Info.plist"), OpenOptions::new()).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let binary_path = temp.path().join("Info.binary.plist");
     plist::Value::from_file(format!("{dir}Info.plist"))
         .unwrap()
         .to_file_binary(&binary_path)
         .unwrap();
-    let binary = DocumentFile::open_capped(&binary_path, None, 1 << 20).unwrap();
+    let binary = DocumentFile::open(&binary_path, OpenOptions::new()).unwrap();
     assert_eq!(xml.value(), binary.value());
     assert_eq!(binary.source(), "");
     let bytes = std::fs::read(&binary_path).unwrap();
     assert!(bytes.starts_with(b"bplist"));
-    let from_reader = Document::from_reader(std::io::Cursor::new(&bytes), Format::Plist).unwrap();
-    assert_eq!(from_reader.value(), xml.value());
-    let error = Document::from_reader(std::io::Cursor::new(&bytes), Format::Json).unwrap_err();
+    let from_bytes = Document::from_bytes(bytes.clone(), Format::Plist, "stdin").unwrap();
+    assert_eq!(from_bytes.value(), xml.value());
+    let error = Document::from_bytes(bytes, Format::Json, "stdin").unwrap_err();
     assert_eq!(error.code(), "document_parse_failed");
-    assert!(error.redacted_message().contains("--input-format plist"));
+    assert!(matches!(
+        &error,
+        DocumentError::Parse(parse) if parse.detected_format == Some(Format::Plist)
+    ));
 }
 
 #[test]
@@ -2208,7 +2179,7 @@ fn append_position_needs_an_existing_array_in_every_format() {
         let mut document = Document::parse(source, format).unwrap();
         for (path, code) in [
             ("/fresh", "document_path_not_found"),
-            ("/a", "document_not_container"),
+            ("/a", "document_type_mismatch"),
         ] {
             let error = document.add(path, Value::String("v".into())).unwrap_err();
             assert_eq!(error.code(), code, "{format:?} {path}: {error}");
@@ -2298,10 +2269,11 @@ fn toml_array_of_tables_elements_edit_in_place() {
     );
     assert!(document.unset("/items/0").unwrap());
     assert_eq!(document.source(), "\n[[items]]\nname = \"x\"\n");
-    assert!(matches!(
-        document.set("/items", Value::Array(Vec::new())),
-        Err(DocumentError::UnsupportedOperation { .. })
-    ));
+    document.set("/items", Value::Array(Vec::new())).unwrap();
+    assert_eq!(
+        document.value_at("/items").unwrap(),
+        Value::Array(Vec::new())
+    );
 }
 
 #[cfg(feature = "toml")]
@@ -2316,14 +2288,10 @@ fn toml_last_table_leaves_an_appendable_empty_array() {
     ] {
         let path = dir.path().join("items.toml");
         std::fs::write(&path, source).unwrap();
-        let ids = identified(key, "id");
-        let addressing = Addressing::identified(&ids);
-        let mut doc = DocumentFile::open(&path, None).unwrap();
+        let mut doc = DocumentFile::open(&path, OpenOptions::new()).unwrap();
         if by_identity {
-            assert!(
-                doc.unset_addressed(&format!("{key}/one"), addressing)
-                    .unwrap()
-            );
+            doc.declare_identities([ArrayIdentity::new(key, "id")]);
+            assert!(doc.unset(&format!("{key}/one")).unwrap());
         } else {
             assert!(doc.unset(&format!("{key}/0")).unwrap());
         }
@@ -2333,12 +2301,12 @@ fn toml_last_table_leaves_an_appendable_empty_array() {
                 .unwrap()
                 .contains("items = []")
         );
-        let mut doc = DocumentFile::open(&path, None).unwrap();
+        let mut doc = DocumentFile::open(&path, OpenOptions::new()).unwrap();
         assert_eq!(doc.value_at(key).unwrap(), Value::Array(vec![]));
-        doc.add_addressed(key, object(&[("id", "two")]), addressing)
-            .unwrap();
+        doc.declare_identities([ArrayIdentity::new(key, "id")]);
+        doc.add(key, object(&[("id", "two")])).unwrap();
         doc.save().unwrap();
-        let doc = DocumentFile::open(&path, None).unwrap();
+        let doc = DocumentFile::open(&path, OpenOptions::new()).unwrap();
         assert_eq!(
             doc.value_at(&format!("{key}/0/id")).unwrap().as_str(),
             Some("two")
@@ -2363,20 +2331,17 @@ fn yaml_empty_sequence_round_trips() {
         ("# keep\n- id: a\n", ""),
         ("-\n  - id: a\n", "/0"),
     ] {
-        let ids = identified(path, "id");
-        let addressing = Addressing::identified(&ids);
-        let mut doc = Document::parse(source, Format::Yaml).unwrap();
+        let mut doc = identified(source, Format::Yaml, path, "id");
         assert!(
-            doc.unset_addressed(&format!("{path}/a"), addressing)
+            doc.unset(&format!("{path}/a"))
                 .unwrap_or_else(|error| panic!("{source:?}: {error}"))
         );
         if source.starts_with('#') {
             assert!(doc.source().starts_with("# keep\n"));
         }
         assert!(doc.source().ends_with("[]\n"), "{:?}", doc.source());
-        let mut doc = Document::parse(doc.source(), Format::Yaml).unwrap();
-        doc.add_addressed(path, object(&[("id", "b")]), addressing)
-            .unwrap();
+        let mut doc = identified(doc.source(), Format::Yaml, path, "id");
+        doc.add(path, object(&[("id", "b")])).unwrap();
         assert!(doc.source().contains("id: b") || doc.source().contains("id: \"b\""));
     }
 }
@@ -2396,14 +2361,9 @@ fn yaml_subtree_edits_protect_external_aliases() {
     );
     assert_eq!(doc.source(), source);
     let source = "items:\n  - id: a\n    nested: &x\n      value: 1\n  - id: b\nref: *x\n";
-    let mut doc = Document::parse(source, Format::Yaml).unwrap();
+    let mut doc = identified(source, Format::Yaml, "/items", "id");
     assert_eq!(
-        doc.unset_addressed(
-            "/items/a",
-            Addressing::identified(&identified("/items", "id"))
-        )
-        .unwrap_err()
-        .code(),
+        doc.unset("/items/a").unwrap_err().code(),
         "document_shared_node"
     );
     assert_eq!(doc.source(), source);
@@ -2443,7 +2403,7 @@ fn toml_save_requires_the_staged_value_to_survive_reopening() {
     let path = dir.path().join("sample.toml");
     let original = "n = 0\n";
     std::fs::write(&path, original).unwrap();
-    let mut doc = DocumentFile::open(&path, None).unwrap();
+    let mut doc = DocumentFile::open(&path, OpenOptions::new()).unwrap();
     doc.set_typed("/n", Some("9007199254740993.0"), ValueType::Number)
         .unwrap();
     assert_eq!(
@@ -2454,10 +2414,10 @@ fn toml_save_requires_the_staged_value_to_survive_reopening() {
 
     for original in ["[a.b]\nleaf = 1\n", "a.b.leaf = 1\n"] {
         std::fs::write(&path, original).unwrap();
-        let mut doc = DocumentFile::open(&path, None).unwrap();
+        let mut doc = DocumentFile::open(&path, OpenOptions::new()).unwrap();
         assert!(doc.unset("/a/b").unwrap());
         doc.save().unwrap();
-        let reopened = DocumentFile::open(&path, None).unwrap();
+        let reopened = DocumentFile::open(&path, OpenOptions::new()).unwrap();
         assert_eq!(reopened.value(), doc.value());
         assert_eq!(
             reopened.value().as_object().unwrap()["a"],
@@ -2469,24 +2429,20 @@ fn toml_save_requires_the_staged_value_to_survive_reopening() {
 #[test]
 fn a_refused_identified_add_changes_nothing() {
     let source = r#"{"users":[{"id":"one"}]}"#;
-    let ids = identified("/users", "id");
-    let addressing = Addressing::identified(&ids);
-    let mut document = Document::parse(source, Format::Json).unwrap();
+    let mut document = identified(source, Format::Json, "/users", "id");
     for (item, code) in [
         (object(&[("name", "two")]), "document_identity_invalid"),
         (Value::Null, "document_identity_invalid"),
         (object(&[("id", "one")]), "document_identity_exists"),
     ] {
-        let error = document
-            .add_addressed("/users", item, addressing)
-            .unwrap_err();
+        let error = document.add("/users", item).unwrap_err();
         assert_eq!(error.code(), code, "{error}");
         assert_eq!(document.source(), source);
     }
     // Nor does an add create the array or its parents.
     assert!(
         document
-            .add_addressed("/cfg/users", object(&[("id", "two")]), addressing)
+            .add("/cfg/users", object(&[("id", "two")]))
             .is_err()
     );
     assert_eq!(document.source(), source);
@@ -2504,12 +2460,8 @@ fn toml_removing_first_array_table_keeps_the_document_preamble() {
             let mut indexed = Document::parse(&source, Format::Toml).unwrap();
             let mut keyed = indexed.clone();
             assert!(indexed.unset("/servers/0").unwrap());
-            let ids = identified("/servers", "name");
-            assert!(
-                keyed
-                    .unset_addressed("/servers/a", Addressing::identified(&ids))
-                    .unwrap()
-            );
+            keyed.declare_identities([ArrayIdentity::new("/servers", "name")]);
+            assert!(keyed.unset("/servers/a").unwrap());
             assert_eq!(indexed.source(), keyed.source());
             assert!(
                 indexed
@@ -2622,15 +2574,10 @@ fn json_first_items_follow_the_empty_containers_layout() {
 #[test]
 fn yaml_removes_sequence_items_consistently_by_index_and_identity() {
     let source = "base: &base {id: a}\nitems: [*base, {id: b}]\n";
-    let ids = identified("/items", "id");
     let mut indexed = Document::parse(source, Format::Yaml).unwrap();
-    let mut keyed = indexed.clone();
+    let mut keyed = identified(source, Format::Yaml, "/items", "id");
     assert!(indexed.unset("/items/0").unwrap());
-    assert!(
-        keyed
-            .unset_addressed("/items/a", Addressing::identified(&ids))
-            .unwrap()
-    );
+    assert!(keyed.unset("/items/a").unwrap());
     assert_eq!(indexed.source(), "base: &base {id: a}\nitems: [{id: b}]\n");
     assert_eq!(keyed.source(), indexed.source());
 
@@ -2642,16 +2589,11 @@ fn yaml_removes_sequence_items_consistently_by_index_and_identity() {
     );
     assert_eq!(doc.source(), source);
 
-    let ids = identified("", "id");
     for source in ["# head\n- id: a\n# tail\n", "# head\n[{id: a}]\n# tail\n"] {
         let mut indexed = Document::parse(source, Format::Yaml).unwrap();
-        let mut keyed = indexed.clone();
+        let mut keyed = identified(source, Format::Yaml, "", "id");
         assert!(indexed.unset("/0").unwrap());
-        assert!(
-            keyed
-                .unset_addressed("/a", Addressing::identified(&ids))
-                .unwrap()
-        );
+        assert!(keyed.unset("/a").unwrap());
         assert_eq!(indexed.source(), "# head\n[]\n# tail\n");
         assert_eq!(keyed.source(), indexed.source());
         assert_eq!(
@@ -2664,7 +2606,7 @@ fn yaml_removes_sequence_items_consistently_by_index_and_identity() {
 }
 
 /// `-` and an empty segment are ordinary keys, including in a YAML document
-/// that has no node yet. An empty key YAML cannot remove in place says so.
+/// that has no node yet.
 #[cfg(feature = "yaml")]
 #[test]
 fn yaml_dash_and_empty_keys_are_ordinary_keys() {
@@ -2676,8 +2618,225 @@ fn yaml_dash_and_empty_keys_are_ordinary_keys() {
 
     let source = "a:\n  \"\": e\n  k: v\n";
     let mut document = Document::parse(source, Format::Yaml).unwrap();
-    let error = document.unset("/a/").unwrap_err();
-    assert_eq!(error.code(), "document_unsupported_operation", "{error}");
-    assert!(error.to_string().contains("empty mapping key"), "{error}");
-    assert_eq!(document.source(), source);
+    assert!(document.unset("/a/").unwrap());
+    assert_eq!(document.source(), "a:\n  k: v\n");
+}
+
+/// Everything a program is likely to print of an error.
+fn printed(error: &dyn std::error::Error) -> String {
+    let mut text = format!("{error} {error:?} {error:#?}");
+    let mut source = error.source();
+    while let Some(error) = source {
+        text.push_str(&format!(" {error} {error:?}"));
+        source = error.source();
+    }
+    text
+}
+
+/// A parser quotes what it stopped at, and that can be a secret. No error
+/// prints it.
+#[test]
+fn an_error_never_prints_what_the_document_holds() {
+    let mut cases = vec![
+        (Format::Json, "{\"k\": CANARY}"),
+        (Format::Json, "{\"k\": \"CANARY\" bad}"),
+        (Format::Json, "{\"k\": \"CANARY"),
+        (Format::Json, "{\"CANARY\":1,\"CANARY\":2}"),
+        (Format::Json, "\"CANARY\" \"CANARY\""),
+        (Format::Json, "{\"k\": \"CANARY\\q\"}"),
+        (Format::JsonLines, "{\"a\":1}\nCANARY\n"),
+    ];
+    #[cfg(feature = "toml")]
+    cases.extend([
+        (Format::Toml, "k = CANARY-x\n"),
+        (Format::Toml, "k = \"CANARY\n"),
+        (Format::Toml, "CANARY CANARY\n"),
+        (Format::Toml, "CANARY = 1\nCANARY = 2\n"),
+        (Format::TomlFrontmatter, "+++\nk = CANARY-x\n+++\nbody\n"),
+        (Format::TomlFrontmatter, "CANARY\n"),
+        (Format::TomlFrontmatter, "+++\nk = \"CANARY\"\n"),
+    ]);
+    #[cfg(feature = "yaml")]
+    cases.extend([
+        (Format::Yaml, "k: \"CANARY\n"),
+        (Format::Yaml, "k: [CANARY\n"),
+        (Format::Yaml, "k: *CANARY\n"),
+        (Format::Yaml, "k: CANARY: CANARY\n"),
+        (Format::Yaml, "CANARY: 1\nCANARY: 2\n"),
+        (Format::YamlFrontmatter, "---\nk: \"CANARY\n---\nbody\n"),
+        (Format::YamlFrontmatter, "CANARY\n"),
+    ]);
+    #[cfg(feature = "dotenv")]
+    cases.extend([
+        (Format::Dotenv, "CANARY CANARY\n"),
+        (Format::Dotenv, "K=\"CANARY\n"),
+        (Format::Dotenv, "K=1\nK=CANARY\n"),
+    ]);
+    #[cfg(feature = "ini")]
+    cases.extend([
+        (Format::Ini, "CANARY\n"),
+        (Format::Ini, "[CANARY\n"),
+        (Format::Ini, "[CANARY]\n[CANARY]\n"),
+        (Format::Ini, "k=1\nk=CANARY\n"),
+    ]);
+    #[cfg(feature = "plist")]
+    cases.extend([
+        (
+            Format::Plist,
+            "<plist><dict><key>k</key><CANARY/></dict></plist>",
+        ),
+        (Format::Plist, "<plist><integer>CANARY</integer></plist>"),
+        (Format::Plist, "<plist><date>CANARY</date></plist>"),
+        (Format::Plist, "<plist><string>CANARY"),
+    ]);
+    for (format, source) in cases {
+        let error = Document::parse(source, format).expect_err(source);
+        assert_eq!(error.code(), "document_parse_failed", "{source}");
+        let text = printed(&error);
+        assert!(!text.contains("CANARY"), "{source}: {text}");
+        // What the parser said is there for a caller that asks for it.
+        assert!(matches!(error, DocumentError::Parse(_)), "{source}");
+    }
+}
+
+/// A value that does not fit a Rust type is named by its place and its kind.
+#[test]
+fn a_typed_read_never_prints_the_value_either() {
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    enum Mode {
+        Fast,
+    }
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct Settings {
+        port: Option<u16>,
+        mode: Option<Mode>,
+        #[serde(default, deserialize_with = "talkative")]
+        own: String,
+    }
+    fn talkative<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(input)?;
+        Err(serde::de::Error::custom(format!("cannot use {text}")))
+    }
+    for (source, reason) in [
+        (r#"{"port":"CANARY"}"#, Some("expected u16, got string")),
+        (r#"{"mode":"CANARY"}"#, Some("expected `Fast`")),
+        (r#"{"own":"CANARY"}"#, None),
+    ] {
+        let document = Document::parse(source, Format::Json).unwrap();
+        let error = agent_first_data::document::from_value::<Settings>(document.value(), "")
+            .expect_err(source);
+        assert_eq!(error.code(), "document_type_mismatch");
+        let text = printed(&error);
+        assert!(!text.contains("CANARY"), "{text}");
+        let DocumentError::Decode {
+            reason: said,
+            detail,
+            ..
+        } = &error
+        else {
+            panic!("{text}");
+        };
+        assert_eq!(said.as_deref(), reason, "{source}");
+        assert!(detail.expose_secret().contains("CANARY"), "{source}");
+    }
+}
+
+/// What the system said is a value to match on, whichever part of the library
+/// was reading.
+#[test]
+fn a_file_that_cannot_be_read_says_why_as_an_error_kind() {
+    use agent_first_data::file::FileError;
+    use agent_first_data::text::{TextError, TextFile};
+    let absent = std::path::Path::new("no-such-directory/no-such-file.json");
+    let mut errors: Vec<FileError> = Vec::new();
+    match agent_first_data::document::DocumentFile::open(absent, OpenOptions::new()) {
+        Err(DocumentError::File(error)) => errors.push(error),
+        other => panic!("{other:?}"),
+    }
+    match TextFile::open(absent, 64) {
+        Err(TextError::File(error)) => errors.push(error),
+        _ => panic!("expected a file failure"),
+    }
+    errors.push(agent_first_data::file::write_atomic(absent, b"x").unwrap_err());
+    #[cfg(feature = "cli")]
+    {
+        use agent_first_data::cli::{SourceError, ValueSource};
+        match ValueSource::File(absent.to_path_buf()).read_secret() {
+            Err(SourceError::File(error)) => errors.push(error),
+            _ => panic!("expected a file failure"),
+        }
+    }
+    for error in errors {
+        assert_eq!(error.reason(), Some("not_found"), "{error}");
+        assert_eq!(error.code(), "file_io_failed", "{error}");
+        let FileError::Io { source, .. } = error else {
+            panic!("{error}");
+        };
+        assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+    }
+}
+
+/// Neither the value there nor the value written shows in a refused edit.
+#[test]
+fn a_refused_edit_prints_neither_value() {
+    let mut documents = vec![(Format::Json, "{\"k\":\"CANARY\",\"list\":[\"CANARY\"]}")];
+    #[cfg(feature = "toml")]
+    documents.push((Format::Toml, "k = \"CANARY\"\nlist = [\"CANARY\"]\n"));
+    #[cfg(feature = "yaml")]
+    documents.extend([
+        (Format::Yaml, "k: CANARY\nlist: [CANARY]\n"),
+        (Format::Yaml, "k: &x CANARY\nlist: [*x]\n"),
+        (Format::Yaml, "k: |\n  CANARY\nlist:\n- |\n  CANARY\n"),
+    ]);
+    #[cfg(feature = "dotenv")]
+    documents.push((Format::Dotenv, "k=CANARY\n"));
+    #[cfg(feature = "ini")]
+    documents.push((Format::Ini, "k=CANARY\n[list]\na=CANARY\n"));
+    #[cfg(feature = "plist")]
+    documents.push((
+        Format::Plist,
+        "<plist><dict><key>k</key><string>CANARY</string></dict></plist>",
+    ));
+    let text = |text: &str| Value::String(text.to_string());
+    let values = [
+        text("CANARY"),
+        text("CANARY\nCANARY"),
+        text("\u{0}CANARY\u{7f}"),
+        text(" CANARY # \"'"),
+        Value::Float(f64::NAN),
+        Value::Number("CANARY".to_string()),
+        Value::Array(vec![text("CANARY"), object(&[("CANARY", "CANARY")])]),
+        object(&[("CANARY", "CANARY\n")]),
+        Value::Null,
+    ];
+    let mut refused = 0;
+    for (format, source) in documents {
+        for path in [
+            "",
+            "/k",
+            "/k/deeper",
+            "/list",
+            "/list/0",
+            "/list/9",
+            "/new/deep",
+        ] {
+            for value in &values {
+                let mut document = Document::parse(source, format).unwrap();
+                let outcomes = [
+                    document.set(path, value.clone()).map(|_| ()),
+                    document.add(path, value.clone()).map(|_| ()),
+                    document.unset(path).map(|_| ()),
+                    document.encode().map(|_| ()),
+                ];
+                for error in outcomes.into_iter().filter_map(Result::err) {
+                    let text = printed(&error);
+                    assert!(!text.contains("CANARY"), "{format:?} {path}: {text}");
+                    refused += 1;
+                }
+            }
+        }
+    }
+    assert!(refused > 100, "{refused}");
 }

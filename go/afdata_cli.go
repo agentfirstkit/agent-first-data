@@ -19,23 +19,23 @@ import (
 type OutputFormat string
 
 const (
-	OutputFormatJson  OutputFormat = "json"
-	OutputFormatYaml  OutputFormat = "yaml"
+	OutputFormatJSON  OutputFormat = "json"
+	OutputFormatYAML  OutputFormat = "yaml"
 	OutputFormatPlain OutputFormat = "plain"
 )
 
-// CliParseOutput parses the --output flag value into an OutputFormat.
-// Returns a value-safe error suitable for BuildCliError on unknown values.
-func CliParseOutput(s string) (OutputFormat, error) {
-	switch s {
+// ParseOutputFormat parses an --output value: json, yaml, or plain.
+// It returns a value-safe error suitable for BuildCliError on unknown values.
+func ParseOutputFormat(value string) (OutputFormat, error) {
+	switch value {
 	case "json":
-		return OutputFormatJson, nil
+		return OutputFormatJSON, nil
 	case "yaml":
-		return OutputFormatYaml, nil
+		return OutputFormatYAML, nil
 	case "plain":
 		return OutputFormatPlain, nil
 	default:
-		return "", errors.New("invalid --output format: expected json, yaml, or plain")
+		return "", errors.New("invalid --output: expected json, yaml, or plain")
 	}
 }
 
@@ -53,7 +53,7 @@ type LogFilters struct {
 func NewLogFilters(entries []string) LogFilters {
 	var out []string
 	for _, entry := range entries {
-		s := asciiLower(strings.Trim(entry, " \t\n\f\r"))
+		s := asciiLower(strings.Trim(entry, asciiWhitespace))
 		if s == "" {
 			continue
 		}
@@ -65,6 +65,10 @@ func NewLogFilters(entries []string) LogFilters {
 	return LogFilters{filters: out}
 }
 
+// asciiWhitespace is what trimming an identifier removes. Languages disagree
+// about what else is whitespace.
+const asciiWhitespace = " \t\n\f\r"
+
 // asciiLower lowercases ASCII letters only, leaving every other byte intact.
 func asciiLower(text string) string {
 	out := []byte(text)
@@ -74,13 +78,6 @@ func asciiLower(text string) string {
 		}
 	}
 	return string(out)
-}
-
-// CliParseLogFilters normalizes --log flag entries; it is NewLogFilters under
-// the name of the flag it serves. Accepts pre-split entries (e.g. after
-// strings.Split(flag, ",")).
-func CliParseLogFilters(entries []string) LogFilters {
-	return NewLogFilters(entries)
 }
 
 // Enabled returns true if the event is enabled by the filters.
@@ -114,47 +111,43 @@ func (lf LogFilters) Values() []string {
 	return append([]string(nil), lf.filters...)
 }
 
-// Render renders a value as a string in the given format with the given
-// options. The single value × format × options → string entry point,
-// replacing the former OutputJson/OutputYaml/OutputPlain (+WithOptions) and
-// CliOutput/CliOutputWithOptions families. Pass a zero OutputOptions{} for
-// defaults.
+// Render renders a value as a string in the given format, redacted by redactor:
+// the single value × format × redactor → string entry point. Pass a zero
+// Redactor{} to redact by suffixes alone.
 //
-// JSON and YAML are structure-preserving and ignore PlainStyle: they keep
-// original keys and values after redaction. Plain (logfmt) honors PlainStyle.
-func Render(value any, format OutputFormat, options OutputOptions) string {
+// Every format keeps original keys and values after redaction. Plain is the
+// redacted JSON on one line, as path=value pairs.
+func Render(value any, format OutputFormat, redactor Redactor) string {
 	if event, ok := value.(Event); ok {
 		value = event.Value()
 	}
 	switch format {
-	case OutputFormatYaml:
-		return renderYaml(value, options)
+	case OutputFormatYAML:
+		return renderYaml(value, redactor)
 	case OutputFormatPlain:
-		return renderPlain(value, options)
+		return renderPlain(value, redactor)
 	default:
-		return renderJSON(value, options)
+		return renderJSON(value, redactor)
 	}
 }
 
 // OutputTo selects where a CliEmitter sends its events, as chosen by the
-// --output-to flag. The stream an event lands on follows the program's
-// consumption mode, not the event's shape (see the spec's CLI Event Framing):
+// --output-to flag (see the spec's CLI Event Framing):
 //
-//   - OutputToSplit (the default) is finite one-shot mode: result goes to
-//     stdout, while error/progress/log go to stderr. stdout therefore carries
-//     only successful payloads, so a shell capture or pipe never mistakes a
-//     failure for data.
-//   - OutputToStdout / OutputToStderr are event-stream mode: every event,
-//     including error, is collapsed onto that one stream so a consumer reading
-//     it in order (branching on kind) sees preserved ordering.
+//   - OutputToSplit (the default) sends data and result to stdout, and
+//     error/progress/log to stderr. A shell capture or pipe then never mistakes
+//     a failure for output. Order holds within each stream, not between them.
+//   - OutputToStdout / OutputToStderr merge every event, including error, onto
+//     that one stream, for a reader that needs the order of everything and
+//     branches on kind.
 type OutputTo string
 
 const (
-	// OutputToSplit is finite one-shot: result → stdout, error/progress/log → stderr.
+	// OutputToSplit sends data and result → stdout, error/progress/log → stderr.
 	OutputToSplit OutputTo = "split"
-	// OutputToStdout is event-stream mode: every event onto stdout.
+	// OutputToStdout sends every event onto stdout, in the order emitted.
 	OutputToStdout OutputTo = "stdout"
-	// OutputToStderr is event-stream mode: every event onto stderr.
+	// OutputToStderr sends every event onto stderr, in the order emitted.
 	OutputToStderr OutputTo = "stderr"
 )
 
@@ -169,34 +162,36 @@ func ParseOutputTo(value string) (OutputTo, error) {
 	case "stderr":
 		return OutputToStderr, nil
 	default:
-		return "", errors.New("unsupported --output-to: expected split, stdout, or stderr")
+		return "", errors.New("invalid --output-to: expected split, stdout, or stderr")
 	}
 }
 
 // CliEmitter is a stateful emitter for structured CLI executions.
 //
-// It has two consumption modes. Finite mode (NewCliEmitterFinite) routes result
-// and raw bytes to the result writer and error/progress/log to the diagnostic
-// writer, so a shell capture or pipe never mistakes a failure for data. Stream
-// mode (NewCliEmitterStream) sends every event, including error, to the single
-// writer, preserving interleaved ordering. NewCliEmitterFromOutputTo picks the
-// mode from a parsed OutputTo selector and wires it to the process streams.
-// Options are chained: WithOptions, WithStrictProtocol.
+// Every command emits the same stream — any number of log, progress and data,
+// then one result or error — and an emitter says where it goes. A split emitter
+// (NewCliEmitterSplit) writes data, result and raw bytes to the output writer
+// and error/progress/log to the diagnostic writer. A merged one
+// (NewCliEmitterMerged) writes every event to its one writer, in the order
+// emitted. NewCliEmitterFromOutputTo builds either from a parsed OutputTo
+// selector, wired to the process streams. WithRedactor sets how it redacts.
 //
-// A failed write is returned and remembered (the first one only), so whoever
-// owns the process exit settles it once with ExitCode.
+// An error, progress or log event whose reader has gone is dropped: nobody is
+// there to be told, and that changes neither the output nor the outcome. Every
+// other failed write is returned and remembered, so whoever owns the process
+// exit settles it once with ExitCode. A failed output write ends all writing; a
+// failed diagnostic write ends only the diagnostics.
 type CliEmitter struct {
-	writer           io.Writer
-	diagnostic       io.Writer
-	format           OutputFormat
-	outputOptions    OutputOptions
-	strictProtocol   bool
-	terminalEmitted  bool
-	writeFailure     error
-	diagnosticFailed bool
-	failureReported  bool
-	// processStderr overrides where an event-stream emitter reports a failed
-	// write when it is distinct from the output writer. Tests also set it.
+	writer            io.Writer
+	diagnostic        io.Writer
+	format            OutputFormat
+	redactor          Redactor
+	terminalEmitted   bool
+	outputFailure     error
+	diagnosticFailure error
+	failureReported   bool
+	// processStderr is where a merged emitter reports a failed write, when that
+	// is distinct from its writer. Tests also set it.
 	processStderr io.Writer
 }
 
@@ -207,22 +202,22 @@ type emitWriteError struct{ err error }
 func (e *emitWriteError) Error() string { return fmt.Sprintf("failed to write CLI event: %v", e.err) }
 func (e *emitWriteError) Unwrap() error { return e.err }
 
-// NewCliEmitterStream creates an event-stream emitter: every event, including
-// error, goes to writer.
-func NewCliEmitterStream(writer io.Writer, format OutputFormat) *CliEmitter {
+// NewCliEmitterMerged creates an emitter that writes every event, including
+// error, to writer, in the order emitted.
+func NewCliEmitterMerged(writer io.Writer, format OutputFormat) *CliEmitter {
 	return &CliEmitter{writer: writer, format: format}
 }
 
-// NewCliEmitterFinite creates a finite one-shot emitter: result and raw bytes go
-// to resultWriter, while error/progress/log go to diagnostic.
-func NewCliEmitterFinite(resultWriter, diagnostic io.Writer, format OutputFormat) *CliEmitter {
-	return &CliEmitter{writer: resultWriter, diagnostic: diagnostic, format: format}
+// NewCliEmitterSplit creates an emitter that writes data, result and raw bytes
+// to output, and error/progress/log to diagnostic.
+func NewCliEmitterSplit(output, diagnostic io.Writer, format OutputFormat) *CliEmitter {
+	return &CliEmitter{writer: output, diagnostic: diagnostic, format: format}
 }
 
-// NewCliEmitterFromOutputTo builds either mode from a parsed OutputTo selector,
-// wired to the process streams: OutputToSplit is finite mode (result → stdout,
-// everything else → stderr); OutputToStdout/OutputToStderr are event-stream mode
-// onto that one stream.
+// NewCliEmitterFromOutputTo is the emitter a parsed OutputTo selector asks for,
+// wired to the process streams: OutputToSplit sends data and result to stdout
+// and the rest to stderr; OutputToStdout and OutputToStderr merge every event
+// onto that stream.
 //
 // Because it owns the process streams it also makes a closed reader an
 // ordinary write error: by default the Go runtime kills a process that writes
@@ -233,85 +228,90 @@ func NewCliEmitterFromOutputTo(selector OutputTo, format OutputFormat) *CliEmitt
 	signal.Ignore(syscall.SIGPIPE)
 	switch selector {
 	case OutputToStdout:
-		emitter := NewCliEmitterStream(os.Stdout, format)
+		emitter := NewCliEmitterMerged(os.Stdout, format)
 		emitter.processStderr = os.Stderr
 		return emitter
 	case OutputToStderr:
-		return NewCliEmitterStream(os.Stderr, format)
+		return NewCliEmitterMerged(os.Stderr, format)
 	default: // OutputToSplit
-		return NewCliEmitterFinite(os.Stdout, os.Stderr, format)
+		return NewCliEmitterSplit(os.Stdout, os.Stderr, format)
 	}
 }
 
-// WithOptions renders with these redaction and formatting options.
-func (e *CliEmitter) WithOptions(outputOptions OutputOptions) *CliEmitter {
-	e.outputOptions = outputOptions
+// WithRedactor redacts every event with redactor. It sees the whole event, so
+// its routes start at the payload's name, such as "result".
+func (e *CliEmitter) WithRedactor(redactor Redactor) *CliEmitter {
+	e.redactor = redactor
 	return e
 }
 
-// WithStrictProtocol opts this emitter into the AFDATA recommended strict
-// profile. Emitters otherwise enforce the protocol base schema.
-func (e *CliEmitter) WithStrictProtocol() *CliEmitter {
-	e.strictProtocol = true
-	return e
-}
-
-// Emit accepts a typed Event and writes it as one line, routed by kind.
+// Emit accepts a typed Event and writes it as one line, routed by kind. An event
+// with no place in the stream any more is refused with a *Violation.
 func (e *CliEmitter) Emit(event Event) error {
 	return e.writeEvent(event.Value())
 }
 
-// EmitValidatedValue accepts untyped JSON and applies strict validation before emitting.
+// EmitValidatedValue accepts untyped JSON and validates it before emitting.
 // Use only when dynamic JSON must be accepted. Prefer the typed Emit() for normal use.
 func (e *CliEmitter) EmitValidatedValue(value any) error {
-	if err := ValidateProtocolEvent(value, true); err != nil {
-		return err
-	}
-	envelope := value.(map[string]any)
-	return e.writeEvent(envelope)
+	return e.writeEvent(value)
 }
 
 // writeEvent enforces terminal-lifecycle ordering, then renders and writes the
-// event to the stream selected by kind. In finite mode (a diagnostic writer is
-// present) result stays on the primary writer while error/progress/log are
-// routed to the diagnostic writer; in event-stream mode (no diagnostic writer)
-// every event goes to the single writer. Routing follows kind, not exit code.
-func (e *CliEmitter) writeEvent(envelope map[string]any) error {
-	if err := ValidateProtocolEvent(envelope, e.strictProtocol); err != nil {
+// event to the stream selected by kind. A split emitter has a diagnostic writer:
+// data and result stay on the output writer, and error/progress/log, which are
+// about the run, go to the diagnostic writer. A merged one keeps every event on
+// its single writer. Routing follows kind, not exit code.
+func (e *CliEmitter) writeEvent(event any) error {
+	if err := ValidateProtocolEvent(event); err != nil {
 		return err
 	}
-	kind, _ := envelope["kind"].(string)
-	switch kind {
-	case "log", "progress":
-		if e.terminalEmitted {
-			return fmt.Errorf("cannot emit non-terminal event after terminal event")
-		}
-	case "result", "error":
-		if e.terminalEmitted {
-			return fmt.Errorf("cannot emit duplicate terminal event")
-		}
-	default:
-		return fmt.Errorf("unsupported event kind %q", kind)
+	envelope := event.(map[string]any)
+	kind := envelope["kind"].(string)
+	terminal := kind == "result" || kind == "error"
+	if err := e.ensureOpen(terminal); err != nil {
+		return err
 	}
-	if e.writeFailure != nil {
-		return &emitWriteError{err: e.writeFailure}
+	if e.outputFailure != nil {
+		return &emitWriteError{err: e.outputFailure}
 	}
-	sink := e.writer
-	useDiagnostic := e.diagnostic != nil && kind != "result"
-	if useDiagnostic {
-		sink = e.diagnostic
+	aboutRun := kind != "data" && kind != "result"
+	sink, failure := e.writer, &e.outputFailure
+	if aboutRun && e.diagnostic != nil {
+		sink, failure = e.diagnostic, &e.diagnosticFailure
 	}
-	err := writeAndFlush(sink, []byte(Render(envelope, e.format, e.outputOptions)+"\n"))
+	err := *failure
+	if err == nil {
+		err = writeAndFlush(sink, []byte(Render(envelope, e.format, e.redactor)+"\n"))
+	}
 	// A terminal event that failed to write still ends the command: the
 	// caller's outcome is now an output failure, not a second attempt.
-	if kind == "result" || kind == "error" {
+	if terminal {
 		e.terminalEmitted = true
 	}
-	if err != nil {
-		e.diagnosticFailed = useDiagnostic
-		return e.record(err)
+	if err == nil {
+		return nil
 	}
-	return nil
+	// Nobody is there to be told. The output may still have its reader, and an
+	// error is no less one for going unread.
+	if aboutRun && isClosedReader(err) {
+		return nil
+	}
+	*failure = err
+	return &emitWriteError{err: err}
+}
+
+// ensureOpen refuses what the stream has no place for once its terminal event
+// is out.
+func (e *CliEmitter) ensureOpen(terminal bool) error {
+	switch {
+	case !e.terminalEmitted:
+		return nil
+	case terminal:
+		return &Violation{"stream_duplicate_terminal", "", "duplicate terminal event"}
+	default:
+		return &Violation{"stream_non_terminal_after_terminal", "", "non-terminal output after terminal event"}
+	}
 }
 
 // writeAndFlush writes data and flushes the writer when it can flush.
@@ -329,15 +329,7 @@ func writeAndFlush(w io.Writer, data []byte) error {
 	return nil
 }
 
-// record remembers the first failed write and returns it as an emitWriteError.
-func (e *CliEmitter) record(err error) error {
-	if e.writeFailure == nil {
-		e.writeFailure = err
-	}
-	return &emitWriteError{err: err}
-}
-
-// WriteRaw writes bytes that are not an event to the result writer, unchanged.
+// WriteRaw writes bytes that are not an event to the output writer, unchanged.
 //
 // Not everything a CLI emits is an event: a Markdown reference, a sourceable
 // script or a raw-output command's own bytes are consumed by `>` or `source`,
@@ -345,14 +337,15 @@ func (e *CliEmitter) record(err error) error {
 // the routing and the exit policy for a failed write are the ones every event
 // gets.
 func (e *CliEmitter) WriteRaw(data []byte) error {
-	if e.terminalEmitted {
-		return errors.New("cannot write raw output after terminal output")
+	if err := e.ensureOpen(false); err != nil {
+		return err
 	}
-	if e.writeFailure != nil {
-		return &emitWriteError{err: e.writeFailure}
+	if e.outputFailure != nil {
+		return &emitWriteError{err: e.outputFailure}
 	}
 	if err := writeAndFlush(e.writer, data); err != nil {
-		return e.record(err)
+		e.outputFailure = err
+		return &emitWriteError{err: err}
 	}
 	return nil
 }
@@ -380,6 +373,11 @@ func (e *CliEmitter) EmitError(code string, message string) error {
 		return err
 	}
 	return e.Emit(event)
+}
+
+// EmitData emits a data event with the given payload.
+func (e *CliEmitter) EmitData(payload any) error {
+	return e.Emit(NewJSONData(payload).Build())
 }
 
 // EmitProgress emits a progress event with the given message.
@@ -413,16 +411,23 @@ func (e *CliEmitter) Finish(event Event, successCode int) int {
 //
 // No failed write: intended. A closed reader (EPIPE, or on Windows
 // ERROR_BROKEN_PIPE or ERROR_NO_DATA; `tool | head`): 0, silently — reading part of the output is not a failure.
+// A closed reader of the diagnostics counts as no failed write: it says nothing
+// about the output or the outcome.
 // Any other failed write: 4, after reporting output_write_failed once as an
-// error event, on the diagnostic writer in finite mode and on the process's
-// stderr in event-stream mode, whose only writer may be the one that failed.
+// error event, on the diagnostic writer of a split emitter, or on the process's
+// stderr when NewCliEmitterFromOutputTo merged onto stdout. A merged emitter over
+// a writer of the caller's own has nowhere to report and leaves only the code.
 // That report is best effort. A library must not call os.Exit itself: return
 // this to the caller.
 func (e *CliEmitter) ExitCode(intended int) int {
+	failure := e.outputFailure
+	if failure == nil {
+		failure = e.diagnosticFailure
+	}
 	switch {
-	case e.writeFailure == nil:
+	case failure == nil:
 		return intended
-	case isClosedReader(e.writeFailure):
+	case isClosedReader(failure):
 		return 0
 	}
 	if !e.failureReported {
@@ -433,7 +438,7 @@ func (e *CliEmitter) ExitCode(intended int) int {
 }
 
 func (e *CliEmitter) reportOutputWriteFailed() {
-	if e.diagnosticFailed {
+	if e.diagnosticFailure != nil {
 		return
 	}
 	event, err := NewJSONError("output_write_failed", "could not write command output").Build()
@@ -447,7 +452,7 @@ func (e *CliEmitter) reportOutputWriteFailed() {
 	if sink == nil {
 		return
 	}
-	_ = writeAndFlush(sink, []byte(Render(event.Value(), e.format, OutputOptions{})+"\n"))
+	_ = writeAndFlush(sink, []byte(Render(event.Value(), e.format, Redactor{})+"\n"))
 }
 
 // FinishResult builds a result event for payload, emits it to the primary
@@ -455,7 +460,7 @@ func (e *CliEmitter) reportOutputWriteFailed() {
 // shutdown, 4 on any other write failure.
 //
 // Errors — simple or rich — go through the error builder instead: build the
-// event with NewJSONError(code, message).Hint(...).RetryableIf(...).Build() (the
+// event with NewJSONError(code, message).Hint(...).Retryable(...).Build() (the
 // builder is the error "type") and pass it to Finish(event, exitCode).
 func (e *CliEmitter) FinishResult(payload any) int {
 	return e.Finish(NewJSONResult(payload).Build(), 0)
@@ -481,12 +486,4 @@ func BuildCliVersion(name, displayName, version, build string) Event {
 		result["build"] = build
 	}
 	return NewJSONResult(result).Build()
-}
-
-// CliRenderVersion renders a CLI version response as a protocol-v1 event in the
-// given format. There is no conventional "<name> <version>" text path: --version
-// always answers with a structured event.
-func CliRenderVersion(name, displayName, version, build string, format OutputFormat) string {
-	rendered := Render(BuildCliVersion(name, displayName, version, build), format, OutputOptions{})
-	return strings.TrimRight(rendered, "\n") + "\n"
 }

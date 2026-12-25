@@ -9,7 +9,7 @@ use crate::document::{DocumentError, DocumentResult, Value};
 ///
 /// `String` is also the *implicit* type of bare text (zero coercion) —
 /// see [`guard_bare_overwrite`] for the rule that keeps that implicit choice
-/// from silently overwriting a differently-typed existing scalar.
+/// from silently overwriting a value of another type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
     String,
@@ -116,31 +116,6 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
-/// The four AFDATA scalar "kinds" the heterogeneous-overwrite guard
-/// distinguishes. `Number` covers `Integer`/`Unsigned`/`Float`/
-/// [`Value::Number`] — the guard cares whether VALUE would change a scalar
-/// *from* one of these kinds *to* a bare string, not which numeric
-/// representation was in play.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScalarKind {
-    Null,
-    Bool,
-    Number,
-    String,
-}
-
-impl ScalarKind {
-    /// The [`ValueType`] name that keeps a value of this kind.
-    pub fn value_type_name(self) -> &'static str {
-        match self {
-            Self::Null => "null",
-            Self::Bool => "bool",
-            Self::Number => "number",
-            Self::String => "string",
-        }
-    }
-}
-
 /// Whether `value` satisfies `expected` for a typed read — the GET-side
 /// counterpart to [`value_from_type`]. `Json` matches any value; `Number`
 /// matches every numeric representation; the rest match their one kind. A
@@ -159,116 +134,64 @@ pub fn value_matches_type(value: &Value, expected: ValueType) -> bool {
     }
 }
 
-/// The scalar kind of `value`, or `None` for an array/object.
-///
-/// Containers have no scalar kind; [`guard_bare_overwrite`] reports them
-/// separately as [`BareOverwrite::Container`] rather than exempting them.
-pub fn scalar_kind(value: &Value) -> Option<ScalarKind> {
-    match value {
-        Value::Null => Some(ScalarKind::Null),
-        Value::Bool(_) => Some(ScalarKind::Bool),
-        Value::Integer(_) | Value::Unsigned(_) | Value::Float(_) | Value::Number(_) => {
-            Some(ScalarKind::Number)
-        }
-        Value::String(_) => Some(ScalarKind::String),
-        Value::Array(_) | Value::Object(_) => None,
-    }
-}
-
-/// What a bare string would overwrite, and the type that would keep it — see [`guard_bare_overwrite`].
+/// What a plain string would destroy; see [`guard_bare_overwrite`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BareOverwrite {
-    /// A scalar of a different kind: the type changes.
-    Scalar(ScalarKind),
-    /// A whole array or object: the container is discarded.
-    Container(&'static str),
+    /// A scalar that is not a string: its type changes.
+    Scalar,
+    /// An array or object: everything under it is discarded.
+    Container,
 }
 
-impl BareOverwrite {
-    /// The kind name to show the caller.
-    pub fn found(self) -> &'static str {
-        match self {
-            Self::Scalar(kind) => kind.value_type_name(),
-            Self::Container(name) => name,
-        }
-    }
-
-    /// The [`ValueType`] name that preserves what is already there.
-    ///
-    /// A container has no scalar type to keep, so preserving it means writing
-    /// it back as a JSON literal.
-    pub fn keeps(self) -> &'static str {
-        match self {
-            Self::Scalar(kind) => kind.value_type_name(),
-            Self::Container(_) => "json",
-        }
-    }
-}
-
-/// The heterogeneous-overwrite guard, which closes the "no silent type
-/// rewrites" rule: bare text is always a string, so writing one over anything that is not
-/// already a string rewrites what is there. That is an argument error, not a
-/// coercion decision. Returns what would be overwritten so the caller can name
-/// both ways out: state the kind to keep it, or `string` to convert
-/// deliberately.
+/// Whether writing a plain string over `existing` would rewrite what is there.
 ///
-/// Containers are guarded too, and are the reason this returns more than a
-/// [`ScalarKind`]: `set config.json deps hello` over a three-element array
-/// used to exit 0 and leave `"deps": "hello"` behind. A type change at least
-/// keeps one value; discarding a container loses everything under it, with no
-/// signal at all.
-///
-/// `Ok(())` only when there is nothing to guard: the target is absent (a new
-/// key) or already a string. Not for a type the caller stated
-/// explicitly — an explicit type is a deliberate declaration, not a silent
-/// rewrite.
+/// Text with no stated type is a string, so over anything that is not already
+/// one it changes a type, or throws away a container, without the caller
+/// having said so. `Ok` when the target is absent or a string. A caller whose
+/// input states its type has made that choice for a scalar, and decides for
+/// itself what a container needs.
 pub fn guard_bare_overwrite(existing: Option<&Value>) -> Result<(), BareOverwrite> {
     match existing {
         None | Some(Value::String(_)) => Ok(()),
-        Some(Value::Array(_)) => Err(BareOverwrite::Container("array")),
-        Some(Value::Object(_)) => Err(BareOverwrite::Container("object")),
-        Some(other) => match scalar_kind(other) {
-            Some(kind) => Err(BareOverwrite::Scalar(kind)),
-            None => Ok(()),
-        },
+        Some(Value::Array(_) | Value::Object(_)) => Err(BareOverwrite::Container),
+        Some(
+            Value::Null
+            | Value::Bool(_)
+            | Value::Integer(_)
+            | Value::Unsigned(_)
+            | Value::Float(_)
+            | Value::Number(_),
+        ) => Err(BareOverwrite::Scalar),
     }
 }
 
-/// Coerce a CLI string toward the type already present at `existing`, for a
-/// consumer that *knows* the target type from the value it is replacing (a
-/// config setter reading typed leaves out of a serialized document).
+/// Read text as the type of `existing`, for a caller that holds a value of the
+/// type it wants: the one being replaced, or its schema's default.
 ///
-/// A generic editor must ask for the type because it cannot know it; a caller
-/// that does, because it holds the existing typed leaf or its own schema,
-/// should neither ask nor re-parse. It is **type
-/// directed, not shape guessing**: the existing leaf's [`scalar_kind`] selects
-/// the parse; a `bool`/`number` literal that does not match falls back to a
-/// string; a string, `null`, or absent leaf yields a string; a container leaf
-/// is replaced with a JSON literal.
+/// A bool or number is read strictly, and an array or object is JSON text of
+/// that same kind; text that does not fit is a
+/// [`DocumentError::InvalidArgument`], never a string in its place. A string
+/// takes the text as it is, and so do `null` and an absent value, which name no
+/// type: the text's own shape is never consulted.
 pub fn coerce_toward(raw: &str, existing: Option<&Value>) -> DocumentResult<Value> {
-    match existing.and_then(scalar_kind) {
-        Some(ScalarKind::Bool) => Ok(value_from_type(ValueType::Bool, Some(raw))
-            .unwrap_or_else(|_| Value::String(raw.to_string()))),
-        Some(ScalarKind::Number) => Ok(value_from_type(ValueType::Number, Some(raw))
-            .unwrap_or_else(|_| Value::String(raw.to_string()))),
-        Some(ScalarKind::String | ScalarKind::Null) => Ok(Value::String(raw.to_string())),
-        // A container leaf (array/object) or a brand-new key with no type to
-        // aim at: a structured literal (`[`/`{`) is parsed as JSON so the value
-        // round-trips, while a bare scalar stays a string — no scalar
-        // shape-guessing (`007` never becomes `7`).
-        None => coerce_structured_or_string(raw),
-    }
-}
-
-/// A structured literal (`[`/`{`) parses as a JSON array/object; anything else
-/// is taken verbatim as a string. Used where no scalar type is known, so a
-/// bare value is never shape-guessed into a number/bool.
-fn coerce_structured_or_string(raw: &str) -> DocumentResult<Value> {
-    let trimmed = raw.trim_start();
-    if trimmed.starts_with('[') || trimmed.starts_with('{') {
-        value_from_type(ValueType::Json, Some(raw))
-    } else {
-        Ok(Value::String(raw.to_string()))
+    let value_type = match existing {
+        None | Some(Value::Null | Value::String(_)) => ValueType::String,
+        Some(Value::Bool(_)) => ValueType::Bool,
+        Some(Value::Integer(_) | Value::Unsigned(_) | Value::Float(_) | Value::Number(_)) => {
+            ValueType::Number
+        }
+        Some(Value::Array(_) | Value::Object(_)) => ValueType::Json,
+    };
+    let value = value_from_type(value_type, Some(raw))?;
+    match existing {
+        Some(container @ (Value::Array(_) | Value::Object(_)))
+            if value.kind_name() != container.kind_name() =>
+        {
+            Err(DocumentError::InvalidArgument {
+                detail: format!("not a JSON {}", container.kind_name()),
+            })
+        }
+        _ => Ok(value),
     }
 }
 
@@ -371,67 +294,69 @@ mod tests {
     }
 
     #[test]
-    fn guard_fires_for_any_bare_overwrite_that_is_not_string_to_string() {
-        assert_eq!(guard_bare_overwrite(None), Ok(()));
-        assert_eq!(
-            guard_bare_overwrite(Some(&Value::String("x".to_string()))),
-            Ok(())
-        );
-        // A container is no longer exempt: it used to pass here, which is how
-        // `set config.json deps hello` discarded a whole array at exit 0.
-        assert_eq!(
-            guard_bare_overwrite(Some(&Value::Array(vec![]))),
-            Err(BareOverwrite::Container("array"))
-        );
-        assert_eq!(
-            guard_bare_overwrite(Some(&Value::Integer(8080))),
-            Err(BareOverwrite::Scalar(ScalarKind::Number))
-        );
-        assert_eq!(
-            guard_bare_overwrite(Some(&Value::Bool(true))),
-            Err(BareOverwrite::Scalar(ScalarKind::Bool))
-        );
-        assert_eq!(
-            guard_bare_overwrite(Some(&Value::Null)),
-            Err(BareOverwrite::Scalar(ScalarKind::Null))
-        );
+    fn a_plain_string_is_guarded_over_anything_but_a_string() {
+        for value in [None, Some(Value::String("x".to_string()))] {
+            assert_eq!(guard_bare_overwrite(value.as_ref()), Ok(()));
+        }
+        for value in [Value::Integer(8080), Value::Bool(true), Value::Null] {
+            assert_eq!(
+                guard_bare_overwrite(Some(&value)),
+                Err(BareOverwrite::Scalar)
+            );
+        }
+        for value in [Value::Array(vec![]), Value::Object(Default::default())] {
+            assert_eq!(
+                guard_bare_overwrite(Some(&value)),
+                Err(BareOverwrite::Container)
+            );
+        }
     }
 
     #[test]
-    fn coerce_toward_is_type_directed_not_shape_guessing() {
-        // Toward an existing scalar's kind: bool/number parse toward it, a
-        // non-matching literal falls back to a string, a string leaf stays a
-        // string.
-        assert_eq!(
-            coerce_toward("false", Some(&Value::Bool(true))).unwrap(),
-            Value::Bool(false)
-        );
-        assert_eq!(
-            coerce_toward("5432", Some(&Value::Integer(1))).unwrap(),
-            Value::from(serde_json::json!(5432))
-        );
-        assert_eq!(
-            coerce_toward("not-a-number", Some(&Value::Integer(1))).unwrap(),
-            Value::String("not-a-number".to_string())
-        );
-        assert_eq!(
-            coerce_toward("007", Some(&Value::String("x".to_string()))).unwrap(),
-            Value::String("007".to_string())
-        );
-        // No existing type: a bare scalar is a string (no `007` -> `7`), but a
-        // structured literal parses as JSON.
-        assert_eq!(
-            coerce_toward("007", None).unwrap(),
-            Value::String("007".to_string())
-        );
-        assert!(matches!(
-            coerce_toward("[]", None).unwrap(),
-            Value::Array(_)
-        ));
-        assert!(matches!(
-            coerce_toward("{\"a\":1}", Some(&Value::Object(Default::default()))).unwrap(),
-            Value::Object(_)
-        ));
+    fn text_is_read_as_the_type_already_there_or_refused() {
+        let array = Value::Array(vec![]);
+        let object = Value::Object(Default::default());
+        for (raw, existing, expected) in [
+            ("false", Value::Bool(true), Value::Bool(false)),
+            ("5432", Value::Integer(1), Value::Integer(5432)),
+            (
+                "007",
+                Value::String("x".into()),
+                Value::String("007".into()),
+            ),
+            (
+                "[1]",
+                Value::String("x".into()),
+                Value::String("[1]".into()),
+            ),
+            ("[1]", Value::Null, Value::String("[1]".into())),
+            ("[]", array.clone(), array.clone()),
+            ("{}", object.clone(), object.clone()),
+        ] {
+            assert_eq!(coerce_toward(raw, Some(&existing)).unwrap(), expected);
+        }
+        for (raw, existing) in [
+            ("5s", Value::Integer(1)),
+            ("yes", Value::Bool(true)),
+            ("x", array.clone()),
+            ("{}", array),
+            ("[]", object),
+        ] {
+            assert!(matches!(
+                coerce_toward(raw, Some(&existing)),
+                Err(DocumentError::InvalidArgument { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn text_with_no_type_to_follow_is_a_string_whatever_its_shape() {
+        for raw in ["007", "[1]", "[draft] title", "{x}"] {
+            assert_eq!(
+                coerce_toward(raw, None).unwrap(),
+                Value::String(raw.to_string())
+            );
+        }
     }
 
     #[test]
@@ -452,36 +377,5 @@ mod tests {
                 .unwrap(),
             Value::Array(vec![Value::Bool(false), Value::Bool(true)])
         );
-    }
-}
-
-#[cfg(test)]
-mod bare_overwrite_tests {
-    use super::*;
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn containers_are_guarded_and_ask_for_json() {
-        let array = Value::Array(vec![Value::String("a".to_string())]);
-        let object = Value::Object(BTreeMap::new());
-        for (value, name) in [(&array, "array"), (&object, "object")] {
-            let overwrite = guard_bare_overwrite(Some(value)).unwrap_err();
-            assert_eq!(overwrite.found(), name);
-            // A container has no scalar type to keep; JSON is how it survives.
-            assert_eq!(overwrite.keeps(), "json");
-        }
-    }
-
-    #[test]
-    fn scalars_keep_naming_their_own_type() {
-        let overwrite = guard_bare_overwrite(Some(&Value::Integer(8080))).unwrap_err();
-        assert_eq!(overwrite, BareOverwrite::Scalar(ScalarKind::Number));
-        assert_eq!(overwrite.keeps(), "number");
-    }
-
-    #[test]
-    fn a_new_key_or_an_existing_string_is_not_a_rewrite() {
-        assert!(guard_bare_overwrite(None).is_ok());
-        assert!(guard_bare_overwrite(Some(&Value::String("old".to_string()))).is_ok());
     }
 }

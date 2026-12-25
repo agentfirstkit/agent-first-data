@@ -1,6 +1,6 @@
 ---
 name: agent-first-data
-description: Use when writing or editing a Bash script or shell command that deletes a path built from a variable (rm -rf), reads JSON/TOML/YAML/dotenv/INI/plist, Markdown frontmatter, or Markdown heading structure (instead of jq, grep, sed, or python3 -c), edits such a file by key, parses script arguments, or emits logs and results. Also use when turning a title or other text into a directory name, file name, or URL path segment, or validating one (slug); when naming or reviewing fields, configs, logs, database columns, or wire/API payloads, where AFDATA puts units, formats, and secrecy into the field name (timeout_ms, api_key_secret); and when building agent-facing CLI output, protocol events, structured help, or value sources. Covers secret and URL redaction and JSON/YAML/plain rendering.
+description: Use FIRST for any file operation, shell command, or Bash or Python script, above all one that deletes, copies, moves or trashes files (rm -rf, cp, mv, shutil), replaces exact text in a file (sed -i), reads JSON/TOML/YAML/dotenv/INI/plist, Markdown frontmatter, or Markdown heading structure (not jq, grep, sed, or python3 -c), edits such a file by key, parses script arguments, or emits logs and results. Also use when turning a title or other text into a directory name, file name, or URL path segment, or validating one (slug); when naming or reviewing fields, configs, logs, database columns, or wire/API payloads, where AFDATA puts units, formats, and secrecy into the field name (timeout_ms, api_key_secret); and when building agent-facing CLI output, protocol events, structured help, or value sources. Covers secret and URL redaction and JSON/YAML/plain rendering.
 ---
 
 <!-- Canonical source: skills/agent-first-data/SKILL.md. -->
@@ -8,9 +8,8 @@ description: Use when writing or editing a Bash script or shell command that del
 # Agent-First Data
 
 Apply AFDATA at structured-data boundaries. Field names carry units, formats,
-and sensitivity so an agent can interpret values without extra prose; paths
-handed to a destructive command carry what they are supposed to be, and are
-checked before anything is removed.
+and sensitivity so an agent can interpret values without extra prose; commands
+that change files have one meaning each, and check a path before touching it.
 
 ## The afdata CLI
 
@@ -33,18 +32,18 @@ Read only the route needed for the task:
 
 | Task | Read |
 |---|---|
-| Name or review fields, configs, logs, database columns, wire/API data, redaction, or rendering | [naming-output.md](references/naming-output.md), then use [suffix-registry-v1.json](references/suffix-registry-v1.json) for exact suffix metadata |
+| Name or review fields, configs, logs, database columns, wire/API data, redaction, or rendering | [naming-output.md](references/naming-output.md), then use [suffix-registry-v2.json](references/suffix-registry-v2.json) for exact suffix metadata |
 | Build or review protocol events, CLI output, logging, version/help behavior, value-source declarations, or stream routing | [cli-protocol.md](references/cli-protocol.md) and [protocol-v1-event.schema.json](references/protocol-v1-event.schema.json) |
-| Build or validate a closed-world CLI or structured help | [cli-protocol.md](references/cli-protocol.md), [cli-spec-v1.schema.json](references/cli-spec-v1.schema.json), and [cli-help-v2.schema.json](references/cli-help-v2.schema.json) |
+| Build or validate a closed-world CLI or structured help | [cli-protocol.md](references/cli-protocol.md), [cli-spec-v2.schema.json](references/cli-spec-v2.schema.json), and [cli-help-v3.schema.json](references/cli-help-v3.schema.json) |
 | Read or safely mutate JSON/TOML/YAML/dotenv/INI or Markdown frontmatter, read a property list (plist), or read a Markdown file's heading sections | [documents.md](references/documents.md) |
 | Author an AFDATA-style Bash 3.2+ executable | [bash.md](references/bash.md) |
 
 The formal contract is `spec/agent-first-data.md` in a repository checkout,
 published at https://agentfirstkit.com/agent-first-data/docs/specification.
 Use it only when changing the contract or resolving an ambiguity. The JSON
-files above are byte-identical copies of `spec/suffix-registry-v1.json`,
-`spec/protocol-v1-event.schema.json`, `spec/cli-spec-v1.schema.json`, and
-`spec/cli-help-v2.schema.json`, so they are exact offline. The focused Markdown
+files above are byte-identical copies of `spec/suffix-registry-v2.json`,
+`spec/protocol-v1-event.schema.json`, `spec/cli-spec-v2.schema.json`, and
+`spec/cli-help-v3.schema.json`, so they are exact offline. The focused Markdown
 references are the offline equivalents of the prose. For a command's exact
 shapes, run `afdata <command> --help`.
 
@@ -66,8 +65,8 @@ protocol fields, or help fields.
 - Do not scan arbitrary prose for secrets. Rename the field or configure an
   exact secret name at the serialization boundary; use the explicit
   `redact_urls_in_text` helper only for complete scheme URLs embedded in prose.
-- Keep JSON and YAML schema-preserving. Use plain output only as the lossy,
-  human-readable form.
+- Keep original keys and values in every output format; never strip a suffix or
+  reformat a value for display.
 - For closed-world CLIs, register every legal invocation shape.
 - When using Rust sourced arguments, declare the accepted sources, classify
   them before domain I/O, and read credentials through `read_secret()`.
@@ -90,37 +89,59 @@ protocol fields, or help fields.
 - Changing how slugs are generated changes stored and public names. Report the
   impact and compare old and new output over the stored values first.
 
-## Shell decisions
+## Files, commands and scripts
 
-These apply to a one-off command as much as to a script.
+**Reach for afdata first**, in a one-off command, a Bash script and a Python
+script alike. Use another tool only for what afdata has no command for, and
+check `afdata --help` before deciding that it has none.
 
-- Before deleting a path built from a variable, name what it must be and let
-  the guard check it: `afdata_remove TYPE VALUE` in a script that loads the
-  Bash kit; otherwise assign first and delete the checked path,
-  `target="$(afdata guard tmp_path "$dir")" && rm -rf -- "$target"`. Never put
-  `$(afdata guard ...)` inside the `rm` operand itself; its failure is lost.
-- Move a person's own files with `afdata_trash`; it refuses rather than deletes
-  when the move cannot be undone. Build output and scratch use `afdata_remove`.
+- Do not write Python to do what one afdata command does. Write it when the job
+  is real program logic.
+- A Python script reads its arguments with `argparse` and reports through the
+  `agent_first_data` package, a usage error included (`build_cli_error`, exit 2). To copy, rename, remove or trash a file, replace
+  text, or edit a document, it runs the `afdata` command with
+  `subprocess.run([...], check=True)`, not `shutil`, `os.remove` or a rewrite
+  that loses comments. Scratch from `tempfile` may clean up after itself.
+- Delete, copy, move and trash with `afdata file remove`, `copy`, `rename` and
+  `trash`, never `rm -rf`, `cp -r` or `mv`. Give the final path as `DST`; an
+  existing one is refused unless `--replace` is given.
+- When a path contains a variable, say where it must be: `--under ROOT`, or
+  `--under-tmp` for scratch.
+- A person's own files go to `file trash`, which refuses rather than deletes.
+  Build output and scratch go to `file remove`.
+- For a command afdata does not have, assign first and use the checked path:
+  `target="$(afdata file guard "$dir" --under "$root")" && tool "$target"`.
+  Never put `$(afdata file guard ...)` inside another command's arguments; its
+  failure is lost.
+- Replace exact text in a source file with `afdata text replace` or the host's
+  own exact edit tool. Look at the matches before raising `--count`; never fill
+  it from `text find`. Use `sed` only when a pattern is really needed.
+- Join commands that change things with `&&`, or put them in a script with
+  `set -euo pipefail`. A newline, `;` and `|| break` lose a failure in the
+  middle and carry on.
 - Read structured files with `afdata value`, `read`, `keys`, or `values`, and
-  edit them with `afdata set`, `add`, or `unset`; never `jq`, `grep`, `sed`, or `python3 -c`.
+  edit them with `afdata set`, `add`, or `unset`, or with one `afdata edit` when
+  several changes belong together; never `text replace`, `jq`, `grep`, `sed`,
+  or `python3 -c`.
 - When a script parses arguments, emits logs or results, or runs child
   processes, use the Bash kit instead of hand-written option parsing or ad hoc
   JSON.
 
 ## Implementation workflow
 
-1. Identify the serialization boundary and whether the output is a finite
-   result or an ordered event stream.
+1. Identify the serialization boundary and whether the output fits in one
+   `result` or arrives in pieces, each a `data` event before the `result`.
 2. Inspect existing public and persistent names before changing them.
-3. Use the runtime library instead of reimplementing suffix formatting,
-   redaction, event envelopes, or CLI errors.
+3. Use the runtime library instead of reimplementing rendering, redaction,
+   event envelopes, or CLI errors.
 4. Redact before serialization. For HTTP/MCP/SSE paths that bypass `render`,
    call `redacted_value`; use `redact_url_secrets` for one URL or
    `redact_urls_in_text` for scheme URLs already embedded in prose.
 5. For a Rust closed-world CLI, build one `CliSpec`, bind handlers by
    `action_id`, and read arguments through typed `ResolvedInvocation` accessors.
-   Go, Python, and TypeScript provide emitters and readers while the
-   application manages argv and lifecycle. Bash has its own argument kit.
+   In Go, Python, and TypeScript, use a parser of the language and report a
+   usage error with `build_cli_error` (native casing) and exit 2. Bash has its
+   own argument kit, which has the `afdata` CLI judge argv against a registry.
    Use the protocol schema when implementing compatible event output.
 6. Validate examples and emitted data with the checks below.
 
@@ -137,24 +158,25 @@ Validate with `afdata`:
 ```bash
 afdata lint payload.json
 afdata lint --schema-document schema.json
-afdata lint --violations-only payload.json
-afdata validate event.json --per-event --strict
-afdata validate events.jsonl --strict
+afdata validate event.json --contract event
+afdata validate events.jsonl --contract event-stream
 afdata render payload.json --output yaml
 afdata skill validate skills/example-skill
 ```
 
 - Run `lint` on serialized data and `lint --schema-document` on JSON Schema or API
-  declarations. A completed report contains `violations` and `advisories`.
-  Suggestions alone produce `ok: true` and exit 0. `--violations-only` skips suggestions.
-- Validate a CLI spec or a machine-help document with
-  `afdata validate FILE --contract cli-spec` or `--contract cli-help`.
-  For a custom JSON Schema, run `afdata validate config.toml --schema config.schema.json`.
-  Use `-` for stdin. Validation runs offline and reports finding codes and
-  JSON Pointers.
-- Run `validate --per-event` for independent events and `validate` for a finite
-  stream. Add `--strict` to either command to require the strict profile.
-- Use `render` to apply AFDATA redaction and formatting.
+  declarations. It checks only what a name declares, and says nothing about a
+  name that declares nothing. When adding or reviewing fields, go through each
+  numeric and credential field yourself and check that its unit or sensitivity
+  is in the name.
+- `validate` always names what it checks against: `--contract event` for
+  independent events, `event-stream` for all events of one invocation, `cli-spec` for a CLI
+  registry, which is also built, `cli-help` for machine help, or `--schema config.schema.json` for a
+  custom JSON Schema. Validation runs offline and reports `violations` with rule
+  IDs and JSON Pointers.
+- `lint`, `render` and `validate` read `-` as stdin and take one JSON document
+  there; pass `--input-format jsonl` for one value per line.
+- Use `render` to redact a document and write it as JSON, YAML, or plain.
 - `skill validate` checks metadata and directory naming, not the Markdown body's
   instructions, links, or bundled references. Review those and verify an actual
   install when changing a skill's resources.
@@ -165,16 +187,17 @@ afdata skill validate skills/example-skill
 - Ambiguous units and strict string formats use registered suffixes and valid
   JSON types.
 - Secrets redact on every output path, including defaults shown in help.
-- JSON/YAML retain original keys and scalar types.
+- Every output format retains original keys and scalar types.
 - Protocol events use `kind` and a same-named payload. Every error has
-  non-empty `code` and `message`. Strict events also require object-valued
-  `trace` and strict errors require boolean `retryable`.
-- Finite output and event streams use the correct channel policy.
+  non-empty `code` and `message`, and a boolean `retryable` only where the
+  program knows the answer. `trace`, when present, is an object.
+- Everything the caller needs is `data` or `result`; nothing it must read is
+  sent as `progress` or `log`.
 - In a closed-world CLI, every application argument belongs to a combination,
   combinations are disjoint, and unregistered mixtures fail before domain I/O.
 - Declared value-source sets are non-empty and unambiguous, malformed or unaccepted
   sources fail before I/O, and credential reads return a redacting type.
-- Help-v2 output validates against its schema, describes each registered
+- Help-v3 output validates against its schema, describes each registered
   shape, and keeps version values and long-form Markdown out.
 - Config/document edits preserve unrelated source text and avoid exposing
   secrets in argv.

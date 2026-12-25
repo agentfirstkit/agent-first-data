@@ -62,27 +62,27 @@
     {
       "name": "unknown_value",
       "input": "xml",
-      "error": "invalid --output format: expected json, yaml, or plain"
+      "error": "invalid --output: expected json, yaml, or plain"
     },
     {
       "name": "case_is_exact",
       "input": "JSON",
-      "error": "invalid --output format: expected json, yaml, or plain"
+      "error": "invalid --output: expected json, yaml, or plain"
     },
     {
       "name": "no_trimming",
       "input": " json",
-      "error": "invalid --output format: expected json, yaml, or plain"
+      "error": "invalid --output: expected json, yaml, or plain"
     },
     {
       "name": "empty",
       "input": "",
-      "error": "invalid --output format: expected json, yaml, or plain"
+      "error": "invalid --output: expected json, yaml, or plain"
     },
     {
       "name": "message_never_echoes_the_value",
       "input": "canary-output-secret",
-      "error": "invalid --output format: expected json, yaml, or plain"
+      "error": "invalid --output: expected json, yaml, or plain"
     }
   ],
   "parse_output_to": [
@@ -92,22 +92,22 @@
     {
       "name": "unknown_value",
       "input": "both",
-      "error": "unsupported --output-to: expected split, stdout, or stderr"
+      "error": "invalid --output-to: expected split, stdout, or stderr"
     },
     {
       "name": "case_is_exact",
       "input": "STDOUT",
-      "error": "unsupported --output-to: expected split, stdout, or stderr"
+      "error": "invalid --output-to: expected split, stdout, or stderr"
     },
     {
       "name": "empty",
       "input": "",
-      "error": "unsupported --output-to: expected split, stdout, or stderr"
+      "error": "invalid --output-to: expected split, stdout, or stderr"
     },
     {
       "name": "message_never_echoes_the_value",
       "input": "canary-output-to-secret",
-      "error": "unsupported --output-to: expected split, stdout, or stderr"
+      "error": "invalid --output-to: expected split, stdout, or stderr"
     }
   ],
   "build_cli_error": [
@@ -117,9 +117,7 @@
       "hint": null,
       "expected": {
         "kind": "error",
-        "error": {"code": "cli_error", "message": "missing --sql", "retryable": false},
-        "trace": {}
-      }
+        "error": {"code": "cli_error", "message": "missing --sql", "retryable": false}      }
     },
     {
       "name": "with_hint",
@@ -132,9 +130,7 @@
           "message": "unknown flag --bogus",
           "hint": "try --help",
           "retryable": false
-        },
-        "trace": {}
-      }
+        }      }
     },
     {
       "name": "empty_message_is_replaced",
@@ -142,9 +138,7 @@
       "hint": null,
       "expected": {
         "kind": "error",
-        "error": {"code": "cli_error", "message": "unspecified error", "retryable": false},
-        "trace": {}
-      }
+        "error": {"code": "cli_error", "message": "unspecified error", "retryable": false}      }
     }
   ],
   "build_cli_version": [
@@ -162,9 +156,7 @@
           "display_name": "Agent CLI Example",
           "version": "1.2.3",
           "build": "abc1234"
-        },
-        "trace": {}
-      }
+        }      }
     },
     {
       "name": "absent_display_name_and_build",
@@ -174,9 +166,7 @@
       "build": null,
       "expected": {
         "kind": "result",
-        "result": {"code": "version", "name": "agent-cli", "version": "1.2.3"},
-        "trace": {}
-      }
+        "result": {"code": "version", "name": "agent-cli", "version": "1.2.3"}      }
     },
     {
       "name": "empty_display_name_and_build_are_absent",
@@ -186,9 +176,7 @@
       "build": "",
       "expected": {
         "kind": "result",
-        "result": {"code": "version", "name": "agent-cli", "version": "1.2.3"},
-        "trace": {}
-      }
+        "result": {"code": "version", "name": "agent-cli", "version": "1.2.3"}      }
     }
   ]
 }

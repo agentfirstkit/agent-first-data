@@ -2,6 +2,8 @@ package afdata
 
 import (
 	"encoding/json"
+	"errors"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -20,8 +22,42 @@ func TestBuildJSONResult(t *testing.T) {
 	if !deepEqual(envelope["result"], result) {
 		t.Errorf("result mismatch: %v", envelope["result"])
 	}
-	if trace, ok := envelope["trace"].(map[string]any); !ok || len(trace) != 0 {
-		t.Errorf("trace = %v, want empty object", envelope["trace"])
+	if trace, ok := envelope["trace"]; ok {
+		t.Errorf("unexpected trace = %v", trace)
+	}
+}
+
+// A nil or empty map means no trace, in all four builders.
+func TestEmptyTraceIsOmitted(t *testing.T) {
+	for _, trace := range []map[string]any{nil, {}} {
+		failure, err := NewJSONError("code", "message").Trace(trace).Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, event := range []Event{
+			NewJSONResult(1).Trace(trace).Build(),
+			NewJSONProgress(1).Trace(trace).Build(),
+			NewJSONLog(1).Trace(trace).Build(),
+			failure,
+		} {
+			if got, ok := event.Value()["trace"]; ok {
+				t.Errorf("unexpected trace = %v", got)
+			}
+		}
+	}
+}
+
+// checkFixtureViolation holds err to the rule and pointer a shared fixture
+// names, or to naming none.
+func checkFixtureViolation(t *testing.T, err error, tc map[string]any) {
+	t.Helper()
+	var got any
+	var violation *Violation
+	if errors.As(err, &violation) {
+		got = []any{violation.RuleID, violation.Pointer}
+	}
+	if !reflect.DeepEqual(got, tc["violation"]) {
+		t.Errorf("violation = %v, want %v", got, tc["violation"])
 	}
 }
 
@@ -39,12 +75,14 @@ func TestBuilderContractFixtures(t *testing.T) {
 			case "empty_hint":
 				builder.Hint("")
 			case "bulk_non_object":
-				builder.Extend(1)
+				builder.Fields(1)
 			case "reserved_field":
 				builder.Field("code", "other")
 			case "non_object_trace":
-				builder.Trace(1)
-			case "serialization_failure":
+				// Trace takes a map[string]any, so a non-object trace does
+				// not compile: there is nothing to call.
+				return
+			case "unsupported_value":
 				builder.Field("bad", func() {})
 			default:
 				t.Fatalf("unknown action %q", action)
@@ -54,6 +92,7 @@ func TestBuilderContractFixtures(t *testing.T) {
 			if (err == nil) != shouldBuild {
 				t.Fatalf("should_build=%v, error=%v", shouldBuild, err)
 			}
+			checkFixtureViolation(t, err, tc)
 			if expected, ok := tc["hint_present"].(bool); ok && err == nil {
 				_, present := event.Value()["error"].(map[string]any)["hint"]
 				if present != expected {
@@ -91,8 +130,8 @@ func TestBuildJSONError(t *testing.T) {
 	if errPayload["message"] != "not found" {
 		t.Errorf("error.message = %v", errPayload["message"])
 	}
-	if errPayload["retryable"] != false {
-		t.Errorf("error.retryable = %v, want false", errPayload["retryable"])
+	if retryable, ok := errPayload["retryable"]; ok {
+		t.Errorf("error.retryable = %v, want it left unsaid", retryable)
 	}
 }
 
@@ -110,7 +149,7 @@ func TestBuildJSONErrorWithHint(t *testing.T) {
 }
 
 func TestBuildJSONErrorRetryable(t *testing.T) {
-	builder := NewJSONError("network_error", "connection failed").Retryable()
+	builder := NewJSONError("network_error", "connection failed").Retryable(true)
 	event, err := builder.Build()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -122,18 +161,46 @@ func TestBuildJSONErrorRetryable(t *testing.T) {
 	}
 }
 
-func TestBuildJSONErrorRetryableIf(t *testing.T) {
-	cases := []bool{true, false}
-	for _, shouldRetry := range cases {
-		builder := NewJSONError("error", "msg").RetryableIf(shouldRetry)
-		event, err := builder.Build()
+func TestBuildJSONErrorRetryableFalse(t *testing.T) {
+	event, err := NewJSONError("error", "msg").Retryable(true).Retryable(false).Build()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := event.Value()["error"].(map[string]any)["retryable"]; got != false {
+		t.Errorf("retryable = %v, want false", got)
+	}
+}
+
+func TestErrorFieldsAcceptObjectsOnly(t *testing.T) {
+	type detail struct {
+		Path string `json:"path"`
+	}
+	var nilMap map[string]any
+	var nilTypedMap map[string]string
+	for _, value := range []any{detail{"a"}, &detail{"a"}, map[string]string{"path": "a"}} {
+		event, err := NewJSONError("code", "message").Fields(value).Build()
 		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+			t.Errorf("Fields(%#v): %v", value, err)
+			continue
 		}
-		envelope := event.Value()
-		errPayload := envelope["error"].(map[string]any)
-		if errPayload["retryable"] != shouldRetry {
-			t.Errorf("retryable = %v, want %v", errPayload["retryable"], shouldRetry)
+		if got := event.Value()["error"].(map[string]any)["path"]; got != "a" {
+			t.Errorf("Fields(%#v): path = %v, want a", value, got)
+		}
+	}
+	for _, value := range []any{nilMap, nilTypedMap} {
+		event, err := NewJSONError("code", "message").Fields(value).Build()
+		if err != nil {
+			t.Errorf("Fields(%#v): %v", value, err)
+			continue
+		}
+		if got := event.Value()["error"].(map[string]any); len(got) != 2 {
+			t.Errorf("Fields(%#v) added fields: %v", value, got)
+		}
+	}
+	var nilPointer *detail
+	for _, value := range []any{nil, nilPointer, 1, "text", []int{1}} {
+		if _, err := NewJSONError("code", "message").Fields(value).Build(); err == nil {
+			t.Errorf("Fields(%#v) built", value)
 		}
 	}
 }
@@ -260,44 +327,46 @@ func deepEqual(a, b any) bool {
 	return string(aJSON) == string(bJSON)
 }
 
-func TestTimestampNowStampsLogAndProgress(t *testing.T) {
+func TestEveryBuilderStampsTheTraceAndLeavesThePayload(t *testing.T) {
+	payload := []any{"custom", 1}
 	before := time.Now().UnixMilli()
-	input := map[string]any{"message": "m", "timestamp_epoch_ms": int64(1)}
-	log := NewJSONLog(input).TimestampNow().Build().Value()["log"].(map[string]any)
-	progress := NewJSONProgress(map[string]any{"message": "m"}).TimestampNow().Build().Value()["progress"].(map[string]any)
+	failure, err := NewJSONError("failed", "m").TimestampNow().Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := map[string]Event{
+		"result":   NewJSONResult(payload).TimestampNow().Build(),
+		"data":     NewJSONData(payload).TimestampNow().Build(),
+		"progress": NewJSONProgress(payload).TimestampNow().Build(),
+		"log":      NewJSONLog(payload).TimestampNow().Build(),
+		"error":    failure,
+	}
 	after := time.Now().UnixMilli()
-	for name, payload := range map[string]map[string]any{"log": log, "progress": progress} {
-		stamped, ok := payload["timestamp_epoch_ms"].(int64)
+	for kind, event := range events {
+		trace, _ := event.Value()["trace"].(map[string]any)
+		stamped, ok := trace["timestamp_epoch_ms"].(int64)
 		if !ok || stamped < before || stamped > after {
-			t.Errorf("%s timestamp_epoch_ms = %v, want in [%d, %d]", name, payload["timestamp_epoch_ms"], before, after)
+			t.Errorf("%s: trace = %v, want a timestamp in [%d, %d]", kind, trace, before, after)
 		}
-		if payload["message"] != "m" {
-			t.Errorf("%s message = %v", name, payload["message"])
+		var want any = payload
+		if kind == "error" {
+			want = map[string]any{"code": "failed", "message": "m"}
 		}
-	}
-	if input["timestamp_epoch_ms"] != int64(1) {
-		t.Errorf("caller's map was modified: %v", input)
+		if !deepEqual(event.Value()[kind], want) {
+			t.Errorf("%s: payload = %v", kind, event.Value()[kind])
+		}
 	}
 }
 
-func TestTimestampNowLeavesNonObjectPayloadUnchanged(t *testing.T) {
-	payload := []any{"custom", float64(1)}
-	got := NewJSONLog(payload).TimestampNow().Build().Value()["log"].([]any)
-	if len(got) != 2 || got[0] != "custom" {
-		t.Errorf("payload = %v", got)
+func TestATimestampAndATraceAreSetInEitherOrder(t *testing.T) {
+	trace := map[string]any{"duration_ms": 3, "timestamp_epoch_ms": 1}
+	want := map[string]any{"duration_ms": 3, "timestamp_epoch_ms": 5}
+	first := NewJSONLog("m").TimestampEpochMs(5).Trace(trace).Build().Value()["trace"]
+	last := NewJSONLog("m").Trace(trace).TimestampEpochMs(5).Build().Value()["trace"]
+	if !deepEqual(first, want) || !deepEqual(last, want) {
+		t.Errorf("first = %v, last = %v, want %v", first, last, want)
 	}
-}
-
-func TestTimestampEpochMsStampsNativeObjects(t *testing.T) {
-	type phase struct {
-		Name string `json:"phase"`
-	}
-	for _, input := range []any{phase{"sync"}, &phase{"sync"}, map[string]string{"phase": "sync"}} {
-		progress := NewJSONProgress(input).TimestampEpochMs(5).Build().Value()["progress"]
-		log := NewJSONLog(input).TimestampEpochMs(5).Build().Value()["log"]
-		want := map[string]any{"phase": "sync", "timestamp_epoch_ms": 5}
-		if !deepEqual(progress, want) || !deepEqual(log, want) {
-			t.Errorf("%T: progress = %v, log = %v, want %v", input, progress, log, want)
-		}
+	if trace["timestamp_epoch_ms"] != 1 {
+		t.Errorf("caller's map was modified: %v", trace)
 	}
 }

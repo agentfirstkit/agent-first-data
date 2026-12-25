@@ -21,6 +21,18 @@ impl OutputFormat {
             Self::Plain => "plain",
         }
     }
+
+    /// Parse an `--output` value. The error never repeats the value, so it can
+    /// be shown as it is.
+    ///
+    /// ```
+    /// use agent_first_data::OutputFormat;
+    /// assert_eq!(OutputFormat::parse("json"), Ok(OutputFormat::Json));
+    /// assert!(OutputFormat::parse("xml").is_err());
+    /// ```
+    pub fn parse(value: &str) -> Result<Self, String> {
+        value.parse()
+    }
 }
 
 impl fmt::Display for OutputFormat {
@@ -37,7 +49,7 @@ impl FromStr for OutputFormat {
             "json" => Ok(Self::Json),
             "yaml" => Ok(Self::Yaml),
             "plain" => Ok(Self::Plain),
-            _ => Err("invalid output format: expected json, yaml, or plain".to_string()),
+            _ => Err("invalid --output: expected json, yaml, or plain".to_string()),
         }
     }
 }
@@ -47,11 +59,11 @@ impl FromStr for OutputFormat {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OutputTo {
-    /// Finite one-shot: `result` → stdout, `error`/`progress`/`log` → stderr.
+    /// `data` and `result` → stdout, `error`/`progress`/`log` → stderr.
     Split,
-    /// Event stream: every event onto stdout.
+    /// Every event onto stdout, in the order emitted.
     Stdout,
-    /// Event stream: every event onto stderr.
+    /// Every event onto stderr, in the order emitted.
     Stderr,
 }
 
@@ -88,7 +100,7 @@ impl FromStr for OutputTo {
             "split" => Ok(Self::Split),
             "stdout" => Ok(Self::Stdout),
             "stderr" => Ok(Self::Stderr),
-            _ => Err("unsupported --output-to: expected split, stdout, or stderr".to_string()),
+            _ => Err("invalid --output-to: expected split, stdout, or stderr".to_string()),
         }
     }
 }

@@ -7,16 +7,14 @@ an external consumer validates AFDATA events against. Nothing in this repository
 ever validated an event against it. It appeared in exactly two roles — a file
 `sync_offline_assets.sh` copies, and an asset `test.sh` asserts is packaged — so
 it could say anything at all and every gate stayed green. It did: it required
-`retryable` on error payloads, which the spec lists as a strict-profile
-recommendation, so a base-profile-conformant error event was rejected by the
-schema its consumers had been handed.
+`retryable` on error payloads, which the spec makes optional, so a conformant
+error event was rejected by the schema its consumers had been handed.
 
 The gate closes that by judging the same events twice. Every protocol event in
-`spec/fixtures/` and every documented example is validated by the schema (base
-profile at the document root, strict profile at `#/$defs/strictEvent`) and by
-`afdata validate --per-event`, in both profiles, and the two verdicts must agree
-event by event. The schema drifting from the spec, and the schema drifting from
-the validators, are then the same failure — and it is a loud one.
+`spec/fixtures/` and every documented example is validated by the schema and by
+`afdata validate --contract event`, and the two verdicts must agree event by event.
+The schema drifting from the spec, and the schema drifting from the validators,
+are then the same failure — and it is a loud one.
 
 What the schema cannot express is stream lifecycle, which is per-stream rather
 than per-event; `validate_protocol_stream` and the fixtures' own `valid` flags
@@ -41,14 +39,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = ROOT / "spec" / "protocol-v1-event.schema.json"
 FIXTURES = ROOT / "spec" / "fixtures"
 
-KINDS = frozenset({"result", "error", "progress", "log"})
-
-# The document root is the base profile; the strict profile is a named
-# definition inside the same document.
-PROFILES = (
-    ("base", {}, False),
-    ("strict", {"$ref": "#/$defs/strictEvent"}, True),
-)
+KINDS = frozenset({"result", "error", "data", "progress", "log"})
 
 
 def collect(node, where: str, found: list[tuple[str, dict]]) -> None:
@@ -76,11 +67,13 @@ def fixture_events() -> list[tuple[str, dict]]:
     return found
 
 
-def implementation_verdicts(events: list[dict], strict: bool) -> list[str | None]:
+def implementation_verdicts(events: list[dict]) -> list[str | None]:
     """One verdict per event from `afdata validate`: `None`, or why it failed."""
     with tempfile.TemporaryDirectory() as directory:
-        corpus = Path(directory) / "events.json"
-        corpus.write_text(json.dumps(events), encoding="utf-8")
+        corpus = Path(directory) / "events.jsonl"
+        corpus.write_text(
+            "".join(f"{json.dumps(event)}\n" for event in events), encoding="utf-8"
+        )
         command = [
             "cargo",
             "run",
@@ -90,15 +83,16 @@ def implementation_verdicts(events: list[dict], strict: bool) -> list[str | None
             "--",
             "validate",
             str(corpus),
-            "--per-event",
-            # Findings ride an `error` event, which the default split sends to
+            "--contract",
+            "event",
+            "--input-format",
+            "jsonl",
+            # Violations ride an `error` event, which the default split sends to
             # stderr — where cargo also writes. Pin them to stdout so the
             # verdicts parse regardless of what the build says.
             "--output-to",
             "stdout",
         ]
-        if strict:
-            command.append("--strict")
         completed = subprocess.run(
             command,
             check=False,
@@ -118,12 +112,15 @@ def implementation_verdicts(events: list[dict], strict: bool) -> list[str | None
         event.get("error") if event.get("kind") == "error" else event.get("result")
     )
     verdicts: list[str | None] = [None] * len(events)
-    for finding in (payload or {}).get("findings", []):
-        if finding.get("severity") != "error":
-            continue
-        index = int(finding["pointer"].split("/")[1])
+    if not payload or payload.get("code") not in (
+        "validation_passed",
+        "validation_failed",
+    ):
+        raise SystemExit(f"afdata validate reported no verdict: {event!r}")
+    for violation in payload.get("violations", []):
+        index = int(violation["pointer"].split("/")[1])
         if verdicts[index] is None:
-            verdicts[index] = f"{finding['rule_id']}: {finding['message']}"
+            verdicts[index] = f"{violation['rule_id']}: {violation['message']}"
     return verdicts
 
 
@@ -137,24 +134,22 @@ def main() -> int:
         return 1
 
     failures: list[str] = []
-    rejections = 0
-    for profile, selector, strict in PROFILES:
-        verdicts = implementation_verdicts([event for _, event in corpus], strict)
-        rejections += sum(verdict is not None for verdict in verdicts)
-        for (where, event), verdict in zip(corpus, verdicts):
-            problems = check_against_schema(event, selector or schema, schema, "event")
-            body = json.dumps(event)
-            if problems and verdict is None:
-                failures.append(
-                    f"{where}: the {profile} profile accepts this event, "
-                    f"protocol-v1-event.schema.json rejects it\n    {body}\n"
-                    + "\n".join(f"    {problem}" for problem in problems)
-                )
-            elif not problems and verdict is not None:
-                failures.append(
-                    f"{where}: the {profile} profile rejects this event "
-                    f"({verdict}), protocol-v1-event.schema.json accepts it\n    {body}"
-                )
+    verdicts = implementation_verdicts([event for _, event in corpus])
+    rejections = sum(verdict is not None for verdict in verdicts)
+    for (where, event), verdict in zip(corpus, verdicts):
+        problems = check_against_schema(event, schema, schema, "event")
+        body = json.dumps(event)
+        if problems and verdict is None:
+            failures.append(
+                f"{where}: afdata validate accepts this event, "
+                f"protocol-v1-event.schema.json rejects it\n    {body}\n"
+                + "\n".join(f"    {problem}" for problem in problems)
+            )
+        elif not problems and verdict is not None:
+            failures.append(
+                f"{where}: afdata validate rejects this event "
+                f"({verdict}), protocol-v1-event.schema.json accepts it\n    {body}"
+            )
 
     kinds = {event["kind"] for _, event in corpus}
     if kinds != KINDS:
@@ -182,7 +177,7 @@ def main() -> int:
     print(
         f"protocol-v1 schema ok: {len(corpus)} events "
         f"({len(fixtures)} fixture, {len(documented)} documented) "
-        f"agree with afdata validate in both profiles"
+        f"agree with afdata validate"
     )
     return 0
 

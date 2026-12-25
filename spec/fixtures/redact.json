@@ -121,25 +121,72 @@
     }
   },
   {
-    "name": "url-suffixed field trims before scrubbing",
+    "name": "whitespace around a url is kept while the url is scrubbed",
     "input": {
-      "database_url": "postgres://u:p@h/db "
+      "database_url": "postgres://u:p@h/db ",
+      "callback_url": "\n/cb?code_secret=x\t"
     },
     "expected": {
-      "database_url": "postgres://u:***@h/db"
+      "database_url": "postgres://u:***@h/db ",
+      "callback_url": "\n/cb?code_secret=***\t"
     }
   },
   {
-    "name": "URL fields trim Unicode whitespace before classifying references",
+    "name": "Unicode whitespace around a url is kept and inside one hides it",
     "input": {
       "relative_url": " /cb?page=2 ",
       "absolute_url": "https://example.test/path\u00a0",
+      "blank_url": " \u3000",
       "invalid_url": "https://example.test/a\u3000b"
     },
     "expected": {
-      "relative_url": "/cb?page=2",
-      "absolute_url": "https://example.test/path",
+      "relative_url": " /cb?page=2 ",
+      "absolute_url": "https://example.test/path\u00a0",
+      "blank_url": " \u3000",
       "invalid_url": "***"
+    }
+  },
+  {
+    "name": "a url hidden whole takes the whitespace around it along",
+    "input": {
+      "database_url": " postgres://u:pa/ss@h/db ",
+      "redacted_url": " *** "
+    },
+    "expected": {
+      "database_url": "***",
+      "redacted_url": " *** "
+    }
+  },
+  {
+    "name": "a mailto url is an address and keeps its at sign",
+    "input": {
+      "contact_url": "mailto:a@b.example",
+      "upper_url": "MAILTO:a@b.example",
+      "subject_url": "mailto:a@b.example?subject=x@y:z",
+      "parameter_url": "mailto:a@b.example?token_secret=x&subject=hi"
+    },
+    "expected": {
+      "contact_url": "mailto:a@b.example",
+      "upper_url": "MAILTO:a@b.example",
+      "subject_url": "mailto:a@b.example?subject=x@y:z",
+      "parameter_url": "mailto:a@b.example?token_secret=***&subject=hi"
+    }
+  },
+  {
+    "name": "what looks like userinfo without an authority is hidden",
+    "input": {
+      "colon_url": "mailto:user:pass@host",
+      "slashes_url": "mailto:x?next=https://u:p@h/",
+      "sip_url": "sip:alice:pass@host",
+      "address_url": "sip:alice@host",
+      "prefix_url": "xmailto:a@b.example"
+    },
+    "expected": {
+      "colon_url": "***",
+      "slashes_url": "mailto:x?next=https://u:***@h/",
+      "sip_url": "***",
+      "address_url": "***",
+      "prefix_url": "***"
     }
   },
   {
@@ -239,7 +286,7 @@
       "callback_url": "https://h/?token_secret=x"
     },
     "expected": {
-      "callback_url": "https://h/?token_secret=***"
+      "callback_url": "\u0085https://h/?token_secret=***"
     }
   },
   {
@@ -324,12 +371,13 @@
     }
   },
   {
-    "name": "reveal exact structured names without widening URL redaction",
+    "name": "reveal fields by route without widening URL redaction",
     "options": {
-      "reveal_names": [
-        "handoff_secret",
-        "legacy",
-        "service_url"
+      "reveal_at": [
+        ["handoff_secret"],
+        ["legacy"],
+        ["nested", null, "handoff_secret"],
+        ["service_url"]
       ],
       "secret_names": [
         "legacy"

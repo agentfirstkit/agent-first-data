@@ -1,0 +1,82 @@
+{
+  "$id": "https://agentfirstkit.com/spec/agent-first-data/suffix-registry-v2.json",
+  "name": "agent-first-data",
+  "description": "Machine-readable registry for Agent-First Data suffix semantics.",
+  "safe_integer": {
+    "minimum": -9007199254740991,
+    "maximum": 9007199254740991
+  },
+  "matching": {
+    "name_styles": ["snake_case", "SCREAMING_SNAKE_CASE", "kebab-case", "camelCase"],
+    "case_sensitive": false,
+    "precedence": "longest",
+    "denominator_word": "per",
+    "rate_numerators": ["duration", "size", "percentage", "currency"],
+    "rate_value": "number"
+  },
+  "currencies": {
+    "source": "ISO 4217 lists one and three, codes with a defined minor unit current on or after 2020-01-01",
+    "source_published": "2026-09-17",
+    "without_minor_unit": [
+      "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "UYI",
+      "VND", "VUV", "XAF", "XOF", "XPF"
+    ],
+    "with_minor_unit": [
+      "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM", "BBD",
+      "BDT", "BGN", "BHD", "BMD", "BND", "BOB", "BOV", "BRL", "BSD", "BTN", "BWP", "BYN",
+      "BZD", "CAD", "CDF", "CHE", "CHF", "CHW", "CLF", "CNY", "COP", "COU", "CRC", "CUC",
+      "CUP", "CVE", "CZK", "DKK", "DOP", "DZD", "EGP", "ERN", "ETB", "EUR", "FJD", "FKP",
+      "GBP", "GEL", "GHS", "GIP", "GMD", "GTQ", "GYD", "HKD", "HNL", "HRK", "HTG", "HUF",
+      "IDR", "ILS", "INR", "IQD", "IRR", "JMD", "JOD", "KES", "KGS", "KHR", "KPW", "KWD",
+      "KYD", "KZT", "LAK", "LBP", "LKR", "LRD", "LSL", "LYD", "MAD", "MDL", "MGA", "MKD",
+      "MMK", "MNT", "MOP", "MRU", "MUR", "MVR", "MWK", "MXN", "MXV", "MYR", "MZN", "NAD",
+      "NGN", "NIO", "NOK", "NPR", "NZD", "OMR", "PAB", "PEN", "PGK", "PHP", "PKR", "PLN",
+      "QAR", "RON", "RSD", "RUB", "SAR", "SBD", "SCR", "SDG", "SEK", "SGD", "SHP", "SLE",
+      "SLL", "SOS", "SRD", "SSP", "STN", "SVC", "SYP", "SZL", "THB", "TJS", "TMT", "TND",
+      "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "USD", "USN", "UYU", "UYW", "UZS", "VED",
+      "VES", "WST", "XAD", "XCD", "XCG", "YER", "ZAR", "ZMW", "ZWG", "ZWL"
+    ],
+    "stablecoins": ["DAI", "EURC", "FDUSD", "PYUSD", "TUSD", "USDC", "USDP", "USDS", "USDT"]
+  },
+  "values": {
+    "number": "A JSON number.",
+    "integer": "A JSON integer within safe_integer, or any integer as a canonical decimal string: 0, or an optional minus sign and digits that do not start with 0.",
+    "non_negative_integer": "An integer that is zero or more.",
+    "rfc3339": "An RFC 3339 date-time string with an offset.",
+    "rfc3339_date": "An RFC 3339 full-date string.",
+    "rfc3339_time": "An RFC 3339 partial-time string.",
+    "bcp47": "A string with the structure of a BCP 47 language tag.",
+    "slug": "A string that is one portable path segment.",
+    "utc_offset": "The string UTC, or any other fixed offset as ±HH:MM.",
+    "url": "A string holding one URL, or an object or array whose leaves are such strings.",
+    "any": "Any JSON value."
+  },
+  "suffixes": [
+    {"suffix": "_ns", "category": "duration", "value": "number", "unit": "nanosecond"},
+    {"suffix": "_us", "category": "duration", "value": "number", "unit": "microsecond"},
+    {"suffix": "_ms", "category": "duration", "value": "number", "unit": "millisecond"},
+    {"suffix": "_s", "category": "duration", "value": "number", "unit": "second"},
+    {"suffix": "_minutes", "category": "duration", "value": "number", "unit": "minute"},
+    {"suffix": "_hours", "category": "duration", "value": "number", "unit": "hour"},
+    {"suffix": "_days", "category": "duration", "value": "number", "unit": "day"},
+    {"suffix": "_epoch_s", "category": "timestamp", "value": "integer", "unit": "second since the Unix epoch"},
+    {"suffix": "_epoch_ms", "category": "timestamp", "value": "integer", "unit": "millisecond since the Unix epoch"},
+    {"suffix": "_epoch_us", "category": "timestamp", "value": "integer", "unit": "microsecond since the Unix epoch"},
+    {"suffix": "_epoch_ns", "category": "timestamp", "value": "integer", "unit": "nanosecond since the Unix epoch"},
+    {"suffix": "_rfc3339", "category": "timestamp", "value": "rfc3339"},
+    {"suffix": "_rfc3339_date", "category": "strict_string", "value": "rfc3339_date"},
+    {"suffix": "_rfc3339_time", "category": "strict_string", "value": "rfc3339_time"},
+    {"suffix": "_bcp47", "category": "strict_string", "value": "bcp47"},
+    {"suffix": "_slug", "category": "strict_string", "value": "slug"},
+    {"suffix": "_utc_offset", "category": "strict_string", "value": "utc_offset"},
+    {"suffix": "_bytes", "category": "size", "value": "non_negative_integer", "unit": "byte"},
+    {"suffix": "_percent", "category": "percentage", "value": "number", "unit": "percent"},
+    {"suffix": "_msats", "category": "currency", "value": "integer", "unit": "millisatoshi"},
+    {"suffix": "_sats", "category": "currency", "value": "integer", "unit": "satoshi"},
+    {"suffix": "_{code}_cents", "category": "currency", "value": "integer", "unit": "hundredth of the currency", "code_sets": ["with_minor_unit", "stablecoins"]},
+    {"suffix": "_{code}_micro", "category": "currency", "value": "integer", "unit": "millionth of the currency", "code_sets": ["with_minor_unit", "without_minor_unit", "stablecoins"]},
+    {"suffix": "_{code}", "category": "currency", "value": "integer", "unit": "whole currency unit", "code_sets": ["without_minor_unit"]},
+    {"suffix": "_secret", "category": "sensitive", "value": "any", "redaction": "whole_value"},
+    {"suffix": "_url", "category": "sensitive", "value": "url", "redaction": "url_components"}
+  ]
+}

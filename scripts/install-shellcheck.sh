@@ -119,7 +119,7 @@ install() {
   # sees; without it a flaky network reads as a broken pin.
   afdata_run --quiet curl -fsSL --retry 6 --retry-all-errors "$url" -o "$dir/$asset" || return
   afdata_run --quiet tar -xzf "$dir/$asset" -C "$dir" --strip-components=1 || return
-  rm -f "$dir/$asset"
+  afdata_cli file remove "$dir/$asset" --under "$dir" >/dev/null || return
   if [ ! -x "$binary" ]; then
     afdata_error shellcheck_archive_invalid "$asset did not contain a shellcheck binary" || :
     return 1

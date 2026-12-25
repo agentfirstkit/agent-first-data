@@ -1,4 +1,4 @@
-use super::location::SKILL_FILE_NAME;
+use super::location::{SKILL_FILE_NAME, personal_skills_dirs, resolve_home};
 use super::marker::{generated_by, managed_marker_block};
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,9 +34,18 @@ fn temp_skills_dir(name: &str) -> PathBuf {
     ))
 }
 
+fn refused(error: &SkillError) -> Vec<SkillRefusalReason> {
+    match &error.kind {
+        SkillErrorKind::Refused(refusals) => {
+            refusals.iter().map(|refusal| refusal.reason).collect()
+        }
+        other => panic!("not a refusal: {other:?}"),
+    }
+}
+
 fn options(dir: &Path, force: bool) -> SkillOptions {
     SkillOptions {
-        location: SkillLocation::Directory(dir.to_string_lossy().to_string()),
+        location: SkillLocation::Directory(dir.to_path_buf()),
         force,
     }
 }
@@ -49,6 +58,25 @@ fn custom_target(dir: &Path) -> SkillTarget {
         skill_path: skill_dir.join(SKILL_FILE_NAME),
         skill_dir,
     }
+}
+
+#[test]
+fn the_marker_follows_the_front_matter() {
+    // A block scalar may hold an indented `---`, which closes nothing.
+    let frontmatter = "---\nname: agent-first-test\ndescription: |\n  rules\n  ---\n  more\n---\n";
+    let source = format!("{frontmatter}# Body\n\n---\n");
+    let spec = SkillSpec {
+        source: &source,
+        ..spec()
+    };
+    let dir = temp_skills_dir("marker");
+    let installed = run_skill_admin(&spec, SkillAction::Install, &options(&dir, false));
+    assert!(installed.is_ok(), "{installed:?}");
+    let path = dir.join("agent-first-test").join(SKILL_FILE_NAME);
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let block = managed_marker_block(&spec);
+    assert_eq!(text, format!("{frontmatter}{block}\n\n# Body\n\n---\n"));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -169,6 +197,37 @@ fn install_writes_and_uninstall_removes_bundled_assets() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Installing what is there already writes nothing and asks for no restart.
+#[test]
+fn install_says_whether_it_changed_anything() {
+    let dir = temp_skills_dir("unchanged");
+    let opts = options(&dir, false);
+    let skill_dir = dir.join("agent-first-test");
+    let guide = skill_dir.join("references").join("guide.md");
+    let install = |spec: &SkillSpec| match run_skill_admin(spec, SkillAction::Install, &opts) {
+        Ok(SkillReport::Install { targets, hint, .. }) => {
+            assert_eq!(hint.is_some(), targets[0].changed);
+            assert!(targets[0].status.current);
+            targets[0].changed
+        }
+        other => panic!("unexpected install: {other:?}"),
+    };
+    let written = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+
+    assert!(install(&spec_with_assets()));
+    let before = [&skill_dir.join(SKILL_FILE_NAME), &guide].map(|path| written(path));
+    assert!(!install(&spec_with_assets()));
+    let after = [&skill_dir.join(SKILL_FILE_NAME), &guide].map(|path| written(path));
+    assert_eq!(before, after);
+
+    // One asset is enough of a change, whether it is rewritten or dropped.
+    std::fs::write(&guide, "edited").unwrap();
+    assert!(install(&spec_with_assets()));
+    assert!(install(&spec_without_registry()));
+    assert!(!install(&spec_without_registry()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn spec_without_registry() -> SkillSpec<'static> {
     const ASSETS: &[SkillAsset] = &[SkillAsset {
         path: "references/guide.md",
@@ -200,10 +259,9 @@ fn install_removes_assets_an_earlier_bundle_installed_and_this_one_dropped() {
         other => panic!("unexpected status: {other:?}"),
     }
     match run_skill_admin(&spec_without_registry(), SkillAction::Install, &opts) {
-        Ok(SkillReport::Install {
-            stale_assets_removed,
-            ..
-        }) => assert_eq!(stale_assets_removed, vec![registry.clone()]),
+        Ok(SkillReport::Install { targets, .. }) => {
+            assert_eq!(targets[0].assets_removed, ["references/registry.json"]);
+        }
         other => panic!("unexpected install: {other:?}"),
     }
     assert!(!registry.exists(), "the dropped asset must be removed");
@@ -387,24 +445,34 @@ fn install_preflight_reports_all_targets_without_writing() {
     let Err(err) = result else {
         return;
     };
-    assert!(
-        err.message
-            .contains("refusing to overwrite unmanaged skill")
-    );
+    assert_eq!(refused(&err), [SkillRefusalReason::Unmanaged]);
     assert!(!dir.join("first").join("agent-first-test").exists());
     let partial_report = err.partial_report.map(|report| *report);
     assert!(matches!(partial_report, Some(SkillReport::Install { .. })));
     let Some(SkillReport::Install {
-        installed, targets, ..
+        installed,
+        targets,
+        hint,
+        ..
     }) = partial_report
     else {
         return;
     };
     assert!(!installed);
+    assert_eq!(hint, None, "nothing was installed to reload");
     assert_eq!(targets.len(), 2);
-    assert_eq!(targets.first().map(|target| target.installed), Some(false));
-    assert_eq!(targets.get(1).map(|target| target.installed), Some(true));
-    assert_eq!(targets.get(1).map(|target| target.managed), Some(false));
+    assert_eq!(
+        targets.first().map(|target| target.status.installed),
+        Some(false)
+    );
+    assert_eq!(
+        targets.get(1).map(|target| target.status.installed),
+        Some(true)
+    );
+    assert_eq!(
+        targets.get(1).map(|target| target.status.managed),
+        Some(false)
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -433,7 +501,7 @@ fn uninstall_preflight_reports_all_targets_without_removing() {
     let Err(err) = result else {
         return;
     };
-    assert!(err.message.contains("refusing to remove unmanaged skill"));
+    assert_eq!(refused(&err), [SkillRefusalReason::Unmanaged]);
     assert!(
         dir.join("first")
             .join("agent-first-test")
@@ -569,16 +637,7 @@ fn a_symlinked_skill_directory_never_receives_a_write() {
         let opts = options(&dir, force);
         let err = run_skill_admin(&spec_with_assets(), SkillAction::Install, &opts)
             .expect_err("install through a symlinked skill directory must fail");
-        assert!(
-            err.message.contains("symlinked directory"),
-            "unexpected message: {}",
-            err.message
-        );
-        assert_eq!(
-            err.hint.as_deref(),
-            Some("--force does not permit writing outside the skills directory"),
-            "--force must not read as permission to escape the root"
-        );
+        assert_eq!(refused(&err), [SkillRefusalReason::OutsideSkillsDir]);
         assert!(
             run_skill_admin(&spec_with_assets(), SkillAction::Uninstall, &opts).is_err(),
             "uninstall must refuse the same path"
@@ -643,13 +702,7 @@ fn status_names_a_symlinked_skill_directory_instead_of_reading_through_it() {
     };
     let target = targets.first().expect("one target");
     assert!(!target.installed, "nothing may be read through the link");
-    assert!(
-        target
-            .validation_error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("symlinked directory")
-    );
+    assert_eq!(target.violations[0].rule_id, "skill_outside_skills_dir");
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(outside);
 }
@@ -697,11 +750,7 @@ fn install_leaves_a_users_own_reference_alone_without_force() {
 
     let err = run_skill_admin(&spec_with_assets(), SkillAction::Install, &opts)
         .expect_err("a file the user put there is not this tool's to replace");
-    assert!(
-        err.message.contains("unmanaged skill asset"),
-        "{}",
-        err.message
-    );
+    assert_eq!(refused(&err), [SkillRefusalReason::Unmanaged]);
     assert_eq!(std::fs::read_to_string(&guide).unwrap(), "my notes\n");
     assert!(!skill_dir.join(SKILL_FILE_NAME).exists());
 
@@ -732,11 +781,7 @@ fn install_refuses_a_directory_at_an_asset_path_before_writing_anything() {
 
     let err = run_skill_admin(&spec_with_assets(), SkillAction::Install, &opts)
         .expect_err("a directory cannot be replaced by an asset file");
-    assert!(
-        err.message.contains("non-regular skill asset"),
-        "{}",
-        err.message
-    );
+    assert_eq!(refused(&err), [SkillRefusalReason::NotRegular]);
     assert!(!skill_dir.join(SKILL_FILE_NAME).exists());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -764,6 +809,63 @@ fn an_uninstall_that_fails_partway_can_be_run_again() {
     assert!(!references.join("guide.md").exists());
     assert!(!skill_dir.exists());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a failed uninstall already deleted is gone, and its report says so,
+/// wherever it stopped.
+#[cfg(unix)]
+#[test]
+fn a_failed_uninstall_reports_the_assets_it_already_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    const ASSETS: &[SkillAsset] = &[
+        SkillAsset {
+            path: "first/a.md",
+            contents: "a",
+        },
+        SkillAsset {
+            path: "second/b.md",
+            contents: "b",
+        },
+    ];
+    let spec = SkillSpec {
+        assets: ASSETS,
+        ..spec()
+    };
+    // Locked, a directory keeps its entries: `second` stops the run at an
+    // asset, the skill directory itself at `SKILL.md`.
+    for (locked, gone) in [
+        ("second", vec!["first/a.md"]),
+        ("", vec!["first/a.md", "second/b.md"]),
+    ] {
+        let dir = temp_skills_dir("uninstall-partial");
+        let opts = options(&dir, false);
+        let skill_dir = dir.join("agent-first-test");
+        assert!(run_skill_admin(&spec, SkillAction::Install, &opts).is_ok());
+        let locked = skill_dir.join(locked);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let failed = run_skill_admin(&spec, SkillAction::Uninstall, &opts);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let report = failed.unwrap_err().partial_report.map(|report| *report);
+        let Some(SkillReport::Uninstall {
+            removed_any,
+            targets,
+            ..
+        }) = report
+        else {
+            panic!("expected an uninstall report: {report:?}");
+        };
+        assert!(removed_any);
+        assert!(!targets[0].removed);
+        assert_eq!(targets[0].assets_removed, gone);
+        for asset in ASSETS {
+            assert_eq!(
+                skill_dir.join(asset.path).exists(),
+                !gone.contains(&asset.path)
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[test]
@@ -841,26 +943,34 @@ fn serializes_to_protocol_shape() {
 }
 
 #[test]
-fn personal_folders_use_the_supplied_environment() -> Result<(), SkillError> {
+fn personal_folders_sit_under_an_absolute_home() -> Result<(), SkillError> {
     // An absolute path on every platform: `/h` is not absolute on Windows.
     let home = std::env::temp_dir().join("h");
-    let env = BTreeMap::from([("HOME".into(), home.display().to_string())]);
     assert_eq!(
-        personal_skills_dirs(&env)?,
+        personal_skills_dirs(&home),
         [
             home.join(".agents/skills"),
             home.join(".claude/skills"),
             home.join(".gemini/config/skills"),
         ]
     );
-    let env = BTreeMap::from([("HOME".into(), "relative".into())]);
-    assert!(matches!(
-        personal_skills_dirs(&env),
-        Err(SkillError {
-            kind: SkillErrorKind::Usage,
-            ..
-        })
-    ));
+    for unusable in ["", "relative"] {
+        let fallback = resolve_home(|name| {
+            Some(if name == "HOME" {
+                unusable.into()
+            } else {
+                home.clone().into()
+            })
+        })?;
+        assert_eq!(fallback, home);
+        assert!(matches!(
+            resolve_home(|_| Some(unusable.into())),
+            Err(SkillError {
+                kind: SkillErrorKind::HomeNotFound,
+                ..
+            })
+        ));
+    }
     Ok(())
 }
 
@@ -868,15 +978,23 @@ fn personal_folders_use_the_supplied_environment() -> Result<(), SkillError> {
 fn personal_install_writes_every_standard_folder_and_refuses_unmanaged()
 -> Result<(), Box<dyn std::error::Error>> {
     let home = tempfile::tempdir()?;
-    let env = BTreeMap::from([("HOME".into(), home.path().display().to_string())]);
     let spec = spec();
-    let report = run_personal_in(&spec, SkillAction::Install, &env)?;
+    let run = |action| {
+        let options = SkillOptions {
+            location: SkillLocation::Standard(SkillScope::Personal),
+            force: false,
+        };
+        run_with_resolver(&spec, action, &options, |_| {
+            Ok(personal_skills_dirs(home.path()))
+        })
+    };
+    let report = run(SkillAction::Install)?;
     assert!(matches!(report, SkillReport::Install { targets, .. }
         if targets.len() == 3
-            && targets.iter().all(|target| target.skill_path.is_file()
-                && target.scope == Some(SkillScope::Personal))));
+            && targets.iter().all(|target| target.status.skill_path.is_file()
+                && target.status.scope == Some(SkillScope::Personal))));
     assert!(matches!(
-        run_personal_in(&spec, SkillAction::Status, &env)?,
+        run(SkillAction::Status)?,
         SkillReport::Status {
             current_all: true,
             ..
@@ -889,11 +1007,11 @@ fn personal_install_writes_every_standard_folder_and_refuses_unmanaged()
         .join(spec.name)
         .join(SKILL_FILE_NAME);
     std::fs::write(&claude, "manual")?;
-    let result = run_personal_in(&spec, SkillAction::Install, &env);
+    let result = run(SkillAction::Install);
     assert!(matches!(
         result,
         Err(SkillError {
-            kind: SkillErrorKind::Refused,
+            kind: SkillErrorKind::Refused(_),
             partial_report: Some(_),
             ..
         })
@@ -904,7 +1022,7 @@ fn personal_install_writes_every_standard_folder_and_refuses_unmanaged()
 
 #[test]
 fn workspace_standard_resolves_each_shared_folder_once() -> Result<(), SkillError> {
-    let cwd = std::env::current_dir().map_err(|e| SkillError::io("cwd", e))?;
+    let cwd = std::env::current_dir().map_err(|e| SkillError::io("resolve", Path::new("."), e))?;
     let targets = resolve_targets(
         &spec(),
         &SkillLocation::Standard(SkillScope::Workspace),
@@ -929,7 +1047,7 @@ fn workspace_standard_resolves_each_shared_folder_once() -> Result<(), SkillErro
 fn an_explicit_directory_is_one_target_without_scope() -> Result<(), SkillError> {
     let targets = resolve_targets(
         &spec(),
-        &SkillLocation::Directory("/tmp/qwen/skills".to_string()),
+        &SkillLocation::Directory("/tmp/qwen/skills".into()),
         |_| {
             Err(SkillError::new(
                 SkillErrorKind::Usage,
@@ -942,7 +1060,7 @@ fn an_explicit_directory_is_one_target_without_scope() -> Result<(), SkillError>
     assert_eq!(targets[0].scope, None);
     assert_eq!(targets[0].skills_dir, Path::new("/tmp/qwen/skills"));
     assert!(matches!(
-        resolve_targets(&spec(), &SkillLocation::Directory(String::new()), |_| Ok(
+        resolve_targets(&spec(), &SkillLocation::Directory(PathBuf::new()), |_| Ok(
             Vec::new()
         )),
         Err(SkillError {

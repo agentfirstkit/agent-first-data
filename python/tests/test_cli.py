@@ -8,73 +8,71 @@ import pytest
 
 from agent_first_data import (
     CliEmitter,
+    LogFilters,
     LogLevel,
     OutputFormat,
-    OutputOptions,
+    Redactor,
     OutputTo,
-    PlainStyle,
+    Violation,
     build_cli_error,
     build_cli_version,
-    cli_parse_log_filters,
-    cli_parse_output,
-    cli_render_version,
     json_error,
     json_log,
     json_result,
     render,
 )
 
-# ── cli_parse_output ──────────────────────────────────────────────────────────
+# ── OutputFormat.parse ────────────────────────────────────────────────────────
 
 
 def test_parse_output_all_formats():
-    assert cli_parse_output("json") is OutputFormat.JSON
-    assert cli_parse_output("yaml") is OutputFormat.YAML
-    assert cli_parse_output("plain") is OutputFormat.PLAIN
+    assert OutputFormat.parse("json") is OutputFormat.JSON
+    assert OutputFormat.parse("yaml") is OutputFormat.YAML
+    assert OutputFormat.parse("plain") is OutputFormat.PLAIN
 
 
 def test_parse_output_rejects_unknown():
     with pytest.raises(ValueError):
-        cli_parse_output("xml")
+        OutputFormat.parse("xml")
     with pytest.raises(ValueError):
-        cli_parse_output("JSON")
+        OutputFormat.parse("JSON")
     with pytest.raises(ValueError):
-        cli_parse_output("")
+        OutputFormat.parse("")
 
 
 def test_parse_output_error_omits_value():
     canary = "canary-output-secret"
     with pytest.raises(ValueError) as raised:
-        cli_parse_output(canary)
+        OutputFormat.parse(canary)
     assert canary not in str(raised.value)
     assert "json" in str(raised.value)
     assert raised.value.__suppress_context__ is True
 
 
-# ── cli_parse_log_filters ─────────────────────────────────────────────────────
+# ── LogFilters ────────────────────────────────────────────────────────────────
 
 
 def test_parse_log_filters_trims_and_lowercases():
-    assert list(cli_parse_log_filters(["  Query  ", "ERROR"])) == ["query", "error"]
+    assert list(LogFilters(["  Query  ", "ERROR"])) == ["query", "error"]
 
 
 def test_parse_log_filters_deduplicates():
-    assert list(cli_parse_log_filters(["query", "error", "Query", "query"])) == [
+    assert list(LogFilters(["query", "error", "Query", "query"])) == [
         "query",
         "error",
     ]
 
 
 def test_parse_log_filters_removes_empty():
-    assert list(cli_parse_log_filters(["", "query", "  "])) == ["query"]
+    assert list(LogFilters(["", "query", "  "])) == ["query"]
 
 
 def test_parse_log_filters_empty_list():
-    assert list(cli_parse_log_filters([])) == []
+    assert list(LogFilters([])) == []
 
 
 def test_parse_log_filters_preserves_order():
-    assert list(cli_parse_log_filters(["startup", "request", "retry"])) == [
+    assert list(LogFilters(["startup", "request", "retry"])) == [
         "startup",
         "request",
         "retry",
@@ -92,7 +90,7 @@ def test_build_cli_error_required_fields():
     assert v["error"]["retryable"] is False
     assert "error_code" not in v
     assert "retryable" not in v
-    assert v["trace"] == {}
+    assert "trace" not in v
 
 
 def test_build_cli_error_is_valid_json():
@@ -146,29 +144,16 @@ def test_render_dispatches_plain():
     v = json_result({"ok": True}).build().to_dict()
     out = render(v, OutputFormat.PLAIN)
     assert "\n" not in out
-    assert "kind=result" in out
+    assert 'kind="result"' in out
 
 
-def test_render_dispatches_raw_yaml_with_options():
-    v = {"size_bytes": 1024}
+def test_render_dispatches_options():
     out = render(
-        v,
-        OutputFormat.YAML,
-        options=OutputOptions(style=PlainStyle.Raw),
+        {"token": "abc"},
+        OutputFormat.PLAIN,
+        redactor=Redactor(secret_names=["token"]),
     )
-    assert "size_bytes: 1024" in out
-    assert "size:" not in out
-
-
-def test_render_yaml_ignores_style_option():
-    """PlainStyle no longer affects YAML: Readable and Raw dispatch to identical output."""
-    v = {"size_bytes": 1024}
-    readable = render(
-        v, OutputFormat.YAML, options=OutputOptions(style=PlainStyle.Readable)
-    )
-    raw = render(v, OutputFormat.YAML, options=OutputOptions(style=PlainStyle.Raw))
-    assert readable == raw
-    assert "size_bytes: 1024" in readable
+    assert out == 'token="***"'
 
 
 # ── CliEmitter ────────────────────────────────────────────────────────────────
@@ -176,7 +161,7 @@ def test_render_yaml_ignores_style_option():
 
 def test_cli_emitter_writes_events_and_tracks_terminal():
     writer = StringIO()
-    emitter = CliEmitter.stream(writer, OutputFormat.JSON)
+    emitter = CliEmitter.merged(writer, OutputFormat.JSON)
     emitter.emit(json_log({"level": "info", "message": "startup"}).build())
     emitter.emit(json_result({"rows": 2}).build())
     lines = writer.getvalue().splitlines()
@@ -192,7 +177,7 @@ def test_cli_emitter_framing_all_formats():
     ]
     for fmt in (OutputFormat.JSON, OutputFormat.PLAIN, OutputFormat.YAML):
         writer = StringIO()
-        emitter = CliEmitter.stream(writer, fmt)
+        emitter = CliEmitter.merged(writer, fmt)
         for event in events:
             emitter.emit(event)
         out = writer.getvalue()
@@ -203,8 +188,8 @@ def test_cli_emitter_framing_all_formats():
         elif fmt is OutputFormat.PLAIN:
             lines = out.rstrip("\n").split("\n")
             assert len(lines) == 2
-            assert lines[0].startswith("kind=log")
-            assert lines[1].startswith("kind=result")
+            assert lines[0].startswith('kind="log"')
+            assert lines[1].startswith('kind="result"')
         else:
             assert out.count("---") == 2
             log_idx = out.index('kind: "log"')
@@ -216,18 +201,36 @@ def test_cli_emitter_framing_all_formats():
 
 def test_cli_emitter_rejects_duplicate_terminal():
     writer = StringIO()
-    emitter = CliEmitter.stream(writer, OutputFormat.JSON)
+    emitter = CliEmitter.merged(writer, OutputFormat.JSON)
     emitter.emit(json_result({"rows": 2}).build())
-    with pytest.raises(RuntimeError, match="duplicate terminal"):
+    with pytest.raises(Violation, match="duplicate terminal"):
         emitter.emit(json_error("late_error", "too late").build())
 
 
 def test_cli_emitter_rejects_non_terminal_after_terminal():
     writer = StringIO()
-    emitter = CliEmitter.stream(writer, OutputFormat.JSON)
+    emitter = CliEmitter.merged(writer, OutputFormat.JSON)
     emitter.emit(json_result({"rows": 2}).build())
-    with pytest.raises(RuntimeError, match="after terminal"):
+    with pytest.raises(Violation, match="after terminal"):
         emitter.emit_progress("100%")
+
+
+def test_a_refused_event_names_the_rule_it_breaks():
+    emitter = CliEmitter.merged(StringIO(), OutputFormat.JSON)
+
+    def refused(emit, *args):
+        with pytest.raises(Violation) as caught:
+            emit(*args)
+        return caught.value.rule_id
+
+    assert refused(emitter.emit_validated_value, {"kind": "result"}) == (
+        "payload_missing"
+    )
+    emitter.emit_result(1)
+    assert refused(emitter.emit_result, 1) == "stream_duplicate_terminal"
+    late = "stream_non_terminal_after_terminal"
+    assert refused(emitter.emit_data, 1) == late
+    assert refused(emitter.write_raw, "x") == late
 
 
 class FailingWriter:
@@ -236,7 +239,7 @@ class FailingWriter:
 
 
 def test_cli_emitter_returns_writer_errors():
-    emitter = CliEmitter.stream(FailingWriter(), OutputFormat.JSON)
+    emitter = CliEmitter.merged(FailingWriter(), OutputFormat.JSON)
     with pytest.raises(BrokenPipeError):
         emitter.emit(json_result({"rows": 2}).build())
 
@@ -258,17 +261,17 @@ class FailOnceWriter:
 
 def test_terminal_event_that_failed_to_write_still_ends_the_command():
     writer = FailOnceWriter()
-    emitter = CliEmitter.stream(writer, OutputFormat.JSON)
+    emitter = CliEmitter.merged(writer, OutputFormat.JSON)
     event = json_result({"rows": 2}).build()
     with pytest.raises(InterruptedError):
         emitter.emit(event)
-    with pytest.raises(RuntimeError, match="duplicate terminal"):
+    with pytest.raises(Violation, match="duplicate terminal"):
         emitter.emit(event)
 
 
 def test_cli_emitter_convenience_methods():
     writer = StringIO()
-    emitter = CliEmitter.stream(writer, OutputFormat.JSON)
+    emitter = CliEmitter.merged(writer, OutputFormat.JSON)
     emitter.emit_log(LogLevel.INFO, "starting")
     emitter.emit_result({"ok": True})
     lines = writer.getvalue().splitlines()
@@ -291,7 +294,7 @@ def test_output_to_parse_rejects_unknown():
     with pytest.raises(ValueError) as raised:
         OutputTo.parse(canary)
     message = str(raised.value)
-    assert "unsupported --output-to" in message
+    assert "invalid --output-to" in message
     assert canary not in message
     assert "split, stdout, or stderr" in message
     assert raised.value.__suppress_context__ is True
@@ -304,13 +307,50 @@ def test_output_to_parse_is_case_sensitive():
         OutputTo.parse("")
 
 
-# ── CliEmitter two-mode routing ───────────────────────────────────────────────
+# ── CliEmitter routing ────────────────────────────────────────────────────────
 
 
-def test_finite_split_routes_result_and_diagnostics_separately():
+def test_split_routes_data_and_result_to_output_and_the_rest_to_diagnostics():
     out = StringIO()
     err = StringIO()
-    emitter = CliEmitter.finite(out, err, OutputFormat.JSON)
+    emitter = CliEmitter.split(out, err, OutputFormat.JSON)
+    emitter.emit_progress("working")
+    emitter.emit_data({"id": 1})
+    emitter.emit_log(LogLevel.INFO, "note")
+    emitter.emit_data({"id": 2})
+    emitter.emit_result({"rows": 2})
+
+    on_output = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert [event["kind"] for event in on_output] == ["data", "data", "result"]
+    assert [event["data"] for event in on_output[:2]] == [{"id": 1}, {"id": 2}]
+    diag_kinds = [json.loads(line)["kind"] for line in err.getvalue().splitlines()]
+    assert diag_kinds == ["progress", "log"]
+
+
+def test_merged_keeps_data_in_order():
+    buf = StringIO()
+    emitter = CliEmitter.merged(buf, OutputFormat.JSON)
+    emitter.emit_progress("working")
+    emitter.emit_data([1])
+    emitter.emit_error("boom", "it broke")
+    kinds = [json.loads(line)["kind"] for line in buf.getvalue().splitlines()]
+    assert kinds == ["progress", "data", "error"]
+
+
+def test_data_after_the_terminal_event_is_refused():
+    buf = StringIO()
+    emitter = CliEmitter.merged(buf, OutputFormat.JSON)
+    emitter.emit_result({})
+    written = buf.getvalue()
+    with pytest.raises(Violation, match="after terminal"):
+        emitter.emit_data(1)
+    assert buf.getvalue() == written
+
+
+def test_split_routes_result_and_diagnostics_separately():
+    out = StringIO()
+    err = StringIO()
+    emitter = CliEmitter.split(out, err, OutputFormat.JSON)
     emitter.emit_log(LogLevel.INFO, "startup")
     emitter.emit_progress("halfway")
     emitter.emit_result({"rows": 2})
@@ -325,10 +365,10 @@ def test_finite_split_routes_result_and_diagnostics_separately():
     assert diag_kinds == ["log", "progress"]
 
 
-def test_finite_split_routes_error_to_diagnostic():
+def test_split_routes_error_to_diagnostic():
     out = StringIO()
     err = StringIO()
-    emitter = CliEmitter.finite(out, err, OutputFormat.JSON)
+    emitter = CliEmitter.split(out, err, OutputFormat.JSON)
     emitter.emit_error("boom", "it broke")
     # error is a diagnostic: it must land on stderr, never on the result stream,
     # so a shell capture of stdout never mistakes a failure for data.
@@ -338,9 +378,9 @@ def test_finite_split_routes_error_to_diagnostic():
     assert json.loads(err_lines[0])["kind"] == "error"
 
 
-def test_stream_mode_collapses_every_event_onto_one_writer():
+def test_merged_puts_every_event_onto_one_writer():
     buf = StringIO()
-    emitter = CliEmitter.stream(buf, OutputFormat.JSON)
+    emitter = CliEmitter.merged(buf, OutputFormat.JSON)
     emitter.emit_log(LogLevel.INFO, "startup")
     emitter.emit_progress("halfway")
     emitter.emit_error("boom", "it broke")
@@ -349,7 +389,7 @@ def test_stream_mode_collapses_every_event_onto_one_writer():
     assert kinds == ["log", "progress", "error"]
 
 
-def test_from_output_to_split_is_finite(monkeypatch):
+def test_from_output_to_split_keeps_errors_off_stdout(monkeypatch):
     out = StringIO()
     err = StringIO()
     monkeypatch.setattr("sys.stdout", out)
@@ -360,7 +400,7 @@ def test_from_output_to_split_is_finite(monkeypatch):
     assert json.loads(err.getvalue().splitlines()[0])["kind"] == "error"
 
 
-def test_from_output_to_stdout_streams_everything_to_stdout(monkeypatch):
+def test_from_output_to_stdout_merges_everything_onto_stdout(monkeypatch):
     out = StringIO()
     err = StringIO()
     monkeypatch.setattr("sys.stdout", out)
@@ -373,7 +413,7 @@ def test_from_output_to_stdout_streams_everything_to_stdout(monkeypatch):
     assert kinds == ["progress", "error"]
 
 
-def test_from_output_to_stderr_streams_everything_to_stderr(monkeypatch):
+def test_from_output_to_stderr_merges_everything_onto_stderr(monkeypatch):
     out = StringIO()
     err = StringIO()
     monkeypatch.setattr("sys.stdout", out)
@@ -384,12 +424,12 @@ def test_from_output_to_stderr_streams_everything_to_stderr(monkeypatch):
     assert json.loads(err.getvalue().splitlines()[0])["kind"] == "result"
 
 
-def test_finite_split_still_enforces_terminal_lifecycle():
+def test_split_still_enforces_terminal_lifecycle():
     out = StringIO()
     err = StringIO()
-    emitter = CliEmitter.finite(out, err, OutputFormat.JSON)
+    emitter = CliEmitter.split(out, err, OutputFormat.JSON)
     emitter.emit_result({"rows": 2})
-    with pytest.raises(RuntimeError, match="duplicate terminal"):
+    with pytest.raises(Violation, match="duplicate terminal"):
         emitter.emit_error("late", "too late")
 
 
@@ -398,7 +438,7 @@ def test_finite_split_still_enforces_terminal_lifecycle():
 
 def test_finish_returns_success_code_on_success():
     buf = StringIO()
-    emitter = CliEmitter.stream(buf, OutputFormat.JSON)
+    emitter = CliEmitter.merged(buf, OutputFormat.JSON)
     code = emitter.finish(json_result({"rows": 1}).build(), 0)
     assert code == 0
     assert json.loads(buf.getvalue().splitlines()[0])["kind"] == "result"
@@ -406,7 +446,7 @@ def test_finish_returns_success_code_on_success():
 
 def test_finish_honors_a_nonzero_success_code():
     buf = StringIO()
-    emitter = CliEmitter.stream(buf, OutputFormat.JSON)
+    emitter = CliEmitter.merged(buf, OutputFormat.JSON)
     # finish returns the caller's success_code verbatim on a good write.
     code = emitter.finish(json_error("cancelled", "cancelled").build(), 1)
     assert code == 1
@@ -416,7 +456,7 @@ def test_finish_honors_a_nonzero_success_code():
 def test_finish_result_writes_result_and_returns_zero():
     out = StringIO()
     err = StringIO()
-    emitter = CliEmitter.finite(out, err, OutputFormat.JSON)
+    emitter = CliEmitter.split(out, err, OutputFormat.JSON)
     code = emitter.finish_result({"ok": True})
     assert code == 0
     assert err.getvalue() == ""
@@ -426,13 +466,13 @@ def test_finish_result_writes_result_and_returns_zero():
 
 
 def test_finish_routes_a_built_error_to_the_diagnostic_sink():
-    # The error "type" is the builder: build via json_error(...).hint_if_some(...)
-    # and hand the event to finish with the desired exit code. In finite mode the
+    # The error "type" is the builder: build via json_error(...).hint(...)
+    # and hand the event to finish with the desired exit code. A split emitter's
     # error is a diagnostic → stderr, and finish returns the caller's exit code.
     out = StringIO()
     err = StringIO()
-    emitter = CliEmitter.finite(out, err, OutputFormat.JSON)
-    event = json_error("bad_flag", "bad flag").hint_if_some("try --help").build()
+    emitter = CliEmitter.split(out, err, OutputFormat.JSON)
+    event = json_error("bad_flag", "bad flag").hint("try --help").build()
     code = emitter.finish(event, 2)
     assert code == 2
     assert out.getvalue() == ""
@@ -452,7 +492,7 @@ class _FailingWriter:
 
 
 def test_finish_returns_0_on_broken_pipe():
-    emitter = CliEmitter.stream(_BrokenPipeWriter(), OutputFormat.JSON)
+    emitter = CliEmitter.merged(_BrokenPipeWriter(), OutputFormat.JSON)
     assert emitter.finish(json_result({"rows": 1}).build(), 0) == 0
 
 
@@ -463,41 +503,56 @@ def _assert_output_write_failed(text: str) -> None:
 
 
 def test_finish_returns_4_on_other_write_failure(monkeypatch):
-    # Event-stream mode reports the failure on the process's stderr.
+    # Merged onto stdout, the failure is reported on the process's stderr.
     err = StringIO()
+    monkeypatch.setattr("sys.stdout", _FailingWriter())
     monkeypatch.setattr("sys.stderr", err)
-    emitter = CliEmitter.stream(_FailingWriter(), OutputFormat.JSON)
+    emitter = CliEmitter.from_output_to(OutputTo.STDOUT, OutputFormat.JSON)
     assert emitter.finish(json_result({"rows": 1}).build(), 0) == 4
     _assert_output_write_failed(err.getvalue())
 
 
+def test_merged_over_a_given_writer_leaves_the_process_streams_alone(monkeypatch):
+    err = StringIO()
+    monkeypatch.setattr("sys.stderr", err)
+    emitter = CliEmitter.merged(_FailingWriter(), OutputFormat.JSON)
+    assert emitter.finish(json_result({"rows": 1}).build(), 0) == 4
+    assert err.getvalue() == ""
+
+
 def test_finish_reports_an_unwritable_result_on_the_diagnostic_sink():
     diagnostic = StringIO()
-    emitter = CliEmitter.finite(_FailingWriter(), diagnostic, OutputFormat.JSON)
+    emitter = CliEmitter.split(_FailingWriter(), diagnostic, OutputFormat.JSON)
     assert emitter.finish_result({"rows": 2}) == 4
     _assert_output_write_failed(diagnostic.getvalue())
 
     # A closed reader stays silent success.
     diagnostic = StringIO()
-    emitter = CliEmitter.finite(_BrokenPipeWriter(), diagnostic, OutputFormat.JSON)
+    emitter = CliEmitter.split(_BrokenPipeWriter(), diagnostic, OutputFormat.JSON)
     assert emitter.finish_result({}) == 0
     assert diagnostic.getvalue() == ""
 
 
 def test_finish_returns_1_on_a_protocol_violation():
     buf = StringIO()
-    emitter = CliEmitter.stream(buf, OutputFormat.JSON).with_strict_protocol()
-    assert (
-        emitter.finish(
-            {"kind": "error", "error": {"code": "failed", "message": "Failed"}}, 2
-        )
-        == 1
-    )
+    emitter = CliEmitter.merged(buf, OutputFormat.JSON)
+    malformed = json_error("failed", "Failed").build()
+    del malformed.to_dict()["error"]["code"]
+    assert emitter.finish(malformed, 2) == 1
+    assert buf.getvalue() == ""
+
+
+def test_emit_validated_value_refuses_what_is_not_an_event():
+    buf = StringIO()
+    emitter = CliEmitter.merged(buf, OutputFormat.JSON)
+    for value in (None, 1, {"kind": "ready"}):
+        with pytest.raises(Violation):
+            emitter.emit_validated_value(value)
     assert buf.getvalue() == ""
 
 
 def test_finish_result_returns_0_on_broken_pipe():
-    emitter = CliEmitter.stream(_BrokenPipeWriter(), OutputFormat.JSON)
+    emitter = CliEmitter.merged(_BrokenPipeWriter(), OutputFormat.JSON)
     assert emitter.finish_result({"ok": True}) == 0
 
 
@@ -505,7 +560,7 @@ def test_finish_returns_1_on_lifecycle_violation():
     # An event the emitter refuses (here a second terminal event) is the
     # command's failure, not output's.
     buf = StringIO()
-    emitter = CliEmitter.stream(buf, OutputFormat.JSON)
+    emitter = CliEmitter.merged(buf, OutputFormat.JSON)
     assert emitter.finish(json_result({"rows": 1}).build(), 0) == 0
     assert emitter.finish(json_error("late", "too late").build(), 2) == 1
 
@@ -527,8 +582,7 @@ def test_build_cli_version_standard_shape():
     assert v["result"]["display_name"] == "Agent CLI Example"
     assert v["result"]["version"] == "1.2.3"
     assert v["result"]["build"] == "abc1234"
-    # 0.16 spec: all events have trace by default
-    assert v["trace"] == {}
+    assert "trace" not in v
 
 
 def test_build_cli_version_omits_absent_display_name_and_build():
@@ -538,15 +592,6 @@ def test_build_cli_version_omits_absent_display_name_and_build():
     assert result["version"] == "1.2.3"
     assert "display_name" not in result
     assert "build" not in result
-
-
-def test_cli_render_version_renders_json():
-    out = cli_render_version("agent-cli", None, "1.2.3", None, OutputFormat.JSON)
-    assert out.endswith("\n")
-    assert '"kind":"result"' in out
-    assert '"code":"version"' in out
-    assert '"name":"agent-cli"' in out
-    assert '"version":"1.2.3"' in out
 
 
 @pytest.mark.skipif(
@@ -584,19 +629,19 @@ def test_real_stdout_closed_pipe_has_clean_process_exit():
 
 def test_write_raw_is_unchanged_and_records_failure():
     out, err = StringIO(), StringIO()
-    emitter = CliEmitter.finite(out, err, OutputFormat.JSON)
+    emitter = CliEmitter.split(out, err, OutputFormat.JSON)
     emitter.write_raw("# docs\n")
     assert out.getvalue() == "# docs\n" and err.getvalue() == ""
     assert emitter.exit_code(0) == 0
 
     diagnostic = StringIO()
-    broken = CliEmitter.finite(_BrokenPipeWriter(), diagnostic, OutputFormat.JSON)
+    broken = CliEmitter.split(_BrokenPipeWriter(), diagnostic, OutputFormat.JSON)
     with pytest.raises(BrokenPipeError):
         broken.write_raw("x")
     assert broken.exit_code(3) == 0
     assert diagnostic.getvalue() == ""
 
-    failed = CliEmitter.finite(_FailingWriter(), diagnostic, OutputFormat.JSON)
+    failed = CliEmitter.split(_FailingWriter(), diagnostic, OutputFormat.JSON)
     with pytest.raises(OSError):
         failed.write_raw("x")
     assert failed.exit_code(0) == 4
@@ -605,8 +650,9 @@ def test_write_raw_is_unchanged_and_records_failure():
     assert [r["error"]["code"] for r in reports] == ["output_write_failed"]
 
 
-def test_exit_code_reports_stream_mode_failure_once_on_stderr(capsys):
-    emitter = CliEmitter.stream(_FailingWriter(), OutputFormat.JSON)
+def test_exit_code_reports_merged_failure_once_on_stderr(capsys, monkeypatch):
+    monkeypatch.setattr("sys.stdout", _FailingWriter())
+    emitter = CliEmitter.from_output_to(OutputTo.STDOUT, OutputFormat.JSON)
     with pytest.raises(OSError):
         emitter.emit_result({"ok": True})
     assert emitter.exit_code(0) == 4
@@ -628,21 +674,42 @@ def test_custom_broken_pipe_descriptor_is_not_redirected(monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr("os.dup2", unexpected_dup)
-        emitter = CliEmitter.stream(CustomWriter(), OutputFormat.JSON)
+        emitter = CliEmitter.merged(CustomWriter(), OutputFormat.JSON)
         with pytest.raises(BrokenPipeError):
-            emitter.emit_progress("working")
+            emitter.emit_result({"ok": True})
         assert emitter.exit_code(1) == 0
+
+
+def test_a_closed_diagnostic_reader_costs_neither_the_output_nor_the_outcome():
+    out = StringIO()
+    emitter = CliEmitter.split(out, _BrokenPipeWriter(), OutputFormat.JSON)
+    emitter.emit_progress("one")
+    emitter.emit_log("info", "two")
+    assert emitter.finish_result({"rows": 2}) == 0
+    assert json.loads(out.getvalue())["result"] == {"rows": 2}
+
+    error = json_error("failed", "Failed").build()
+    emitter = CliEmitter.split(StringIO(), _BrokenPipeWriter(), OutputFormat.JSON)
+    assert emitter.finish(error, 3) == 3
+    assert (
+        CliEmitter.merged(_BrokenPipeWriter(), OutputFormat.JSON).finish(error, 3) == 3
+    )
+
+    # Any other failure is reported by the exit code, after the output.
+    out = StringIO()
+    emitter = CliEmitter.split(out, _FailingWriter(), OutputFormat.JSON)
+    with pytest.raises(OSError):
+        emitter.emit_progress("one")
+    assert emitter.finish_result({"rows": 2}) == 4
+    assert json.loads(out.getvalue())["result"] == {"rows": 2}
 
 
 @pytest.mark.parametrize(
     "method,args", [("emit_progress", ("",)), ("emit_log", ("info", ""))]
 )
-@pytest.mark.parametrize("strict", [False, True])
-def test_empty_messages_follow_the_protocol_profile(method, args, strict):
+def test_empty_messages_are_the_callers_to_send(method, args):
     sink = StringIO()
-    emitter = CliEmitter.stream(sink, OutputFormat.JSON)
-    if strict:
-        emitter = emitter.with_strict_protocol()
+    emitter = CliEmitter.merged(sink, OutputFormat.JSON)
     getattr(emitter, method)(*args)
     assert json.loads(sink.getvalue())[method.removeprefix("emit_")]["message"] == ""
 
@@ -657,7 +724,7 @@ def test_raw_output_completes_short_writes():
             return super().write(value[:1])
 
     for sink, payload in [(ShortBytes(), b"abc"), (ShortText(), "a世界")]:
-        assert CliEmitter.stream(sink, OutputFormat.JSON).finish_raw(payload) == 0
+        assert CliEmitter.merged(sink, OutputFormat.JSON).finish_raw(payload) == 0
         assert sink.getvalue() == payload
 
 
@@ -666,7 +733,7 @@ def test_raw_output_rejects_zero_progress():
         def write(self, value):
             return 0
 
-    assert CliEmitter.stream(StalledWriter(), OutputFormat.JSON).finish_raw(b"abc") == 4
+    assert CliEmitter.merged(StalledWriter(), OutputFormat.JSON).finish_raw(b"abc") == 4
 
 
 def test_cli_emitter_writes_native_surrogates_as_replacement_characters():
@@ -674,6 +741,6 @@ def test_cli_emitter_writes_native_surrogates_as_replacement_characters():
     from io import TextIOWrapper
 
     writer = TextIOWrapper(sink, encoding="utf-8", write_through=True)
-    emitter = CliEmitter.stream(writer, OutputFormat.JSON)
+    emitter = CliEmitter.merged(writer, OutputFormat.JSON)
     assert emitter.finish_result({"native\ud800": "a\udfffb"}) == 0
     assert json.loads(sink.getvalue())["result"] == {"native\ufffd": "a\ufffdb"}

@@ -1,7 +1,7 @@
 use super::*;
 
 fn protocol() -> OutputSpec {
-    OutputSpec::protocol_finite(
+    OutputSpec::protocol(
         ["json", "yaml", "plain"],
         ["split", "stdout", "stderr"],
         "json",
@@ -16,8 +16,15 @@ fn sample_spec() -> Result<BuiltCliSpec, CliSpecError> {
         .command(CommandSpec::root())
         .command(
             CommandSpec::new(["query"])
-                .arg(ArgSpec::option_enum("--mode", ["cli", "pipe"]).default("cli"))
-                .arg(ArgSpec::option("--dsn", "DSN").sensitive())
+                .arg(
+                    ArgSpec::option("--mode", "VALUE")
+                        .one_of(["cli", "pipe"])
+                        .default("cli"),
+                )
+                .arg(ArgSpec {
+                    sensitive: true,
+                    ..ArgSpec::option("--dsn", "DSN")
+                })
                 .arg(ArgSpec::option("--sql", "SQL"))
                 .arg(ArgSpec::flag("--dry-run"))
                 .combination(
@@ -35,7 +42,7 @@ fn sample_spec() -> Result<BuiltCliSpec, CliSpecError> {
                         .about("Serve framed requests")
                         .fixed("mode", "pipe")
                         .required(["dsn"])
-                        .output(OutputSpec::protocol_stream(
+                        .output(OutputSpec::protocol(
                             ["json"],
                             ["stdout", "stderr"],
                             "json",
@@ -87,7 +94,7 @@ fn source_bindings_are_held_to_their_channel() {
 fn argument_groups_pair_and_exclude() {
     let items = |repeatable: bool| {
         let text = ArgSpec::option("--text", "TEXT");
-        let json = ArgSpec::option_json("--json", "JSON");
+        let json = ArgSpec::option("--json", "JSON").json();
         let field = ArgSpec::option("--field", "NAME");
         if repeatable {
             vec![text.repeatable(), json.repeatable(), field.repeatable()]
@@ -122,6 +129,57 @@ fn argument_groups_pair_and_exclude() {
     ] {
         assert!(one.resolve_from(argv.iter().copied()).is_err(), "{argv:?}");
     }
+
+    // One spelling, which may itself carry a list.
+    let body = spec(
+        ArgGroup::new(["text", "field"]),
+        vec![
+            ArgSpec::option("--text", "TEXT"),
+            ArgSpec::option("--field", "NAME").repeatable(),
+        ],
+    )
+    .unwrap();
+    for argv in [
+        &["demo"][..],
+        &["demo", "--text", "a"],
+        &["demo", "--field", "a", "--field", "b"],
+    ] {
+        assert!(body.resolve_from(argv.iter().copied()).is_ok(), "{argv:?}");
+    }
+    for argv in [
+        &["demo", "--text", "a", "--text", "b"][..],
+        &["demo", "--text", "a", "--field", "b"],
+        &["demo", "--field", "a", "--text", "b", "--field", "c"],
+    ] {
+        assert!(body.resolve_from(argv.iter().copied()).is_err(), "{argv:?}");
+    }
+    let CliOutcome::Help(help) = body.resolve_from(["demo", "--help"]).unwrap() else {
+        panic!("expected help");
+    };
+    let usage = &help.model().shapes[0].usage;
+    assert!(
+        usage.contains("[--text <TEXT>|--field <NAME>...]"),
+        "{usage}"
+    );
+
+    // Under a key each occurrence is an item, repeatable member or not.
+    let keyed = spec(
+        ArgGroup::new(["text", "json"]).keyed_by("field"),
+        items(true),
+    )
+    .unwrap();
+    assert!(
+        keyed
+            .resolve_from(["demo", "--field", "a", "--text", "b"])
+            .is_ok()
+    );
+    assert!(
+        keyed
+            .resolve_from([
+                "demo", "--field", "a", "--text", "b", "--field", "c", "--text", "d",
+            ])
+            .is_err()
+    );
 
     let fields = spec(
         ArgGroup::new(["text", "json"])
@@ -184,6 +242,58 @@ fn argument_groups_pair_and_exclude() {
         order,
         expected.map(|(id, text)| (id.to_string(), text.to_string()))
     );
+
+    // Several keys: any of them introduces an item, and each needs one.
+    let mut arguments = items(true);
+    arguments.push(ArgSpec::option("--append", "NAME").repeatable());
+    let verbs = spec(
+        ArgGroup::new(["text", "json"])
+            .required()
+            .repeatable()
+            .keyed_by("field")
+            .keyed_by("append"),
+        arguments,
+    )
+    .unwrap();
+    for argv in [
+        &["demo", "--append", "a", "--text", "b"][..],
+        &[
+            "demo", "--append", "a", "--text", "b", "--field", "c", "--json", "1",
+        ],
+    ] {
+        assert!(verbs.resolve_from(argv.iter().copied()).is_ok(), "{argv:?}");
+    }
+    for (argv, reason) in [
+        (
+            &["demo", "--text", "a"][..],
+            "each --text must follow one of --field, --append immediately",
+        ),
+        (
+            &["demo", "--field", "a", "--append", "b", "--text", "c"],
+            "each --field must be followed immediately by one of --text, --json",
+        ),
+        (
+            &["demo", "--field", "a", "--text", "b", "--append", "c"],
+            "each --append must be followed immediately by one of --text, --json",
+        ),
+        (&["demo"], "one of --field, --append is required"),
+    ] {
+        let error = verbs.resolve_from(argv.iter().copied()).unwrap_err();
+        assert!(error.message.contains(reason), "{argv:?}: {error}");
+    }
+    let CliOutcome::Help(help) = verbs.resolve_from(["demo", "--help"]).unwrap() else {
+        panic!("expected help");
+    };
+    let usage = &help.model().shapes[0].usage;
+    assert!(
+        usage.contains("{(--field <NAME>|--append <NAME>) (--text <TEXT>|--json <JSON>)}..."),
+        "{usage}"
+    );
+    let serialized = serde_json::to_value(verbs.spec()).unwrap();
+    assert_eq!(
+        serialized["commands"][0]["combinations"][0]["groups"][0]["keys"],
+        serde_json::json!(["field", "append"])
+    );
 }
 
 #[test]
@@ -245,12 +355,51 @@ fn overlap_accounts_for_default_satisfying_fixed() {
         .command(CommandSpec::root())
         .command(
             CommandSpec::new(["run"])
-                .arg(ArgSpec::option_enum("--mode", ["cli", "pipe"]).default("cli"))
+                .arg(
+                    ArgSpec::option("--mode", "VALUE")
+                        .one_of(["cli", "pipe"])
+                        .default("cli"),
+                )
                 .combination(Combination::new("fixed").action("run").fixed("mode", "cli"))
                 .combination(Combination::new("absent").action("run")),
         )
         .build();
     assert_eq!(result.unwrap_err().rule, "overlapping_combinations");
+}
+
+/// A shape that needs an item of a group cannot match where none is accepted.
+#[test]
+fn a_required_group_keeps_shapes_apart() {
+    let built = |group: ArgGroup, others: &[&'static str]| {
+        CliSpec::new("demo", "1")
+            .command(CommandSpec::root())
+            .command(
+                CommandSpec::new(["run"])
+                    .arg(ArgSpec::option("--text", "TEXT"))
+                    .arg(ArgSpec::option("--json", "JSON"))
+                    .arg(ArgSpec::option("--drop", "NAME"))
+                    .combination(
+                        Combination::new("give")
+                            .action("run")
+                            .about("Give a value")
+                            .optional(["drop"])
+                            .group(group),
+                    )
+                    .combination(
+                        Combination::new("drop")
+                            .action("run")
+                            .about("Only drop")
+                            .required(["drop"])
+                            .optional(others.iter().copied()),
+                    ),
+            )
+            .build()
+    };
+    let group = || ArgGroup::new(["text", "json"]);
+    assert!(built(group().required(), &[]).is_ok());
+    for result in [built(group(), &[]), built(group().required(), &["json"])] {
+        assert_eq!(result.unwrap_err().rule, "overlapping_combinations");
+    }
 }
 
 #[test]
@@ -259,7 +408,11 @@ fn non_default_fixed_does_not_overlap_absent() {
         .command(CommandSpec::root())
         .command(
             CommandSpec::new(["run"])
-                .arg(ArgSpec::option_enum("--mode", ["cli", "pipe"]).default("cli"))
+                .arg(
+                    ArgSpec::option("--mode", "VALUE")
+                        .one_of(["cli", "pipe"])
+                        .default("cli"),
+                )
                 .combination(
                     Combination::new("fixed")
                         .action("run")
@@ -303,18 +456,20 @@ fn help_is_generated_from_combinations() {
         "{}",
         shapes[0].usage
     );
+    // The command states what every shape says, and a shape only the rest.
+    let text = |value: &str| CliValue::String(value.to_string());
+    let defaults = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), text(value)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(help.model().defaults, defaults(&[("--output", "json")]));
     assert_eq!(
-        help.model().defaults.get("--mode"),
-        Some(&CliValue::String("cli".to_string()))
+        shapes[0].defaults,
+        defaults(&[("--mode", "cli"), ("--output-to", "split")])
     );
-    let query_about = shapes[0].about.as_deref().unwrap();
-    let pipe_about = shapes[1].about.as_deref().unwrap();
-    assert!(query_about.contains("--mode=cli"));
-    assert!(query_about.contains("--output-to=split"));
-    assert!(!pipe_about.contains("--mode="));
-    assert!(pipe_about.contains("--output-to=stdout"));
-    assert_eq!(help.model().defaults["--output"].as_str(), Some("json"));
-    assert!(!help.model().defaults.contains_key("--output-to"));
+    assert_eq!(shapes[1].defaults, defaults(&[("--output-to", "stdout")]));
     assert!(shapes.iter().all(|shape| shape.about.is_some()));
 }
 
@@ -324,7 +479,11 @@ fn fixed_argument_the_default_cannot_satisfy_stays_required() {
         .command(CommandSpec::root())
         .command(
             CommandSpec::new(["run"])
-                .arg(ArgSpec::option_enum("--mode", ["cli", "pipe"]).default("cli"))
+                .arg(
+                    ArgSpec::option("--mode", "VALUE")
+                        .one_of(["cli", "pipe"])
+                        .default("cli"),
+                )
                 .combination(
                     Combination::new("piped")
                         .action("run")
@@ -354,8 +513,8 @@ fn help_names_enum_values_and_keys_notes_by_spelling() {
             CommandSpec::new(["run"])
                 .arg(ArgSpec::positional("file", 0, "FILE").about("Input file"))
                 .arg(
-                    ArgSpec::option_enum("--mode", ["cli", "pipe"])
-                        .value_name("MODE")
+                    ArgSpec::option("--mode", "MODE")
+                        .one_of(["cli", "pipe"])
                         .about("How to read input"),
                 )
                 .combination(
@@ -415,7 +574,7 @@ fn each_rejection_hint_names_the_remedy_for_its_own_rule() {
         (
             vec!["demo", "nope"],
             CliErrorRule::UnknownCommand,
-            "run `demo --help` to list the registered commands",
+            "run `demo --help` to list its commands",
         ),
     ] {
         let error = spec.resolve_from(argv.clone()).unwrap_err();
@@ -450,7 +609,7 @@ fn projected_defaults_are_local_to_selected_combination() {
         .command(CommandSpec::root())
         .command(
             CommandSpec::new(["run"])
-                .arg(ArgSpec::option_enum("--mode", ["one", "two"]))
+                .arg(ArgSpec::option("--mode", "VALUE").one_of(["one", "two"]))
                 .arg(ArgSpec::option("--only-one", "VALUE").default("default"))
                 .combination(
                     Combination::new("one")
@@ -676,13 +835,11 @@ fn secret_values_never_enter_structured_cli_errors() {
 
 #[test]
 fn separated_and_positional_negative_numbers_are_values() {
-    let mut positional = ArgSpec::positional("limit", 0, "LIMIT");
-    positional.value_type = ArgValueType::I64;
     let spec = CliSpec::new("demo", "1")
         .command(
             CommandSpec::root()
-                .arg(ArgSpec::option_i64("--offset", "OFFSET"))
-                .arg(positional)
+                .arg(ArgSpec::option("--offset", "OFFSET").integer())
+                .arg(ArgSpec::positional("limit", 0, "LIMIT").integer())
                 .combination(
                     Combination::new("numbers")
                         .action("numbers")
@@ -729,9 +886,10 @@ fn repeatable_defaults_have_the_same_shape_as_explicit_values() {
                         .default("fallback"),
                 )
                 .arg(
-                    ArgSpec::option_i64("--count", "N")
+                    ArgSpec::option("--count", "N")
+                        .integer()
                         .repeatable()
-                        .default_i64(3),
+                        .default_integer(3),
                 )
                 .combination(
                     Combination::new("root")
@@ -758,11 +916,10 @@ fn repeatable_defaults_have_the_same_shape_as_explicit_values() {
 #[test]
 fn inline_and_separated_empty_values_share_type_validation() {
     for argument in [
-        ArgSpec::option_enum("--value", ["ready"]),
-        ArgSpec::option_i64("--value", "N"),
-        ArgSpec::option_f64("--value", "N"),
-        ArgSpec::option_json("--value", "JSON"),
-        ArgSpec::option("--value", "UUID").uuid(),
+        ArgSpec::option("--value", "VALUE").one_of(["ready"]),
+        ArgSpec::option("--value", "N").integer(),
+        ArgSpec::option("--value", "N").number(),
+        ArgSpec::option("--value", "JSON").json(),
     ] {
         let spec = CliSpec::new("demo", "1")
             .command(
@@ -794,7 +951,7 @@ fn enum_values_respect_the_schemas_non_empty_contract() {
     let error = CliSpec::new("demo", "1")
         .command(
             CommandSpec::root()
-                .arg(ArgSpec::option_enum("--value", ["", "ready"]))
+                .arg(ArgSpec::option("--value", "VALUE").one_of(["", "ready"]))
                 .combination(Combination::new("root").action("root").required(["value"])),
         )
         .build()
@@ -912,17 +1069,12 @@ fn json_arguments_keep_their_source_text() {
     let spec = CliSpec::new("demo", "1")
         .command(
             CommandSpec::root()
-                .arg(ArgSpec::option_json("--param", "JSON"))
+                .arg(ArgSpec::option("--param", "JSON").json())
                 .combination(
                     Combination::new("only")
                         .action("only")
                         .required(["param"])
-                        .output(OutputSpec::protocol_finite(
-                            ["json"],
-                            ["split"],
-                            "json",
-                            "split",
-                        )),
+                        .output(OutputSpec::protocol(["json"], ["split"], "json", "split")),
                 ),
         )
         .build()
@@ -989,7 +1141,7 @@ fn sibling_combinations_must_say_how_they_differ() {
         .command(
             CommandSpec::new(["run"])
                 .about("Run something")
-                .arg(ArgSpec::option_enum("--mode", ["one", "two"]))
+                .arg(ArgSpec::option("--mode", "VALUE").one_of(["one", "two"]))
                 .combination(
                     Combination::new("first")
                         .action("run")
@@ -1178,14 +1330,18 @@ fn a_shared_argument_is_accepted_at_every_command() {
     let spec = CliSpec::new("demo", "1")
         .shared_arg(ArgSpec::option("--config", "PATH").default("default"))
         .command(
-            CommandSpec::root().combination(Combination::new("root").action("root").output(
-                OutputSpec::protocol_finite(["json"], ["split"], "json", "split"),
-            )),
+            CommandSpec::root().combination(
+                Combination::new("root")
+                    .action("root")
+                    .output(OutputSpec::protocol(["json"], ["split"], "json", "split")),
+            ),
         )
         .command(
-            CommandSpec::new(["sub"]).combination(Combination::new("sub").action("sub").output(
-                OutputSpec::protocol_finite(["json"], ["split"], "json", "split"),
-            )),
+            CommandSpec::new(["sub"]).combination(
+                Combination::new("sub")
+                    .action("sub")
+                    .output(OutputSpec::protocol(["json"], ["split"], "json", "split")),
+            ),
         )
         .build()
         .unwrap();
@@ -1226,12 +1382,7 @@ fn redeclaring_a_shared_argument_fails_the_build() {
                     Combination::new("root")
                         .action("root")
                         .optional(["config"])
-                        .output(OutputSpec::protocol_finite(
-                            ["json"],
-                            ["split"],
-                            "json",
-                            "split",
-                        )),
+                        .output(OutputSpec::protocol(["json"], ["split"], "json", "split")),
                 ),
         )
         .build()
@@ -1246,9 +1397,11 @@ fn a_shared_argument_cannot_take_a_reserved_name() {
     let error = CliSpec::new("demo", "1")
         .shared_arg(ArgSpec::option("--output", "FORMAT"))
         .command(
-            CommandSpec::root().combination(Combination::new("root").action("root").output(
-                OutputSpec::protocol_finite(["json"], ["split"], "json", "split"),
-            )),
+            CommandSpec::root().combination(
+                Combination::new("root")
+                    .action("root")
+                    .output(OutputSpec::protocol(["json"], ["split"], "json", "split")),
+            ),
         )
         .build()
         .unwrap_err();
@@ -1256,52 +1409,138 @@ fn a_shared_argument_cannot_take_a_reserved_name() {
     assert_eq!(error.rule, "reserved_long_argument");
 }
 
-/// A UUID argument is checked before the command runs, so a malformed one is a
-/// usage error at exit 2 rather than something the handler has to re-report as
-/// a domain failure.
+/// An integer whose range leaves what a JSON number keeps exact is a decimal
+/// string to every other program, whatever its size, and an integer in here.
 #[test]
-fn a_uuid_argument_is_validated_at_parse_time() {
-    let spec = CliSpec::new("demo", "1")
-        .command(
-            CommandSpec::root()
-                .arg(ArgSpec::option("--analysis-id", "UUID").uuid())
-                .combination(
-                    Combination::new("root")
-                        .action("root")
-                        .required(["analysis_id"])
-                        .output(OutputSpec::protocol_finite(
-                            ["json"],
-                            ["split"],
-                            "json",
-                            "split",
-                        )),
-                ),
-        )
-        .build()
-        .unwrap();
-
-    let ok = spec
-        .resolve_from([
-            "demo",
-            "--analysis-id",
-            "e8414c67-dc1c-4da3-a6f7-69541b0841c7",
-        ])
-        .unwrap();
-    let CliOutcome::Run(invocation) = ok else {
-        panic!("expected a run");
-    };
-    assert_eq!(
-        invocation.text("analysis_id").unwrap(),
-        "e8414c67-dc1c-4da3-a6f7-69541b0841c7"
+fn a_wide_integer_is_written_as_a_string() {
+    let spec = reading_spec(
+        vec![
+            (ArgSpec::option("--at", "N").integer_in(0..=i64::MAX), true),
+            (
+                ArgSpec::option("--many", "N")
+                    .integer_in(0..=i64::MAX)
+                    .repeatable(),
+                false,
+            ),
+        ],
+        Vec::new(),
     );
+    for text in ["1", "1707868800000000000", "9223372036854775807"] {
+        let invocation = invocation_of(&spec, &["demo", "--at", text, "--many", text]);
+        assert_eq!(invocation.integer::<i64>("at").unwrap().to_string(), text);
+        assert_eq!(
+            serde_json::to_value(invocation.values()).unwrap(),
+            serde_json::json!({"at": text, "many": [text]})
+        );
+        assert_eq!(invocation.given()[0].1, CliValue::String(text.to_string()));
+    }
+    for bad in ["-1", "9223372036854775808", "x"] {
+        let error = spec.resolve_from(["demo", "--at", bad]).unwrap_err();
+        assert_eq!(error.rule, CliErrorRule::InvalidArgumentValue, "{bad}");
+    }
+}
 
-    for bad in ["not-a-uuid", "e8414c67dc1c4da3a6f769541b0841c7", ""] {
-        let error = spec
-            .resolve_from(["demo", "--analysis-id", bad])
-            .unwrap_err();
-        assert_eq!(error.rule, CliErrorRule::InvalidArgumentValue, "{bad:?}");
+/// Bounds and a default no JSON number keeps exact are written as strings, and
+/// a registry another language wrote is read back to the same declaration.
+#[test]
+fn a_wide_range_survives_serialization() {
+    let spec = CliSpec::new("demo", "1").command(
+        CommandSpec::root()
+            .arg(
+                ArgSpec::option("--at", "N")
+                    .integer_in(0..=i64::MAX)
+                    .default_integer(1_707_868_800_000_000_000),
+            )
+            .combination(Combination::new("root").action("root").optional(["at"])),
+    );
+    let written = serde_json::to_value(&spec).unwrap();
+    let argument = &written["commands"][0]["arguments"][0];
+    assert_eq!(
+        argument["value_type"],
+        serde_json::json!({"kind": "integer", "range": [0, "9223372036854775807"]})
+    );
+    assert_eq!(argument["default"], "1707868800000000000");
+    let read: CliSpec = serde_json::from_value(written).unwrap();
+    assert_eq!(read.build().unwrap(), spec.build().unwrap());
+
+    for bound in ["1.5", "007", "", "9223372036854775808"] {
+        let value_type = serde_json::json!({"kind": "integer", "range": [0, bound]});
+        assert!(serde_json::from_value::<ArgValueType>(value_type).is_err());
+    }
+}
+
+#[test]
+fn a_number_range_is_enforced_on_the_command_line_and_in_the_registry() {
+    let ratio = || ArgSpec::option("--ratio", "N").number_in(0.5..=2.0);
+    let spec = reading_spec(vec![(ratio(), true)], Vec::new());
+    for (text, accepted) in [("0.5", true), ("2", true), ("0.4", false), ("NaN", false)] {
+        let outcome = spec.resolve_from(["demo", "--ratio", text]);
+        assert_eq!(outcome.is_ok(), accepted, "{text}");
+    }
+    let build = |argument: ArgSpec| {
+        CliSpec::new("demo", "1")
+            .command(
+                CommandSpec::root()
+                    .arg(argument)
+                    .combination(Combination::new("root").action("root").optional(["ratio"])),
+            )
+            .build()
+            .map(|_| ())
+            .map_err(|error| error.rule)
+    };
+    assert_eq!(build(ratio().default_integer(1)), Ok(()));
+    assert_eq!(build(ratio().default_integer(3)), Err("invalid_default"));
+    for range in [2.0..=1.0, f64::NAN..=1.0, 0.0..=f64::INFINITY] {
+        let argument = ArgSpec::option("--ratio", "N").number_in(range);
+        assert_eq!(build(argument), Err("invalid_range"));
+    }
+}
+
+/// Text that must say something is refused empty as an option, as a positional
+/// and as a default; every other text may be empty.
+#[test]
+fn nonempty_text_is_refused_empty_wherever_it_comes_from() {
+    let target = || ArgSpec::option("--target", "PATH").nonempty();
+    let spec = reading_spec(
+        vec![
+            (target(), false),
+            (ArgSpec::option("--note", "TEXT"), false),
+            (ArgSpec::positional("source", 0, "SOURCE").nonempty(), true),
+        ],
+        Vec::new(),
+    );
+    let accepted = ["demo", "a", "--note=", "--target", " "];
+    let invocation = invocation_of(&spec, &accepted);
+    assert_eq!(invocation.text("note").unwrap(), "");
+    assert_eq!(invocation.text("target").unwrap(), " ");
+    for refused in [vec!["demo", ""], vec!["demo", "a", "--target="]] {
+        let error = spec.resolve_from(refused).unwrap_err();
+        assert_eq!(error.rule, CliErrorRule::InvalidArgumentValue);
         assert_eq!(error.exit_code(), 2);
     }
+    let build = |argument: ArgSpec| {
+        CliSpec::new("demo", "1")
+            .command(
+                CommandSpec::root()
+                    .arg(argument)
+                    .combination(Combination::new("root").action("root").optional(["target"])),
+            )
+            .build()
+            .map(|_| ())
+            .map_err(|error| error.rule)
+    };
+    assert_eq!(build(target().default("build")), Ok(()));
+    assert_eq!(build(target().default("")), Err("invalid_default"));
+    // The registry says so only where it is the case.
+    let written = |argument: ArgSpec| serde_json::to_value(argument).unwrap()["value_type"].clone();
+    assert_eq!(
+        written(target()),
+        serde_json::json!({"kind": "string", "nonempty": true})
+    );
+    assert_eq!(
+        written(ArgSpec::option("--note", "TEXT")),
+        serde_json::json!({"kind": "string"})
+    );
 }
 
 /// A range keeps a count that must fit a narrower integer out of the handler's
@@ -1311,17 +1550,12 @@ fn an_integer_range_is_enforced_at_parse_time() {
     let spec = CliSpec::new("demo", "1")
         .command(
             CommandSpec::root()
-                .arg(ArgSpec::option("--limit", "N").range(1, 1000))
+                .arg(ArgSpec::option("--limit", "N").integer_in(1..=1000))
                 .combination(
                     Combination::new("root")
                         .action("root")
                         .required(["limit"])
-                        .output(OutputSpec::protocol_finite(
-                            ["json"],
-                            ["split"],
-                            "json",
-                            "split",
-                        )),
+                        .output(OutputSpec::protocol(["json"], ["split"], "json", "split")),
                 ),
         )
         .build()
@@ -1360,14 +1594,18 @@ fn a_shared_argument_does_not_move_the_command_path() {
     let spec = CliSpec::new("demo", "1")
         .shared_arg(ArgSpec::option("--config", "PATH").default("default"))
         .command(
-            CommandSpec::root().combination(Combination::new("root").action("root").output(
-                OutputSpec::protocol_finite(["json"], ["split"], "json", "split"),
-            )),
+            CommandSpec::root().combination(
+                Combination::new("root")
+                    .action("root")
+                    .output(OutputSpec::protocol(["json"], ["split"], "json", "split")),
+            ),
         )
         .command(
-            CommandSpec::new(["sub"]).combination(Combination::new("sub").action("sub").output(
-                OutputSpec::protocol_finite(["json"], ["split"], "json", "split"),
-            )),
+            CommandSpec::new(["sub"]).combination(
+                Combination::new("sub")
+                    .action("sub")
+                    .output(OutputSpec::protocol(["json"], ["split"], "json", "split")),
+            ),
         )
         .build()
         .unwrap();
@@ -1398,9 +1636,11 @@ fn a_shared_argument_skips_a_help_only_command() {
     let spec = CliSpec::new("demo", "1")
         .shared_arg(ArgSpec::option("--config", "PATH").default("default"))
         .command(
-            CommandSpec::root().combination(Combination::new("root").action("root").output(
-                OutputSpec::protocol_finite(["json"], ["split"], "json", "split"),
-            )),
+            CommandSpec::root().combination(
+                Combination::new("root")
+                    .action("root")
+                    .output(OutputSpec::protocol(["json"], ["split"], "json", "split")),
+            ),
         )
         // Exists only so `demo group --help` lists its children.
         .command(CommandSpec::new(["group"]))
@@ -1408,12 +1648,7 @@ fn a_shared_argument_skips_a_help_only_command() {
             CommandSpec::new(["group", "leaf"]).combination(
                 Combination::new("leaf")
                     .action("leaf")
-                    .output(OutputSpec::protocol_finite(
-                        ["json"],
-                        ["split"],
-                        "json",
-                        "split",
-                    )),
+                    .output(OutputSpec::protocol(["json"], ["split"], "json", "split")),
             ),
         )
         .build()
@@ -1433,17 +1668,16 @@ fn a_default_outside_the_range_fails_the_build() {
     let error = CliSpec::new("demo", "1")
         .command(
             CommandSpec::root()
-                .arg(ArgSpec::option("--limit", "N").range(1, 100).default_i64(0))
+                .arg(
+                    ArgSpec::option("--limit", "N")
+                        .integer_in(1..=100)
+                        .default_integer(0),
+                )
                 .combination(
                     Combination::new("root")
                         .action("root")
                         .optional(["limit"])
-                        .output(OutputSpec::protocol_finite(
-                            ["json"],
-                            ["split"],
-                            "json",
-                            "split",
-                        )),
+                        .output(OutputSpec::protocol(["json"], ["split"], "json", "split")),
                 ),
         )
         .build()
@@ -1464,14 +1698,18 @@ fn a_misordered_command_name_says_what_is_wrong() {
     let spec = CliSpec::new("tool", "1")
         .shared_arg(ArgSpec::option("--config", "PATH").default("cfg"))
         .command(
-            CommandSpec::root().combination(Combination::new("root").action("root").output(
-                OutputSpec::protocol_finite(["json"], ["split"], "json", "split"),
-            )),
+            CommandSpec::root().combination(
+                Combination::new("root")
+                    .action("root")
+                    .output(OutputSpec::protocol(["json"], ["split"], "json", "split")),
+            ),
         )
         .command(
-            CommandSpec::new(["sub"]).combination(Combination::new("sub").action("sub").output(
-                OutputSpec::protocol_finite(["json"], ["split"], "json", "split"),
-            )),
+            CommandSpec::new(["sub"]).combination(
+                Combination::new("sub")
+                    .action("sub")
+                    .output(OutputSpec::protocol(["json"], ["split"], "json", "split")),
+            ),
         )
         .build()
         .unwrap();
@@ -1549,7 +1787,7 @@ fn reading_fixture() -> BuiltCliSpec {
             (ArgSpec::option("--label", "LABEL"), true),
             (ArgSpec::option("--note", "NOTE"), false),
             (ArgSpec::flag("--verbose"), false),
-            (ArgSpec::option("--count", "N").range(0, 1000), true),
+            (ArgSpec::option("--count", "N").integer_in(0..=1000), true),
         ],
         vec![(token_operand(), true)],
     )
@@ -1697,7 +1935,7 @@ fn call_every_combination_accepts_legal_false_and_absent_optional_reads() {
 #[test]
 fn an_integer_range_accepts_both_bounds_and_rejects_either_side() {
     let spec = reading_spec(
-        vec![(ArgSpec::option("--limit", "N").range(1, 10), true)],
+        vec![(ArgSpec::option("--limit", "N").integer_in(1..=10), true)],
         Vec::new(),
     );
     for good in ["1", "10"] {
@@ -1711,45 +1949,6 @@ fn an_integer_range_accepts_both_bounds_and_rejects_either_side() {
         let error = spec.resolve_from(["demo", "--limit", bad]).unwrap_err();
         assert_eq!(error.rule, CliErrorRule::InvalidArgumentValue, "{bad}");
         assert_eq!(error.rule.code(), "cli_invalid_argument_value");
-        assert_eq!(error.exit_code(), 2);
-    }
-}
-
-#[test]
-fn key_values_split_at_the_first_equals() {
-    let spec = reading_spec(
-        vec![
-            (ArgSpec::option("--pair", "KEY=VALUE").key_value(), true),
-            (
-                ArgSpec::option("--extra", "KEY=VALUE")
-                    .key_value()
-                    .repeatable(),
-                false,
-            ),
-        ],
-        Vec::new(),
-    );
-    for (raw, key, value) in [("a=b=c", "a", "b=c"), ("a=", "a", "")] {
-        let invocation = invocation_of(&spec, &["demo", "--pair", raw]);
-        assert_eq!(invocation.key_value("pair").unwrap(), (key, value));
-        assert_eq!(
-            invocation.optional_key_value("pair").unwrap(),
-            Some((key, value))
-        );
-    }
-    let invocation = invocation_of(
-        &spec,
-        &[
-            "demo", "--pair", "a=1", "--extra", "x=1", "--extra", "y=2=3",
-        ],
-    );
-    assert_eq!(
-        invocation.key_values("extra").unwrap(),
-        [("x", "1"), ("y", "2=3")]
-    );
-    for bad in ["=b", "ab", ""] {
-        let error = spec.resolve_from(["demo", "--pair", bad]).unwrap_err();
-        assert_eq!(error.rule, CliErrorRule::InvalidArgumentValue, "{bad:?}");
         assert_eq!(error.exit_code(), 2);
     }
 }
@@ -1801,7 +2000,7 @@ fn sources_are_named_by_their_option_and_stay_unread() {
     // What does not exist fails at the read, not at argv.
     assert!(
         named("--token-env", "AFDATA_TEST_SURELY_UNSET_VARIABLE")
-            .read()
+            .read("token")
             .is_err()
     );
 
@@ -1828,7 +2027,7 @@ fn stdout_file_conflict_uses_registered_stream_destinations() {
         .command(
             CommandSpec::root().combination(
                 Combination::new("stream").action("stream").output(
-                    OutputSpec::protocol_stream(["json"], ["stdout", "stderr"], "json", "stdout")
+                    OutputSpec::protocol(["json"], ["stdout", "stderr"], "json", "stdout")
                         .file_sinks(["stdout"]),
                 ),
             ),
@@ -1854,4 +2053,60 @@ fn stdout_file_conflict_uses_registered_stream_destinations() {
         error.hint,
         "drop --stdout-file or choose --output-to stdout"
     );
+}
+
+/// The first read empties a stream, so a second value from it would silently be
+/// nothing. A file and a variable can be read again.
+#[test]
+fn a_stream_is_named_by_one_value_only() {
+    let channels = [SourceChannel::Env, SourceChannel::File, SourceChannel::Fd];
+    let spec = reading_spec(
+        Vec::new(),
+        vec![
+            (SourcedArg::new("--first", channels), false),
+            (SourcedArg::new("--second", channels).repeatable(), false),
+        ],
+    );
+    for (argv, message) in [
+        (
+            ["demo", "--first-file", "-", "--second-file", "-"],
+            "`--first-file` and `--second-file` cannot both read stdin",
+        ),
+        (
+            ["demo", "--first-fd", "3", "--second-fd", "3"],
+            "`--first-fd` and `--second-fd` cannot both read fd 3",
+        ),
+        (
+            ["demo", "--second-fd", "4", "--second-fd", "4"],
+            "`--second-fd` cannot read fd 4 twice",
+        ),
+    ] {
+        let error = spec.resolve_from(argv).unwrap_err();
+        assert_eq!(error.rule, CliErrorRule::InvalidArgumentValue, "{argv:?}");
+        assert_eq!(error.message, message);
+    }
+    for argv in [
+        ["demo", "--first-file", "-", "--second-fd", "3"],
+        ["demo", "--first-fd", "3", "--second-fd", "4"],
+        ["demo", "--first-file", "a", "--second-file", "a"],
+        ["demo", "--first-env", "A", "--second-env", "A"],
+    ] {
+        spec.resolve_from(argv).unwrap();
+    }
+}
+
+#[test]
+fn synthetic_invocations_give_each_operand_a_descriptor_of_its_own() {
+    let spec = reading_spec(
+        Vec::new(),
+        vec![
+            (SourcedArg::new("--first", [SourceChannel::Fd]), true),
+            (SourcedArg::new("--second", [SourceChannel::Fd]), true),
+        ],
+    );
+    let fixtures = spec.synthetic_invocations();
+    assert!(!fixtures.is_empty());
+    for fixture in fixtures {
+        spec.resolve_from(fixture.argv).unwrap();
+    }
 }

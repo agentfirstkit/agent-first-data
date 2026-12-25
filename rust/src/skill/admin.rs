@@ -11,8 +11,9 @@
 //!
 //! Requires the `skill-admin` feature.
 
+use crate::file::{FileError, SymlinkPolicy, read_capped_file};
+use crate::{ErrorBuilder, Violation, json_error};
 use serde::Serialize;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod location;
@@ -20,7 +21,7 @@ mod marker;
 #[cfg(test)]
 mod tests;
 
-use location::{SkillTarget, personal_skills_dirs, resolve_targets, standard_skills_dirs};
+use location::{SkillTarget, resolve_targets, standard_skills_dirs};
 use marker::{
     managed_skill_contents, normalized_content_hash, recorded_assets,
     skill_text_is_managed_or_bundled, source_hash, stale_asset_paths, stale_assets,
@@ -82,9 +83,8 @@ pub enum SkillLocation {
     /// Personal folders sit under the home directory, workspace folders under
     /// the current directory.
     Standard(SkillScope),
-    /// One skills directory, the folder that holds skill folders. A leading
-    /// `~/` is the home directory.
-    Directory(String),
+    /// One skills directory, the folder that holds skill folders.
+    Directory(PathBuf),
 }
 
 /// Options shared by every skill action.
@@ -108,7 +108,7 @@ pub enum SkillAction {
     Uninstall,
 }
 
-/// Per-target outcome of `status` / `install`.
+/// What is at one target: the outcome of `status`, and part of that of `install`.
 #[derive(Clone, Debug, Serialize)]
 pub struct SkillTargetStatus {
     /// The scope of a standard folder; absent for an explicit directory.
@@ -127,8 +127,24 @@ pub struct SkillTargetStatus {
     pub valid: bool,
     /// Whether the installed content matches the bundled skill (up to date).
     pub current: bool,
-    /// Front-matter validation error, when the installed file is invalid.
-    pub validation_error: Option<String>,
+    /// Why the target is not a valid skill, when it is not: the front-matter
+    /// rules it breaks, or the one reason its file was not read.
+    pub violations: Vec<Violation>,
+}
+
+/// Per-target outcome of `install`: the target after writing, and what went.
+#[derive(Clone, Debug, Serialize)]
+pub struct SkillInstallStatus {
+    /// The target as it is now.
+    #[serde(flatten)]
+    pub status: SkillTargetStatus,
+    /// Whether anything on disk was written or removed; false when it already
+    /// held exactly this.
+    pub changed: bool,
+    /// Files an earlier install put here that the current bundle no longer
+    /// carries, relative to the skill directory. They are removed so a dropped
+    /// reference cannot outlive the version that shipped it.
+    pub assets_removed: Vec<String>,
 }
 
 /// Per-target outcome of `uninstall`.
@@ -179,62 +195,141 @@ pub enum SkillReport {
     Install {
         /// Skill name.
         skill: String,
-        /// Always true (install succeeded for every target).
+        /// Whether every target was installed; false only in a partial report.
         installed: bool,
         /// Per-target detail after writing.
-        targets: Vec<SkillTargetStatus>,
-        /// Files an earlier install of this skill put under a target's skill
-        /// directory that the current bundle no longer carries, removed so a
-        /// dropped reference cannot outlive the version that shipped it.
-        stale_assets_removed: Vec<PathBuf>,
-        /// Operator hint.
-        hint: &'static str,
+        targets: Vec<SkillInstallStatus>,
+        /// What to do next; absent when nothing changed or the install did not
+        /// finish.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hint: Option<&'static str>,
     },
     /// `uninstall` result.
     #[serde(rename = "skill_uninstall")]
     Uninstall {
         /// Skill name.
         skill: String,
-        /// True when at least one file was removed.
+        /// True when at least one file was removed, a bundled asset included.
         removed_any: bool,
         /// Per-target detail.
         targets: Vec<SkillUninstallStatus>,
     },
 }
 
+/// Why a path is left alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillRefusalReason {
+    /// This tool did not write the file. [`SkillOptions::force`] permits it.
+    Unmanaged,
+    /// The file itself is a symbolic link. [`SkillOptions::force`] permits
+    /// replacing or removing the link, never following it.
+    Symlink,
+    /// A directory or special file is where a file belongs.
+    NotRegular,
+    /// The path leads out of the skills directory, through a directory that is
+    /// a symbolic link. Nothing permits this.
+    OutsideSkillsDir,
+}
+
+impl SkillRefusalReason {
+    /// The reason as one stable word for a program to branch on.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Unmanaged => "unmanaged",
+            Self::Symlink => "symlink",
+            Self::NotRegular => "not_regular",
+            Self::OutsideSkillsDir => "outside_skills_dir",
+        }
+    }
+
+    const fn message(self) -> &'static str {
+        match self {
+            Self::Unmanaged => "it was not installed by this tool",
+            Self::Symlink => "it is a symbolic link",
+            Self::NotRegular => "it is not a regular file",
+            Self::OutsideSkillsDir => "it leads out of the skills directory",
+        }
+    }
+}
+
+/// One path a skill action will not touch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SkillRefusal {
+    /// The path to look at.
+    pub path: PathBuf,
+    /// Why it is left alone.
+    pub reason: SkillRefusalReason,
+}
+
+impl SkillRefusal {
+    fn new(path: &Path, reason: SkillRefusalReason) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            reason,
+        }
+    }
+
+    fn violation(&self) -> Violation {
+        Violation::new(
+            format!("skill_{}", self.reason.name()),
+            "",
+            self.to_string(),
+        )
+    }
+}
+
+impl std::fmt::Display for SkillRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing `{}`: {}",
+            self.path.display(),
+            self.reason.message()
+        )
+    }
+}
+
 /// What kind of failure a [`SkillError`] is, so a caller can pick an exit
 /// status and a stable code without parsing the message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum SkillErrorKind {
-    /// The options cannot name a target: an empty directory, or no usable
-    /// home directory. Nothing was touched.
+    /// The options cannot name a target, such as an empty directory. Nothing
+    /// was touched.
     Usage,
+    /// The environment names no usable home directory, which the standard
+    /// personal folders need. The call is sound, and nothing was touched.
+    HomeNotFound,
     /// The embedding program's [`SkillSpec`] is malformed — a defect in the
     /// program, not in the call.
     InvalidSpec,
     /// A target holds something afdata will not overwrite or remove: an
     /// unmanaged or invalid skill, a symlink, a path outside the skills
-    /// directory.
-    Refused,
-    /// The filesystem failed while reading or writing a target.
-    Io,
+    /// directory. Every target is judged before any is changed, so this holds
+    /// all there is to settle.
+    Refused(Vec<SkillRefusal>),
+    /// A target could not be read or changed. The code is the one this failure
+    /// has everywhere else.
+    File(FileError),
 }
 
 impl SkillErrorKind {
     /// The stable `error.code` for this kind.
     #[must_use]
-    pub fn code(self) -> &'static str {
+    pub const fn code(&self) -> &'static str {
         match self {
             Self::Usage => "skill_usage_error",
+            Self::HomeNotFound => "skill_home_not_found",
             Self::InvalidSpec => "skill_spec_invalid",
-            Self::Refused => "skill_refused",
-            Self::Io => "skill_io_failed",
+            Self::Refused(_) => "skill_refused",
+            Self::File(error) => error.code(),
         }
     }
 }
 
 /// A skill admin failure with an operator-facing message and optional hint.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct SkillError {
     /// What kind of failure this is.
     pub kind: SkillErrorKind,
@@ -252,9 +347,60 @@ impl std::fmt::Display for SkillError {
     }
 }
 
-impl std::error::Error for SkillError {}
+impl std::error::Error for SkillError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.kind {
+            SkillErrorKind::File(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<FileError> for SkillError {
+    fn from(error: FileError) -> Self {
+        // The new file may be in place and only its durability unconfirmed,
+        // which running the command again settles.
+        let hint = if error.commit_uncertain() {
+            Some("the file is installed but its durability is unconfirmed; re-run to be sure")
+        } else {
+            error.hint()
+        };
+        let (message, hint) = (error.to_string(), hint.map(str::to_owned));
+        Self::new(SkillErrorKind::File(error), message, hint)
+    }
+}
+
+/// The error event of a skill failure; a file failure is that of the file. A
+/// refusal lists each path under `refusals`, and what a multi-target action left
+/// behind is `partial_report`.
+impl From<&SkillError> for ErrorBuilder {
+    fn from(error: &SkillError) -> Self {
+        let builder = match &error.kind {
+            SkillErrorKind::File(file) => Self::from(file),
+            // What was found on disk may change; the others are settled.
+            SkillErrorKind::Refused(refusals) => json_error(error.kind.code(), &error.message)
+                .field("refusals", serde_json::json!(refusals)),
+            SkillErrorKind::Usage | SkillErrorKind::HomeNotFound | SkillErrorKind::InvalidSpec => {
+                json_error(error.kind.code(), &error.message).retryable(false)
+            }
+        };
+        let builder = builder.hint(error.hint.as_deref());
+        match &error.partial_report {
+            Some(report) => builder.field("partial_report", serde_json::json!(report)),
+            None => builder,
+        }
+    }
+}
 
 impl SkillError {
+    fn refused(refusals: Vec<SkillRefusal>) -> Self {
+        let message = match refusals.as_slice() {
+            [only] => only.to_string(),
+            all => format!("refusing {} paths; nothing was changed", all.len()),
+        };
+        Self::new(SkillErrorKind::Refused(refusals), message, None)
+    }
+
     fn new(kind: SkillErrorKind, message: String, hint: Option<String>) -> Self {
         Self {
             kind,
@@ -264,30 +410,8 @@ impl SkillError {
         }
     }
 
-    fn io(action: &str, err: std::io::Error) -> Self {
-        Self {
-            kind: SkillErrorKind::Io,
-            message: format!("{action} failed: {err}"),
-            hint: None,
-            partial_report: None,
-        }
-    }
-
-    /// A failed atomic installation, which names the step it failed at.
-    fn write_failed(action: &str, err: crate::atomic_file::AtomicError) -> Self {
-        // Only the closing directory fsync can fail with the new file already
-        // in place. Saying so is the difference between "nothing happened" and
-        // "it happened but may not survive a crash", and only the second one
-        // asks the operator to re-run.
-        let hint = err.commit_uncertain().then(|| {
-            "the file is installed but its durability is unconfirmed; re-run to be sure".to_string()
-        });
-        Self {
-            kind: SkillErrorKind::Io,
-            message: format!("{action} failed: {err}"),
-            hint,
-            partial_report: None,
-        }
+    fn io(action: &'static str, path: &Path, source: std::io::Error) -> Self {
+        FileError::io(action, path, source).into()
     }
 
     fn with_partial_report(mut self, report: SkillReport) -> Self {
@@ -306,20 +430,6 @@ pub fn run_skill_admin(
     options: &SkillOptions,
 ) -> Result<SkillReport, SkillError> {
     run_with_resolver(spec, action, options, standard_skills_dirs)
-}
-
-/// Run an action on the personal standard folders, resolving the home
-/// directory from `env` rather than the process environment.
-pub fn run_personal_in(
-    spec: &SkillSpec,
-    action: SkillAction,
-    env: &BTreeMap<String, String>,
-) -> Result<SkillReport, SkillError> {
-    let options = SkillOptions {
-        location: SkillLocation::Standard(SkillScope::Personal),
-        force: false,
-    };
-    run_with_resolver(spec, action, &options, |_| personal_skills_dirs(env))
 }
 
 fn run_with_resolver(
@@ -356,7 +466,6 @@ fn install(
     options: &SkillOptions,
     targets: &[SkillTarget],
 ) -> Result<SkillReport, SkillError> {
-    validate_skill_text(spec, spec.source, SkillErrorKind::InvalidSpec)?;
     for asset in spec.assets {
         validate_asset_path(asset.path)?;
     }
@@ -364,9 +473,9 @@ fn install(
     preflight_install_targets(spec, options, targets)?;
     for target in targets {
         if let Err(err) = std::fs::create_dir_all(&target.skill_dir)
-            .map_err(|e| SkillError::io("create skill dir", e))
+            .map_err(|e| SkillError::io("create", &target.skill_dir, e))
         {
-            return Err(err.with_partial_report(install_report_lossy(spec, targets, false)));
+            return Err(err.with_partial_report(install_report_lossy(spec, targets, &[])));
         }
     }
     install_targets(spec, targets, &content)
@@ -377,14 +486,12 @@ fn preflight_install_targets(
     options: &SkillOptions,
     targets: &[SkillTarget],
 ) -> Result<(), SkillError> {
-    let mut failures = Vec::new();
-    let mut escaped = false;
+    let mut refusals = Vec::new();
     for target in targets {
         // Before anything about the file itself: nothing on the way down to it
         // may be a link out of the skills directory.
-        if let Err(err) = containment_failure(spec, target) {
-            failures.push(err);
-            escaped = true;
+        if let Some(refusal) = containment_refusal(spec, target)? {
+            refusals.push(refusal);
             continue;
         }
         // An asset path is checked before anything is written, for the same
@@ -401,64 +508,44 @@ fn preflight_install_targets(
                 continue;
             };
             if !kind.is_file() && !kind.is_symlink() {
-                failures.push(format!(
-                    "refusing to overwrite non-regular skill asset at {}",
-                    dest.display()
-                ));
-            } else if !skill_dir_managed
-                && !options.force
-                && (kind.is_symlink()
-                    || std::fs::read(&dest).map_err(|e| SkillError::io("read skill asset", e))?
-                        != asset.contents.as_bytes())
-            {
-                failures.push(format!(
-                    "refusing to overwrite unmanaged skill asset at {}",
-                    dest.display()
-                ));
-            }
-        }
-        if let Some(kind) = skill_path_file_type(&target.skill_path)? {
-            if kind.is_symlink() {
-                if !options.force {
-                    failures.push(format!(
-                        "refusing to overwrite symlinked skill at {}",
-                        target.skill_path.display()
-                    ));
+                refusals.push(SkillRefusal::new(&dest, SkillRefusalReason::NotRegular));
+            } else if !skill_dir_managed && !options.force {
+                if kind.is_symlink() {
+                    refusals.push(SkillRefusal::new(&dest, SkillRefusalReason::Symlink));
+                } else if std::fs::read(&dest).map_err(|e| SkillError::io("read", &dest, e))?
+                    != asset.contents.as_bytes()
+                {
+                    refusals.push(SkillRefusal::new(&dest, SkillRefusalReason::Unmanaged));
                 }
-                continue;
-            }
-            if !kind.is_file() {
-                failures.push(format!(
-                    "refusing to overwrite non-regular skill at {}",
-                    target.skill_path.display()
-                ));
-                continue;
-            }
-            if !is_managed_or_bundled_skill(spec, &target.skill_path)? && !options.force {
-                failures.push(format!(
-                    "refusing to overwrite unmanaged skill at {}",
-                    target.skill_path.display()
-                ));
             }
         }
+        refusals.extend(skill_file_refusal(spec, options, target)?);
     }
-    if failures.is_empty() {
+    if refusals.is_empty() {
         return Ok(());
     }
-    // `--force` replaces an unmanaged file inside the skills directory. It is
-    // not permission to write outside it, so a containment failure must not be
-    // answered with a hint that reads like one.
-    let hint = if escaped {
-        "--force does not permit writing outside the skills directory"
-    } else {
-        "pass --force to replace unmanaged files or symlinks"
+    Err(SkillError::refused(refusals).with_partial_report(install_report_lossy(spec, targets, &[])))
+}
+
+/// Why the skill file at `target` is neither replaced nor removed, if it is not.
+fn skill_file_refusal(
+    spec: &SkillSpec,
+    options: &SkillOptions,
+    target: &SkillTarget,
+) -> Result<Option<SkillRefusal>, SkillError> {
+    let Some(kind) = skill_path_file_type(&target.skill_path)? else {
+        return Ok(None);
     };
-    Err(SkillError::new(
-        SkillErrorKind::Refused,
-        failures.join("; "),
-        Some(hint.to_string()),
-    )
-    .with_partial_report(install_report_lossy(spec, targets, false)))
+    let reason = if kind.is_symlink() {
+        (!options.force).then_some(SkillRefusalReason::Symlink)
+    } else if !kind.is_file() {
+        Some(SkillRefusalReason::NotRegular)
+    } else if !options.force && !is_managed_or_bundled_skill(spec, &target.skill_path)? {
+        Some(SkillRefusalReason::Unmanaged)
+    } else {
+        None
+    };
+    Ok(reason.map(|reason| SkillRefusal::new(&target.skill_path, reason)))
 }
 
 fn install_targets(
@@ -467,52 +554,65 @@ fn install_targets(
     content: &str,
 ) -> Result<SkillReport, SkillError> {
     let mut installed = Vec::with_capacity(targets.len());
-    let mut stale_assets_removed = Vec::new();
+    // One entry per target reached, the failing one included: what it did
+    // before it failed is done all the same.
+    let mut reached = Vec::with_capacity(targets.len());
     for target in targets {
-        // Read what the previous install recorded before `SKILL.md` is
-        // replaced, and remove what this bundle dropped before writing: once
-        // the new marker lands, the old list is gone, and a stale file whose
-        // removal failed afterwards could never be found again. Removing first
-        // leaves a failed run re-runnable with nothing forgotten.
-        let stale = match stale_recorded_assets(spec, target) {
-            Ok(stale) => stale,
+        let mut done = Done::default();
+        let outcome = install_target(spec, target, content, &mut done);
+        reached.push(done.clone());
+        match outcome {
+            Ok(status) => installed.push(done.report(status)),
             Err(err) => {
-                return Err(err.with_partial_report(install_report_lossy(spec, targets, false)));
-            }
-        };
-        match remove_target_assets(target, stale.iter().map(String::as_str)) {
-            Ok(removed) => stale_assets_removed.extend(
-                removed
-                    .iter()
-                    .map(|path| asset_target_path(&target.skill_dir, path)),
-            ),
-            Err(err) => {
-                return Err(err.with_partial_report(install_report_lossy(spec, targets, false)));
-            }
-        }
-        if let Err(err) = write_skill_atomic(target, content) {
-            return Err(err.with_partial_report(install_report_lossy(spec, targets, false)));
-        }
-        if let Err(err) = install_target_assets(spec, target) {
-            return Err(err.with_partial_report(install_report_lossy(spec, targets, false)));
-        }
-        if let Err(err) = validate_installed_skill(spec, &target.skill_path) {
-            return Err(err.with_partial_report(install_report_lossy(spec, targets, false)));
-        }
-        match target_status(spec, target) {
-            Ok(status) => installed.push(status),
-            Err(err) => {
-                return Err(err.with_partial_report(install_report_lossy(spec, targets, false)));
+                let report = install_report_lossy(spec, targets, &reached);
+                return Err(err.with_partial_report(report));
             }
         }
     }
+    let changed = installed.iter().any(|target| target.changed);
     Ok(SkillReport::Install {
         skill: spec.name.to_string(),
         installed: true,
         targets: installed,
-        stale_assets_removed,
-        hint: "restart the agent so it reloads installed skills",
+        hint: changed.then_some("restart the agent so it reloads installed skills"),
     })
+}
+
+/// What an install did to one target so far.
+#[derive(Clone, Default)]
+struct Done {
+    wrote: bool,
+    assets_removed: Vec<String>,
+}
+
+impl Done {
+    fn report(self, status: SkillTargetStatus) -> SkillInstallStatus {
+        SkillInstallStatus {
+            status,
+            changed: self.wrote || !self.assets_removed.is_empty(),
+            assets_removed: self.assets_removed,
+        }
+    }
+}
+
+fn install_target(
+    spec: &SkillSpec,
+    target: &SkillTarget,
+    content: &str,
+    done: &mut Done,
+) -> Result<SkillTargetStatus, SkillError> {
+    // Read what the previous install recorded before `SKILL.md` is replaced,
+    // and remove what this bundle dropped before writing: once the new marker
+    // lands, the old list is gone, and a stale file whose removal failed
+    // afterwards could never be found again. Removing first leaves a failed run
+    // re-runnable with nothing forgotten.
+    let stale = stale_asset_paths(spec, recorded_assets_on_disk(spec, target)?);
+    let stale = stale.iter().map(String::as_str);
+    remove_target_assets(target, stale, &mut done.assets_removed)?;
+    ensure_no_symlinked_dirs(&target.skills_dir, &target.skill_path)?;
+    done.wrote |= install_file(&target.skill_path, content)?;
+    install_target_assets(spec, target, done)?;
+    target_status(spec, target)
 }
 
 fn uninstall(
@@ -521,71 +621,59 @@ fn uninstall(
     targets: &[SkillTarget],
 ) -> Result<SkillReport, SkillError> {
     preflight_uninstall_targets(spec, options, targets)?;
-    let mut removed = Vec::with_capacity(targets.len());
+    // One entry per target reached, the failing one included: what it removed
+    // before it failed is gone all the same.
+    let mut reached = Vec::with_capacity(targets.len());
     for target in targets {
-        let Some(kind) = skill_path_file_type(&target.skill_path)? else {
-            removed.push(target_uninstall_status(target, false));
-            continue;
-        };
-        if !kind.is_file() && !kind.is_symlink() {
-            let err = SkillError::new(
-                SkillErrorKind::Refused,
-                format!(
-                    "refusing to remove non-regular skill at {}",
-                    target.skill_path.display()
-                ),
-                None,
-            );
-            return Err(err.with_partial_report(uninstall_report_lossy(spec, targets, &removed)));
-        }
-        if let Err(err) = ensure_no_symlinked_dirs(&target.skills_dir, &target.skill_path) {
-            return Err(err.with_partial_report(uninstall_report_lossy(spec, targets, &removed)));
-        }
-        // Assets go first and `SKILL.md` last, so `SKILL.md` keeps marking the
-        // directory as this tool's until everything else is gone. A target that
-        // fails partway therefore still reads as installed, and running
-        // uninstall again finishes the job instead of skipping a directory whose
-        // marker was already removed.
-        // An install by an older bundle may have left files this bundle does
-        // not name; its marker still lists them, and they go with the skill.
-        let recorded = match recorded_assets_on_disk(spec, target) {
-            Ok(recorded) => recorded,
-            Err(err) => {
-                return Err(
-                    err.with_partial_report(uninstall_report_lossy(spec, targets, &removed))
-                );
-            }
-        };
-        let mut paths: Vec<&str> = spec.assets.iter().map(|asset| asset.path).collect();
-        for path in &recorded {
-            if !paths.contains(&path.as_str()) {
-                paths.push(path);
-            }
-        }
-        let assets_removed = match remove_target_assets(target, paths.into_iter()) {
-            Ok(assets_removed) => assets_removed,
-            Err(err) => {
-                return Err(
-                    err.with_partial_report(uninstall_report_lossy(spec, targets, &removed))
-                );
-            }
-        };
-        if let Err(err) =
-            std::fs::remove_file(&target.skill_path).map_err(|e| SkillError::io("remove skill", e))
-        {
-            return Err(err.with_partial_report(uninstall_report_lossy(spec, targets, &removed)));
-        }
-        let _ = std::fs::remove_dir(&target.skill_dir);
-        removed.push(SkillUninstallStatus {
+        let mut assets_removed = Vec::new();
+        let outcome = uninstall_target(spec, target, &mut assets_removed);
+        reached.push(SkillUninstallStatus {
             assets_removed,
-            ..target_uninstall_status(target, true)
+            ..target_uninstall_status(target, matches!(outcome, Ok(true)))
         });
+        if let Err(err) = outcome {
+            return Err(err.with_partial_report(uninstall_report(spec, targets, reached)));
+        }
     }
-    Ok(SkillReport::Uninstall {
-        skill: spec.name.to_string(),
-        removed_any: removed.iter().any(|s| s.removed),
-        targets: removed,
-    })
+    Ok(uninstall_report(spec, targets, reached))
+}
+
+/// Remove one target, noting each asset as it goes. Whether a skill file was
+/// there to remove.
+fn uninstall_target(
+    spec: &SkillSpec,
+    target: &SkillTarget,
+    assets_removed: &mut Vec<String>,
+) -> Result<bool, SkillError> {
+    let Some(kind) = skill_path_file_type(&target.skill_path)? else {
+        return Ok(false);
+    };
+    if !kind.is_file() && !kind.is_symlink() {
+        return Err(SkillError::refused(vec![SkillRefusal::new(
+            &target.skill_path,
+            SkillRefusalReason::NotRegular,
+        )]));
+    }
+    ensure_no_symlinked_dirs(&target.skills_dir, &target.skill_path)?;
+    // Assets go first and `SKILL.md` last, so `SKILL.md` keeps marking the
+    // directory as this tool's until everything else is gone. A target that
+    // fails partway therefore still reads as installed, and running uninstall
+    // again finishes the job instead of skipping a directory whose marker was
+    // already removed.
+    // An install by an older bundle may have left files this bundle does not
+    // name; its marker still lists them, and they go with the skill.
+    let recorded = recorded_assets_on_disk(spec, target)?;
+    let mut paths: Vec<&str> = spec.assets.iter().map(|asset| asset.path).collect();
+    for path in &recorded {
+        if !paths.contains(&path.as_str()) {
+            paths.push(path);
+        }
+    }
+    remove_target_assets(target, paths.into_iter(), assets_removed)?;
+    std::fs::remove_file(&target.skill_path)
+        .map_err(|e| SkillError::io("remove", &target.skill_path, e))?;
+    let _ = std::fs::remove_dir(&target.skill_dir);
+    Ok(true)
 }
 
 fn preflight_uninstall_targets(
@@ -593,12 +681,10 @@ fn preflight_uninstall_targets(
     options: &SkillOptions,
     targets: &[SkillTarget],
 ) -> Result<(), SkillError> {
-    let mut failures = Vec::new();
-    let mut escaped = false;
+    let mut refusals = Vec::new();
     for target in targets {
-        if let Err(err) = containment_failure(spec, target) {
-            failures.push(err);
-            escaped = true;
+        if let Some(refusal) = containment_refusal(spec, target)? {
+            refusals.push(refusal);
             continue;
         }
         // A managed asset path now holding a directory is checked here rather
@@ -606,56 +692,17 @@ fn preflight_uninstall_targets(
         // the target is half-removed.
         for asset in spec.assets {
             let dest = asset_target_path(&target.skill_dir, asset.path);
-            if let Some(kind) = skill_path_file_type(&dest)?
-                && kind.is_dir()
-            {
-                failures.push(format!(
-                    "refusing to remove bundled asset {} because it is a directory",
-                    dest.display()
-                ));
+            if skill_path_file_type(&dest)?.is_some_and(|kind| kind.is_dir()) {
+                refusals.push(SkillRefusal::new(&dest, SkillRefusalReason::NotRegular));
             }
         }
-        let Some(kind) = skill_path_file_type(&target.skill_path)? else {
-            continue;
-        };
-        if kind.is_symlink() {
-            if !options.force {
-                failures.push(format!(
-                    "refusing to remove symlinked skill at {}",
-                    target.skill_path.display()
-                ));
-            }
-            continue;
-        }
-        if !kind.is_file() {
-            failures.push(format!(
-                "refusing to remove non-regular skill at {}",
-                target.skill_path.display()
-            ));
-            continue;
-        }
-        if !is_managed_or_bundled_skill(spec, &target.skill_path)? && !options.force {
-            failures.push(format!(
-                "refusing to remove unmanaged skill at {}",
-                target.skill_path.display()
-            ));
-        }
+        refusals.extend(skill_file_refusal(spec, options, target)?);
     }
-    if failures.is_empty() {
+    if refusals.is_empty() {
         return Ok(());
     }
-    let hint = if escaped {
-        "--force does not permit removing files outside the skills directory".to_string()
-    } else {
-        format!(
-            "only skills generated by {} skill install can be removed without --force",
-            spec.marker_slug
-        )
-    };
-    Err(
-        SkillError::new(SkillErrorKind::Refused, failures.join("; "), Some(hint))
-            .with_partial_report(uninstall_report_lossy(spec, targets, &[])),
-    )
+    let report = uninstall_report(spec, targets, Vec::new());
+    Err(SkillError::refused(refusals).with_partial_report(report))
 }
 
 impl SkillTargetStatus {
@@ -669,7 +716,7 @@ impl SkillTargetStatus {
             managed: false,
             valid: false,
             current: false,
-            validation_error: None,
+            violations: Vec::new(),
         }
     }
 }
@@ -677,8 +724,8 @@ impl SkillTargetStatus {
 fn target_status(spec: &SkillSpec, target: &SkillTarget) -> Result<SkillTargetStatus, SkillError> {
     let mut status = SkillTargetStatus::for_target(target);
     // A target reachable only through a link gets its own diagnostic.
-    if let Err(message) = containment_failure(spec, target) {
-        status.validation_error = Some(message);
+    if let Some(refusal) = containment_refusal(spec, target)? {
+        status.violations.push(refusal.violation());
         return Ok(status);
     }
     let Some(kind) = skill_path_file_type(&target.skill_path)? else {
@@ -686,11 +733,17 @@ fn target_status(spec: &SkillSpec, target: &SkillTarget) -> Result<SkillTargetSt
     };
     status.installed = true;
     if kind.is_symlink() {
-        status.validation_error =
-            Some("target SKILL.md is a symlink; refusing to follow it".to_string());
+        let refusal = SkillRefusal::new(&target.skill_path, SkillRefusalReason::Symlink);
+        status.violations.push(refusal.violation());
     } else if kind.is_file() {
-        let text = std::fs::read_to_string(&target.skill_path)
-            .map_err(|e| SkillError::io("read skill", e))?;
+        let Some(text) = read_skill_text(&target.skill_path)? else {
+            status.violations.push(Violation::new(
+                "skill_not_text",
+                "",
+                "SKILL.md is not UTF-8 text of a readable size",
+            ));
+            return Ok(status);
+        };
         status.managed = skill_text_is_managed_or_bundled(spec, &text);
         status.current = normalized_content_hash(spec, &text) == source_hash(spec)
             && assets_current(spec, &target.skill_dir)
@@ -698,12 +751,13 @@ fn target_status(spec: &SkillSpec, target: &SkillTarget) -> Result<SkillTargetSt
                 skill_path_file_type(&asset_target_path(&target.skill_dir, path))
                     .is_ok_and(|kind| kind.is_none())
             });
-        match validate_skill_text(spec, &text, SkillErrorKind::Refused) {
-            Ok(()) => status.valid = true,
-            Err(err) => status.validation_error = Some(err.message),
+        match crate::skill::validate_skill_named(&text, spec.name) {
+            Ok(_) => status.valid = true,
+            Err(violations) => status.violations = violations,
         }
     } else {
-        status.validation_error = Some("target SKILL.md is not a regular file".to_string());
+        let refusal = SkillRefusal::new(&target.skill_path, SkillRefusalReason::NotRegular);
+        status.violations.push(refusal.violation());
     }
     Ok(status)
 }
@@ -723,43 +777,50 @@ fn target_uninstall_status(target: &SkillTarget, removed: bool) -> SkillUninstal
 fn target_status_lossy(spec: &SkillSpec, target: &SkillTarget) -> SkillTargetStatus {
     target_status(spec, target).unwrap_or_else(|err| SkillTargetStatus {
         installed: std::fs::symlink_metadata(&target.skill_path).is_ok(),
-        validation_error: Some(err.message),
+        violations: vec![Violation::new(err.kind.code(), "", err.message)],
         ..SkillTargetStatus::for_target(target)
     })
 }
 
-fn install_report_lossy(spec: &SkillSpec, targets: &[SkillTarget], installed: bool) -> SkillReport {
+/// What a failed install left behind. `reached` holds what was done to each
+/// target it got to, in order.
+fn install_report_lossy(
+    spec: &SkillSpec,
+    targets: &[SkillTarget],
+    reached: &[Done],
+) -> SkillReport {
     SkillReport::Install {
         skill: spec.name.to_string(),
-        installed,
+        installed: false,
         targets: targets
             .iter()
-            .map(|target| target_status_lossy(spec, target))
+            .enumerate()
+            .map(|(index, target)| {
+                let done = reached.get(index).cloned().unwrap_or_default();
+                done.report(target_status_lossy(spec, target))
+            })
             .collect(),
-        stale_assets_removed: Vec::new(),
-        hint: "restart the agent so it reloads installed skills",
+        hint: None,
     }
 }
 
-fn uninstall_report_lossy(
+/// The outcome of an uninstall. `reached` holds the targets it got to, in
+/// order; the others are as they were.
+fn uninstall_report(
     spec: &SkillSpec,
     targets: &[SkillTarget],
-    removed: &[SkillUninstallStatus],
+    reached: Vec<SkillUninstallStatus>,
 ) -> SkillReport {
-    let mut statuses = Vec::with_capacity(targets.len());
-    for target in targets {
-        if let Some(status) = removed
-            .iter()
-            .find(|status| status.scope == target.scope && status.skill_path == target.skill_path)
-        {
-            statuses.push(status.clone());
-        } else {
-            statuses.push(target_uninstall_status(target, false));
-        }
-    }
+    let untouched = targets
+        .iter()
+        .skip(reached.len())
+        .map(|target| target_uninstall_status(target, false));
+    let statuses: Vec<_> = reached.iter().cloned().chain(untouched).collect();
     SkillReport::Uninstall {
         skill: spec.name.to_string(),
-        removed_any: statuses.iter().any(|status| status.removed),
+        removed_any: statuses
+            .iter()
+            .any(|status| status.removed || !status.assets_removed.is_empty()),
         targets: statuses,
     }
 }
@@ -774,45 +835,38 @@ fn recorded_assets_on_disk(
     if !is_file {
         return Ok(Vec::new());
     }
-    let text =
-        std::fs::read_to_string(&target.skill_path).map_err(|e| SkillError::io("read skill", e))?;
-    Ok(recorded_assets(spec, &text))
+    Ok(read_skill_text(&target.skill_path)?
+        .map_or_else(Vec::new, |text| recorded_assets(spec, &text)))
 }
 
-fn stale_recorded_assets(
-    spec: &SkillSpec,
-    target: &SkillTarget,
-) -> Result<Vec<String>, SkillError> {
-    Ok(stale_asset_paths(
-        spec,
-        recorded_assets_on_disk(spec, target)?,
+/// The most a `SKILL.md` can hold and still be read as one.
+const MAX_SKILL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The `SKILL.md` at `path`, or `None` when what is there is no skill text, and
+/// so nothing this tool wrote.
+fn read_skill_text(path: &Path) -> Result<Option<String>, SkillError> {
+    match read_capped_file(path, MAX_SKILL_BYTES, SymlinkPolicy::NoFollow) {
+        Ok(text) => Ok(Some(text)),
+        Err(FileError::NotUtf8 { .. } | FileError::TooLarge { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn validate_source(spec: &SkillSpec) -> Result<(), SkillError> {
+    let Err(violations) = crate::skill::validate_skill_named(spec.source, spec.name) else {
+        return Ok(());
+    };
+    let first = violations
+        .first()
+        .map_or_else(String::new, |violation| format!(": {}", violation.message));
+    Err(SkillError::new(
+        SkillErrorKind::InvalidSpec,
+        format!("invalid {} skill front matter{first}", spec.title),
+        Some(format!(
+            "make SKILL.md metadata conform to the Agent Skills specification and set name to {}",
+            spec.name
+        )),
     ))
-}
-
-fn validate_installed_skill(spec: &SkillSpec, path: &Path) -> Result<(), SkillError> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| SkillError::io("read installed skill", e))?;
-    // The source was validated before writing, so a rejection here means the
-    // file on disk is not what was written.
-    validate_skill_text(spec, &text, SkillErrorKind::Io)
-}
-
-fn validate_skill_text(
-    spec: &SkillSpec,
-    text: &str,
-    kind: SkillErrorKind,
-) -> Result<(), SkillError> {
-    crate::skill::validate_skill_named(text, spec.name).map_err(|err| {
-        SkillError::new(
-            kind,
-            format!("invalid {} skill front matter: {err}", spec.title),
-            Some(format!(
-                "make SKILL.md metadata conform to the Agent Skills specification and set name to {}",
-                spec.name
-            )),
-        )
-    })?;
-    Ok(())
 }
 
 fn is_managed_or_bundled_skill(spec: &SkillSpec, path: &Path) -> Result<bool, SkillError> {
@@ -820,20 +874,18 @@ fn is_managed_or_bundled_skill(spec: &SkillSpec, path: &Path) -> Result<bool, Sk
         return Ok(false);
     };
     if kind.is_symlink() {
-        return Err(SkillError::new(
-            SkillErrorKind::Refused,
-            format!("refusing to inspect symlinked skill at {}", path.display()),
-            Some("pass --force to replace or remove the symlink itself".to_string()),
-        ));
+        return Err(SkillError::refused(vec![SkillRefusal::new(
+            path,
+            SkillRefusalReason::Symlink,
+        )]));
     }
-    let text = std::fs::read_to_string(path).map_err(|e| SkillError::io("read skill", e))?;
-    Ok(skill_text_is_managed_or_bundled(spec, &text))
+    Ok(read_skill_text(path)?.is_some_and(|text| skill_text_is_managed_or_bundled(spec, &text)))
 }
 
 fn validate_spec(spec: &SkillSpec) -> Result<(), SkillError> {
     validate_slug("skill name", spec.name)?;
     validate_slug("marker slug", spec.marker_slug)?;
-    validate_skill_text(spec, spec.source, SkillErrorKind::InvalidSpec)
+    validate_source(spec)
 }
 
 fn validate_slug(field: &str, value: &str) -> Result<(), SkillError> {
@@ -869,7 +921,7 @@ fn skill_path_file_type(path: &Path) -> Result<Option<std::fs::FileType>, SkillE
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => Ok(Some(metadata.file_type())),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(SkillError::io("inspect skill path", err)),
+        Err(err) => Err(SkillError::io("inspect", path, err)),
     }
 }
 
@@ -883,7 +935,7 @@ fn skill_path_file_type(path: &Path) -> Result<Option<std::fs::FileType>, SkillE
 /// link to another directory would silently redirect a fixed-name write, and
 /// the matching uninstall would delete files wherever it pointed.
 ///
-/// `--force` does not relax this. It permits replacing an unmanaged file
+/// [`SkillOptions::force`] does not relax this. It permits replacing an unmanaged file
 /// *inside* the root; it is not permission to write outside it.
 ///
 /// `root` itself is deliberately not checked: the caller chose it, and a home
@@ -895,15 +947,10 @@ fn skill_path_file_type(path: &Path) -> Result<Option<std::fs::FileType>, SkillE
 /// win that race can already write inside the tree being installed into.
 fn ensure_no_symlinked_dirs(root: &Path, path: &Path) -> Result<(), SkillError> {
     let Ok(relative) = path.strip_prefix(root) else {
-        return Err(SkillError::new(
-            SkillErrorKind::Refused,
-            format!(
-                "{} is not inside the skills directory {}",
-                path.display(),
-                root.display()
-            ),
-            Some("pass --skills-dir to install where you mean to".to_string()),
-        ));
+        return Err(SkillError::refused(vec![SkillRefusal::new(
+            path,
+            SkillRefusalReason::OutsideSkillsDir,
+        )]));
     };
     let mut current = root.to_path_buf();
     let mut components = relative.components().peekable();
@@ -916,48 +963,50 @@ fn ensure_no_symlinked_dirs(root: &Path, path: &Path) -> Result<(), SkillError> 
         }
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(SkillError::new(
-                    SkillErrorKind::Refused,
-                    format!(
-                        "refusing to reach {} through the symlinked directory {}",
-                        path.display(),
-                        current.display()
-                    ),
-                    Some(
-                        "replace the link with a real directory, or pass --skills-dir".to_string(),
-                    ),
-                ));
+                return Err(SkillError::refused(vec![SkillRefusal::new(
+                    &current,
+                    SkillRefusalReason::OutsideSkillsDir,
+                )]));
             }
             Ok(_) => {}
             // Nothing exists below here yet, so nothing below here is a link.
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-            Err(err) => return Err(SkillError::io("inspect skill path", err)),
+            Err(err) => return Err(SkillError::io("inspect", &current, err)),
         }
     }
     Ok(())
 }
 
-/// The containment message for a target whose skill file or bundled assets
-/// cannot be reached without following a link out of the skills directory, or
-/// `Ok(())` when every one of them stays inside it.
-fn containment_failure(spec: &SkillSpec, target: &SkillTarget) -> Result<(), String> {
-    let mut paths = vec![target.skill_path.clone()];
-    paths.extend(
-        spec.assets
-            .iter()
-            .map(|asset| asset_target_path(&target.skill_dir, asset.path)),
-    );
-    for path in paths {
-        if let Err(err) = ensure_no_symlinked_dirs(&target.skills_dir, &path) {
-            return Err(err.message);
+/// Why `target` is refused, when its skill file or a bundled asset cannot be
+/// reached without following a link out of the skills directory.
+fn containment_refusal(
+    spec: &SkillSpec,
+    target: &SkillTarget,
+) -> Result<Option<SkillRefusal>, SkillError> {
+    let assets = spec
+        .assets
+        .iter()
+        .map(|asset| asset_target_path(&target.skill_dir, asset.path));
+    for path in std::iter::once(target.skill_path.clone()).chain(assets) {
+        if let Err(error) = ensure_no_symlinked_dirs(&target.skills_dir, &path) {
+            return match error.kind {
+                SkillErrorKind::Refused(refusals) => Ok(refusals.into_iter().next()),
+                _ => Err(error),
+            };
         }
     }
-    Ok(())
+    Ok(None)
 }
 
-fn write_skill_atomic(target: &SkillTarget, content: &str) -> Result<(), SkillError> {
-    ensure_no_symlinked_dirs(&target.skills_dir, &target.skill_path)?;
-    write_file_atomic(&target.skill_path, content, "install skill file")
+/// Make `path` hold `content`, and say whether that took a write. A regular
+/// file that holds it already is left alone.
+fn install_file(path: &Path, content: &str) -> Result<bool, SkillError> {
+    let holds_it = skill_path_file_type(path)?.is_some_and(|kind| kind.is_file())
+        && std::fs::read(path).map_err(|e| SkillError::io("read", path, e))? == content.as_bytes();
+    if !holds_it {
+        write_file_atomic(path, content)?;
+    }
+    Ok(!holds_it)
 }
 
 /// Atomically install `content` at `path` through the crate's one atomic file
@@ -967,7 +1016,7 @@ fn write_skill_atomic(target: &SkillTarget, content: &str) -> Result<(), SkillEr
 ///
 /// An existing regular file keeps its own permissions; a file created here is
 /// world-readable, which is what a skill an agent must load has to be.
-fn write_file_atomic(path: &Path, content: &str, action: &str) -> Result<(), SkillError> {
+fn write_file_atomic(path: &Path, content: &str) -> Result<(), SkillError> {
     let preserved = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() => Some(metadata),
         _ => None,
@@ -977,11 +1026,10 @@ fn write_file_atomic(path: &Path, content: &str, action: &str) -> Result<(), Ski
     } else {
         Some(0o644)
     };
-    crate::AtomicWrite::new(content.as_bytes())
+    Ok(crate::file::AtomicWrite::new(content.as_bytes())
         .with_target_metadata(preserved)
         .with_unix_mode(unix_mode)
-        .write(path)
-        .map_err(|err| SkillError::write_failed(action, err))
+        .write(path)?)
 }
 
 /// Reject an asset path that is absolute or carries a `.`/`..`/empty segment, so
@@ -1017,7 +1065,11 @@ fn asset_target_path(skill_dir: &Path, rel_path: &str) -> PathBuf {
 
 /// Write every bundled asset under the target skill directory, creating parent
 /// directories as needed. Paths are assumed already validated by `install`.
-fn install_target_assets(spec: &SkillSpec, target: &SkillTarget) -> Result<(), SkillError> {
+fn install_target_assets(
+    spec: &SkillSpec,
+    target: &SkillTarget,
+    done: &mut Done,
+) -> Result<(), SkillError> {
     for asset in spec.assets {
         let dest = asset_target_path(&target.skill_dir, asset.path);
         // Re-checked here rather than only in the preflight: the asset tree is
@@ -1025,10 +1077,9 @@ fn install_target_assets(spec: &SkillSpec, target: &SkillTarget) -> Result<(), S
         // write that could land outside the root.
         ensure_no_symlinked_dirs(&target.skills_dir, &dest)?;
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| SkillError::io("create skill asset dir", e))?;
+            std::fs::create_dir_all(parent).map_err(|e| SkillError::io("create", parent, e))?;
         }
-        write_file_atomic(&dest, asset.contents, "install skill asset")?;
+        done.wrote |= install_file(&dest, asset.contents)?;
     }
     Ok(())
 }
@@ -1053,11 +1104,13 @@ fn assets_current(spec: &SkillSpec, skill_dir: &Path) -> bool {
 /// case rather than a fault: `remove_dir` fails exactly when the user put
 /// something of their own in it, and their file is not this tool's to delete.
 /// That outcome is reported instead of raising.
+///
+/// Each path is added to `removed` as it goes, so a failure loses none of them.
 fn remove_target_assets<'p>(
     target: &SkillTarget,
     paths: impl Iterator<Item = &'p str>,
-) -> Result<Vec<String>, SkillError> {
-    let mut removed = Vec::new();
+    removed: &mut Vec<String>,
+) -> Result<(), SkillError> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for path in paths {
         let dest = asset_target_path(&target.skill_dir, path);
@@ -1067,10 +1120,7 @@ fn remove_target_assets<'p>(
             // Already absent: the end state this asked for.
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
-                return Err(SkillError::io(
-                    &format!("remove bundled skill asset {path}"),
-                    err,
-                ));
+                return Err(SkillError::io("remove", &dest, err));
             }
         }
         let mut dir = dest.parent().map(Path::to_path_buf);
@@ -1088,5 +1138,5 @@ fn remove_target_assets<'p>(
     for dir in dirs {
         let _ = std::fs::remove_dir(&dir);
     }
-    Ok(removed)
+    Ok(())
 }

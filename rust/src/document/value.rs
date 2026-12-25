@@ -36,7 +36,7 @@ pub enum Value {
     Object(BTreeMap<String, Value>),
 }
 
-pub(crate) fn non_finite_spelling(value: f64) -> &'static str {
+fn non_finite_spelling(value: f64) -> &'static str {
     if value.is_nan() {
         ".nan"
     } else if value.is_sign_negative() {
@@ -47,18 +47,16 @@ pub(crate) fn non_finite_spelling(value: f64) -> &'static str {
 }
 
 impl Value {
-    /// Stable value-kind label for diagnostics and machine-readable metadata.
+    /// The JSON type of the value, as one stable word.
     ///
-    /// Signed and unsigned fixed-width integers both report `integer`; exact
-    /// numeric literals stored in [`Value::Number`] report `number`.
+    /// Every number is `number`: which variant holds one depends on the format
+    /// it was read from, and says nothing about the document.
     #[must_use]
     pub const fn kind_name(&self) -> &'static str {
         match self {
             Self::Null => "null",
             Self::Bool(_) => "boolean",
-            Self::Integer(_) | Self::Unsigned(_) => "integer",
-            Self::Float(_) => "float",
-            Self::Number(_) => "number",
+            Self::Integer(_) | Self::Unsigned(_) | Self::Float(_) | Self::Number(_) => "number",
             Self::String(_) => "string",
             Self::Array(_) => "array",
             Self::Object(_) => "object",
@@ -445,7 +443,7 @@ mod json_convert {
     }
 
     impl Value {
-        pub(crate) fn project_output(
+        fn project_output(
             &self,
             allow_non_finite: bool,
             path: &mut Vec<String>,
@@ -469,10 +467,8 @@ mod json_convert {
                 Self::Number(text) => serde_json::from_str::<Json>(text)
                     .ok()
                     .filter(Json::is_number)
-                    .ok_or_else(|| DocumentError::UnsupportedOperation {
-                        format: "JSON".to_string(),
-                        operation: "serialize".to_string(),
-                        detail: "invalid number literal".to_string(),
+                    .ok_or_else(|| {
+                        DocumentError::unsupported("json", "serialize", "invalid number literal")
                     }),
                 Self::String(value) => Ok(Json::String(value.clone())),
                 Self::Array(values) => {
@@ -575,9 +571,9 @@ mod tests {
         let cases = [
             (Value::Null, "null"),
             (Value::Bool(true), "boolean"),
-            (Value::Integer(-1), "integer"),
-            (Value::Unsigned(1), "integer"),
-            (Value::Float(1.5), "float"),
+            (Value::Integer(-1), "number"),
+            (Value::Unsigned(1), "number"),
+            (Value::Float(1.5), "number"),
             (Value::Number("1e1000".to_string()), "number"),
             (Value::String("value".to_string()), "string"),
             (Value::Array(Vec::new()), "array"),

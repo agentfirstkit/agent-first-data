@@ -2,12 +2,19 @@ use super::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Agent-first help-v2 payload.
+/// The contract a help payload names in `$schema`: the definition of the
+/// payload within the schema of the whole help event.
+pub const CLI_HELP_SCHEMA: &str =
+    "https://agentfirstkit.com/spec/agent-first-data/cli-help-v3.schema.json#/$defs/help";
+
+/// Agent-first help-v3 payload.
 ///
 /// `defaults` carries [`CliValue`], which admits finite `f64`, so this model is
 /// `PartialEq` but not `Eq`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct CliHelpV2 {
+pub struct CliHelp {
+    /// Always [`CLI_HELP_SCHEMA`].
+    #[serde(rename = "$schema")]
     pub schema: String,
     pub command_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -26,7 +33,7 @@ pub struct CliHelpV2 {
     /// so these are stated once rather than per shape.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub notes: BTreeMap<String, String>,
-    /// The single public default value for each applicable argument.
+    /// What an omitted argument is, where that holds in every shape.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub defaults: BTreeMap<String, CliValue>,
 }
@@ -38,17 +45,21 @@ pub struct CliShape {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
     pub usage: String,
+    /// What an omitted argument is in this shape, where another shape does not
+    /// say the same.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub defaults: BTreeMap<String, CliValue>,
 }
 
 /// Resolved help response plus its lifecycle output plan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedHelp {
-    pub(super) model: CliHelpV2,
+    pub(super) model: CliHelp,
     pub(super) output: OutputPlan,
 }
 
 impl ResolvedHelp {
-    pub fn model(&self) -> &CliHelpV2 {
+    pub fn model(&self) -> &CliHelp {
         &self.model
     }
 
@@ -69,6 +80,12 @@ impl ResolvedHelp {
             }
             output.push_str(&shape.usage);
             output.push('\n');
+            if !shape.defaults.is_empty() {
+                output.push_str(&format!(
+                    "  defaults: {}\n",
+                    describe_defaults(&shape.defaults)
+                ));
+            }
         }
         // The same facts the structured form carries. Without these the plain
         // rendering was strictly weaker than the JSON it claims to be a human
@@ -88,10 +105,10 @@ impl ResolvedHelp {
             }
         }
         if !self.model.defaults.is_empty() {
-            output.push_str("\ndefaults:");
-            output.push(' ');
-            output.push_str(&describe_defaults(&self.model.defaults, " "));
-            output.push('\n');
+            output.push_str(&format!(
+                "\ndefaults: {}\n",
+                describe_defaults(&self.model.defaults)
+            ));
         }
         for (index, subcommand) in self.model.subcommands.iter().enumerate() {
             output.push_str(if index == 0 {
@@ -172,7 +189,11 @@ pub(super) fn combination_usage(
     for argument in &command.arguments {
         let id = argument.argument_id.as_str();
         if let Some((index, group)) = combination.groups.iter().enumerate().find(|(_, group)| {
-            group.members.iter().any(|member| member == id) || group.key.as_deref() == Some(id)
+            group
+                .members
+                .iter()
+                .chain(&group.keys)
+                .any(|grouped| grouped == id)
         }) {
             if let Some(about) = argument.about.clone() {
                 notes.insert(argument_key(argument), about);
@@ -214,7 +235,7 @@ pub(super) fn combination_usage(
             && visible
             && let Some(default) = &argument.default
         {
-            defaults.insert(key, default.clone());
+            defaults.insert(key, argument.value_type.written(default.clone()));
         }
     }
     match &combination.output {
@@ -259,53 +280,12 @@ pub(super) fn combination_usage(
     (parts.join(" "), notes, defaults)
 }
 
-/// The same facts are projected into the existing help-v2 fields and the
-/// reference, where placement can express the scope directly.
-pub(crate) struct HelpCatalog {
-    /// Command defaults here apply to every shape.
-    pub(crate) model: CliHelpV2,
-    pub(crate) shape_defaults: Vec<BTreeMap<String, CliValue>>,
-}
-
-impl HelpCatalog {
-    pub(super) fn into_help_model(self) -> CliHelpV2 {
-        let mut model = self.model;
-        let mut conflicting = BTreeSet::new();
-
-        for (shape, defaults) in model.shapes.iter_mut().zip(self.shape_defaults) {
-            if defaults.is_empty() {
-                continue;
-            }
-
-            // The v2 wire contract has no structured field for scoped defaults.
-            // Retain typed values at command level when they agree and qualify
-            // applicability in the existing one-line shape description.
-            let about = shape.about.get_or_insert_with(String::new);
-            about.push_str(&format!(
-                " (defaults {} when omitted)",
-                describe_defaults(&defaults, ", ")
-            ));
-            for (name, value) in defaults {
-                if let Some(previous) = model.defaults.get(&name) {
-                    if previous != &value {
-                        conflicting.insert(name);
-                    }
-                } else {
-                    model.defaults.insert(name, value);
-                }
-            }
-        }
-        model.defaults.retain(|name, _| !conflicting.contains(name));
-        model
-    }
-}
-
-fn describe_defaults(defaults: &BTreeMap<String, CliValue>, separator: &str) -> String {
+fn describe_defaults(defaults: &BTreeMap<String, CliValue>) -> String {
     defaults
         .iter()
         .map(|(name, value)| format!("{name}={}", display_help_default(value)))
         .collect::<Vec<_>>()
-        .join(separator)
+        .join(" ")
 }
 
 /// A compact literal for the plain catalog and Markdown reference.
@@ -314,8 +294,8 @@ pub(crate) fn display_help_default(value: &CliValue) -> String {
         CliValue::Bool(value) => value.to_string(),
         CliValue::String(value) => display_help_string(value),
         CliValue::Json(value) => value.clone(),
-        CliValue::I64(value) => value.to_string(),
-        CliValue::FiniteF64(value) => value.to_string(),
+        CliValue::Integer(value) => value.to_string(),
+        CliValue::Number(value) => value.to_string(),
         CliValue::List(values) => values
             .iter()
             .map(display_help_default)
@@ -366,11 +346,11 @@ fn render_argument(
             FixedValue::Value(value) => display_usage_choice(value),
             FixedValue::OneOf { one_of } => render_usage_choices(one_of),
         }
-    } else if show_values && !argument.enum_values.is_empty() {
+    } else if show_values && !argument.value_type.enum_values().is_empty() {
         // A closed value set is the argument's contract. Printing only the
         // placeholder would leave those values registered but undiscoverable —
         // the caller would have to provoke an error to be told what they are.
-        render_usage_choices(&argument.enum_values)
+        render_usage_choices(argument.value_type.enum_values())
     } else {
         format!(
             "<{}>",
@@ -399,7 +379,9 @@ fn render_argument(
     token
 }
 
-/// `(a|b)`, `[a|b]...`, or `[--key <NAME> (a|b)]...` for a keyed group.
+/// `(a|b)`, `[a|b...]` when only `b` repeats, `[a|b]...`, or
+/// `[--key <NAME> (a|b)]...` for a keyed group, whose keys are written
+/// `(--one <NAME>|--other <NAME>)` when there are several.
 fn render_group(command: &CommandSpec, group: &ArgGroup) -> String {
     let find = |id: &str| {
         command
@@ -409,20 +391,26 @@ fn render_group(command: &CommandSpec, group: &ArgGroup) -> String {
     };
     let single = |argument: &ArgSpec| {
         let mut plain = argument.clone();
-        plain.repeatable = false;
+        // Repetition is written once: on the group when it repeats or is
+        // keyed, on the member otherwise.
+        plain.repeatable &= !group.repeatable && group.keys.is_empty();
         render_argument(&plain, None, false, !argument.sensitive)
     };
-    let mut body = group
-        .members
-        .iter()
-        .filter_map(|id| find(id))
-        .map(single)
-        .collect::<Vec<_>>()
-        .join("|");
-    if let Some(key) = group.key.as_deref().and_then(find) {
-        body = format!("{} ({body})", single(key));
+    let alternatives = |ids: &[String]| {
+        ids.iter()
+            .filter_map(|id| find(id))
+            .map(single)
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+    let mut body = alternatives(&group.members);
+    let keys = alternatives(&group.keys);
+    match group.keys.len() {
+        0 => {}
+        1 => body = format!("{keys} ({body})"),
+        _ => body = format!("({keys}) ({body})"),
     }
-    let wrapped = match (group.required, group.key.is_some()) {
+    let wrapped = match (group.required, !group.keys.is_empty()) {
         (true, false) => format!("({body})"),
         (true, true) => format!("{{{body}}}"),
         (false, _) => format!("[{body}]"),

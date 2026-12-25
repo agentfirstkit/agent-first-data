@@ -1,211 +1,155 @@
 //! Offline JSON Schema registration, document recognition, and validation.
 
-use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use serde::Serialize;
 use serde_json::Value;
 
-use crate::document::{Document, Format, SymlinkPolicy, read_capped_file};
+use crate::Violation;
+use crate::document::{DocumentError, DocumentFile, DocumentResult, OpenOptions, Records};
 
 #[cfg(feature = "cli")]
 mod cli;
 #[cfg(feature = "cli")]
 pub use cli::{emit_validation_result, run_validate_cli, validate_cli_command};
 
-const DEFAULT_MAX_BYTES: u64 = 16 * 1024 * 1024;
-
-/// A validation finding with an RFC 6901 instance pointer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SchemaViolation {
-    pub code: String,
-    pub pointer: String,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hint: Option<String>,
-}
-
-impl SchemaViolation {
-    pub fn new(
-        code: impl Into<String>,
-        pointer: impl Into<String>,
-        message: impl Into<String>,
-    ) -> Self {
-        Self {
-            code: code.into(),
-            pointer: pointer.into(),
-            message: message.into(),
-            hint: None,
-        }
-    }
-}
-
-impl std::fmt::Display for SchemaViolation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}: {}", self.code, self.pointer, self.message)
-    }
-}
-
-impl std::error::Error for SchemaViolation {}
-
-/// Findings from one document, in validation order.
-pub type Findings = Vec<SchemaViolation>;
-type Check = fn(&Value) -> Findings;
+/// A rule about a path or a value. It may own what it needs, so a schema can be
+/// loaded and registered at run time.
+type Rule<T, R> = Box<dyn Fn(&T) -> R + Send + Sync>;
 
 /// One schema and its recognition and semantic validation rules.
 pub struct Schema {
-    id: String,
+    id: Option<String>,
     definition: Value,
-    suffixes: Vec<&'static Path>,
-    path_match: Option<fn(&Path) -> bool>,
-    fingerprint: Option<fn(&Value) -> bool>,
-    check: Option<Check>,
-    compiled: OnceLock<Result<jsonschema::Validator, SchemaViolation>>,
+    path_match: Option<Rule<Path, bool>>,
+    fingerprint: Option<Rule<Value, bool>>,
+    check: Option<Rule<Value, Vec<Violation>>>,
+    compiled: OnceLock<Result<jsonschema::Validator, Violation>>,
 }
 
 impl Schema {
-    pub fn from_json(source: &str) -> Result<Self, SchemaViolation> {
-        let definition = serde_json::from_str(source).map_err(|_| invalid_schema())?;
-        Self::from_value(definition)
+    pub fn from_json(source: &str) -> Result<Self, Violation> {
+        Self::from_value(
+            serde_json::from_str(source).map_err(|_| invalid_schema("it is not JSON"))?,
+        )
     }
 
-    pub fn from_value(definition: Value) -> Result<Self, SchemaViolation> {
-        let id = definition
-            .get("$id")
-            .and_then(Value::as_str)
-            .filter(|id| url::Url::parse(id).is_ok())
-            .ok_or_else(invalid_schema)?;
-        Ok(Self::new(id.to_owned(), definition))
-    }
-
-    /// Compile an explicitly selected local schema, which may omit its ID.
-    pub fn standalone(source: &str) -> Result<Self, SchemaViolation> {
-        Self::standalone_value(serde_json::from_str(source).map_err(|_| invalid_schema())?)
-    }
-
-    pub fn standalone_value(definition: Value) -> Result<Self, SchemaViolation> {
+    /// A schema needs an ID only to be found in a [`SchemaRegistry`]; one that
+    /// the caller has chosen may leave it out.
+    pub fn from_value(definition: Value) -> Result<Self, Violation> {
         if !definition.is_object() && !definition.is_boolean() {
-            return Err(invalid_schema());
+            return Err(invalid_schema("it is neither an object nor a boolean"));
         }
         let id = definition
             .get("$id")
             .and_then(Value::as_str)
             .filter(|id| url::Url::parse(id).is_ok())
-            .unwrap_or_default()
-            .to_owned();
-        Ok(Self::new(id, definition))
-    }
-
-    fn new(id: String, definition: Value) -> Self {
-        Self {
+            .map(str::to_owned);
+        Ok(Self {
             id,
             definition,
-            suffixes: Vec::new(),
             path_match: None,
             fingerprint: None,
             check: None,
             compiled: OnceLock::new(),
-        }
+        })
     }
 
     #[cfg(feature = "schemars")]
-    pub fn of<T: schemars::JsonSchema>(uri: &str) -> Result<Self, SchemaViolation> {
+    pub fn of<T: schemars::JsonSchema>(uri: &str) -> Result<Self, Violation> {
         let mut definition = schemars::schema_for!(T).to_value();
         definition
             .as_object_mut()
-            .ok_or_else(invalid_schema)?
+            .ok_or_else(|| invalid_schema("it is not an object"))?
             .insert("$id".into(), Value::String(uri.into()));
         Self::from_value(definition)
     }
 
-    pub fn id(&self) -> &str {
-        &self.id
+    /// The absolute URI in `$id`. A relative one names nothing outside its own
+    /// file, so it reads as none.
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
     }
 
     pub fn definition(&self) -> &Value {
         &self.definition
     }
 
-    /// Add a component-aligned, scoped path suffix.
-    pub fn path(mut self, suffix: &'static str) -> Result<Self, SchemaViolation> {
-        let suffix = Path::new(suffix);
-        if suffix.components().count() < 2
-            || !suffix
-                .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_)))
-        {
-            return Err(SchemaViolation::new(
-                "schema_path_invalid",
-                "",
-                "Use a scoped relative path suffix",
-            ));
-        }
-        self.suffixes.push(suffix);
-        Ok(self)
-    }
-
-    /// Match path families that cannot be expressed as fixed suffixes.
-    pub fn matching_path(mut self, predicate: fn(&Path) -> bool) -> Self {
-        self.path_match = Some(predicate);
+    /// Recognise a document of this schema by where it is.
+    #[must_use]
+    pub fn matching_path(
+        mut self,
+        predicate: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.path_match = Some(Box::new(predicate));
         self
     }
 
-    pub fn fingerprint(mut self, predicate: fn(&Value) -> bool) -> Self {
-        self.fingerprint = Some(predicate);
+    /// Recognise a document of this schema by what it holds, when neither its
+    /// `$schema` nor its path says which it is.
+    ///
+    /// A schema without a fingerprint is never recognised by its contents. Test
+    /// for what tells it apart, not for what it requires: a document missing a
+    /// required member must still be recognised to be told so.
+    #[must_use]
+    pub fn fingerprint(
+        mut self,
+        predicate: impl Fn(&Value) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.fingerprint = Some(Box::new(predicate));
         self
     }
 
-    pub fn check(mut self, check: Check) -> Self {
-        self.check = Some(check);
+    /// Judge what the definition cannot say, once a document satisfies it.
+    #[must_use]
+    pub fn check(
+        mut self,
+        check: impl Fn(&Value) -> Vec<Violation> + Send + Sync + 'static,
+    ) -> Self {
+        self.check = Some(Box::new(check));
         self
     }
 
     fn matches_path(&self, path: &Path) -> bool {
-        self.suffixes.iter().any(|suffix| path.ends_with(suffix))
-            || self.path_match.is_some_and(|matches| matches(path))
+        self.path_match
+            .as_ref()
+            .is_some_and(|matches| matches(path))
     }
 
     fn matches_value(&self, value: &Value) -> bool {
-        if let Some(fingerprint) = self.fingerprint {
-            return fingerprint(value);
-        }
-        self.definition
-            .get("required")
-            .and_then(Value::as_array)
-            .is_some_and(|keys| {
-                !keys.is_empty()
-                    && keys
-                        .iter()
-                        .all(|key| key.as_str().is_some_and(|key| value.get(key).is_some()))
-            })
+        self.fingerprint
+            .as_ref()
+            .is_some_and(|matches| matches(value))
     }
 
-    pub fn validate(&self, value: &Value) -> Result<(), Findings> {
-        if let Some(declaration) = value.get("$schema")
-            && !self.id.is_empty()
-            && declaration.as_str() != Some(self.id())
-        {
-            return Err(vec![unknown_schema()]);
-        }
+    /// Hold a document to this schema.
+    ///
+    /// Whoever calls this has chosen the schema already, so what a root
+    /// `$schema` names is not compared: an editor's relative path is as good as
+    /// the ID. It is a member like any other when the schema declares it, and
+    /// no part of the document when it does not.
+    pub fn validate(&self, value: &Value) -> Result<(), Vec<Violation>> {
         self.validate_instance(&self.instance(value))
     }
 
     /// Validate and deserialize through the same boundary.
-    pub fn decode<T: serde::de::DeserializeOwned>(&self, value: &Value) -> Result<T, Findings> {
+    pub fn decode<T: serde::de::DeserializeOwned>(
+        &self,
+        value: &Value,
+    ) -> Result<T, Vec<Violation>> {
         self.validate(value)?;
-        T::deserialize(self.instance(value).as_ref()).map_err(|_| {
-            vec![SchemaViolation::new(
+        let instance = crate::document::Value::from(self.instance(value).into_owned());
+        crate::document::from_value(&instance, "").map_err(|error| {
+            vec![Violation::new(
                 "schema_decode_failed",
                 "",
-                "Document cannot be decoded",
+                error.to_string(),
             )]
         })
     }
 
     fn instance<'a>(&self, value: &'a Value) -> std::borrow::Cow<'a, Value> {
-        if !self.id.is_empty()
-            && value.get("$schema").is_some()
+        if value.get("$schema").is_some()
             && self.definition.pointer("/properties/$schema").is_none()
         {
             let mut draft = value.clone();
@@ -218,57 +162,94 @@ impl Schema {
         }
     }
 
-    /// Validate an explicitly selected schema without document identification metadata.
-    pub fn validate_instance(&self, instance: &Value) -> Result<(), Findings> {
-        let validator = self
-            .compiled
+    /// Judge the definition itself, which otherwise waits for the first
+    /// document: a schema that cannot be used says nothing about a document.
+    /// The violation points into the definition.
+    pub fn check_definition(&self) -> Result<(), Violation> {
+        self.validator().map(|_| ())
+    }
+
+    fn validator(&self) -> Result<&jsonschema::Validator, Violation> {
+        self.compiled
             .get_or_init(|| {
                 jsonschema::options()
                     .with_retriever(Offline)
                     .build(&self.definition)
-                    .map_err(|_| invalid_schema())
+                    .map_err(|error| unusable_definition(&error))
             })
             .as_ref()
-            .map_err(|error| vec![error.clone()])?;
+            .map_err(Clone::clone)
+    }
 
-        let mut findings = jsonschema_findings(validator, instance);
-        if findings.is_empty()
-            && let Some(check) = self.check
+    /// Hold a value that is no document to this schema: a `$schema` in it is data.
+    pub fn validate_instance(&self, instance: &Value) -> Result<(), Vec<Violation>> {
+        // A pointer here is into the instance, where nothing is wrong.
+        let validator = self.validator().map_err(|mut error| {
+            if !error.pointer.is_empty() {
+                error.message = format!("{} at {}", error.message, error.pointer);
+                error.pointer.clear();
+            }
+            vec![error]
+        })?;
+        let mut violations = jsonschema_violations(validator, instance);
+        if violations.is_empty()
+            && let Some(check) = &self.check
         {
-            findings = check(instance);
+            violations = check(instance);
         }
-        if findings.is_empty() {
+        if violations.is_empty() {
             Ok(())
         } else {
-            Err(findings)
+            Err(violations)
         }
     }
 }
 
 /// Translate structural validation failures without formatting instance values.
-pub fn jsonschema_findings(validator: &jsonschema::Validator, value: &Value) -> Findings {
+/// Every member that is missing, not allowed or misnamed is a violation of its
+/// own, at that member.
+fn jsonschema_violations(validator: &jsonschema::Validator, value: &Value) -> Vec<Violation> {
     validator
         .iter_errors(value)
-        .map(|error| {
-            let keyword = error.kind().keyword();
+        .flat_map(|error| {
             use jsonschema::error::ValidationErrorKind;
-            let property = match error.kind() {
-                ValidationErrorKind::Required { property } => property.as_str(),
-                ValidationErrorKind::AdditionalProperties { unexpected } => {
-                    unexpected.first().map(String::as_str)
+            let (members, message): (Vec<&str>, _) = match error.kind() {
+                ValidationErrorKind::Required { property } => (
+                    property.as_str().into_iter().collect(),
+                    "Is required and missing".to_owned(),
+                ),
+                ValidationErrorKind::AdditionalProperties { unexpected }
+                | ValidationErrorKind::UnevaluatedProperties { unexpected } => (
+                    unexpected.iter().map(String::as_str).collect(),
+                    "Is not a member the schema allows".to_owned(),
+                ),
+                ValidationErrorKind::PropertyNames { error } => (
+                    error.instance().as_str().into_iter().collect(),
+                    format!(
+                        "Has a name that does not satisfy the {} constraint",
+                        error.kind().keyword()
+                    ),
+                ),
+                ValidationErrorKind::FalseSchema => {
+                    (Vec::new(), "Is where the schema allows no value".to_owned())
                 }
-                _ => None,
+                kind => (
+                    Vec::new(),
+                    format!("Does not satisfy the {} constraint", kind.keyword()),
+                ),
             };
-            let mut pointer = error.instance_path().to_string();
-            if let Some(property) = property {
-                pointer.push('/');
-                pointer.push_str(&property.replace('~', "~0").replace('/', "~1"));
+            let at = error.instance_path().to_string();
+            let violation = |pointer| Violation::new("schema_invalid", pointer, message.as_str());
+            if members.is_empty() {
+                vec![violation(at)]
+            } else {
+                members
+                    .into_iter()
+                    .map(|member| {
+                        violation(format!("{at}{}", crate::document::join_path(&[member])))
+                    })
+                    .collect()
             }
-            SchemaViolation::new(
-                "schema_invalid",
-                pointer,
-                format!("Does not satisfy the {keyword} constraint"),
-            )
         })
         .collect()
 }
@@ -284,24 +265,39 @@ impl jsonschema::Retrieve for Offline {
     }
 }
 
-fn invalid_schema() -> SchemaViolation {
-    SchemaViolation::new(
+/// Why a definition cannot be used, and where in it, without quoting it.
+fn unusable_definition(error: &jsonschema::ValidationError<'_>) -> Violation {
+    use jsonschema::error::ValidationErrorKind;
+    let message = match error.kind() {
+        ValidationErrorKind::Referencing(_) => {
+            "Invalid schema definition: a reference leads to nothing available offline".to_owned()
+        }
+        kind => format!(
+            "Invalid schema definition: does not satisfy the {} constraint",
+            kind.keyword()
+        ),
+    };
+    Violation::new(
         "schema_definition_invalid",
-        "",
-        "Invalid schema definition, ID, or offline reference",
+        error.instance_path().to_string(),
+        message,
     )
 }
 
-fn unknown_schema() -> SchemaViolation {
-    SchemaViolation::new(
+fn invalid_schema(reason: &str) -> Violation {
+    Violation::new(
+        "schema_definition_invalid",
+        "",
+        format!("Invalid schema definition: {reason}"),
+    )
+}
+
+fn unknown_schema() -> Violation {
+    Violation::new(
         "schema_unknown",
         "/$schema",
         "The declared schema is not registered",
     )
-}
-
-fn input_error() -> SchemaViolation {
-    SchemaViolation::new("schema_input_invalid", "", "Could not parse the document")
 }
 
 /// An ordered set of schemas with deterministic identification.
@@ -315,22 +311,22 @@ impl SchemaRegistry {
         Self::default()
     }
 
-    pub fn register(&mut self, schema: Schema) -> Result<(), SchemaViolation> {
+    pub fn register(&mut self, schema: Schema) -> Result<(), Violation> {
         self.extend(Self {
             schemas: vec![schema],
         })
     }
 
-    pub fn with(mut self, schema: Schema) -> Result<Self, SchemaViolation> {
+    pub fn with(mut self, schema: Schema) -> Result<Self, Violation> {
         self.register(schema)?;
         Ok(self)
     }
 
     /// Merge atomically, rejecting ID collisions before moving any entries.
-    pub fn extend(&mut self, other: Self) -> Result<(), SchemaViolation> {
+    pub fn extend(&mut self, other: Self) -> Result<(), Violation> {
         for schema in &other.schemas {
-            if schema.id().is_empty() || self.validator_for(schema.id()).is_some() {
-                return Err(SchemaViolation::new(
+            if schema.id().is_none_or(|id| self.get(id).is_some()) {
+                return Err(Violation::new(
                     "schema_id_conflict",
                     "",
                     "Registration requires a unique schema ID",
@@ -345,15 +341,16 @@ impl SchemaRegistry {
         self.schemas.iter()
     }
 
-    pub fn validator_for(&self, uri: &str) -> Option<&Schema> {
-        self.schemas.iter().find(|schema| schema.id() == uri)
+    /// The schema registered under this ID.
+    pub fn get(&self, uri: &str) -> Option<&Schema> {
+        self.schemas.iter().find(|schema| schema.id() == Some(uri))
     }
 
-    pub fn identify(&self, path: Option<&Path>, value: &Value) -> Result<&Schema, SchemaViolation> {
+    pub fn identify(&self, path: Option<&Path>, value: &Value) -> Result<&Schema, Violation> {
         if let Some(id) = value.get("$schema") {
             return id
                 .as_str()
-                .and_then(|id| self.validator_for(id))
+                .and_then(|id| self.get(id))
                 .ok_or_else(unknown_schema);
         }
         if let Some(path) = path {
@@ -379,15 +376,15 @@ impl SchemaRegistry {
         }
     }
 
-    fn recognition_error(&self, matches: &[&Schema]) -> SchemaViolation {
+    fn recognition_error(&self, matches: &[&Schema]) -> Violation {
         let (mut error, candidates) = if matches.is_empty() {
             (
-                SchemaViolation::new("schema_unrecognized", "", "No schema matches the document"),
+                Violation::new("schema_unrecognized", "", "No schema matches the document"),
                 self.schemas.iter().collect::<Vec<_>>(),
             )
         } else {
             (
-                SchemaViolation::new("schema_ambiguous", "", "Several schemas match the document"),
+                Violation::new("schema_ambiguous", "", "Several schemas match the document"),
                 matches.to_vec(),
             )
         };
@@ -395,82 +392,30 @@ impl SchemaRegistry {
             "Add a root $schema with one of: {}",
             candidates
                 .iter()
-                .map(|schema| schema.id())
+                .filter_map(|schema| schema.id())
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
         error
     }
 
-    pub fn validate_value(&self, path: Option<&Path>, value: &Value) -> Result<(), Findings> {
+    pub fn validate_value(&self, path: Option<&Path>, value: &Value) -> Result<(), Vec<Violation>> {
         self.identify(path, value)
             .map_err(|error| vec![error])?
             .validate(value)
     }
 
-    pub fn validate_file(&self, path: &Path) -> Result<(), Findings> {
-        let value = read_input(Some(path), std::io::empty(), DEFAULT_MAX_BYTES)
-            .map_err(|error| vec![error])?;
-        self.validate_value(Some(path), &value)
+    /// Read a file as `options` say and validate it, or every record of JSON
+    /// Lines.
+    ///
+    /// Violations are [`DocumentError::SchemaValidation`]. Every other error
+    /// says why there was no document to judge.
+    pub fn validate_file(&self, path: &Path, options: OpenOptions) -> DocumentResult<()> {
+        let document = DocumentFile::open(path, options)?;
+        Records::of(&document)?
+            .check(|record| self.validate_value(Some(path), record))
+            .map_err(DocumentError::SchemaValidation)
     }
-
-    pub fn validate_reader(&self, reader: impl Read) -> Result<(), Findings> {
-        let value = read_input(None, reader, DEFAULT_MAX_BYTES).map_err(|error| vec![error])?;
-        self.validate_value(None, &value)
-    }
-}
-
-pub(crate) fn read_input(
-    path: Option<&Path>,
-    reader: impl Read,
-    limit: u64,
-) -> Result<Value, SchemaViolation> {
-    let (text, format) = if let Some(path) = path {
-        let format = Format::detect(path);
-        if Format::unavailable(path).is_some() {
-            return Err(input_error());
-        }
-        (
-            read_capped_file(path, limit, SymlinkPolicy::Follow).map_err(|_| input_error())?,
-            format,
-        )
-    } else {
-        let mut text = String::new();
-        let bytes = reader
-            .take(limit.saturating_add(1))
-            .read_to_string(&mut text)
-            .map_err(|_| input_error())?;
-        if bytes as u64 > limit {
-            return Err(input_error());
-        }
-        (text, None)
-    };
-    parse_input(&text, format)
-}
-
-pub fn parse_input(text: &str, format: Option<Format>) -> Result<Value, SchemaViolation> {
-    if let Some(format) = format {
-        return parse_document(text, format);
-    }
-    if let Ok(value) = parse_document(text, Format::Json) {
-        return Ok(value);
-    }
-    #[cfg(feature = "toml")]
-    if let Ok(value) = parse_document(text, Format::Toml) {
-        return Ok(value);
-    }
-    #[cfg(feature = "yaml")]
-    return parse_document(text, Format::Yaml);
-    #[cfg(not(feature = "yaml"))]
-    Err(input_error())
-}
-
-fn parse_document(text: &str, format: Format) -> Result<Value, SchemaViolation> {
-    let document = Document::parse(text, format).map_err(|error| {
-        // The parser's own reason, which quotes no document content.
-        SchemaViolation::new("schema_input_invalid", "", error.to_string())
-    })?;
-    serde_json::to_value(document.value()).map_err(|_| input_error())
 }
 
 #[cfg(test)]

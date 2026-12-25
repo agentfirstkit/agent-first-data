@@ -1,11 +1,10 @@
 /**
  * AFDATA output formatting and protocol templates.
  *
- * Public APIs include protocol event builders, redactedValue (covers _secret
- * and _url fields), redactUrlSecrets, normalizeUtcOffset, isValidRfc3339Date,
- * isValidRfc3339Time, isValidRfc3339, isValidBcp47, RedactionPolicy,
- * PlainStyle, and OutputOptions. The single render entry point (`render`)
- * lives in cli.ts and calls this module's internal JSON/YAML/plain formatters.
+ * Protocol builders, validation and decoding; redaction of values, URLs, prose
+ * and command lines; and the checks behind the string-format suffixes. The
+ * single render entry point (`render`) lives in cli.ts and calls this module's
+ * internal JSON/YAML/plain formatters.
  *
  * Number literal fidelity: decodeProtocolEvent parses with `lossless-json`
  * instead of JSON.parse, so a number's exact source literal (arbitrary
@@ -19,6 +18,7 @@
  */
 
 import { parse as losslessParse, stringify as losslessStringify, isLosslessNumber } from "lossless-json";
+import { classify } from "./suffix.js";
 
 export type JsonValue =
   | string
@@ -35,36 +35,24 @@ export type LogLevel = "debug" | "info" | "warn" | "error";
 // Event type: opaque branded wrapper
 // ═══════════════════════════════════════════
 
+let wrapEnvelope: (envelope: Record<string, JsonValue>) => Event;
+
 /**
- * Event is an opaque type wrapping a protocol event envelope.
- * Non-error builders retain caller-provided traces verbatim; validate the
- * envelope before accepting externally supplied traces as protocol-valid.
+ * Event is an opaque type wrapping a protocol event envelope. Only the builders
+ * make one.
  */
 export class Event {
   private readonly __brand = "Event";
 
-  constructor(private readonly value: JsonValue) {}
-
-  toJSON(): JsonValue {
-    return this.value;
+  static {
+    wrapEnvelope = (envelope) => new Event(envelope);
   }
 
-  valueOf(): JsonValue {
+  private constructor(private readonly value: Record<string, JsonValue>) {}
+
+  /** The envelope as it is, secrets included. `render` masks them. */
+  toJSON(): Record<string, JsonValue> {
     return this.value;
-  }
-}
-
-// ═══════════════════════════════════════════
-// EventBuildError: typed error from .build()
-// ═══════════════════════════════════════════
-
-export class EventBuildError extends Error {
-  constructor(
-    message: string,
-    public readonly issues: string[],
-  ) {
-    super(message);
-    this.name = "EventBuildError";
   }
 }
 
@@ -72,17 +60,77 @@ export class EventBuildError extends Error {
 // Public API: Protocol v1 Builders and Validation
 // ═══════════════════════════════════════════
 
+/**
+ * Assemble one envelope. An unset or empty trace is left out: it says nothing,
+ * and its presence would suggest that execution context was recorded.
+ */
+function newEvent(
+  kind: "result" | "error" | "data" | "progress" | "log",
+  payload: JsonValue,
+  trace: Record<string, JsonValue> | undefined,
+): Event {
+  const envelope: Record<string, JsonValue> = { kind, [kind]: payload };
+  if (trace !== undefined && Object.keys(trace).length > 0) envelope.trace = trace;
+  return wrapEnvelope(envelope);
+}
+
+function traceNotObject(): Violation {
+  return new Violation("trace_not_object", "/trace", "trace must be a JSON object");
+}
+
+// Judged by what it serializes to: a Date or a boxed string is an object to
+// `typeof` and a string on the wire. A Map is refused because the envelope
+// holds the trace as given and reads its own properties.
+function isTraceObject(value: unknown): boolean {
+  return isObject(value) && !(value instanceof Map) && isObject(sanitizeForJson(value));
+}
+
 // ═══════════════════════════════════════════
 // Fluent builders
 // ═══════════════════════════════════════════
 
-export class JsonResultBuilder {
-  private traceValue: Record<string, JsonValue> = {};
+/** The trace every builder carries, and its timestamp. */
+abstract class TracedBuilder {
+  protected traceValue: Record<string, JsonValue> = {};
+  private timestampValue: number | undefined;
 
-  constructor(private readonly payload: JsonValue) {}
+  /** Record the current time as `trace.timestamp_epoch_ms`. */
+  timestampNow(): this {
+    return this.timestampEpochMs(Date.now());
+  }
 
+  /**
+   * Record when the event happened as `trace.timestamp_epoch_ms`, in
+   * milliseconds since the Unix epoch. It replaces a member of that name given
+   * to `trace()`, whichever is called first.
+   */
+  timestampEpochMs(timestampEpochMs: number): this {
+    this.timestampValue = timestampEpochMs;
+    return this;
+  }
+
+  protected traceMembers(): Record<string, JsonValue> {
+    if (this.timestampValue === undefined) return this.traceValue;
+    return { ...this.traceValue, timestamp_epoch_ms: this.timestampValue };
+  }
+}
+
+/**
+ * Builds a result, data, progress or log event, whose payload is any JSON
+ * value.
+ */
+export class EventBuilder extends TracedBuilder {
+  constructor(
+    private readonly kind: "result" | "data" | "progress" | "log",
+    private readonly payload: JsonValue,
+  ) {
+    super();
+  }
+
+  /** Set the trace. Throws a Violation for anything but an object. */
   trace(value: Record<string, JsonValue> | undefined): this {
     if (value !== undefined) {
+      if (!isTraceObject(value)) throw traceNotObject();
       this.traceValue = value;
     }
     return this;
@@ -90,95 +138,73 @@ export class JsonResultBuilder {
 
   /** Build the event. This builder cannot fail. */
   build(): Event {
-    const m: Record<string, JsonValue> = { kind: "result", result: this.payload, trace: this.traceValue };
-    return new Event(m);
+    return newEvent(this.kind, this.payload, this.traceMembers());
   }
 }
 
-export class JsonErrorBuilder {
-  private retryableValue = false;
+export class ErrorBuilder extends TracedBuilder {
+  private retryableValue: boolean | undefined;
   private hintValue: string | undefined;
   private extensionFields: Record<string, JsonValue> = {};
-  private traceValue: Record<string, JsonValue> = {};
-  private issues: string[] = [];
+  /** The first call that could not be honoured, for `build()`. */
+  private violation: Violation | undefined;
 
   constructor(
     private readonly code: string,
     private readonly message: string,
   ) {
-    if (!code || code === "") this.issues.push("code must be a non-empty string");
-    if (!message || message === "") this.issues.push("message must be a non-empty string");
+    super();
   }
 
-  retryable(): this {
-    this.retryableValue = true;
+  /**
+   * Say whether repeating the same call can succeed. null and undefined leave it
+   * as it was; left unsaid, the event does not carry the field.
+   */
+  retryable(flag: boolean | null | undefined): this {
+    if (flag !== null && flag !== undefined) this.retryableValue = flag;
     return this;
   }
 
-  retryableIf(flag: boolean): this {
-    this.retryableValue = flag;
-    return this;
-  }
-
-  hint(value: string): this {
-    if (value && value !== "") {
+  /** Set the hint. null, undefined and "" leave it as it was. */
+  hint(value: string | null | undefined): this {
+    if (value !== null && value !== undefined && value !== "") {
       this.hintValue = value;
-    }
-    return this;
-  }
-
-  hintIfSome(value: string | undefined | null): this {
-    if (value) {
-      return this.hint(value);
     }
     return this;
   }
 
   field(name: string, value: JsonValue): this {
     if (this.isReservedErrorField(name)) {
-      this.issues.push(`cannot write reserved error field ${JSON.stringify(name)}`);
+      this.violation ??= new Violation(
+        "error_field_reserved",
+        `/error/${name}`,
+        `extension field ${JSON.stringify(name)} is reserved`,
+      );
     } else {
       setJsonField(this.extensionFields, name, value);
     }
     return this;
   }
 
+  /** Add every member of a value that serializes to a JSON object. */
   fields(obj: unknown): this {
-    if (!isObject(obj)) {
-      this.issues.push("fields must be a JSON object");
+    if (!isObject(obj) || !isObject(sanitizeForJson(obj))) {
+      this.violation ??= new Violation("error_not_object", "/error", "error fields must be a JSON object");
       return this;
     }
-    for (const [key, val] of Object.entries(obj)) {
-      if (this.isReservedErrorField(key)) {
-        this.issues.push(`cannot write reserved error field ${JSON.stringify(key)}`);
-      } else {
-        setJsonField(this.extensionFields, key, val as JsonValue);
-      }
+    for (const [key, val] of obj instanceof Map ? obj : Object.entries(obj)) {
+      this.field(String(key), val as JsonValue);
     }
     return this;
   }
 
-  extend(obj: unknown): this {
-    if (!isObject(obj)) {
-      this.issues.push("extend must be a JSON object");
-      return this;
-    }
-    for (const [key, val] of Object.entries(obj)) {
-      if (this.isReservedErrorField(key)) {
-        this.issues.push(`cannot write reserved error field ${JSON.stringify(key)}`);
-      } else {
-        setJsonField(this.extensionFields, key, val as JsonValue);
-      }
-    }
-    return this;
-  }
-
+  /** Set the trace. Anything but an object is a build() error. */
   trace(value: Record<string, JsonValue> | undefined): this {
     if (value !== undefined) {
-      if (!isObject(value)) {
-        this.issues.push("trace must be a JSON object");
+      if (isTraceObject(value)) {
+        this.traceValue = value;
       } else {
-        this.traceValue = value as Record<string, JsonValue>;
+        this.violation ??= traceNotObject();
       }
     }
     return this;
@@ -188,204 +214,186 @@ export class JsonErrorBuilder {
     return name === "code" || name === "message" || name === "hint" || name === "retryable";
   }
 
+  /**
+   * Build the event, or throw the Violation it breaks: the first call that
+   * could not be honoured, else what `validateProtocolEvent` finds.
+   */
   build(): Event {
-    if (this.issues.length > 0) {
-      throw new EventBuildError(`Failed to build error event: ${this.issues.join("; ")}`, this.issues);
-    }
+    if (this.violation) throw this.violation;
     const error: Record<string, JsonValue> = { ...this.extensionFields };
     error.code = this.code;
     error.message = this.message;
-    error.retryable = this.retryableValue;
+    if (this.retryableValue !== undefined) error.retryable = this.retryableValue;
     if (this.hintValue !== undefined) error.hint = this.hintValue;
-    const m: Record<string, JsonValue> = { kind: "error", error, trace: this.traceValue };
-    try {
-      losslessStringify(m);
-    } catch (error) {
-      const issue = `event is not JSON serializable: ${error instanceof Error ? error.message : String(error)}`;
-      throw new EventBuildError(`Failed to build error event: ${issue}`, [issue]);
-    }
-    return new Event(m);
-  }
-}
-
-export class JsonProgressBuilder {
-  private traceValue: Record<string, JsonValue> = {};
-
-  constructor(private payload: JsonValue) {}
-
-  trace(value: Record<string, JsonValue> | undefined): this {
-    if (value !== undefined) {
-      this.traceValue = value;
-    }
-    return this;
-  }
-
-  /**
-   * Write the current time into the payload as `timestamp_epoch_ms`
-   * (milliseconds since the Unix epoch), replacing any existing value. Only an
-   * object payload has a place for the field; any other payload is left
-   * unchanged. The caller's object is not modified.
-   */
-  timestampNow(): this {
-    return this.timestampEpochMs(Date.now());
-  }
-
-  /** Set the timestamp on an object payload, replacing any existing value. */
-  timestampEpochMs(timestampEpochMs: number): this {
-    const payload = this.payload;
-    if (typeof payload === "object" && payload !== null && !Array.isArray(payload)) {
-      this.payload = { ...payload, timestamp_epoch_ms: timestampEpochMs };
-    }
-    return this;
-  }
-
-  /** Build the event. This builder cannot fail. */
-  build(): Event {
-    const m: Record<string, JsonValue> = { kind: "progress", progress: this.payload, trace: this.traceValue };
-    return new Event(m);
-  }
-}
-
-export class JsonLogBuilder {
-  private traceValue: Record<string, JsonValue> = {};
-
-  constructor(private payload: JsonValue) {}
-
-  trace(value: Record<string, JsonValue> | undefined): this {
-    if (value !== undefined) {
-      this.traceValue = value;
-    }
-    return this;
-  }
-
-  /**
-   * Write the current time into the payload as `timestamp_epoch_ms`
-   * (milliseconds since the Unix epoch), replacing any existing value. Only an
-   * object payload has a place for the field; any other payload is left
-   * unchanged. The caller's object is not modified.
-   */
-  timestampNow(): this {
-    return this.timestampEpochMs(Date.now());
-  }
-
-  /** Set the timestamp on an object payload, replacing any existing value. */
-  timestampEpochMs(timestampEpochMs: number): this {
-    const payload = this.payload;
-    if (typeof payload === "object" && payload !== null && !Array.isArray(payload)) {
-      this.payload = { ...payload, timestamp_epoch_ms: timestampEpochMs };
-    }
-    return this;
-  }
-
-  /** Build the event. This builder cannot fail. */
-  build(): Event {
-    const m: Record<string, JsonValue> = { kind: "log", log: this.payload, trace: this.traceValue };
-    return new Event(m);
+    const event = newEvent("error", error, this.traceMembers());
+    validateProtocolEvent(event.toJSON());
+    return event;
   }
 }
 
 /** Fluent builder for result events. */
-export function jsonResult(payload: JsonValue): JsonResultBuilder {
-  return new JsonResultBuilder(payload);
+export function jsonResult(payload: JsonValue): EventBuilder {
+  return new EventBuilder("result", payload);
 }
 
 /** Fluent builder for error events. */
-export function jsonError(code: string, message: string): JsonErrorBuilder {
-  return new JsonErrorBuilder(code, message);
+export function jsonError(code: string, message: string): ErrorBuilder {
+  return new ErrorBuilder(code, message);
+}
+
+/**
+ * Fluent builder for data events: one part of the output the caller asked for,
+ * delivered before the terminal event.
+ *
+ * An event whose loss would cost the caller something it needs is `data`; one
+ * that only says how the work is going is `jsonProgress`. Output that fits in
+ * one event stays a single `jsonResult`.
+ */
+export function jsonData(payload: JsonValue): EventBuilder {
+  return new EventBuilder("data", payload);
 }
 
 /** Fluent builder for progress events. */
-export function jsonProgress(payload: JsonValue): JsonProgressBuilder {
-  return new JsonProgressBuilder(payload);
+export function jsonProgress(payload: JsonValue): EventBuilder {
+  return new EventBuilder("progress", payload);
 }
 
 /** Fluent builder for log events. */
-export function jsonLog(payload: JsonValue): JsonLogBuilder {
-  return new JsonLogBuilder(payload);
+export function jsonLog(payload: JsonValue): EventBuilder {
+  return new EventBuilder("log", payload);
 }
 
-/** Validate one protocol event envelope. `strict` also enforces the recommended strict protocol profile (default true). */
-export function validateProtocolEvent(event: unknown, strict = true): void {
+/**
+ * One protocol-validation violation: a stable machine-readable `ruleId`, a
+ * JSON Pointer to the offending location (`""` = the whole event or stream),
+ * and a human-readable `message`.
+ *
+ * The rule ids are a stable contract: `event_not_object`, `kind_invalid`,
+ * `kind_unsupported`, `payload_missing`, `unexpected_field`,
+ * `trace_not_object`, `error_not_object`, `error_code_invalid`,
+ * `error_message_invalid`, `error_hint_invalid`, `error_retryable_invalid`,
+ * `stream_non_terminal_after_terminal`, `stream_duplicate_terminal`,
+ * `stream_missing_terminal`, and `error_field_reserved` from the error builder.
+ * The builders, the decoder and the emitter refuse an event with these same
+ * rules.
+ */
+export class Violation extends Error {
+  constructor(
+    public readonly ruleId: string,
+    public readonly pointer: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "Violation";
+  }
+}
+
+/** Every violation of an event stream, in the order found. */
+export class ProtocolStreamInvalid extends Error {
+  constructor(public readonly violations: readonly Violation[]) {
+    super(violations.map((v) => (v.pointer ? `${v.pointer}: ${v.message}` : v.message)).join("; "));
+    this.name = "ProtocolStreamInvalid";
+  }
+}
+
+/** Validate one protocol event envelope, throwing the first Violation. */
+export function validateProtocolEvent(event: unknown): void {
   if (!isObject(event)) {
-    throw new Error("event must be a JSON object");
+    throw new Violation("event_not_object", "", "event must be a JSON object");
   }
   const kind = event.kind;
-  if (kind !== "result" && kind !== "error" && kind !== "progress" && kind !== "log") {
-    throw new Error("event.kind must be one of result, error, progress, log");
+  if (typeof kind !== "string") {
+    throw new Violation("kind_invalid", "/kind", "event.kind must be one of result, error, data, progress, log");
+  }
+  if (kind !== "result" && kind !== "error" && kind !== "data" && kind !== "progress" && kind !== "log") {
+    throw new Violation("kind_unsupported", "/kind", `unsupported event kind ${JSON.stringify(kind)}`);
   }
   if (!(kind in event)) {
-    throw new Error(`event payload field ${JSON.stringify(kind)} is required`);
+    throw new Violation("payload_missing", `/${kind}`, `event payload field ${JSON.stringify(kind)} is required`);
   }
-  for (const key of Object.keys(event)) {
-    if (key !== "kind" && key !== kind && key !== "trace") {
-      throw new Error(`unexpected top-level field ${JSON.stringify(key)}`);
-    }
+  const unexpected = Object.keys(event)
+    .filter((key) => key !== "kind" && key !== kind && key !== "trace")
+    .sort(codePointCompare);
+  if (unexpected.length > 0) {
+    throw new Violation(
+      "unexpected_field",
+      `/${unexpected[0].replace(/~/g, "~0").replace(/\//g, "~1")}`,
+      `unexpected top-level field ${JSON.stringify(unexpected[0])}`,
+    );
   }
   if ("trace" in event && !isObject(event.trace)) {
-    throw new Error("event.trace must be a JSON object when present");
+    throw new Violation("trace_not_object", "/trace", "event.trace must be a JSON object when present");
   }
-  if (kind === "error") {
-    validateErrorPayload(event.error);
-  }
-  if (!strict) return;
-  if (!isObject(event.trace)) throw new Error("event.trace is required in strict mode");
-  if (kind === "error") validateStrictError(event.error);
-}
-
-function validateErrorPayload(error: unknown): void {
+  if (kind !== "error") return;
+  const error = event.error;
   if (!isObject(error)) {
-    throw new Error("event.error must be a JSON object");
+    throw new Violation("error_not_object", "/error", "event.error must be a JSON object");
   }
   if (typeof error.code !== "string" || error.code === "") {
-    throw new Error("event.error.code must be a non-empty string");
+    throw new Violation("error_code_invalid", "/error/code", "event.error.code must be a non-empty string");
   }
   if (typeof error.message !== "string" || error.message === "") {
-    throw new Error("event.error.message must be a non-empty string");
+    throw new Violation("error_message_invalid", "/error/message", "event.error.message must be a non-empty string");
   }
   if ("hint" in error && typeof error.hint !== "string") {
-    throw new Error("event.error.hint must be a string when present");
+    throw new Violation("error_hint_invalid", "/error/hint", "event.error.hint must be a string when present");
   }
   if ("retryable" in error && typeof error.retryable !== "boolean") {
-    throw new Error("event.error.retryable must be a boolean when present");
+    throw new Violation("error_retryable_invalid", "/error/retryable", "event.error.retryable must be a boolean when present");
   }
 }
 
-/** Validate finite CLI lifecycle: (log | progress)* -> exactly one terminal. `strict` also enforces the recommended strict protocol profile (default true). */
-export function validateProtocolStream(events: readonly unknown[], strict = true): void {
+/**
+ * Validate one structured CLI execution's event stream:
+ * `(log | progress | data)* -> exactly one (result | error) -> end`.
+ * Throws ProtocolStreamInvalid holding every violation of the whole stream;
+ * pointers of per-event violations are prefixed with the event's index.
+ */
+export function validateProtocolStream(events: readonly unknown[]): void {
+  const violations: Violation[] = [];
   let terminalSeen = false;
-  events.forEach((event, idx) => {
+  for (let idx = 0; idx < events.length; idx++) {
+    const event = events[idx];
     try {
-      validateProtocolEvent(event, strict);
+      validateProtocolEvent(event);
     } catch (e) {
-      throw new Error(`event ${idx}: ${(e as Error).message}`);
+      if (!(e instanceof Violation)) throw e;
+      violations.push(new Violation(e.ruleId, `/${idx}${e.pointer}`, e.message));
     }
-    const kind = (event as Record<string, unknown>).kind;
-    if (kind === "log" || kind === "progress") {
-      if (terminalSeen) throw new Error(`event ${idx}: non-terminal event after terminal`);
+    const kind = isObject(event) ? event.kind : undefined;
+    if (kind === "log" || kind === "progress" || kind === "data") {
+      if (terminalSeen) {
+        violations.push(new Violation("stream_non_terminal_after_terminal", `/${idx}`, "non-terminal event after terminal"));
+      }
     } else if (kind === "result" || kind === "error") {
-      if (terminalSeen) throw new Error(`event ${idx}: duplicate terminal event`);
+      if (terminalSeen) {
+        violations.push(new Violation("stream_duplicate_terminal", `/${idx}`, "duplicate terminal event"));
+      }
       terminalSeen = true;
     }
-  });
-  if (!terminalSeen) {
-    throw new Error("event stream must contain exactly one terminal result or error");
   }
+  if (!terminalSeen) {
+    violations.push(new Violation("stream_missing_terminal", "", "event stream must contain exactly one terminal result or error"));
+  }
+  if (violations.length > 0) throw new ProtocolStreamInvalid(violations);
 }
 
-function validateStrictError(error: unknown): void {
-  if (!isObject(error)) throw new Error("event.error must be a JSON object in strict mode");
-  if (typeof error.code !== "string" || error.code === "") {
-    throw new Error("event.error.code must be a non-empty string in strict mode");
+/**
+ * Trim ASCII whitespace, what an identifier is trimmed of. `trim()` alone
+ * follows JavaScript's own set, which no other language shares.
+ */
+export function trimAscii(text: string): string {
+  return text.replace(/^[ \t\n\f\r]+|[ \t\n\f\r]+$/gu, "");
+}
+
+function codePointCompare(a: string, b: string): number {
+  const left = Array.from(a);
+  const right = Array.from(b);
+  for (let i = 0; i < left.length && i < right.length; i++) {
+    const difference = left[i].codePointAt(0)! - right[i].codePointAt(0)!;
+    if (difference !== 0) return difference;
   }
-  if (typeof error.message !== "string" || error.message === "") {
-    throw new Error("event.error.message must be a non-empty string in strict mode");
-  }
-  if (typeof error.retryable !== "boolean") {
-    throw new Error("event.error.retryable must be a boolean in strict mode");
-  }
-  if ("hint" in error && typeof error.hint !== "string") {
-    throw new Error("event.error.hint must be a string when present in strict mode");
-  }
+  return left.length - right.length;
 }
 
 // ═══════════════════════════════════════════
@@ -408,6 +416,12 @@ export type DecodedError = {
   trace?: Record<string, JsonValue>;
 };
 
+export type DecodedData = {
+  kind: "data";
+  data: JsonValue;
+  trace?: Record<string, JsonValue>;
+};
+
 export type DecodedProgress = {
   kind: "progress";
   progress: JsonValue;
@@ -421,11 +435,17 @@ export type DecodedLog = {
 };
 
 /** Discriminated union of decoded protocol events, narrow on `kind`. */
-export type DecodedEvent = DecodedResult | DecodedError | DecodedProgress | DecodedLog;
+export type DecodedEvent = DecodedResult | DecodedError | DecodedData | DecodedProgress | DecodedLog;
 
-/** Thrown by decodeProtocolEvent for malformed JSON or a base-invalid event. */
+/**
+ * Thrown by decodeProtocolEvent for a line that is not a protocol event.
+ * `violation` is the rule it breaks, absent when the line is not JSON at all.
+ */
 export class EventDecodeError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    public readonly violation?: Violation,
+  ) {
     super(message);
     this.name = "EventDecodeError";
   }
@@ -490,6 +510,11 @@ function checkProtocolLine(text: string): void {
 /**
  * Parse one protocol line (a single JSON text value), base-validate it, and
  * return a typed decoded event.
+ *
+ * A top-level field this version does not know is ignored, so an envelope can
+ * gain one without breaking its readers. `validateProtocolEvent`, the
+ * producer's contract, still refuses it. An unknown `kind` is an error here
+ * too.
  */
 export function decodeProtocolEvent(text: string): DecodedEvent {
   let parsed: unknown;
@@ -505,10 +530,17 @@ export function decodeProtocolEvent(text: string): DecodedEvent {
   } catch (e) {
     throw new EventDecodeError(`invalid JSON: ${(e as Error).message}`);
   }
+  if (isObject(parsed) && typeof parsed.kind === "string") {
+    const known = ["kind", parsed.kind, "trace"];
+    for (const key of Object.keys(parsed)) {
+      if (!known.includes(key)) delete parsed[key];
+    }
+  }
   try {
-    validateProtocolEvent(parsed, false);
+    validateProtocolEvent(parsed);
   } catch (e) {
-    throw new EventDecodeError((e as Error).message);
+    if (!(e instanceof Violation)) throw e;
+    throw new EventDecodeError(`invalid protocol event: ${e.message}`, e);
   }
   const event = parsed as Record<string, JsonValue>;
   const trace = isObject(event.trace) ? (event.trace as Record<string, JsonValue>) : undefined;
@@ -532,6 +564,8 @@ export function decodeProtocolEvent(text: string): DecodedEvent {
       if (typeof error.hint === "string") decoded.hint = error.hint;
       return decoded;
     }
+    case "data":
+      return { kind: "data", data: event.data, trace };
     case "progress":
       return { kind: "progress", progress: event.progress, trace };
     case "log":
@@ -547,76 +581,62 @@ export function decodeProtocolEvent(text: string): DecodedEvent {
 // ═══════════════════════════════════════════
 
 /**
- * Which fields a redaction pass scrubs. The default is `All`.
- *
- * The policy selects a *scope* inside a structured value. A command line
- * (`redactArgv`) and a bare URL string (`redactUrlSecrets`) have no
- * result/trace split to scope to, so on those two paths `TraceOnly` redacts in
- * full like `All`, and only `Off` turns redaction off.
+ * The structural route to a node of a value: a string is an object key, `null`
+ * is an array element. The empty route is the whole value.
  */
-export enum RedactionPolicy {
-  All = "All",
-  TraceOnly = "TraceOnly",
-  Off = "Off",
-}
+export type ValuePath = readonly (string | null)[];
 
 /**
- * Whether a policy redacts an input that carries no scope of its own — a
- * command line or a single URL string, as opposed to a JSON value with a
- * `trace` object to narrow to.
- *
- * `TraceOnly` narrows *where* redaction applies within a value; it does not
- * weaken redaction. A standalone argv or URL has no non-`trace` half to leave
- * alone — and both are diagnostic material by construction, the very thing
- * `TraceOnly` scrubs — so `TraceOnly` redacts them in full, exactly like `All`.
- * Only `Off`, the caller explicitly asking for raw output, disables redaction,
- * and it does so on all three paths alike.
+ * How a structured value is redacted. Redaction has no off switch; data whose
+ * names are not this program's own is a foreign region (`foreignAt`).
  */
-function redactsUnscopedInput(policy: RedactionPolicy | undefined): boolean {
-  return policy !== RedactionPolicy.Off;
-}
-
-export enum PlainStyle {
-  Readable = "Readable",
-  Raw = "Raw",
-}
-
-export type OutputOptions = {
-  /** Redaction policy. Omitted means default full redaction. */
-  redaction?: {
-    /** Optional scoped policy. Omitted means default full redaction. */
-    policy?: RedactionPolicy;
-    /**
-     * Field names to treat as secrets in addition to _secret suffixes.
-     * Matching is exact field-name equality at any nesting level.
-     */
-    secretNames?: readonly string[];
-    /**
-     * Exact legacy field names whose string leaves receive URL-aware
-     * redaction in addition to _url/_URL fields.
-     */
-    urlNames?: readonly string[];
-    /** Exact structured field names to reveal; URL parameters and argv stay redacted. */
-    revealNames?: readonly string[];
-  };
-  /** Rendering style for plain (logfmt) output only. Omitted means readable.
-   * JSON and YAML are structure-preserving and ignore this setting. */
-  style?: PlainStyle;
+export type Redactor = {
+  /**
+   * Field names to treat as secrets in addition to _secret suffixes.
+   * Matching is exact field-name equality at any nesting level.
+   */
+  secretNames?: readonly string[];
+  /**
+   * Exact legacy field names whose string leaves receive URL-aware
+   * redaction in addition to _url/_URL fields.
+   */
+  urlNames?: readonly string[];
+  /**
+   * Routes to the secret fields to reveal: the ones a caller asked to be handed.
+   * A route starts at the root of the value being redacted, which for an event
+   * is the event itself.
+   *
+   * The exception belongs to that place, not to the name: the same name anywhere
+   * else stays masked. What the field holds is redacted by its own names, and a
+   * secret field above it still masks it unless that one is revealed too. A
+   * route that leads nowhere reveals nothing. Argv and bare-URL helpers never
+   * use this.
+   */
+  revealAt?: readonly ValuePath[];
+  /**
+   * Routes to foreign regions: data carried here, whose names were chosen
+   * elsewhere and declare nothing under this convention — the rows of a query,
+   * a schema's own definitions, another program's document.
+   *
+   * Names inside a region are not read, so nothing below it is redacted. Names
+   * on the route to it, its own key included, are this value's and keep their
+   * meaning: a secret one masks the whole region, and a URL one scrubs its
+   * strings.
+   *
+   * A route that leads nowhere marks nothing. Argv and bare-URL helpers have
+   * no structure for a route to select, so this does not apply to them.
+   */
+  foreignAt?: readonly ValuePath[];
 };
-
-/** Convenience: build OutputOptions scoped to a RedactionPolicy. */
-export function outputOptionsForPolicy(policy: RedactionPolicy): OutputOptions {
-  return { redaction: { policy } };
-}
 
 /**
  * Format as single-line JSON. Secrets redacted, original keys, raw values.
  * Internal: called by `render` in cli.ts, which is the single public render
  * entry point. Not re-exported from index.ts.
  */
-export function formatJsonValue(value: unknown, options: OutputOptions = {}): string {
+export function formatJsonValue(value: unknown, redactor: Redactor = {}): string {
   const unwrapped = value instanceof Event ? (value.toJSON() as JsonValue) : value;
-  return canonicalJsonString(redactedValue(unwrapped, options.redaction ?? {}));
+  return canonicalJsonString(redactedValue(unwrapped, redactor));
 }
 
 /**
@@ -640,99 +660,87 @@ const NUMBER_STRINGIFIERS = [
 
 /**
  * Format as multi-line YAML. Structure-preserving: like JSON, original keys,
- * scalar types, and numeric semantics are kept after redaction; secrets are
- * still redacted. `options.style` is ignored — YAML output does not vary by
- * PlainStyle.
+ * scalar types, and numeric semantics are kept after redaction.
  * Internal: called by `render` in cli.ts, which is the single public render
  * entry point. Not re-exported from index.ts.
  */
-export function formatYamlValue(value: unknown, options: OutputOptions = {}): string {
+export function formatYamlValue(value: unknown, redactor: Redactor = {}): string {
   const unwrapped = value instanceof Event ? (value.toJSON() as JsonValue) : value;
-  const redacted = redactedValue(unwrapped, options.redaction ?? {});
+  const redacted = redactedValue(unwrapped, redactor);
   const lines = ["---"];
   renderYamlRaw(redacted, 0, lines);
   return lines.join("\n");
 }
 
 /**
- * Format as single-line logfmt. Keys stripped, values formatted, secrets redacted.
+ * Format as one line: the redacted JSON flattened into `path=value` pairs, or
+ * the compact JSON alone when the root is not a nonempty object.
  * Internal: called by `render` in cli.ts, which is the single public render
  * entry point. Not re-exported from index.ts.
  */
-export function formatPlainValue(value: unknown, options: OutputOptions = {}): string {
+export function formatPlainValue(value: unknown, redactor: Redactor = {}): string {
   const unwrapped = value instanceof Event ? (value.toJSON() as JsonValue) : value;
-  const redacted = redactedValue(unwrapped, options.redaction ?? {});
-  if (!isObject(redacted)) {
-    return escapePlainControls(plainScalar(redacted));
-  }
   const pairs: [string, string][] = [];
-  if (options.style === PlainStyle.Raw) {
-    collectPlainPairsRaw(redacted, "", pairs);
-  } else {
-    collectPlainPairs(redacted, "", pairs);
-  }
-  if (pairs.length === 0) {
-    return "{}";
-  }
+  collectPlainPairs(redactedValue(unwrapped, redactor), "", pairs);
   pairs.sort(([a], [b]) => jcsCompare(a, b));
-  return pairs
-    .map(([k, v]) => `${quoteLogfmtKey(k)}=${quoteLogfmtValue(v)}`)
-    .join(" ");
+  return pairs.map(([path, leaf]) => (path ? `${path}=${leaf}` : leaf)).join(" ");
 }
 
 // ═══════════════════════════════════════════
 // Public API: Redaction & Utility
 // ═══════════════════════════════════════════
 
-/** Return a JSON-safe copy with redaction options applied (default: full _secret redaction). */
-export function redactedValue(
-  value: unknown,
-  options?: {
-    policy?: RedactionPolicy;
-    secretNames?: readonly string[];
-    urlNames?: readonly string[];
-    /** Exact structured field names to reveal; URL parameters and argv stay redacted. */
-    revealNames?: readonly string[];
-  },
-): JsonValue {
-  const v = sanitizeForJson(value);
-  applyRedactionOptions(v, options ?? {});
-  return v;
+/** Return a JSON-safe copy redacted by `redactor` (default: by suffixes alone). */
+export function redactedValue(value: unknown, redactor: Redactor = {}): JsonValue {
+  return redactedValueAt([], value, redactor);
 }
 
-/** Redact a selected value in context. Strings are fields and null is an array level. */
-export function redactedValueAt(
-  path: readonly (string | null)[],
-  value: unknown,
-  options?: RedactionOpts,
-): JsonValue {
-  const prefix = path.slice(0, MAX_DEPTH);
-  let root = value;
-  for (const step of [...prefix].reverse()) root = step === null ? [root] : { [step]: root };
-  let shown = redactedValue(root, options);
-  for (const step of prefix) {
-    if (step === null && Array.isArray(shown)) shown = shown[0];
-    else if (step !== null && shown !== null && typeof shown === "object" && !Array.isArray(shown)) shown = shown[step];
-    else return shown;
+/**
+ * Redact `value` as the node found at `path` inside a larger value: the result
+ * is what that node looks like in `redactedValue` of the whole.
+ *
+ * Taking a node out of its document drops the names above it, and those names
+ * are what redaction reads, so `path` carries them back: a secret key on it
+ * masks the node whole (a secret field which is itself `null` stays `null`), a
+ * URL key scrubs every string the node holds, and `foreignAt` routes are read
+ * from the document's root.
+ */
+export function redactedValueAt(path: ValuePath, value: unknown, redactor: Redactor = {}): JsonValue {
+  let walk = Walk.root(redactor);
+  for (let index = 0; index < path.length; index++) {
+    if (walk.isTooDeep()) break;
+    const step = path[index];
+    if (walk.masks(step)) {
+      // The null exemption belongs to the secret field itself. A node below
+      // one was inside a value the whole render hides.
+      return index + 1 === path.length && value === null ? null : REDACTED_MARKER;
+    }
+    walk = walk.child(step);
   }
-  return shown;
+  return walk.redact(sanitizeForJson(value, new WeakSet(), path.length));
 }
 
-/** Whether the structural path has a concealed field within the policy's scope. */
-export function isSecretPath(path: readonly (string | null)[], options: RedactionOpts = {}): boolean {
-  if (options.policy === RedactionPolicy.Off) return false;
-  if (options.policy === RedactionPolicy.TraceOnly) {
-    if (path[0] !== "trace") return false;
-  }
-  const context = contextFromOptions(options);
-  return path.some((step) => step !== null && isSecretKey(step, context.secretNames) && !context.revealNames.has(step));
+/**
+ * Whether the node at `path` is secret by name: some object key on the route,
+ * outside any foreign region, is secret and not revealed. This is the gate for
+ * a caller about to print the raw node. A URL field on the route does not
+ * count; `redactedValueAt` answers that from the value.
+ */
+export function isSecretPath(path: ValuePath, redactor: Redactor = {}): boolean {
+  let walk = Walk.root(redactor);
+  return path.some((step) => {
+    const masked = walk.masks(step);
+    walk = walk.child(step);
+    return masked;
+  });
 }
 
 /**
  * Redact secret components of a single URL string.
  *
  * A query parameter is redacted iff its (form-decoded) name ends in
- * _secret/_SECRET or matches an exact entry in secretNames. A fragment written
+ * _secret in any name style, or matches an exact entry in secretNames. A
+ * fragment written
  * in the same `k=v&k=v` shape — how an OAuth implicit-flow response carries its
  * token — is redacted by that same rule; any other fragment passes through
  * byte-for-byte. The userinfo password (scheme://user:pass@host) is always
@@ -740,16 +748,12 @@ export function isSecretPath(path: readonly (string | null)[], options: Redactio
  * every other byte is preserved. A string that is not a single,
  * whitespace-free, scheme-prefixed URL (including a URL embedded in surrounding
  * prose) is returned unchanged.
- *
- * A URL is unscoped input: `RedactionPolicy.Off` returns it unchanged, every
- * other policy redacts it in full.
  */
 export function redactUrlSecrets(
   url: string,
-  options?: { secretNames?: readonly string[]; policy?: RedactionPolicy },
+  redactor: Redactor = {},
 ): string {
-  if (!redactsUnscopedInput(options?.policy)) return url;
-  const redacted = redactUrlInStr(url, secretNameSet(options ?? {}));
+  const redacted = redactUrlInStr(url, secretNameSet(redactor));
   return redacted ?? url;
 }
 
@@ -761,25 +765,29 @@ export function redactUrlSecrets(
  */
 export function redactUrlsInText(
   text: string,
-  options?: { secretNames?: readonly string[]; policy?: RedactionPolicy },
+  redactor: Redactor = {},
 ): string {
-  if (!redactsUnscopedInput(options?.policy)) return text;
-  return redactUrlsInTextWithContext(text, contextFromOptions(options ?? {}));
+  return redactUrlsInTextWithContext(text, contextFromRedactor(redactor));
 }
 
 /**
- * Redact secret values out of a command line.
+ * Redact a command line by the names of its long flags, as the fields of the
+ * same names are redacted.
  *
- * A long flag whose name is secret by AFDATA naming (`--api-key-secret`, or an
- * exact `secretNames` entry) has its value replaced by `***`, in both
- * `--flag=value` and `--flag value` spellings. Everything else is preserved
- * byte-for-byte.
+ * The value of a secret flag (`--api-key-secret`, or an exact `secretNames`
+ * entry) is replaced by `***`. The value of a URL flag (`--proxy-url`, or an
+ * exact `urlNames` entry) is scrubbed as a URL field is. Both hold for
+ * `--flag=value` and `--flag value`. Everything else is preserved byte-for-byte.
  *
  * Free text is deliberately never scanned: a bare `api_key_secret=sk-live`
  * positional, or a secret-looking token after a non-secret flag, is left alone.
  * AFDATA decides sensitivity from the *field name*, and argv is no exception —
- * rename the flag rather than pattern-matching values. A flag with no value
- * (end of argv, or followed by another flag) is likewise left inspectable.
+ * rename the flag rather than pattern-matching values.
+ *
+ * The token after a secret flag is masked whatever it looks like: a command
+ * line does not say whether the flag took a value, and a secret may begin with
+ * a dash. After a URL flag, a token that starts with `--` is read as the next
+ * flag, because no URL starts that way.
  *
  * Only long (`--`) flags are recognized, matching the convention's
  * long-flags-only rule.
@@ -787,51 +795,60 @@ export function redactUrlsInText(
  * Intended for CLIs that record their own invocation — startup diagnostics,
  * audit trails, crash reports — where writing argv verbatim would put a
  * credential in the log.
- *
- * A command line is unscoped input: `RedactionPolicy.Off` returns `args`
- * unchanged, every other policy redacts in full.
  */
 export function redactArgv(
   args: readonly string[],
-  options?: { secretNames?: readonly string[]; policy?: RedactionPolicy },
+  redactor: Redactor = {},
 ): string[] {
-  if (!redactsUnscopedInput(options?.policy)) return [...args];
-  const secretNames = secretNameSet(options ?? {});
+  const context = contextFromRedactor(redactor);
   const out: string[] = [];
-  let redactNext = false;
+  // What the flag before this token says of its value.
+  let valueOf: Protection | null = null;
   for (const arg of args) {
-    if (redactNext) {
-      redactNext = false;
-      if (!arg.startsWith("--")) {
-        out.push(REDACTED_MARKER);
+    const previous = valueOf;
+    valueOf = null;
+    const flag = arg.startsWith("--") ? arg.slice(2) : null;
+    if (previous === "secret") {
+      // The token may itself be a protected flag, when the one before it took no
+      // value; the token after it is then a value too.
+      if (flag !== null) valueOf = protectedFlag(flag, context);
+      out.push(REDACTED_MARKER);
+    } else if (flag !== null) {
+      const equals = flag.indexOf("=");
+      if (equals < 0) {
+        valueOf = protectedFlag(flag, context);
+        out.push(arg);
         continue;
       }
-    }
-    if (arg.startsWith("--")) {
-      const rest = arg.slice(2);
-      const equals = rest.indexOf("=");
-      if (equals >= 0) {
-        const name = rest.slice(0, equals);
-        if (isSecretFlagName(name, secretNames)) {
-          out.push(`--${name}=${REDACTED_MARKER}`);
-          continue;
-        }
-      } else if (isSecretFlagName(rest, secretNames)) {
-        redactNext = true;
+      const name = flag.slice(0, equals);
+      const protection = protectedFlag(name, context);
+      if (protection === "secret") {
+        out.push(`--${name}=${REDACTED_MARKER}`);
+      } else if (protection === "url") {
+        out.push(`--${name}=${redactUrlFieldValue(flag.slice(equals + 1), context.secretNames)}`);
+      } else {
+        out.push(arg);
       }
+    } else {
+      out.push(previous === "url" ? redactUrlFieldValue(arg, context.secretNames) : arg);
     }
-    out.push(arg);
   }
   return out;
 }
 
+/** How the value under a name is protected: hidden whole, or scrubbed as a URL. */
+type Protection = "secret" | "url";
+
 /**
- * Whether a long flag's name is secret, normalizing the kebab-case flag
- * spelling to the snake_case field spelling the convention is defined in.
+ * What a long flag's name says of its value, in its kebab-case spelling or the
+ * snake_case field spelling the convention is defined in.
  */
-function isSecretFlagName(flagName: string, secretNames: ReadonlySet<string>): boolean {
-  const normalized = flagName.replace(/-/gu, "_");
-  return isSecretKey(normalized, secretNames) || isSecretKey(flagName, secretNames);
+function protectedFlag(name: string, context: RedactionContext): Protection | null {
+  const field = name.replace(/-/gu, "_");
+  if (isSecretKey(field, context.secretNames) || isSecretKey(name, context.secretNames)) {
+    return "secret";
+  }
+  return isUrlKey(field, context) || isUrlKey(name, context) ? "url" : null;
 }
 
 /**
@@ -840,7 +857,7 @@ function isSecretFlagName(flagName: string, secretNames: ReadonlySet<string>): b
  * are intentionally out of scope.
  */
 export function normalizeUtcOffset(value: string): string | null {
-  const s = value.trim();
+  const s = trimAscii(value);
   if (s.toLowerCase() === "utc" || s.toLowerCase() === "z") return "UTC";
   if (!s || (s[0] !== "+" && s[0] !== "-")) return null;
   const parsed = parseUtcOffsetBody(s.slice(1));
@@ -970,147 +987,136 @@ function isLeapYear(year: number): boolean {
 // Secret Redaction
 // ═══════════════════════════════════════════
 
-/**
- * The scalar every redacted span, value, and subtree is replaced with. Also the
- * signal plain rendering reads to tell a hidden field from a live one.
- */
+/** The scalar every redacted span, value, and subtree is replaced with. */
 const REDACTED_MARKER = "***";
-
-/**
- * True when a field already carries the redaction marker, i.e. redaction ran
- * over it and hid the value.
- */
-function isRedacted(value: JsonValue): boolean {
-  return value === REDACTED_MARKER;
-}
-
-/** Internal shape shared by the inlined redaction option parameters. */
-type RedactionOpts = {
-  policy?: RedactionPolicy;
-  secretNames?: readonly string[];
-  urlNames?: readonly string[];
-  revealNames?: readonly string[];
-};
 
 type RedactionContext = {
   secretNames: ReadonlySet<string>;
   urlNames: ReadonlySet<string>;
-  revealNames: ReadonlySet<string>;
 };
 
-const DEFAULT_CONTEXT: RedactionContext = {
-  secretNames: new Set<string>(),
-  urlNames: new Set<string>(),
-  revealNames: new Set<string>(),
-};
-
-function secretNameSet(redactionOptions: RedactionOpts): ReadonlySet<string> {
-  return new Set(redactionOptions.secretNames ?? []);
+function secretNameSet(redactor: Redactor): ReadonlySet<string> {
+  return new Set(redactor.secretNames ?? []);
 }
 
-function contextFromOptions(redactionOptions: RedactionOpts): RedactionContext {
+function contextFromRedactor(redactor: Redactor): RedactionContext {
   return {
-    secretNames: secretNameSet(redactionOptions),
-    urlNames: new Set(redactionOptions.urlNames ?? []),
-    revealNames: new Set(redactionOptions.revealNames ?? []),
+    secretNames: secretNameSet(redactor),
+    urlNames: new Set(redactor.urlNames ?? []),
   };
 }
 
-function keyHasSecretSuffix(key: string): boolean {
-  return key.endsWith("_secret") || key.endsWith("_SECRET");
-}
-
-function keyHasUrlSuffix(key: string): boolean {
-  return key.endsWith("_url") || key.endsWith("_URL");
-}
-
 function isSecretKey(key: string, secretNames: ReadonlySet<string>): boolean {
-  return keyHasSecretSuffix(key) || secretNames.has(key);
+  return classify(key) === "_secret" || secretNames.has(key);
 }
 
 function isUrlKey(key: string, context: RedactionContext): boolean {
-  return keyHasUrlSuffix(key) || context.urlNames.has(key);
+  return classify(key) === "_url" || context.urlNames.has(key);
 }
 
 const MAX_DEPTH = 256;
 const MAX_DEPTH_MARKER = "<afdata:max-depth>";
 
-function redactSecrets(value: JsonValue, context: RedactionContext = DEFAULT_CONTEXT, depth = 0): void {
-  if (depth >= MAX_DEPTH) return;
-  if (isObject(value)) {
-    for (const k of Object.keys(value)) {
-      const v = value[k];
-      if (isSecretKey(k, context.secretNames) && !context.revealNames.has(k)) {
-        // A null secret is an absent secret. Masking it would manufacture the
-        // appearance of a configured credential — readers cannot tell
-        // "***"-because-set from "***"-because-null. Redaction hides a value
-        // that exists; it does not invent one.
-        if (v !== null) {
-          value[k] = REDACTED_MARKER;
-        }
-      } else if (isUrlKey(k, context)) {
-        value[k] = redactUrlValue(v, context, depth + 1);
-      } else {
-        value[k] = depth + 1 >= MAX_DEPTH ? MAX_DEPTH_MARKER : (redactSecrets(v, context, depth + 1), v);
-      }
-    }
-  } else if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      if (depth + 1 >= MAX_DEPTH) value[i] = MAX_DEPTH_MARKER;
-      else redactSecrets(value[i], context, depth + 1);
-    }
+/**
+ * What is left, at one node, of each marked route that agrees with the steps
+ * taken to get there.
+ */
+class Routes {
+  constructor(private readonly ahead: readonly ValuePath[]) {}
+
+  /** Whether a route ends at the node itself. */
+  startHere(): boolean {
+    return this.ahead.some((route) => route.length === 0);
+  }
+
+  /** Whether a route ends at the member `key`. */
+  endAt(key: string): boolean {
+    return this.ahead.some((route) => route.length === 1 && route[0] === key);
+  }
+
+  /** The routes ahead of an object member, or (`null`) of an array element. */
+  enter(step: string | null): Routes {
+    return new Routes(
+      this.ahead.filter((route) => route.length > 0 && route[0] === step).map((route) => route.slice(1)),
+    );
   }
 }
 
-function redactUrlValue(value: JsonValue, context: RedactionContext, depth: number): JsonValue {
-  if (depth >= MAX_DEPTH) return MAX_DEPTH_MARKER;
-  if (typeof value === "string") {
-    return redactUrlFieldValue(value, context.secretNames);
+/**
+ * The structured walk standing at one node, with everything the names above it
+ * decided. Redacting a whole value and judging a node by its route are the
+ * same walk, so the two cannot disagree.
+ */
+class Walk {
+  private constructor(
+    private readonly context: RedactionContext,
+    private readonly regions: Routes,
+    private readonly reveal: Routes,
+    private readonly depth: number,
+    /** Below a URL field: strings are scrubbed. */
+    private readonly inUrl: boolean,
+    /** In a foreign region: names are not read. */
+    private readonly foreign: boolean,
+  ) {}
+
+  static root(redactor: Redactor): Walk {
+    const regions = new Routes(redactor.foreignAt ?? []);
+    return new Walk(contextFromRedactor(redactor), regions, new Routes(redactor.revealAt ?? []), 0, false, regions.startHere());
   }
-  if (Array.isArray(value)) {
-    for (let index = 0; index < value.length; index++) {
-      value[index] = redactUrlValue(value[index], context, depth + 1);
+
+  private masksKey(key: string): boolean {
+    return !this.foreign && isSecretKey(key, this.context.secretNames) && !this.reveal.endAt(key);
+  }
+
+  masks(step: string | null): boolean {
+    return step !== null && this.masksKey(step);
+  }
+
+  child(step: string | null): Walk {
+    const regions = this.regions.enter(step);
+    return new Walk(
+      this.context,
+      regions,
+      this.reveal.enter(step),
+      this.depth + 1,
+      this.inUrl || (!this.foreign && step !== null && isUrlKey(step, this.context)),
+      this.foreign || regions.startHere(),
+    );
+  }
+
+  /** Whether nothing at or below this node can change. */
+  private isSettled(): boolean {
+    return this.foreign && !this.inUrl;
+  }
+
+  isTooDeep(): boolean {
+    return this.depth >= MAX_DEPTH && !this.isSettled();
+  }
+
+  /** Redact a sanitized copy, in place where it is a container. */
+  redact(value: JsonValue): JsonValue {
+    if (this.isSettled()) return value;
+    if (this.isTooDeep()) return MAX_DEPTH_MARKER;
+    if (isObject(value)) {
+      for (const key of Object.keys(value)) {
+        const item = value[key];
+        if (!this.masksKey(key)) {
+          value[key] = this.child(key).redact(item);
+        } else if (item !== null) {
+          // A null secret is an absent secret. Masking it would manufacture the
+          // appearance of a configured credential — readers cannot tell
+          // "***"-because-set from "***"-because-null. Redaction hides a value
+          // that exists; it does not invent one.
+          value[key] = REDACTED_MARKER;
+        }
+      }
+    } else if (Array.isArray(value)) {
+      const element = this.child(null);
+      for (let i = 0; i < value.length; i++) value[i] = element.redact(value[i]);
+    } else if (typeof value === "string" && this.inUrl) {
+      return redactUrlFieldValue(value, this.context.secretNames);
     }
     return value;
-  }
-  if (isObject(value)) {
-    for (const key of Object.keys(value)) {
-      const item = value[key];
-      if (isSecretKey(key, context.secretNames) && !context.revealNames.has(key)) {
-        if (item !== null) value[key] = REDACTED_MARKER;
-      } else {
-        value[key] = redactUrlValue(item, context, depth + 1);
-      }
-    }
-  }
-  return value;
-}
-
-function applyRedactionOptions(value: JsonValue, redactionOptions: RedactionOpts): void {
-  applyRedactionPolicyWithContext(value, redactionOptions.policy, contextFromOptions(redactionOptions));
-}
-
-function applyRedactionPolicyWithContext(
-  value: JsonValue,
-  redactionPolicy: RedactionPolicy | undefined,
-  context: RedactionContext,
-): void {
-  switch (redactionPolicy) {
-    case RedactionPolicy.TraceOnly:
-      if (isObject(value) && value.trace !== undefined) {
-        if (isSecretKey("trace", context.secretNames) && !context.revealNames.has("trace")) {
-          if (value.trace !== null) value.trace = REDACTED_MARKER;
-        } else {
-          redactSecrets(value.trace, context);
-        }
-      }
-      break;
-    case RedactionPolicy.Off:
-      break;
-    default:
-      // undefined or RedactionPolicy.All = full redaction (default).
-      redactSecrets(value, context);
-      break;
   }
 }
 
@@ -1342,17 +1348,34 @@ function isTrailingTextUrlPunctuation(character: string): boolean {
   return ".,;!)]}，。；！）》】".includes(character);
 }
 
+/**
+ * Redact the value of a URL field. Whitespace around it is no part of the URL:
+ * it is set aside and written back as it was, unless the URL inside cannot be
+ * read, when the whole value is replaced.
+ */
 function redactUrlFieldValue(s: string, secretNames: ReadonlySet<string>): string {
   let start = 0;
   let end = s.length;
   while (start < end && isSpanTerminatorWhitespace(s.charCodeAt(start))) start += 1;
   while (end > start && isSpanTerminatorWhitespace(s.charCodeAt(end - 1))) end -= 1;
-  const trimmed = s.slice(start, end);
-  if ([...trimmed].some(c => isSpanTerminatorWhitespace(c.charCodeAt(0)))) return REDACTED_MARKER;
-  const redacted = redactUrlInStr(trimmed, secretNames);
-  if (redacted !== null) return redacted;
-  if (trimmed.includes("@") || trimmed.includes("://")) return REDACTED_MARKER;
-  return redactReferenceTail(trimmed, secretNames, 0);
+  const url = s.slice(start, end);
+  const redacted = redactBareUrlField(url, secretNames);
+  if (redacted === url) return s;
+  if (redacted === REDACTED_MARKER) return REDACTED_MARKER;
+  return `${s.slice(0, start)}${redacted}${s.slice(end)}`;
+}
+
+/** `redactUrlFieldValue` of a value with no surrounding whitespace. */
+function redactBareUrlField(url: string, secretNames: ReadonlySet<string>): string {
+  if ([...url].some(c => isSpanTerminatorWhitespace(c.charCodeAt(0)))) return REDACTED_MARKER;
+  const absolute = redactUrlInStr(url, secretNames);
+  if (absolute !== null) return absolute;
+  // A `mailto` URL names an address, so its '@' is no credential sigil. A ':'
+  // or "//" before the parameters makes it something else than an address.
+  const address = /^mailto:([^?#]*)/i.exec(url)?.[1];
+  const isAddress = address !== undefined && !address.includes(":") && !address.includes("//");
+  if (!isAddress && (url.includes("@") || url.includes("://"))) return REDACTED_MARKER;
+  return redactReferenceTail(url, secretNames, 0);
 }
 
 /**
@@ -1414,8 +1437,11 @@ function hasNonNumericPort(authority: string): boolean {
 /** Form-decode a query-parameter name or value: '+' → space, then percent-decode. */
 function formDecode(rawKey: string): string {
   // URLSearchParams keeps malformed escapes literal and replaces invalid
-  // UTF-8, while still decoding valid escapes elsewhere in the value.
-  return new URLSearchParams(`value=${rawKey.replace(/&/g, "%26")}`).get("value") ?? "";
+  // UTF-8, while still decoding valid escapes elsewhere in the value. Where a
+  // value holds both kinds, Node cuts its non-ASCII characters down to one byte
+  // each, so they go in escaped.
+  const ascii = unicodeScalarText(rawKey).replace(/[&\u0080-\u{10ffff}]+/gu, encodeURIComponent);
+  return new URLSearchParams(`value=${ascii}`).get("value") ?? "";
 }
 
 /**
@@ -1455,427 +1481,22 @@ function isAsciiAlphanumeric(c: number): boolean {
 }
 
 // ═══════════════════════════════════════════
-// Suffix Processing
-// ═══════════════════════════════════════════
-
-function stripSuffixCI(key: string, suffixLower: string): string | null {
-  if (key.endsWith(suffixLower)) return key.slice(0, -suffixLower.length);
-  const suffixUpper = suffixLower.toUpperCase();
-  if (key.endsWith(suffixUpper)) return key.slice(0, -suffixUpper.length);
-  return null;
-}
-
-function tryStripGenericCents(key: string): [string, string] | null {
-  const code = extractCurrencyCode(key);
-  if (code === null) return null;
-  const suffixLen = code.length + "_cents".length + 1; // _{code}_cents
-  const stripped = key.slice(0, -suffixLen);
-  if (!stripped) return null;
-  return [stripped, code];
-}
-
-function tryStripGenericMicro(key: string): [string, string] | null {
-  const code = extractCurrencyCodeMicro(key);
-  if (code === null) return null;
-  const suffixLen = code.length + "_micro".length + 1; // _{code}_micro
-  const stripped = key.slice(0, -suffixLen);
-  if (!stripped) return null;
-  return [stripped, code];
-}
-
-/**
- * The exact digits of an integer-valued number or decimal integer string, of
- * any magnitude. Bitcoin amounts and `_epoch_ns` only append a unit or divide,
- * so unlike money suffixes they are not bounded by i64: an integer literal
- * keeps its digits, and a float counts when its value is an integer below 1e21
- * (the canonical number form's integer range). A numeric -0 is zero.
- */
-function decimalIntText(value: JsonValue): string | null {
-  if (typeof value === "string") return /^-?\d+$/.test(value) ? value : null;
-  if (typeof value === "bigint") return value.toString();
-  let literal: string;
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) return null;
-    literal = value.toString();
-  } else if (isLosslessNumber(value)) {
-    literal = value.toString();
-  } else {
-    return null;
-  }
-  const integer = /[.eE]/.test(literal) ? integralFloatText(literal) : literal;
-  if (integer === null) return null;
-  return integer === "-0" ? "0" : integer;
-}
-
-const MIN_I64 = -9_223_372_036_854_775_808n;
-const MAX_I64 = 9_223_372_036_854_775_807n;
-
-const MAX_U64 = 18_446_744_073_709_551_615n;
-
-// An integer literal stays exact; a decoded integral float (`3.0`) counts as
-// an integer like any other.
-function integerValue(value: JsonValue): bigint | null {
-  if (typeof value === "bigint") return value;
-  if (typeof value === "number") {
-    // Read through the shortest spelling, the text the canonical number form
-    // prints, so 2**60 counts as 1152921504606847000 exactly as a decoded
-    // literal of that spelling does in every SDK; BigInt(value) would give
-    // ...846976 and disagree with Rust.
-    if (!Number.isFinite(value)) return null;
-    const literal = value.toString();
-    const integer = /[.eE]/.test(literal) ? integralFloatText(literal) : literal;
-    return integer !== null ? BigInt(integer) : null;
-  }
-  if (isLosslessNumber(value)) {
-    const literal = value.toString();
-    if (/^-?\d+$/.test(literal)) return BigInt(literal);
-    const integer = integralFloatText(literal);
-    return integer !== null ? BigInt(integer) : null;
-  }
-  return null;
-}
-
-function signedI64(value: JsonValue): bigint | null {
-  const integer = integerValue(value);
-  return integer !== null && integer >= MIN_I64 && integer <= MAX_I64 ? integer : null;
-}
-
-function unsignedU64(value: JsonValue): bigint | null {
-  const integer = integerValue(value);
-  return integer !== null && integer >= 0n && integer <= MAX_U64 ? integer : null;
-}
-
-function formatCents(value: bigint, symbol: string): string {
-  const sign = value < 0n ? "-" : "";
-  const magnitude = value < 0n ? -value : value;
-  return `${sign}${symbol}${magnitude / 100n}.${String(magnitude % 100n).padStart(2, "0")}`;
-}
-
-function epochNsToMs(value: JsonValue): number | null {
-  const text = decimalIntText(value);
-  if (text === null) return null;
-  try {
-    const ns = BigInt(text);
-    const divisor = 1_000_000n;
-    let ms = ns / divisor;
-    if (ns < 0n && ns % divisor !== 0n) ms -= 1n;
-    const asNumber = Number(ms);
-    if (!Number.isSafeInteger(asNumber)) return null;
-    return asNumber;
-  } catch {
-    return null;
-  }
-}
-
-function isNum(value: JsonValue): value is number {
-  return typeof value === "number";
-}
-
-function tryProcessField(key: string, value: JsonValue): [string, string] | null {
-  let stripped: string | null;
-
-  // Appending a unit does no arithmetic and must retain decoded digits.
-  const isNumber = isNum(value) || isLosslessNumber(value);
-
-  // Group 1: compound timestamp suffixes
-  stripped = stripSuffixCI(key, "_epoch_ms");
-  if (stripped !== null) {
-    const integer = signedI64(value);
-    if (integer !== null) { const formatted = formatRfc3339Ms(Number(integer)); if (formatted !== null) return [stripped, formatted]; }
-    return null;
-  }
-  stripped = stripSuffixCI(key, "_epoch_s");
-  if (stripped !== null) {
-    const integer = signedI64(value);
-    if (integer !== null) { const formatted = formatRfc3339Ms(Number(integer) * 1000); if (formatted !== null) return [stripped, formatted]; }
-    return null;
-  }
-  stripped = stripSuffixCI(key, "_epoch_ns");
-  if (stripped !== null) {
-    const ms = epochNsToMs(value);
-    if (ms !== null) { const formatted = formatRfc3339Ms(ms); if (formatted !== null) return [stripped, formatted]; }
-    return null;
-  }
-
-  // Group 2: compound currency suffixes
-  stripped = stripSuffixCI(key, "_usd_cents");
-  if (stripped !== null) {
-    const integer = signedI64(value);
-    if (integer !== null) return [stripped, formatCents(integer, "$")];
-    return null;
-  }
-  stripped = stripSuffixCI(key, "_eur_cents");
-  if (stripped !== null) {
-    const integer = signedI64(value);
-    if (integer !== null) return [stripped, formatCents(integer, "\u20ac")];
-    return null;
-  }
-  const gc = tryStripGenericCents(key);
-  if (gc !== null) {
-    const [gcStripped, code] = gc;
-    const integer = signedI64(value);
-    if (integer !== null) {
-      const sign = integer < 0n ? "-" : "";
-      const magnitude = integer < 0n ? -integer : integer;
-      return [gcStripped, `${sign}${magnitude / 100n}.${String(magnitude % 100n).padStart(2, "0")} ${code.toUpperCase()}`];
-    }
-    return null;
-  }
-  const gm = tryStripGenericMicro(key);
-  if (gm !== null) {
-    const [gmStripped, code] = gm;
-    const integer = signedI64(value);
-    if (integer !== null) {
-      const sign = integer < 0n ? "-" : "";
-      const magnitude = integer < 0n ? -integer : integer;
-      return [gmStripped, `${sign}${magnitude / 1_000_000n}.${String(magnitude % 1_000_000n).padStart(6, "0")} ${code.toUpperCase()}`];
-    }
-    return null;
-  }
-
-  // Group 3: multi-char suffixes
-  stripped = stripSuffixCI(key, "_rfc3339");
-  if (stripped !== null) {
-    if (typeof value === "string") return [stripped, value];
-    return null;
-  }
-  stripped = stripSuffixCI(key, "_minutes");
-  if (stripped !== null) {
-    if (isNumber) return [stripped, `${plainScalar(value)} minutes`];
-    return null;
-  }
-  stripped = stripSuffixCI(key, "_hours");
-  if (stripped !== null) {
-    if (isNumber) return [stripped, `${plainScalar(value)} hours`];
-    return null;
-  }
-  stripped = stripSuffixCI(key, "_days");
-  if (stripped !== null) {
-    if (isNumber) return [stripped, `${plainScalar(value)} days`];
-    return null;
-  }
-
-  // Group 4: single-unit suffixes
-  stripped = stripSuffixCI(key, "_msats");
-  if (stripped !== null) {
-    const text = decimalIntText(value);
-    if (text !== null) return [stripped, `${text}msats`];
-    return null;
-  }
-  stripped = stripSuffixCI(key, "_sats");
-  if (stripped !== null) {
-    const text = decimalIntText(value);
-    if (text !== null) return [stripped, `${text}sats`];
-    return null;
-  }
-  stripped = stripSuffixCI(key, "_bytes");
-  if (stripped !== null) {
-    const bytes = unsignedU64(value);
-    if (bytes !== null) return [stripped, formatBytesHuman(Number(bytes))];
-    return null;
-  }
-  stripped = stripSuffixCI(key, "_percent");
-  if (stripped !== null) {
-    if (isNumber) return [stripped, `${plainScalar(value)}%`];
-    return null;
-  }
-  // Group 5: short suffixes (last to avoid false positives)
-  stripped = stripSuffixCI(key, "_jpy");
-  if (stripped !== null) {
-    const integer = signedI64(value);
-    if (integer !== null) {
-      const sign = integer < 0n ? "-" : "";
-      const magnitude = integer < 0n ? -integer : integer;
-      return [stripped, `${sign}\u00a5${formatWithCommas(magnitude)}`];
-    }
-    return null;
-  }
-  stripped = stripSuffixCI(key, "_ns");
-  if (stripped !== null) {
-    if (isNumber) return [stripped, `${plainScalar(value)}ns`];
-    return null;
-  }
-  stripped = stripSuffixCI(key, "_us");
-  if (stripped !== null) {
-    if (isNumber) return [stripped, `${plainScalar(value)}\u03bcs`];
-    return null;
-  }
-  stripped = stripSuffixCI(key, "_ms");
-  if (stripped !== null) {
-    const fv = formatMsValue(value);
-    if (fv !== null) return [stripped, fv];
-    return null;
-  }
-  stripped = stripSuffixCI(key, "_s");
-  if (stripped !== null) {
-    if (isNumber) return [stripped, `${plainScalar(value)}s`];
-    return null;
-  }
-
-  return null;
-}
-
-type ProcessedField = {
-  key: string;
-  value: JsonValue;
-  formatted: string | null;
-};
-
-function processObjectFields(obj: { [key: string]: JsonValue }): ProcessedField[] {
-  const entries: { stripped: string; original: string; value: JsonValue; formatted: string | null }[] = [];
-  for (const [k, v] of Object.entries(obj)) {
-    const secretStripped = stripSuffixCI(k, "_secret");
-    if (secretStripped !== null) {
-      // Dropping `_secret` is the readable half of an actual redaction: the
-      // marker has done its job once the value reads `***`. When the value was
-      // *not* redacted — policy `Off`, or a field outside `trace` under
-      // `TraceOnly` — the suffix is the only thing telling a downstream reader
-      // that `api_key_secret=sk-live-xxx` is a credential, so it stays.
-      const displayKey = isRedacted(v) ? secretStripped : k;
-      entries.push({ stripped: displayKey, original: k, value: v, formatted: null });
-      continue;
-    }
-    const result = tryProcessField(k, v);
-    if (result !== null) {
-      entries.push({ stripped: result[0], original: k, value: v, formatted: result[1] });
-    } else {
-      entries.push({ stripped: k, original: k, value: v, formatted: null });
-    }
-  }
-
-  // Detect collisions
-  const counts = new Map<string, number>();
-  for (const e of entries) {
-    counts.set(e.stripped, (counts.get(e.stripped) ?? 0) + 1);
-  }
-
-  // Resolve collisions: revert both key and formatted value
-  const result: ProcessedField[] = entries.map((e) => {
-    if ((counts.get(e.stripped) ?? 0) > 1 && e.original !== e.stripped) {
-      return { key: e.original, value: e.value, formatted: null };
-    }
-    return { key: e.stripped, value: e.value, formatted: e.formatted };
-  });
-
-  // Sort by display key (JCS order)
-  result.sort((a, b) => jcsCompare(a.key, b.key));
-  return result;
-}
-
-// ═══════════════════════════════════════════
-// Formatting Helpers
-// ═══════════════════════════════════════════
-
-function formatMsAsSeconds(ms: number): string {
-  const formatted = toFixedHalfEven(ms / 1000, 3);
-  const trimmed = formatted.replace(/0+$/, "");
-  if (trimmed.endsWith(".")) return trimmed + "0s";
-  return trimmed + "s";
-}
-
-function formatMsValue(value: JsonValue): string | null {
-  const numeric = isLosslessNumber(value) ? Number(value.toString()) : value;
-  if (!isNum(numeric) || !Number.isFinite(numeric)) return null;
-  if (Math.abs(numeric) >= 1000) return formatMsAsSeconds(numeric);
-  return `${plainScalar(value)}ms`;
-}
-
-const MIN_RFC3339_MS = -62135596800000;
-const MAX_RFC3339_MS = 253402300799999;
-
-function formatRfc3339Ms(ms: number): string | null {
-  if (ms < MIN_RFC3339_MS || ms > MAX_RFC3339_MS) return null;
-  const d = new Date(ms);
-  if (Number.isNaN(d.getTime())) return null;
-  return d.toISOString().replace(/(\.\d{3})\d*Z$/, "$1Z");
-}
-
-/**
- * Format `x` with `digits` decimals the way printf `%.Nf` does in Rust, Go and
- * Python: round the double's exact binary value, half to even.
- *
- * `Number.toFixed` already rounds the exact value, but breaks a true tie
- * (1.0625 at 3 places) away from zero and switches to exponent form from
- * 1e21. So take the exact expansion — 100 places covers every double this
- * can tie on — and round the decimal string here. An epsilon test on
- * `x * 10 ** digits` is not a substitute: it calls near-ties ties.
- */
-function toFixedHalfEven(x: number, digits: number): string {
-  const negative = x < 0;
-  const a = Math.abs(x);
-  // Every double from 1e21 up is an integer, which BigInt spells exactly.
-  const exact = a >= 1e21 ? `${BigInt(a)}.${"0".repeat(100)}` : a.toFixed(100);
-  const [whole, fraction] = exact.split(".");
-  const next = fraction.charCodeAt(digits) - 48;
-  let units = BigInt(whole + fraction.slice(0, digits));
-  const tieBroken = /[1-9]/.test(fraction.slice(digits + 1)) || units % 2n === 1n;
-  if (next > 5 || (next === 5 && tieBroken)) units += 1n;
-  const text = units.toString().padStart(digits + 1, "0");
-  const point = text.length - digits;
-  const body = digits === 0 ? text : `${text.slice(0, point)}.${text.slice(point)}`;
-  return negative ? `-${body}` : body;
-}
-
-function formatBytesHuman(bytes: number): string {
-  const KiB = 1024;
-  const MiB = KiB * 1024;
-  const GiB = MiB * 1024;
-  const TiB = GiB * 1024;
-  const b = bytes;
-  if (b >= TiB) return `${toFixedHalfEven(b / TiB, 1)}TiB`;
-  if (b >= GiB) return `${toFixedHalfEven(b / GiB, 1)}GiB`;
-  if (b >= MiB) return `${toFixedHalfEven(b / MiB, 1)}MiB`;
-  if (b >= KiB) return `${toFixedHalfEven(b / KiB, 1)}KiB`;
-  return `${bytes}B`;
-}
-
-function formatWithCommas(n: bigint): string {
-  const s = String(n);
-  const result: string[] = [];
-  for (let i = 0; i < s.length; i++) {
-    if (i > 0 && (s.length - i) % 3 === 0) result.push(",");
-    result.push(s[i]);
-  }
-  return result.join("");
-}
-
-/** Extract currency code from _{code}_cents / _{CODE}_CENTS suffix. */
-function extractCurrencyCode(key: string): string | null {
-  let withoutCents: string;
-  if (key.endsWith("_cents")) withoutCents = key.slice(0, -6);
-  else if (key.endsWith("_CENTS")) withoutCents = key.slice(0, -6);
-  else return null;
-  return extractCurrencyCodeFromStem(withoutCents);
-}
-
-/** Extract currency code from _{code}_micro / _{CODE}_MICRO suffix. */
-function extractCurrencyCodeMicro(key: string): string | null {
-  let withoutMicro: string;
-  if (key.endsWith("_micro")) withoutMicro = key.slice(0, -6);
-  else if (key.endsWith("_MICRO")) withoutMicro = key.slice(0, -6);
-  else return null;
-  return extractCurrencyCodeFromStem(withoutMicro);
-}
-
-function extractCurrencyCodeFromStem(stem: string): string | null {
-  const idx = stem.lastIndexOf("_");
-  if (idx < 0) return null;
-  const code = stem.slice(idx + 1);
-  if (!/^[A-Za-z]{3,4}$/.test(code)) return null;
-  return code;
-}
-
-// ═══════════════════════════════════════════
 // YAML Rendering
 // ═══════════════════════════════════════════
 
 function renderYamlRaw(value: JsonValue, indent: number, lines: string[]): void {
   const prefix = "  ".repeat(indent);
   if (isObject(value)) {
+    if (Object.keys(value).length === 0) {
+      lines.push(`${prefix}{}`);
+    }
     for (const key of sortedObjectKeys(value)) {
       renderYamlFieldRaw(prefix, key, value[key], indent, lines);
     }
   } else if (Array.isArray(value)) {
+    if (value.length === 0) {
+      lines.push(`${prefix}[]`);
+    }
     renderYamlArrayRaw(value, indent, lines);
   } else {
     lines.push(`${prefix}${yamlScalar(value)}`);
@@ -1954,8 +1575,13 @@ function isAmbiguousYamlKey(key: string): boolean {
     return true;
   }
   return ["inf", "infinity", "nan"].includes(key.replace(/^[+-]/, "").toLowerCase())
-    || /^[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?$/.test(key);
+    || /^[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?$/.test(key)
+    || /^(?:0x[0-9a-fA-F]+|0o[0-7]+)$/.test(key);
 }
+
+// ═══════════════════════════════════════════
+// Numbers
+// ═══════════════════════════════════════════
 
 /**
  * Render a number's literal canonically for YAML/plain: a float literal whose
@@ -2054,86 +1680,29 @@ function yamlScalar(value: JsonValue): string {
   // Decoded number: its exact digits, in the same canonical form a native
   // number gets.
   if (isLosslessNumber(value)) return formatNumberLiteral(value.toString());
-  return `"${escapeYamlStr(embeddedJson(value))}"`;
+  return `"${escapeYamlStr(compactJson(value))}"`;
 }
-
 
 // ═══════════════════════════════════════════
-// Plain Rendering (logfmt)
+// Plain Rendering
 // ═══════════════════════════════════════════
 
-function collectPlainPairs(value: JsonValue, prefix: string, pairs: [string, string][]): void {
-  if (!isObject(value)) return;
-  for (const pf of processObjectFields(value)) {
-    const fullKey = prefix ? `${prefix}.${pf.key}` : pf.key;
-    if (pf.formatted !== null) {
-      pairs.push([fullKey, pf.formatted]);
-    } else if (isObject(pf.value)) {
-      if (Object.keys(pf.value).length === 0) pairs.push([fullKey, "{}"]);
-      else collectPlainPairs(pf.value, fullKey, pairs);
-    } else if (Array.isArray(pf.value)) {
-      pairs.push([fullKey, pf.value.length === 0 ? "[]" : pf.value.map((i) => plainScalar(i)).join(",")]);
-    } else if (pf.value === null) {
-      pairs.push([fullKey, ""]);
-    } else {
-      pairs.push([fullKey, plainScalar(pf.value)]);
+/** Flatten nonempty objects into `[path, compact JSON]`; all else is a leaf. */
+function collectPlainPairs(value: JsonValue, path: string, pairs: [string, string][]): void {
+  if (isObject(value) && Object.keys(value).length > 0) {
+    for (const [key, child] of Object.entries(value)) {
+      const segment = plainSegment(key);
+      collectPlainPairs(child, path ? `${path}.${segment}` : segment, pairs);
     }
+  } else {
+    pairs.push([path, compactJson(value)]);
   }
 }
 
-function collectPlainPairsRaw(value: JsonValue, prefix: string, pairs: [string, string][]): void {
-  if (!isObject(value)) return;
-  for (const key of sortedObjectKeys(value)) {
-    const v = value[key];
-    const fullKey = prefix ? `${prefix}.${key}` : key;
-    if (isObject(v)) {
-      if (Object.keys(v).length === 0) pairs.push([fullKey, "{}"]);
-      else collectPlainPairsRaw(v, fullKey, pairs);
-    } else if (Array.isArray(v)) {
-      pairs.push([fullKey, v.length === 0 ? "[]" : v.map((i) => plainScalarRaw(i)).join(",")]);
-    } else if (v === null) {
-      pairs.push([fullKey, ""]);
-    } else {
-      pairs.push([fullKey, plainScalar(v)]);
-    }
-  }
+// Quoting any other key keeps `{"a.b":1}` and `{"a":{"b":1}}` distinct.
+function plainSegment(key: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
 }
-
-function plainScalar(value: JsonValue): string {
-  if (typeof value === "string") return value;
-  if (value === null) return "null";
-  if (typeof value === "boolean") return value.toString();
-  if (typeof value === "number") return numberText(value);
-  if (typeof value === "bigint") return value.toString();
-  // Decoded number: its exact digits (Plain is documented lossy only for
-  // arithmetic-derived formatting), in the same canonical form a native
-  // number gets.
-  if (isLosslessNumber(value)) return formatNumberLiteral(value.toString());
-  return embeddedJson(value);
-}
-
-function plainScalarRaw(value: JsonValue): string {
-  if (isObject(value) || Array.isArray(value)) {
-    return embeddedJson(value);
-  }
-  return plainScalar(value);
-}
-
-function escapePlainControls(value: string): string {
-  return value.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g,
-    (c) => "\\u{" + c.charCodeAt(0).toString(16).padStart(4, "0") + "}");
-}
-
-function quoteLogfmtValue(value: string): string {
-  if (!/[ \x00-\x1f\x7f-\x9f\u00a0\u2028\u2029="\\]/.test(value)) return value;
-  const escaped = escapePlainControls(value.replace(/\\/g, "\\\\").replace(/"/g, '\\"'));
-  return '"' + escaped + '"';
-}
-
-function quoteLogfmtKey(key: string): string {
-  return /^[A-Za-z0-9_.-]+$/.test(key) ? key : quoteLogfmtValue(key);
-}
-
 
 // ═══════════════════════════════════════════
 // Utilities
@@ -2151,6 +1720,8 @@ function unicodeScalarText(value: string): string {
     ?? value.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "\ufffd");
 }
 
+// The depth bound is for stack safety: it is about native values, not names, so
+// no foreign region lifts it.
 function sanitizeForJson(value: unknown, stack = new WeakSet<object>(), depth = 0): JsonValue {
   if (depth >= MAX_DEPTH) return MAX_DEPTH_MARKER;
   if (value === null) return null;
@@ -2247,20 +1818,21 @@ function sortedObjectKeys(obj: { [key: string]: JsonValue }): string[] {
 }
 
 /**
- * A container nested inside a Plain array (or in a YAML scalar position) is
- * written as compact JSON with sorted keys. Its number leaves take the
- * canonical number form, the same text the value prints as a scalar, so a
- * nested `1.0` reads `1` and a decoded `1e5` reads `100000` in every SDK
- * rather than in each runtime's own JSON spelling.
+ * Compact JSON with sorted keys and every number in the canonical form, so a
+ * `1.0` reads `1` and a decoded `1e5` reads `100000` in every SDK rather than
+ * in each runtime's own JSON spelling.
  */
-function embeddedJson(value: JsonValue): string {
-  if (Array.isArray(value)) return `[${value.map(embeddedJson).join(",")}]`;
+function compactJson(value: JsonValue): string {
+  if (Array.isArray(value)) return `[${value.map(compactJson).join(",")}]`;
   if (isObject(value)) {
-    const members = sortedObjectKeys(value).map((key) => `${JSON.stringify(key)}:${embeddedJson(value[key])}`);
+    const members = sortedObjectKeys(value).map((key) => `${JSON.stringify(key)}:${compactJson(value[key])}`);
     return `{${members.join(",")}}`;
   }
   if (typeof value === "string") return JSON.stringify(value);
-  return plainScalar(value);
+  if (typeof value === "number") return numberText(value);
+  if (isLosslessNumber(value)) return formatNumberLiteral(value.toString());
+  // null, booleans and bigints.
+  return String(value);
 }
 
 function jcsCompare(a: string, b: string): number {

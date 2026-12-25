@@ -75,10 +75,11 @@ directory.
 
 Set `AFDATA_BIN` to an alternate executable path when necessary. Event helpers
 use `AFDATA_OUTPUT` (`json` by default) and `AFDATA_OUTPUT_TO` (`split` by
-default).
+default). Set in the environment, they apply to the script you start and not to
+the scripts it starts in turn.
 
 After loading, `AFDATA_BASH_API_VERSION` contains the integer API version of
-the helper surface (currently `3`). A script that depends on a pinned helper
+the helper surface (currently `5`). A script that depends on a pinned helper
 contract can check this value immediately after sourcing; incompatible helper
 changes increment it. `afdata_cli` is the public escape hatch for invoking the
 selected `AFDATA_BIN` without duplicating its path lookup.
@@ -98,19 +99,103 @@ afdata_args_parse "$@"
 
 Declarations assign directly to their named Bash variables. Flags become
 `true` or `false`; options and positional arguments are strings; trailing
-arguments are preserved byte-for-byte in `AFDATA_ARGS_REST`. Both
-`--config value` and `--config=value` work, and `--` ends option parsing.
-An option or flag may be supplied once: a repeat (`--tag a --tag b`,
+arguments are preserved in `AFDATA_ARGS_REST`. Both `--config value` and
+`--config=value` work, and `--` ends option parsing. A value that begins with
+`-` and is not a number needs the `=` form: `--title=--draft`.
+
+The declarations form a `cli-spec-v2` registry, and `afdata_args_parse` hands it
+to `afdata cli resolve` together with the arguments. A script therefore follows
+the same rules, reports the same errors, and prints the same help as any CLI
+compiled from a registry. Nothing is assigned until the whole command line is
+legal, and every argument must be valid UTF-8.
+
+An option or flag may be supplied once: a repeat (`--config a --config b`,
 `--dry-run --dry-run`, a second `--output`) emits `cli_duplicate_argument` and
-exits `2`, as the CLI does.
+exits `2`, as the CLI does. An option that takes several values says so:
+
+```bash
+afdata_args_enum channel --channel CHANNEL "Release channel" stable stable beta
+afdata_args_list tags --tag TAG "Tag to publish"
+```
+
+`afdata_args_enum VAR FLAG NAME DESC DEFAULT VALUE...` accepts only the listed
+values and shows them in help; any other is `cli_invalid_argument_value`. An
+empty `DEFAULT` means none, and `VAR` is then empty when the option is omitted.
+`afdata_args_list VAR FLAG NAME DESC [TYPE]` makes `VAR` an array holding one element
+for each time the option is given, in order. `TYPE` is `string`, the default,
+`integer` or `number`. It has no default value. Expand it as
+`${tags[@]+"${tags[@]}"}`: before Bash 4.4, `set -u` refuses a plain
+`"${tags[@]}"` when the array is empty.
+
+`afdata_args_integer` and `afdata_args_number` take the arguments of
+`afdata_args_option` and accept only a number, so the script never checks one
+itself. A flag's name is a declaration, as a field's is: `--timeout-ms` declared
+with `afdata_args_option` is refused, because `_ms` is a number. The integers are
+those every JSON reader keeps exact, ±(2^53−1); a larger one, such as an
+`_epoch_ns`, is a decimal string, so declare it with `afdata_args_option`.
+
+```bash
+afdata_args_integer jobs --jobs N "Parallel jobs" 4
+afdata_args_number timeout_ms --timeout-ms MS "Deadline" 5000
+```
+
+`afdata_args_required VAR...` makes options declared before it mandatory, so the
+script never checks for an empty value. A list then needs at least one value, and
+a source any one of its channels. An option with a default cannot be required.
+For trailing arguments, name `AFDATA_ARGS_REST`: at least one is then needed.
+
+```bash
+afdata_args_option target --target NAME "Where to deploy"
+afdata_args_required target
+```
+
+`afdata_args_nonempty VAR...` refuses an empty string for text arguments
+declared before it: options, lists, positionals, and trailing arguments by the
+name `AFDATA_ARGS_REST`. `--target "$dir"` with an
+unset `dir` arrives as one, and required alone accepts it. Use it for every
+path. An optional argument that is not given is still empty.
+
+```bash
+afdata_args_option out_dir --out-dir DIR "Where to write" build
+afdata_args_nonempty out_dir
+```
+
+### Values that should not be typed
+
+Everything on a command line is visible to `ps` and kept in shell history.
+`afdata_args_source` offers other ways to pass one value, each as its own option:
+
+```bash
+afdata_args_source token --token-secret TOKEN "API token" env file prompt
+```
+
+| Channel | Option | Value |
+| --- | --- | --- |
+| `argv` | `--token-secret VALUE` | the value itself |
+| `env` | `--token-secret-env VAR` | an environment variable |
+| `file` | `--token-secret-file PATH` | a whole file, verbatim; `-` is stdin |
+| `fd` | `--token-secret-fd N` | an inherited descriptor, 3 or above |
+| `prompt` | `--token-secret-prompt` | asked for on the terminal without echo; only for a `_secret` flag |
+
+`token` holds the value itself after `afdata_args_parse`, whichever option was
+used, and is empty when none was. A caller may use at most one of them. Leave out `argv`
+for a credential. The value is read once the whole command line is legal; an
+unset variable exits `1` with `value_source_unreadable`, an unreadable file with
+`file_io_failed`. The name holds the value to its suffix whichever way it came:
+text for `--wait-ms-env` exits `2`, as it does for `--wait-ms`. So do two
+options that name stdin or the same descriptor, which can be read only once. The bytes are
+kept as they are, trailing newline included, so write a secret file with
+`printf %s`. In Git Bash, give `PATH` as `C:/…`.
 
 `afdata_args_positional VAR NAME DESC [required|optional]` defaults to
-`required`; an optional positional is shown as `[NAME]` in help, is the empty
+`required`; an optional positional is shown as `[<NAME>]` in help, is the empty
 string when omitted, and no required positional may follow it. The optional
 `DEFAULT` of `afdata_args_option` is the variable's initial value and is listed
-in the `defaults:` line of `--help`, as the CLI lists its own defaults. Declared
+in the `defaults:` line of `--help`, except under a `_url` name, where it may
+hold a credential. A `_secret` option cannot have one: the script would carry the
+secret, and `afdata_args_parse` exits `1` with `cli_spec_invalid`. Declared
 positionals fill first; every further positional lands in `AFDATA_ARGS_REST`,
-shown in help as `[NAME ...]`. Put the rest after `--` when it may begin with
+shown in help as `[<NAME>...]`. Put the rest after `--` when it may begin with
 `-`, so it is not read as an option.
 Application variable names may not start with the reserved `_afdata_`,
 `_AFDATA_`, or `AFDATA_` prefixes.
@@ -118,24 +203,69 @@ Application variable names may not start with the reserved `_afdata_`,
 Every parser automatically supports:
 
 - `--help`
+- `--docs`, the same interface as a Markdown reference
 - `--output json|yaml|plain`
 - `--output-to split|stdout|stderr`
 
-Only long kebab-case application flags are accepted. `--help` prints
-plain-text usage and must stand alone: combined with `--output`, `--output-to`,
-or any other argument it is a usage error. Help exits with status `0`;
-malformed arguments emit a `cli_error` event (or `cli_duplicate_argument` for a
-repeat) and exit with status `2`.
-The selected `AFDATA_OUTPUT` and `AFDATA_OUTPUT_TO` values are exported so a
-child Bash script using this authoring kit keeps the same event format and
-routing.
+Only long kebab-case application flags are accepted. `--help` prints plain text;
+`--help --output json` returns the help-v3 event. Help takes no other argument
+and exits with status `0`. Malformed arguments exit with status `2` after one
+strict JSON error event on stderr, whatever `AFDATA_OUTPUT` and
+`AFDATA_OUTPUT_TO` say. Its code names the failure: `cli_unknown_argument`,
+`cli_missing_argument_value`, `cli_duplicate_argument`,
+`cli_unexpected_positional`, or `cli_unregistered_combination` when a required
+argument is missing. A script has no version, so it may declare `--version` as
+an option of its own. `cli_error` is left for misuse of the kit's own functions.
+The selected format and destination are this script's own. A script it starts
+with `afdata_call` takes them over; one started any other way writes as if it
+were run on its own, so capturing its output with `$(...)` gives the same bytes
+whatever this script was told.
+
+### Subcommands and exclusive shapes
+
+The declarations above describe one command whose options combine freely. A
+script with subcommands, or with options that only some calls may combine, keeps
+a complete `cli-spec-v2` registry in a file and loads it instead:
+
+```bash
+afdata_args_registry "$script_dir/tool.cli.json"
+afdata_args_parse "$@"
+
+case "$AFDATA_ARGS_ACTION" in
+  test_named) run_suites ${suite[@]+"${suite[@]}"} ;;
+  test_all) run_all "$jobs" ;;
+esac
+```
+
+`afdata_args_registry FILE` replaces `afdata_args_begin` and every declaration;
+adding one afterwards is a usage error. `afdata_args_parse` then sets
+`AFDATA_ARGS_ACTION` to the `action_id` of the shape that matched, and one
+variable for each argument of its command, named by the argument's id:
+
+| Argument | Variable |
+| --- | --- |
+| flag | `true` or `false` |
+| `repeatable` | an array, empty when not given |
+| `source` | the value itself, under the operand's id |
+| any other | a string: the default, or empty, when not given |
+
+An argument of the command that the matched shape does not take is `false` or
+empty, whatever default it declares. Arguments of other commands are not set at
+all. `AFDATA_ARGS_ORDER` lists
+the id of each argument typed, in order, for a script that has to pair repeated
+groups. A shape whose `output` is `raw` behaves as after
+`afdata_args_raw_output`. An inherited `AFDATA_OUTPUT` or `AFDATA_OUTPUT_TO`
+replaces the registry's default in every shape that offers it. The registry may
+not declare `file_sinks`, and its fields are in the
+[specification](../spec/agent-first-data.md); check it with
+`afdata validate tool.cli.json --contract cli-spec`.
 
 ## Scripts whose stdout is a bare value
 
 Some scripts exist to be captured: they print one path or token for a caller's
 `$(...)`. Such a script must not let `--output-to stdout`, or an inherited
 `AFDATA_OUTPUT_TO=stdout`, mix its events into the captured value. This is the
-Bash counterpart of the CLI's raw commands (`value`, `guard`), which write a
+Bash counterpart of the CLI's raw commands (`value`, `file guard`), which write a
 bare value and reject `--output` and `--output-to`.
 
 Declare it with `afdata_args_raw_output`, between `afdata_args_begin` and
@@ -154,9 +284,9 @@ printf '%s' "/opt/tools/${name}"
 ```
 
 With the declaration the parser rejects `--output` and `--output-to`
-(`cli_error`, exit `2`), every event the kit emits goes to stderr whatever
-`AFDATA_OUTPUT_TO` the parent exported, and `afdata_result` is a function usage
-error (status `2`) because the script writes its value itself. Errors still
+(exit `2`), every event the kit emits goes to stderr whatever
+`AFDATA_OUTPUT_TO` the script was given, and `afdata_result` and `afdata_data`
+are function usage errors (status `2`) because the script writes its value itself. Errors still
 reach stderr with the usual exit status.
 
 The caller captures it directly. Do not route it through `afdata_call`, which
@@ -200,13 +330,12 @@ To build the JSON a config file or `afdata_result --json` needs, use
 `afdata paths`, `keys` and `values` print one entry per line, which is
 convenient until a key or value contains a newline, which JSON permits. The line
 form cannot frame such data, so it refuses: `paths` or `keys` on a name with a
-newline exits 1 with `document_unframeable_name`, and `values` on a multiline
-value exits 1 with `document_multiline_value`. Use `--null` or `afdata_into` for
-data you do not control.
+newline, and `values` on a multiline value, exit 1 with `document_unframeable`.
+Use `--nul` or `afdata_into` for data you do not control.
 
 `afdata_into ARRAY_NAME VERB ARGS...` reads the entries into a Bash array with
 NUL framing, so every entry survives intact and an empty entry stays an empty
-element. `VERB` is `values`, `keys` or `paths`; `--null` is added for you:
+element. `VERB` is `values`, `keys` or `paths`; `--nul` is added for you:
 
 ```bash
 afdata_into names values config.json '' --each /names --missing-ok
@@ -220,88 +349,179 @@ Call it as a plain command, not inside `$(...)`, so afdata's exit status reaches
 the helper returns, it never exits. `ARRAY_NAME` must be a plain variable name.
 It works on Bash 3.2 (no `mapfile`, no namerefs) by reading through a temporary
 file that is removed before it returns. It reads scalar arrays and object keys
-or child paths; for arrays of objects, read each column with `values --each`.
+or child paths. For an array of objects, `values FILE PATH... --each PARENT`
+writes one record per child, its values in the order the paths were given, so
+one loop reads them with one `read` per path:
 
-When you would rather not fill an array, use `--null` yourself; NUL is the one
+```bash
+afdata_mktemp tmp
+afdata_cli values config.json /name /email --each /items --default-text '' > "$tmp"
+while IFS= read -r name && IFS= read -r email; do
+  afdata_log info "${name} <${email}>"
+done < "$tmp"
+```
+
+When you would rather not fill an array, use `--nul` yourself; NUL is the one
 byte a key or value cannot contain:
 
 ```bash
 afdata_mktemp tmp
-afdata_cli paths config.json --null > "$tmp"
+afdata_cli paths config.json --nul > "$tmp"
 while IFS= read -r -d "" path; do
   afdata_log info "found ${path}"
 done < "$tmp"
 ```
 
-Use `--null` whenever the output is consumed by a program rather than read by a
+Use `--nul` whenever the output is consumed by a program rather than read by a
 person. `keys` and `values` take the same flag.
 
 The event helpers are thin wrappers around `afdata emit`:
 
 ```bash
 afdata_log info "Starting build"       # log event, stderr under split routing
+afdata_progress "Compiling" --field done_files --json=3  # progress event, stderr
+afdata_data --json '{"id":7}'          # one piece of the output, stdout
 afdata_result "Build complete"         # result event, stdout
 afdata_result --json '{"duration_ms":12,"count":3}'  # typed, redacted result
 afdata_error build_failed "Build failed" "Inspect the compiler output"
 ```
+
+A script whose output is a sequence emits each piece with `afdata_data` and ends
+with one `afdata_result`. Use it for what the caller needs, and
+`afdata_progress` for what it could do without. Output that fits in one event is
+a single `afdata_result`.
 
 Log levels are `debug`, `info`, `warn`, and `error`. Event messages, error
 codes, and supplied hints must be nonempty. `afdata_args_begin` checks
 inherited `AFDATA_OUTPUT` and `AFDATA_OUTPUT_TO` and reports invalid values
 as JSON on stderr with the script's usage.
 
+`afdata_log`, `afdata_progress` and `afdata_error` take more payload members
+after their own arguments. Each is a `--field NAME` and one typed value, spelled
+as `afdata object` spells them:
+
+```bash
+afdata_log info "Copied files" --field target_path --text="$dir" --field files --json="$n"
+afdata_error copy_failed "Copy failed" --field target_path --text="$dir"
+```
+
+A field keeps its name and type, where a value written into the message has to
+be parsed back out. Join a value from a variable with `=`: after a space, one
+that starts with `-` is refused, because it could be an option.
+
+`afdata_data` and `afdata_result` take a message or one typed value in any of
+those spellings: `--text`, `--json`, `--text-file`, `--json-file`, `--text-fd`,
+`--json-fd`, `--text-env` or `--json-env`. Give a message that comes from a variable as `--text="$message"`,
+so that none is taken for an option.
+
+Every event helper passes the other options of `afdata emit` on: `--trace` with a
+JSON object of execution context, `--timestamp-now`, and the naming options
+`--secret-name`, `--url-name` and `--foreign-at`:
+
+```bash
+afdata_result --json-file "$rows_file" --foreign-at /rows --trace '{"duration_ms":12}'
+afdata_log info "Copied files" --timestamp-now
+```
 
 `afdata_error` returns status `1`. AFDATA deliberately does not scan free-form
 messages for secrets, so never interpolate a secret into a message. Keep
-sensitive values in `_secret`-named structured data or out of output entirely.
+sensitive values in a `_secret`-named field, which is masked, or out of output entirely.
 
 The equivalent CLI commands are available without sourcing the library:
 
 ```bash
 afdata emit log info "Starting build"
+afdata emit progress "Compiling" --field done_files --json 3 --field total_files --json 10
+afdata emit data --json '{"id":7}'
 afdata emit result "Build complete"
-afdata emit result --json '{"duration_ms":12,"count":3}'
+afdata emit result --json '{"count":3}' --trace '{"duration_ms":12}'
 afdata emit error build_failed "Build failed" --hint "Inspect compiler output"
 ```
 
 ## Portable path segments
 
-`afdata_slug_generate TEXT` writes the generated `_slug` segment as raw text
-on stdout. `afdata_slug_validate VALUE` checks a stored value and succeeds
-silently. Both report failures through the CLI's structured error stream.
-Use exclusive directory creation so a collision fails at the point of creation.
+The kit adds no functions here either. `afdata_cli slug generate` writes the
+generated `_slug` segment as raw text on stdout, and `afdata_cli slug validate`
+checks a stored value. Put `--` before a value that comes from a variable, so
+one that begins with `-` is not read as an option. Use exclusive directory
+creation so a collision fails at the point of creation.
 
 ```bash
-directory_slug="$(afdata_slug_generate 'Café Notes')"
+directory_slug="$(afdata_cli slug generate -- "$title")"
 mkdir -- "$root/$directory_slug"
 ```
 
-## Destructive operands
+## Changing files
 
-`afdata_remove [--quiet] TYPE VALUE [--under ROOT]` removes a path, but only after
-`afdata guard` has approved it. `TYPE` and `--under` are forwarded to the guard
-untouched, so the call reads as the guard it wraps:
+The kit adds no functions here. `afdata file` and `afdata text` are commands, so
+a script and a one-off command write the same thing. In a script, call them
+through `afdata_cli`, and send the result to `/dev/null` when only the failure
+matters:
 
 ```bash
-afdata_remove tmp_path "$work_dir"
-afdata_remove path "$out_dir/$name" --under "$out_dir"
+afdata_cli file remove "$work_dir" --under-tmp >/dev/null
+afdata_cli file remove "$out_dir/$name" --under "$out_dir" >/dev/null
+afdata_cli file copy "$built" "$out_dir/$name" --under "$out_dir" >/dev/null
+afdata_cli text replace "$file" --old "$old" --new "$new" >/dev/null
 ```
 
-It exists because the inline spelling cannot be made to fail. In an argument
-position a command substitution's exit status is discarded, and `rm -f` is
-defined to exit 0 when its operand names nothing, so
-`afdata guard tmp_path "$dir"` substituted into the operand of `rm -rf --` leaves the target untouched — the
-guard working — while the script continues as though the cleanup had happened.
-As a command, `afdata_remove` returns the guard's own status, so `errexit`
-stops on a rejection. Removing a path that does not exist succeeds, matching
-`rm -rf`, so repeated cleanup stays idempotent. In an `EXIT` trap that cleans
-several paths, `errexit` makes the first rejection abort the trap and the later
-paths are never reached; append `|| :` per call when every path must be tried.
+A failure keeps its error on stderr and its exit status, so `errexit` stops the
+script. `>/dev/null 2>&1` silences both and keeps the status.
 
-`--quiet` silences the guard's rejection event while keeping its exit status.
+| Command | Meaning |
+| --- | --- |
+| `file copy SRC DST` | Copy a file or a whole directory to exactly `DST` |
+| `file rename SRC DST` | Rename to exactly `DST`, on the same volume |
+| `file remove PATH` | Delete it. Nothing there is success, with `changed: false` |
+| `file trash PATH` | Move it to the trash, or refuse. It never deletes instead |
+| `text find FILE --text TEXT` | Count literal text; `--count N` asserts the count |
+| `text replace FILE --old TEXT --new TEXT` | Replace literal text that occurs exactly once, or `--count N` times |
+
+`DST` is the final path, never a directory to put something into, and its parent
+must exist. An existing `DST` is refused; `--replace` allows replacing one
+regular file and keeps that file's permissions. Links and special files are not
+followed or replaced.
+
+A count that is not the one expected is `text_count_mismatch`, and the file is
+unchanged.
+
+Each file or directory appears at `DST` complete or not at all, and `text
+replace` installs the whole new file in one step. Nothing is locked: when
+somebody else edits the same file meanwhile, the last writer wins. Several
+commands are not one change; a failure leaves the earlier ones done. Prepare a
+directory beside its final place and `file rename` it when it must appear at
+once.
+
+`--under ROOT` requires every location that changes to be inside `ROOT`: both
+ends of `rename`, and only `DST` of `copy`. `--under .` is the current
+directory, and `--under-tmp` the system temp area.
+
+In an `EXIT` trap that cleans several paths, `errexit` makes the first refusal
+abort the trap and the later paths are never reached; append `|| :` per command
+when every path must be tried.
+
+Which of `remove` and `trash` to use is a decision made in the source, not
+guessed at runtime. Build output and `mktemp` scratch are removed, because
+trashing every run's scratch fills a person's trash with things nobody will
+restore. A person's own files go to the trash, where the system owns expiry and
+restore. When an entry cannot be made reversible, `file trash` fails with
+`trash_unavailable` and touches nothing: no trash on the host, a network
+location, a volume whose trash is switched off, or an entry too large for it.
+`trash_not_reversible` says the entry is gone and cannot be restored, and
+`trash_incomplete` says the run stopped somewhere unknown, so look before
+retrying.
+
+For a command that is not here, `file guard PATH` runs the same checks and
+prints the resolved path. Assign it first. Inside another command's argument its
+exit status is lost, and `rm -f` succeeds on an operand that names nothing:
+
+```bash
+target="$(afdata_cli file guard "$out_dir/$name" --under "$out_dir")"
+tar -xf "$archive" -C "$target"
+```
 
 `afdata_mktemp [-d] VAR` creates a temporary file (directory with `-d`) under
-`$TMPDIR`, checks it with `guard tmp_path`, stores the path in `VAR`, and removes
+`$TMPDIR`, checks it with `file guard --under-tmp`, stores the path in `VAR`, and removes
 it when the shell exits. A `$TMPDIR` outside the platform temp area is reported
 as `tmpdir_outside_platform_temp` and nothing is left behind. The cleanup is
 chained onto an `EXIT` trap the caller already set, which runs first and must
@@ -324,37 +544,13 @@ afdata_try out '&1' status some-command --flag
 The command runs in a subshell, so a function's variable assignments do not
 reach the caller.
 
-`afdata_trash TYPE VALUE [--under ROOT]` has the same shape but moves the entry
-to the platform's trash instead of deleting it. Which of the two to use is a
-decision made in the source, not guessed at runtime: build output and `mktemp`
-scratch belong to `afdata_remove`, because trashing every run's scratch fills a
-person's trash with things nobody will restore; a person's own files belong to
-`afdata_trash`, where the system owns expiry and restore.
-
-```bash
-afdata_trash path "$document" --under "$library"
-```
-
-It never falls back to deleting. When the entry cannot be made reversible it
-fails with `trash_unavailable` and touches nothing — no trash on the host, or a
-target on a network location, on a volume whose trash is switched off, or one
-too large for the trash to hold. Work that must proceed there wanted
-`afdata_remove` and should say so. Two rarer codes mean something else:
-`trash_not_reversible` says the entry is gone and cannot be restored, and
-`trash_incomplete` says the run stopped somewhere unknown, so the target's state
-has to be checked. Neither is a retry.
-
-The trash entry point is the platform's own — `trash`, `gio trash`,
-`trash-put`, or on Windows the shell operation Explorer performs. Placement,
-naming collisions, expiry and the "put back" record stay that platform's
-contract; this library adds no state of its own.
-
 ## Child processes
 
 `afdata_run [--quiet] COMMAND [ARG ...]` emits a start log, runs the command,
 then emits a completion log or a terminal `child_process_failed` error. It
 returns the child's exact exit status even though the terminal error emitter
-itself uses status `1`.
+itself uses status `1`. Each event names the program in `command_name`, and the
+error holds its status in `exit_code`.
 
 The child's stdin, stdout, stderr, signals, colors, prompts, progress bars, and
 TTY access pass through unchanged. This is intentional: output from `cargo`,
@@ -372,6 +568,12 @@ afdata_run wrangler login   # remains interactive
 afdata_run --quiet cargo test --all-features
 ```
 
+The command runs in a subshell, as in `afdata_try` and `afdata_timeout`. A shell
+function given to one of them therefore stops at its first failure under
+`set -e`, and its variable assignments do not reach the caller. Bash ignores
+`set -e` in everything a tested call runs, so do not write `afdata_run build ||
+...` or `if afdata_run build` around a function of several commands.
+
 Use `afdata_run` for a raw child that is required for the enclosing operation.
 A child failure is terminal, so run an expected or recoverable probe directly
 inside `if` and describe the recovery with `afdata_log` instead. Also invoke a
@@ -388,11 +590,16 @@ afdata_call "$SCRIPT_DIR/deploy.sh"
 afdata_result "Release complete"
 ```
 
-`afdata_call [--] COMMAND [ARG ...]` preserves the child's live logs, errors,
+`afdata_call [--] COMMAND [ARG ...]` preserves the child's live data, logs, errors,
 TTY, and exit status, but marks the child as participating in its parent's
-finite event stream. A successful child `afdata_result` becomes an `info` log;
+event stream: the child writes in the parent's format, to the parent's
+destination. A successful child `afdata_result` becomes an `info` log,
+and a typed value becomes that log's `result` field;
 the outermost script therefore remains the only owner of the terminal result.
-A child error remains terminal. This cooperation applies only to children that
+A child error remains terminal. The place in the stream belongs to that one
+child, and to a script it replaces itself with through `exec`. What the child
+starts in turn is on its own unless the child uses `afdata_call` again. This
+cooperation applies only to children that
 load this Bash kit. For another AFDATA CLI whose successful result is merely an
 internal check, capture or suppress that result explicitly; for a raw program,
 use `afdata_run`.
@@ -412,8 +619,9 @@ a protocol-only stream with exactly one terminal event.
 
 ### Background processes
 
-A script that starts a daemon for an acceptance run needs the same steps every time: start it, wait for its first line, wait for it
-with a deadline, and stop it without leaving a zombie. The kit provides them:
+A script that starts a daemon for an acceptance run needs the same steps every
+time: start it, wait for its first line, wait for it with a deadline, and stop it
+without leaving a zombie. The kit provides them:
 
 ```bash
 afdata_spawn out.log "&1" my-daemon --port 0   # sets AFDATA_SPAWN_PID
@@ -433,14 +641,19 @@ afdata_timeout 30 some-command arg             # 124 when it ran past 30 seconds
   written, or only a partial line) it prints nothing and returns `3`.
   `SECONDS` is a whole number.
 - `afdata_stop SIGNAL TARGET [SECONDS]` signals a pid, or `-pid` for the whole
-  group, waits `SECONDS` (default 10, whole seconds), escalates to `KILL` with a `warn` log,
-  and always reaps the child. It returns `0` once the process is gone.
+  group, waits `SECONDS` (default 10, whole seconds) for all of it to exit,
+  escalates to `KILL` with a `warn` log that holds `pid` and `signal`, and always
+  reaps the child. A group
+  still runs while any descendant does, even after its first process has exited.
+  It returns `0` once the target is gone. `SIGNAL` is a name. An empty `TARGET`,
+  `0` and `-1` are usage errors, status `2`: a variable that was never set does
+  not read as a process that has stopped, and no call reaches every process.
 - `afdata_timeout SECONDS COMMAND [ARG ...]` (whole seconds; anything else is a
   usage error, status `2`) keeps the caller's stdin and
   redirections and runs the command in its own process group. A command that
   runs too long has its whole group stopped with `afdata_stop TERM` (KILL after
   5 seconds), so children it started cannot hold a `$(...)` pipe open; it logs a
-  `warn` and returns `124`. A timeout of `0` runs the command without a time
+  `warn` that holds `command_name` and `timeout_s`, and returns `124`. A timeout of `0` runs the command without a time
   limit in the caller's foreground process group. A command that finishes
   returns its own exit status. The
   command runs in a subshell: a function's variable assignments do not reach the

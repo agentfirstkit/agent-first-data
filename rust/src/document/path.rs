@@ -17,6 +17,7 @@ pub fn parse_path(path: &str) -> DocumentResult<Vec<String>> {
     }
     let Some(rest) = path.strip_prefix('/') else {
         return Err(DocumentError::PathSyntax {
+            path: None,
             detail: "a path is empty (the root) or starts with `/` (RFC 6901 JSON Pointer)"
                 .to_string(),
         });
@@ -37,6 +38,7 @@ fn unescape(segment: &str) -> DocumentResult<String> {
             Some('1') => out.push('/'),
             _ => {
                 return Err(DocumentError::PathSyntax {
+                    path: None,
                     detail: "`~` in a path segment must be followed by `0` or `1`".to_string(),
                 });
             }

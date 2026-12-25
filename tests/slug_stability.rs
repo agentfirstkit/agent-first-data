@@ -13,14 +13,14 @@
 //! the library through the configuration those flags spell out, and the CLI by
 //! running them.
 
-use agent_first_data::{
+use agent_first_data::slug::{
     AllowedCharacterSet, DotHandlingPolicy, EmptyOutputPolicy, SlugConfig, SlugNormalization,
-    SlugValidationPolicy, TransliterationPolicy, slugify,
+    SlugValidationPolicy, slugify,
 };
 
 /// `(input, the slug generator flags, slug)`.
 const PUBLISHED: &[(&str, &[&str], &str)] = &[
-    // Default configuration.
+    // `unicode-letters-digits`, the set a row uses unless it names another.
     ("Hello, 世界!", &[], "hello-世界"),
     (
         "現在的Nobody，未來的Somebody！",
@@ -28,18 +28,18 @@ const PUBLISHED: &[(&str, &[&str], &str)] = &[
         "現在的nobody-未來的somebody",
     ),
     ("-- already -- spaced --", &[], "already-spaced"),
-    ("!!!", &[], ""),
     // `İ` lowercases to `i` plus a combining dot the default set filters.
     ("\u{130}stanbul", &[], "i-stanbul"),
     // Final sigma is context-sensitive lowercasing.
     ("ΣΑΣ σ", &[], "σας-σ"),
     ("Straße ẞ", &[], "straße-ß"),
-    ("Chapter \u{2163}", &[], "chapter-\u{2173}"),
-    // A decomposed accent is not alphabetic, so the default set splits on it;
+    ("Chapter \u{2163}", &[], "chapter"),
+    ("தமிழ்", &[], "தம-ழ"),
+    // A decomposed accent is a mark, so this set splits on it;
     // the precomposed form is one letter. Nothing normalizes.
     ("Cafe\u{301}s bar", &[], "cafe-s-bar"),
     ("Caf\u{e9}s bar", &[], "caf\u{e9}s-bar"),
-    ("नमस्ते ไม่ใช่", &[], "नमस-ते-ไม-ใช"),
+    ("नमस्ते ไม่ใช่", &[], "नमस-त-ไม-ใช"),
     ("I ❤️ Rust", &[], "i-rust"),
     ("Ubuntu 16.04", &[], "ubuntu-16-04"),
     // Character sets.
@@ -51,15 +51,11 @@ const PUBLISHED: &[(&str, &[&str], &str)] = &[
             "ascii-alphanumeric",
             "--dots",
             "preserve-between-digits",
+            "--fallback",
+            "0",
         ],
-        "",
+        "0",
     ),
-    (
-        "Chapter \u{2163}",
-        &["--charset", "unicode-letters-digits"],
-        "chapter",
-    ),
-    ("தமிழ்", &["--charset", "unicode-letters-digits"], "தம-ழ"),
     (
         "नमस्ते ไม่ใช่",
         &["--charset", "unicode-letters-marks-digits"],
@@ -75,11 +71,12 @@ const PUBLISHED: &[(&str, &[&str], &str)] = &[
         &["--charset", "unicode-letters-marks-digits"],
         "abc",
     ),
-    // A keycap emoji is a digit followed by two marks, which the marks set keeps.
+    // A keycap emoji is a digit, a variation selector, which no set keeps, and a
+    // mark with nothing kept before it.
     (
         "1\u{fe0f}\u{20e3} x",
         &["--charset", "unicode-letters-marks-digits"],
-        "1\u{fe0f}\u{20e3}-x",
+        "1-x",
     ),
     (
         "\u{130}stanbul",
@@ -123,7 +120,7 @@ const PUBLISHED: &[(&str, &[&str], &str)] = &[
     // Truncation boundaries.
     ("Long Example", &["--max-chars", "8"], "long-exa"),
     ("hello world", &["--max-chars", "6"], "hello"),
-    ("नमस्ते", &["--max-chars", "5"], "नमस"),
+    ("नमस्ते", &["--max-chars", "5"], "नमस-त"),
     (
         "ไม่ใช่",
         &[
@@ -141,7 +138,6 @@ const PUBLISHED: &[(&str, &[&str], &str)] = &[
     ),
     ("a.b", &["--max-chars", "2", "--dots", "preserve"], "a."),
     ("\u{130}", &["--max-chars", "1"], "i"),
-    ("abc", &["--max-chars", "0"], ""),
     // Case and delimiter.
     ("Hello World", &["--no-lowercase"], "Hello-World"),
     ("hello world", &["--delimiter", "_"], "hello_world"),
@@ -161,24 +157,17 @@ const PUBLISHED: &[(&str, &[&str], &str)] = &[
     // Target surfaces.
     (
         "Ubuntu 16.04",
-        &[
-            "--charset",
-            "unicode-letters-digits",
-            "--dots",
-            "preserve-between-digits",
-            "--validation",
-            "url-path",
-        ],
+        &["--dots", "preserve-between-digits", "--policy", "url-path"],
         "ubuntu-16.04",
     ),
-    ("你好，世界", &["--validation", "local-path"], "你好-世界"),
+    ("你好，世界", &["--policy", "local-path"], "你好-世界"),
 ];
 
 fn unicode_config() -> SlugConfig {
     SlugConfig {
         max_slug_bytes: None,
         normalization: SlugNormalization::None,
-        allowed_character_set: AllowedCharacterSet::UnicodeAlphanumericCharacters,
+        allowed_character_set: AllowedCharacterSet::UnicodeLettersAndDecimalDigits,
         validation_policy: SlugValidationPolicy::None,
         ..SlugConfig::default()
     }
@@ -200,7 +189,7 @@ fn config_of(flags: &[&str]) -> SlugConfig {
             "--charset" => {
                 config.allowed_character_set = match value() {
                     "ascii-alphanumeric" => AllowedCharacterSet::AsciiAlphanumericCharacters,
-                    "unicode-letters-digits" => AllowedCharacterSet::UnicodeLettersAndDecimalDigits,
+
                     "unicode-letters-marks-digits" => {
                         AllowedCharacterSet::UnicodeLettersMarksAndDecimalDigits
                     }
@@ -216,11 +205,11 @@ fn config_of(flags: &[&str]) -> SlugConfig {
                     other => unreachable_flag("--dots", other),
                 }
             }
-            "--validation" => {
+            "--policy" => {
                 config.validation_policy = match value() {
                     "local-path" => SlugValidationPolicy::LocalPathSegment,
                     "url-path" => SlugValidationPolicy::UrlPathSegment,
-                    other => unreachable_flag("--validation", other),
+                    other => unreachable_flag("--policy", other),
                 }
             }
             "--fallback" => {
@@ -252,24 +241,6 @@ fn published_slugs_are_unchanged() {
     }
 }
 
-#[test]
-fn published_transliterated_slugs_are_unchanged() {
-    // The one policy the CLI cannot express, so it is pinned here alone.
-    static MAP: &[(&str, &str)] = &[("Æ", "AE"), ("東京", "Tokyo"), ("ab", "8"), ("a", "1")];
-    let config = SlugConfig {
-        allowed_character_set: AllowedCharacterSet::AsciiAlphanumericCharacters,
-        transliteration_policy: TransliterationPolicy::StaticReplacementMap(MAP),
-        ..unicode_config()
-    };
-    for (input, expected) in [("Æther 東京", "aether-tokyo"), ("abc ax", "8c-1x")] {
-        assert_eq!(
-            slugify(input, &config).map(|result| result.slug.into_string()),
-            Ok(expected.to_string()),
-            "{input:?}"
-        );
-    }
-}
-
 #[cfg(feature = "cli")]
 #[test]
 #[allow(clippy::expect_used)]
@@ -287,11 +258,11 @@ fn the_cli_returns_the_published_slugs() {
             "none",
             "--no-byte-limit",
         ];
-        if config.allowed_character_set == AllowedCharacterSet::UnicodeAlphanumericCharacters {
-            args.extend(["--charset", "unicode-alphanumeric"]);
+        if !flags.contains(&"--charset") {
+            args.extend(["--charset", "unicode-letters-digits"]);
         }
         if config.validation_policy == SlugValidationPolicy::None {
-            args.extend(["--validation", "none"]);
+            args.extend(["--policy", "none"]);
         }
         let output = Command::new(env!("CARGO_BIN_EXE_afdata"))
             .args(args)
@@ -301,10 +272,9 @@ fn the_cli_returns_the_published_slugs() {
             .output()
             .expect("afdata should run");
         assert_eq!(output.status.code(), Some(0), "{input:?} with {flags:?}");
-        let event: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("one JSON event");
         assert_eq!(
-            event["result"]["value"], *expected,
+            String::from_utf8_lossy(&output.stdout),
+            *expected,
             "{input:?} with {flags:?}"
         );
     }
@@ -313,7 +283,7 @@ fn the_cli_returns_the_published_slugs() {
         .args([
             "slug",
             "generate",
-            "--validation",
+            "--policy",
             "url-path",
             "--no-byte-limit",
             "--",
@@ -322,6 +292,5 @@ fn the_cli_returns_the_published_slugs() {
         .output()
         .expect("afdata should run");
     assert_eq!(output.status.code(), Some(0));
-    let event: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one JSON event");
-    assert_eq!(event["result"]["value"], input);
+    assert_eq!(output.stdout, input.as_bytes());
 }

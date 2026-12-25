@@ -1,4 +1,4 @@
-//! Property list reader (via the `plist` crate). Read-only.
+//! Property list reader. Read-only.
 //!
 //! A plist is read into the same value tree every other format produces, with
 //! one rule per plist type:
@@ -14,27 +14,19 @@
 //! | `date` | RFC 3339 string in UTC, e.g. `2026-11-08T03:00:00Z` |
 //! | `data` | standard base64 string |
 //!
-//! XML and binary property lists (`bplist` magic) map identically. A binary one
+//! XML and binary property lists (`bplist` magic) map identically. An XML one is
+//! read by [`xml`], which refuses what it would otherwise have to guess at. A binary one
 //! is recognised from its raw bytes by [`is_binary`] before any UTF-8 decoding,
 //! parsed by [`load_binary`], and carries no source text because the format is
 //! read-only.
 
 use std::collections::BTreeMap;
 
-use crate::document::{DocumentError, DocumentResult, Value};
+use crate::document::{DocumentError, DocumentResult, ParseError, Value};
+
+mod xml;
 
 const BINARY_MAGIC: &[u8] = b"bplist";
-
-/// The text of the refusal for a binary property list read as another format.
-/// It is afdata's own sentence and quotes nothing from the file, so
-/// `DocumentError::redacted_message` keeps it whole instead of reducing the
-/// parse failure to `failed to parse JSON`.
-pub(crate) const WRONG_FORMAT_DETAIL: &str =
-    "the input is a binary property list; read it with --input-format plist";
-
-/// The same refusal for text that opens like an XML property list.
-pub(crate) const WRONG_FORMAT_XML_DETAIL: &str =
-    "the input is an XML property list; read it with --input-format plist";
 
 /// Whether the raw bytes open like an XML property list: an XML declaration, a
 /// `<plist` root, or a plist DOCTYPE, after an optional BOM and whitespace. Only
@@ -57,42 +49,23 @@ pub(crate) fn is_binary(bytes: &[u8]) -> bool {
     bytes.starts_with(BINARY_MAGIC)
 }
 
-/// The error for a binary property list read as `format` instead of plist.
-pub(crate) fn wrong_format(format: &str) -> DocumentError {
-    DocumentError::ParseError {
-        format: format.to_string(),
-        detail: WRONG_FORMAT_DETAIL.to_string(),
-    }
-}
-
-/// The error for text that opens like an XML property list, read as `format`.
-pub(crate) fn wrong_format_xml(format: &str) -> DocumentError {
-    DocumentError::ParseError {
-        format: format.to_string(),
-        detail: WRONG_FORMAT_XML_DETAIL.to_string(),
-    }
+/// The error for a property list, binary or XML, read as `format` instead.
+pub(crate) fn wrong_format(format: &'static str) -> DocumentError {
+    let mut error = ParseError::stated(format, "the input is a property list");
+    error.detected_format = Some(super::Format::Plist);
+    error.into()
 }
 
 /// Parse a binary property list into a [`Value`].
 pub(crate) fn load_binary(bytes: &[u8]) -> DocumentResult<Value> {
-    let parsed = ::plist::Value::from_reader(std::io::Cursor::new(bytes)).map_err(|error| {
-        DocumentError::ParseError {
-            format: "plist".to_string(),
-            detail: error.to_string(),
-        }
-    })?;
+    let parsed = ::plist::Value::from_reader(std::io::Cursor::new(bytes))
+        .map_err(|_| ParseError::stated("plist", "it is not a well-formed binary property list"))?;
     convert(bounded(parsed)?)
 }
 
 /// Parse an XML property list into a [`Value`].
 pub fn load(content: &str) -> DocumentResult<Value> {
-    let parsed = ::plist::Value::from_reader_xml(content.as_bytes()).map_err(|error| {
-        DocumentError::ParseError {
-            format: "plist".to_string(),
-            detail: error.to_string(),
-        }
-    })?;
-    convert(bounded(parsed)?)
+    xml::load(content).map_err(Into::into)
 }
 
 /// The deepest nesting read, the same as the JSON reader's.
@@ -133,10 +106,11 @@ fn bounded(value: ::plist::Value) -> DocumentResult<::plist::Value> {
             _ => {}
         }
     }
-    Err(DocumentError::ParseError {
-        format: "plist".to_string(),
-        detail: format!("plist nests deeper than {MAX_DEPTH} levels"),
-    })
+    Err(too_deep_error().into())
+}
+
+fn too_deep_error() -> ParseError {
+    ParseError::stated("plist", format!("it nests deeper than {MAX_DEPTH} levels"))
 }
 
 fn convert(value: ::plist::Value) -> DocumentResult<Value> {
@@ -170,10 +144,7 @@ fn convert(value: ::plist::Value) -> DocumentResult<Value> {
 }
 
 fn unmapped(kind: &str) -> DocumentError {
-    DocumentError::ParseError {
-        format: "plist".to_string(),
-        detail: format!("plist {kind} has no value mapping"),
-    }
+    ParseError::stated("plist", format!("a plist {kind} here has no value mapping")).into()
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -204,5 +175,90 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foob"), "Zm9vYg==");
+    }
+
+    #[test]
+    fn an_xml_property_list_is_read_whole_or_refused_with_its_line() {
+        let refused = |source: &str| match load(source) {
+            Err(DocumentError::Parse(error)) => {
+                (error.line, error.reason.clone().unwrap_or_default())
+            }
+            other => panic!("{source}: {other:?}"),
+        };
+        for (source, line, reason) in [
+            ("<plist>\n<string>a</string>\n", 3, "the file ends"),
+            ("<plist><dict>\n<key>a</key>\n", 3, "the file ends"),
+            ("<plist><string>a", 1, "the file ends"),
+            ("<dict>\n<true/>\n</dict>", 2, "without a `key`"),
+            ("<dict><key>a</key>\n</dict>", 2, "has no value"),
+            ("<plist>\n<string>a&foo;</string></plist>", 2, "entity"),
+            (
+                "<plist>\n<strng/></plist>",
+                2,
+                "not a property list element",
+            ),
+            ("<plist><true/>\n<true/></plist>", 2, "more than one value"),
+            ("<plist></plist>", 1, "holds no value"),
+            ("<plist><true/></plist>\nx", 2, "after the root"),
+            ("<array>\nx<true/></array>", 2, "text between"),
+            (
+                "<array>\n<string>a<b/></string></array>",
+                2,
+                "inside a text",
+            ),
+            ("<array>\n<true></false></array>", 2, "well-formed"),
+            (
+                "<array><string ID=\"1\">a</string>\n<string IDREF=\"1\"/></array>",
+                2,
+                "IDREF",
+            ),
+            ("<array>\n<integer>1.5</integer></array>", 2, "integer"),
+            ("<array>\n<data>aGl=</data></array>", 2, "base64"),
+            ("<array>\n<data>aG=k</data></array>", 2, "base64"),
+            ("<array>\n<date>2020</date></array>", 2, "date"),
+        ] {
+            let (at, said) = refused(source);
+            assert!(said.contains(reason), "{source}: {said}");
+            assert_eq!(at, Some(line), "{source}: {said}");
+        }
+    }
+
+    #[test]
+    fn xml_text_is_read_as_xml_defines_it() {
+        for (source, expected) in [
+            (
+                "<string>a\r\nb &amp; &#99;<!-- - --><![CDATA[<d>]]></string>",
+                "a\nb & c<d>",
+            ),
+            ("<string/>", ""),
+            ("<string> s </string>", " s "),
+            ("<data>\n\taG\n\tk=\n</data>", "aGk="),
+            ("<date>2020-01-02T03:04:05Z</date>", "2020-01-02T03:04:05Z"),
+        ] {
+            assert_eq!(
+                load(source).unwrap(),
+                Value::String(expected.into()),
+                "{source}"
+            );
+        }
+        for (source, expected) in [
+            ("<integer> -5 </integer>", Value::Integer(-5)),
+            ("<integer>0xff</integer>", Value::Integer(255)),
+            (
+                "<integer>18446744073709551615</integer>",
+                Value::Unsigned(u64::MAX),
+            ),
+            ("<real>1e2</real>", Value::Float(100.0)),
+        ] {
+            assert_eq!(load(source).unwrap(), expected, "{source}");
+        }
+        let source =
+            "<plist version=1.0><dict><key>a</key><true/><key>a</key><false/></dict></plist>";
+        let expected = Value::Object([("a".to_string(), Value::Bool(false))].into());
+        assert_eq!(load(source).unwrap(), expected);
+        let nested = |depth: usize| "<array>".repeat(depth) + &"</array>".repeat(depth);
+        assert!(load(&nested(MAX_DEPTH + 1)).is_ok());
+        assert!(load(&nested(MAX_DEPTH + 2)).is_err());
+        assert!(load(&"<array>".repeat(200_000)).is_err());
     }
 }

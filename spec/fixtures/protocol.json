@@ -3,7 +3,7 @@
     "name": "result",
     "type": "result",
     "args": {"result": {"hash": "abc"}},
-    "expected": {"kind": "result", "result": {"hash": "abc"}, "trace": {}}
+    "expected": {"kind": "result", "result": {"hash": "abc"}}
   },
   {
     "name": "result_trace",
@@ -12,28 +12,40 @@
     "expected": {"kind": "result", "result": {"hash": "abc"}, "trace": {"duration_ms": 12}}
   },
   {
+    "name": "result_empty_trace_is_omitted",
+    "type": "result_trace",
+    "args": {"result": {"hash": "abc"}, "trace": {}},
+    "expected": {"kind": "result", "result": {"hash": "abc"}}
+  },
+  {
+    "name": "error_empty_trace_is_omitted",
+    "type": "error_trace",
+    "args": {"code": "failed", "message": "fail", "trace": {}},
+    "expected": {"kind": "error", "error": {"code": "failed", "message": "fail"}}
+  },
+  {
     "name": "error",
     "type": "error",
     "args": {"code": "not_found", "message": "not found"},
-    "expected": {"kind": "error", "error": {"code": "not_found", "message": "not found", "retryable": false}, "trace": {}}
+    "expected": {"kind": "error", "error": {"code": "not_found", "message": "not found"}}
   },
   {
     "name": "error_trace",
     "type": "error_trace",
     "args": {"code": "failed", "message": "fail", "trace": {"duration_ms": 3}},
-    "expected": {"kind": "error", "error": {"code": "failed", "message": "fail", "retryable": false}, "trace": {"duration_ms": 3}}
+    "expected": {"kind": "error", "error": {"code": "failed", "message": "fail"}, "trace": {"duration_ms": 3}}
   },
   {
     "name": "error_hint",
     "type": "error_hint",
     "args": {"code": "timeout", "message": "connection timeout", "hint": "increase --timeout-s"},
-    "expected": {"kind": "error", "error": {"code": "timeout", "message": "connection timeout", "hint": "increase --timeout-s", "retryable": false}, "trace": {}}
+    "expected": {"kind": "error", "error": {"code": "timeout", "message": "connection timeout", "hint": "increase --timeout-s"}}
   },
   {
     "name": "error_retryable",
     "type": "error_retryable",
     "args": {"code": "network_error", "message": "connection reset", "retryable": true},
-    "expected": {"kind": "error", "error": {"code": "network_error", "message": "connection reset", "retryable": true}, "trace": {}}
+    "expected": {"kind": "error", "error": {"code": "network_error", "message": "connection reset", "retryable": true}}
   },
   {
     "name": "error_extension_fields",
@@ -48,42 +60,58 @@
       "error": {
         "code": "validation_failed",
         "message": "invalid input",
-        "retryable": false,
         "field": "email",
         "rule_id": "format"
-      },
-      "trace": {}
+      }
     }
+  },
+  {
+    "name": "data",
+    "type": "data",
+    "args": {"data": {"id": 1}},
+    "expected": {"kind": "data", "data": {"id": 1}}
+  },
+  {
+    "name": "data_trace",
+    "type": "data_trace",
+    "args": {"data": ["a", null], "trace": {"page": 2}},
+    "expected": {"kind": "data", "data": ["a", null], "trace": {"page": 2}}
+  },
+  {
+    "name": "data_empty_trace_is_omitted",
+    "type": "data_trace",
+    "args": {"data": null, "trace": {}},
+    "expected": {"kind": "data", "data": null}
   },
   {
     "name": "progress",
     "type": "progress",
     "args": {"message": "working", "fields": {"current": 3, "total": 10}},
-    "expected": {"kind": "progress", "progress": {"message": "working", "current": 3, "total": 10}, "trace": {}}
+    "expected": {"kind": "progress", "progress": {"message": "working", "current": 3, "total": 10}}
   },
   {
     "name": "progress_message_only",
     "type": "progress",
     "args": {"message": "uploading files"},
-    "expected": {"kind": "progress", "progress": {"message": "uploading files"}, "trace": {}}
+    "expected": {"kind": "progress", "progress": {"message": "uploading files"}}
   },
   {
     "name": "log",
     "type": "log",
     "args": {"level": "info", "message": "startup"},
-    "expected": {"kind": "log", "log": {"level": "info", "message": "startup"}, "trace": {}}
+    "expected": {"kind": "log", "log": {"level": "info", "message": "startup"}}
   },
   {
     "name": "log_extension_fields",
     "type": "log",
-    "args": {"level": "warn", "message": "retrying request", "fields": {"attempt": 2, "code": "upstream_retry", "timestamp_epoch_ms": 1710000000000}},
-    "expected": {"kind": "log", "log": {"level": "warn", "message": "retrying request", "attempt": 2, "code": "upstream_retry", "timestamp_epoch_ms": 1710000000000}, "trace": {}}
+    "args": {"level": "warn", "message": "retrying request", "fields": {"attempt": 2, "code": "upstream_retry", "backoff_ms": 250}},
+    "expected": {"kind": "log", "log": {"level": "warn", "message": "retrying request", "attempt": 2, "code": "upstream_retry", "backoff_ms": 250}}
   },
   {
     "name": "arbitrary_json_result",
     "type": "result",
     "args": {"result": ["a", 1, true, null, {"nested": {"ok": true}}]},
-    "expected": {"kind": "result", "result": ["a", 1, true, null, {"nested": {"ok": true}}], "trace": {}}
+    "expected": {"kind": "result", "result": ["a", 1, true, null, {"nested": {"ok": true}}]}
   },
   {
     "name": "kind_payload_mismatch",

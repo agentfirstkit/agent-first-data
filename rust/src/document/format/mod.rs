@@ -6,14 +6,14 @@ use std::path::Path;
 
 #[cfg(feature = "dotenv")]
 pub mod dotenv;
-// The frontmatter splitter has no format dependency, so it always compiles; the
-// inner TOML/YAML backends it delegates to are gated at the call sites below.
+#[cfg(any(feature = "toml", feature = "yaml", feature = "markdown"))]
 pub mod frontmatter;
 #[cfg(feature = "ini")]
 pub mod ini;
 // JSON is a core (non-optional) dependency of agent-first-data, so this
 // backend always compiles — unlike toml/yaml/dotenv/ini below.
 pub mod json;
+pub mod jsonl;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 #[cfg(feature = "plist")]
@@ -22,6 +22,16 @@ pub mod plist;
 pub mod toml;
 #[cfg(feature = "yaml")]
 pub mod yaml;
+
+/// A value already in hand that `format` has no way to write. What its library
+/// says of that is dropped: it can quote the value.
+pub(super) fn unrepresentable(format: &str, operation: &str) -> DocumentError {
+    DocumentError::unsupported(
+        format,
+        operation,
+        "the value has no representation in this format",
+    )
+}
 
 /// A format this build can actually read.
 ///
@@ -34,6 +44,10 @@ pub mod yaml;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Json,
+    /// One JSON value per line, read as the array of its records. Read-only:
+    /// a log is appended to by its writer, never edited in the middle. Detected
+    /// from the `.jsonl` and `.ndjson` extensions.
+    JsonLines,
     #[cfg(feature = "toml")]
     Toml,
     #[cfg(feature = "yaml")]
@@ -68,6 +82,7 @@ impl Format {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Json => "JSON",
+            Self::JsonLines => "JSON Lines",
             #[cfg(feature = "toml")]
             Self::Toml => "TOML",
             #[cfg(feature = "yaml")]
@@ -89,19 +104,20 @@ impl Format {
 
     /// Whether this format can be written at all.
     ///
-    /// Markdown and plist are reader-only. Markdown's parsed value is a
-    /// flattened view of prose, so re-rendering a document from it would
+    /// JSON Lines, Markdown and plist are reader-only. A JSON Lines file is a
+    /// record of what happened, written by appending; Markdown's parsed value
+    /// is a flattened view of prose, so re-rendering a document from it would
     /// discard everything the flattening dropped; a plist value has no
     /// source-preserving XML writer behind it. Every mutating verb refuses up
     /// front rather than producing that file.
     #[must_use]
     pub const fn is_read_only(self) -> bool {
         match self {
+            Self::JsonLines => true,
             #[cfg(feature = "markdown")]
             Self::Markdown => true,
             #[cfg(feature = "plist")]
             Self::Plist => true,
-            #[allow(unreachable_patterns)]
             _ => false,
         }
     }
@@ -143,6 +159,7 @@ impl Format {
             Self::TomlFrontmatter,
             #[cfg(feature = "yaml")]
             Self::YamlFrontmatter,
+            Self::JsonLines,
             #[cfg(feature = "markdown")]
             Self::Markdown,
             #[cfg(feature = "plist")]
@@ -178,32 +195,46 @@ impl Format {
         }
     }
 
+    /// Whether every value of the format is text, whatever it stands for. A
+    /// check of such a document takes
+    /// [`untyped_text_scalars`](crate::lint::LintOptions::untyped_text_scalars),
+    /// so that `TIMEOUT_MS=5000` counts as a number.
+    #[must_use]
+    pub const fn is_untyped_text(self) -> bool {
+        match self {
+            #[cfg(feature = "dotenv")]
+            Self::Dotenv => true,
+            #[cfg(feature = "ini")]
+            Self::Ini => true,
+            _ => false,
+        }
+    }
+
     /// The refusal every mutating operation answers with for a read-only
     /// format. One constructor so `save` and the document verbs cannot drift
     /// into giving two different reasons for the same fact.
     pub(crate) fn read_only_error(self, operation: &str) -> DocumentError {
-        DocumentError::UnsupportedOperation {
-            format: self.name().to_string(),
-            operation: operation.to_string(),
-            detail: format!(
+        DocumentError::unsupported(
+            self.cli_name(),
+            operation,
+            format!(
                 "{} is a read-only format: afdata reads its structure and never writes it",
                 self.name()
             ),
-        }
+        )
     }
 
     /// Frontmatter has no whole-document re-render, and both frontmatter
     /// variants say so identically — one constructor so the two gated arms
     /// cannot drift into two different reasons for the same fact.
     #[cfg(any(feature = "toml", feature = "yaml"))]
-    fn frontmatter_save_error() -> DocumentError {
-        DocumentError::UnsupportedOperation {
-            format: "frontmatter".to_string(),
-            operation: "save".to_string(),
-            detail: "frontmatter mode has no whole-document re-render; the Markdown body is not \
-                     part of the parsed value — use source-preserving set/unset"
-                .to_string(),
-        }
+    fn frontmatter_save_error(self) -> DocumentError {
+        DocumentError::unsupported(
+            self.cli_name(),
+            "save",
+            "frontmatter mode has no whole-document re-render; the Markdown body is not \
+                     part of the parsed value — use source-preserving set/unset",
+        )
     }
 
     /// Exact CLI token accepted by `--input-format` and emitted in result
@@ -213,6 +244,7 @@ impl Format {
     pub const fn cli_name(self) -> &'static str {
         match self {
             Self::Json => "json",
+            Self::JsonLines => "jsonl",
             #[cfg(feature = "toml")]
             Self::Toml => "toml",
             #[cfg(feature = "yaml")]
@@ -235,7 +267,7 @@ impl Format {
     /// The format a caller named, when this build can read it.
     ///
     /// The inverse of [`Format::cli_name`], plus the spellings a person is
-    /// likely to type for the same thing (`yml`, `env`). `None` covers both an
+    /// likely to type for the same thing (`yml`, `env`, `ndjson`). `None` covers both an
     /// unknown name and a known one this build lacks a parser for — the caller
     /// says which, since only it knows whether that distinction is worth a
     /// different message.
@@ -243,6 +275,7 @@ impl Format {
     pub fn from_cli_name(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
             "json" => Some(Self::Json),
+            "jsonl" | "ndjson" => Some(Self::JsonLines),
             #[cfg(feature = "toml")]
             "toml" => Some(Self::Toml),
             #[cfg(feature = "yaml")]
@@ -269,6 +302,7 @@ impl Format {
             #[cfg(feature = "dotenv")]
             "dotenv" => Some(Format::Dotenv),
             "json" => Some(Format::Json),
+            "jsonl" => Some(Format::JsonLines),
             #[cfg(feature = "toml")]
             "toml" => Some(Format::Toml),
             #[cfg(feature = "yaml")]
@@ -279,6 +313,26 @@ impl Format {
             "plist" => Some(Format::Plist),
             _ => None,
         }
+    }
+
+    /// The format a path's extension names, or why there is none to use.
+    ///
+    /// A `.toml` file met by a build without the `toml` feature is a known
+    /// format this build cannot read, and the error names the feature. Any
+    /// other extension is [`DocumentError::FormatUnknown`]: the contents are
+    /// never sampled for a guess, because one text can parse in several formats
+    /// and mean something different in each.
+    pub fn for_path(path: &Path) -> DocumentResult<Self> {
+        Self::detect(path).ok_or_else(|| match Self::unavailable(path) {
+            Some(feature) => DocumentError::unsupported(
+                feature,
+                "open",
+                format!("requires Cargo feature `{feature}`"),
+            ),
+            None => DocumentError::FormatUnknown {
+                path: path.display().to_string(),
+            },
+        })
     }
 
     /// The Cargo feature a path's format needs, when this build lacks it.
@@ -328,6 +382,7 @@ impl Format {
             .as_str()
         {
             "json" => Some("json"),
+            "jsonl" | "ndjson" => Some("jsonl"),
             "toml" => Some("toml"),
             "yaml" | "yml" => Some("yaml"),
             "ini" => Some("ini"),
@@ -338,8 +393,10 @@ impl Format {
 
     /// Load a config file in the detected format.
     pub fn load(&self, content: &str) -> DocumentResult<Value> {
+        let content = without_bom(content);
         match self {
             Format::Json => json::load(content),
+            Format::JsonLines => jsonl::load(content),
 
             #[cfg(feature = "toml")]
             Format::Toml => toml::load(content),
@@ -355,12 +412,12 @@ impl Format {
 
             #[cfg(feature = "toml")]
             Format::TomlFrontmatter => {
-                toml::load(frontmatter::split(content, frontmatter::Delimiter::Plus)?.frontmatter)
+                frontmatter::load(content, frontmatter::Delimiter::Plus, toml::load)
             }
 
             #[cfg(feature = "yaml")]
             Format::YamlFrontmatter => {
-                yaml::load(frontmatter::split(content, frontmatter::Delimiter::Dash)?.frontmatter)
+                frontmatter::load(content, frontmatter::Delimiter::Dash, yaml::load)
             }
 
             #[cfg(feature = "markdown")]
@@ -393,12 +450,13 @@ impl Format {
             // cannot reconstruct the file. Edits go through the source-preserving
             // set/unset seam (see `DocumentFile`), never here.
             #[cfg(feature = "toml")]
-            Format::TomlFrontmatter => Err(Self::frontmatter_save_error()),
+            Format::TomlFrontmatter => Err(self.frontmatter_save_error()),
             #[cfg(feature = "yaml")]
-            Format::YamlFrontmatter => Err(Self::frontmatter_save_error()),
+            Format::YamlFrontmatter => Err(self.frontmatter_save_error()),
 
             // A read-only format has no writer at all — not even a
             // non-preserving one. See `Format::is_read_only`.
+            Format::JsonLines => Err(self.read_only_error("save")),
             #[cfg(feature = "markdown")]
             Format::Markdown => Err(self.read_only_error("save")),
             #[cfg(feature = "plist")]
@@ -406,18 +464,6 @@ impl Format {
         }
     }
 }
-
-#[cfg(feature = "dotenv")]
-pub use dotenv::load as load_dotenv;
-pub use json::{load as load_json, save as save_json};
-#[cfg(feature = "markdown")]
-pub use markdown::load as load_markdown;
-#[cfg(feature = "plist")]
-pub use plist::load as load_plist;
-#[cfg(feature = "toml")]
-pub use toml::{load as load_toml, save as save_toml};
-#[cfg(feature = "yaml")]
-pub use yaml::{load as load_yaml, save as save_yaml};
 
 // Every test here enumerates the whole format table, so the module says which
 // build it is describing rather than each test repeating the condition. A
@@ -438,6 +484,7 @@ mod tests {
     fn format_names_are_stable() {
         let cases = [
             (Format::Json, "JSON"),
+            (Format::JsonLines, "JSON Lines"),
             (Format::Toml, "TOML"),
             (Format::Yaml, "YAML"),
             (Format::Dotenv, "dotenv"),
@@ -453,6 +500,7 @@ mod tests {
 
         let cli_names = [
             (Format::Json, "json"),
+            (Format::JsonLines, "jsonl"),
             (Format::Toml, "toml"),
             (Format::Yaml, "yaml"),
             (Format::Dotenv, "dotenv"),
@@ -467,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_is_the_only_read_only_format() {
+    fn records_and_prose_are_read_only() {
         for format in [
             Format::Json,
             Format::Toml,
@@ -481,6 +529,15 @@ mod tests {
             assert!(!format.is_read_only(), "{name} must stay writable");
         }
         assert!(Format::Markdown.is_read_only());
+        assert!(Format::JsonLines.is_read_only());
+        assert!(!Format::JsonLines.can_encode());
+    }
+
+    #[test]
+    fn both_json_lines_extensions_name_one_format() {
+        for path in ["events.jsonl", "events.NDJSON"] {
+            assert_eq!(Format::detect(Path::new(path)), Some(Format::JsonLines));
+        }
     }
 
     #[test]
@@ -493,14 +550,79 @@ mod tests {
     }
 }
 
-/// Edit a document body while retaining its leading UTF-8 byte-order mark.
-#[cfg(any(feature = "toml", feature = "ini"))]
-fn keep_bom(
-    content: &str,
+/// The byte-order mark some editors put in front of UTF-8 text.
+const BOM: char = '\u{feff}';
+
+/// `source` without a leading byte-order mark. The mark says how the file is
+/// encoded and is no part of what any format describes, so no backend sees it.
+pub(super) fn without_bom(source: &str) -> &str {
+    source.strip_prefix(BOM).unwrap_or(source)
+}
+
+/// Split `source`, without its byte-order mark, at its YAML front matter.
+#[cfg(feature = "skill")]
+pub(crate) fn yaml_frontmatter(source: &str) -> DocumentResult<frontmatter::Parts<'_>> {
+    frontmatter::split(without_bom(source), frontmatter::Delimiter::Dash)
+}
+
+/// Edit `source`, keeping the byte-order mark it begins with.
+pub(super) fn edit_text(
+    source: &str,
     edit: impl FnOnce(&str) -> DocumentResult<String>,
 ) -> DocumentResult<String> {
-    match content.strip_prefix('\u{feff}') {
-        Some(body) => edit(body).map(|edited| format!("\u{feff}{edited}")),
-        None => edit(content),
+    let text = without_bom(source);
+    let mut output = edit(text)?;
+    if text.len() < source.len() {
+        output.insert(0, BOM);
+    }
+    Ok(output)
+}
+
+/// Split off the comments a file opens with, which are about the file and not
+/// about its first entry: up to the last blank line before that entry, or all
+/// of them when nothing follows. An edit leaves them where they are.
+#[cfg(any(feature = "toml", feature = "ini"))]
+fn split_header(source: &str) -> (&str, &str) {
+    let mut end = 0;
+    let mut header_end = 0;
+    let mut commented = false;
+    for line in source.split_inclusive('\n') {
+        let text = line.trim();
+        if !text.is_empty() && !text.starts_with(['#', ';']) {
+            return source.split_at(header_end);
+        }
+        commented |= !text.is_empty();
+        end += line.len();
+        if text.is_empty() && commented {
+            header_end = end;
+        }
+    }
+    source.split_at(if commented { source.len() } else { 0 })
+}
+
+/// Edit what follows the [header](split_header) of `source`.
+#[cfg(any(feature = "toml", feature = "ini"))]
+fn edit_below_header(
+    source: &str,
+    edit: impl FnOnce(&str) -> DocumentResult<String>,
+) -> DocumentResult<String> {
+    let (header, body) = split_header(source);
+    let edited = edit(body)?;
+    let newline = newline_of(source);
+    let gap = if header.is_empty() || header.ends_with('\n') || edited.is_empty() {
+        ""
+    } else {
+        newline
+    };
+    Ok(format!("{header}{gap}{edited}"))
+}
+
+/// The line ending `source` uses.
+#[cfg(any(feature = "toml", feature = "ini"))]
+fn newline_of(source: &str) -> &'static str {
+    if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
     }
 }

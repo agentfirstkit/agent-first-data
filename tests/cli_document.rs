@@ -76,7 +76,7 @@ fn write_temp(dir: &TempDir, name: &str, contents: &str) -> String {
 const OVERSIZED_DOCUMENT_CANARY: &str = "oversized_document_secret_canary";
 
 fn write_oversized_document(dir: &TempDir) -> String {
-    use agent_first_data::value_source::MAX_FILE_BYTES;
+    use agent_first_data::document::DEFAULT_MAX_BYTES;
 
     let path = dir.path().join("oversized.json");
     let mut file = std::fs::File::create(&path).unwrap();
@@ -87,8 +87,8 @@ fn write_oversized_document(dir: &TempDir) -> String {
     .unwrap();
     // A sparse file exercises the metadata cap without allocating/writing a
     // large fixture. The stable size error must precede document parsing.
-    file.set_len(MAX_FILE_BYTES + 1).unwrap();
-    assert_eq!(MAX_FILE_BYTES, 16 * 1024 * 1024);
+    file.set_len(DEFAULT_MAX_BYTES + 1).unwrap();
+    assert_eq!(DEFAULT_MAX_BYTES, 16 * 1024 * 1024);
     path.to_str().unwrap().to_string()
 }
 
@@ -107,7 +107,7 @@ fn assert_document_too_large(output: &std::process::Output, command: &str) {
     let response = json_stderr(output);
     assert_eq!(response["kind"], "error", "{command}: {response}");
     assert_eq!(
-        response["error"]["code"], "document_too_large",
+        response["error"]["code"], "input_too_large",
         "{command}: {response}"
     );
     // Mutations refuse `-`, so the hint offers only the flag.
@@ -245,8 +245,7 @@ fn toml_edits_keep_comments_and_inline_spacing() {
     );
 }
 
-/// Appending to an array of tables adds a table; a non-table cannot be an
-/// element, and the whole array cannot be replaced.
+/// Appending to an array of tables adds a table; nothing else can be an element.
 #[cfg(feature = "toml")]
 #[test]
 fn toml_append_to_an_array_of_tables_adds_a_table() {
@@ -261,7 +260,7 @@ fn toml_append_to_an_array_of_tables_adds_a_table() {
     let contents = std::fs::read_to_string(&path).unwrap();
     for arguments in [
         vec!["add", path.as_str(), "/x", "--json", "3"],
-        vec!["set", path.as_str(), "/x", "--json", "[]"],
+        vec!["set", path.as_str(), "/x/0", "--replace", "--json", "3"],
     ] {
         let output = run(&arguments);
         assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
@@ -327,10 +326,6 @@ fn yaml_edits_through_an_alias_name_the_alias() {
         ("a: &x {k: 1}\nb: *x\n", vec!["set", "/b/n", "v"]),
         ("a: &x {k: 1}\nb: *x\n", vec!["set", "/b/k", "--json", "2"]),
         ("a: &x {k: 1}\nb: *x\n", vec!["unset", "/b/k"]),
-        (
-            "a: &x {k: 1}\nb: *x\n",
-            vec!["set", "/b", "--json", "[]", "--replace"],
-        ),
         ("- &x {k: 1}\n- *x\n", vec!["set", "/1/n", "v"]),
         ("l:\n  - &x [1]\n  - *x\n", vec!["add", "/l/1", "2"]),
     ] {
@@ -407,7 +402,7 @@ fn test_emit_log_uses_diagnostic_stream() {
     assert_eq!(response["kind"], "log");
     assert_eq!(response["log"]["level"], "info");
     assert_eq!(response["log"]["message"], "building project");
-    assert_eq!(response["trace"], serde_json::json!({}));
+    assert!(response.get("trace").is_none());
 }
 
 #[test]
@@ -430,6 +425,7 @@ fn test_emit_error_uses_stderr_and_failure_status() {
         "--hint",
         "inspect the child output",
         "--retryable",
+        "true",
     ]);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
@@ -559,7 +555,7 @@ fn test_mutation_rejects_dash_as_usage_error() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     let response = json_stderr(&output);
-    assert_eq!(response["error"]["code"], "document_usage_error");
+    assert_eq!(response["error"]["code"], "cli_invalid_argument_value");
     assert!(
         response["error"]["message"]
             .as_str()
@@ -717,7 +713,7 @@ fn test_values_refuses_a_value_it_cannot_frame() {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("document_multiline_value"), "{stderr}");
+    assert!(stderr.contains("document_unframeable"), "{stderr}");
 
     // The same value is readable one at a time, where there is no framing.
     let output = run(&["value", &config_path, "/one"]);
@@ -786,11 +782,7 @@ fn test_value_secret_gate_requires_reveal_flag() {
     assert!(output.stdout.is_empty());
     let response = json_stderr(&output);
     assert_eq!(response["error"]["code"], "document_secret_redacted");
-    assert!(
-        response["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("--reveal-secret"))
-    );
+    assert_eq!(response["error"]["hint"], "pass --reveal-secret");
 
     let output = run_with_stdin(
         &["value", "-", "/a/b_secret", "--reveal-secret"],
@@ -807,17 +799,19 @@ fn test_secret_marks_the_whole_subtree_not_just_the_leaf() {
     // every test here had only ever put `_secret` on a leaf.
     const DOC: &[u8] = br#"{"credentials_secret":{"password":"hunter2"}}"#;
 
-    let output = run_with_stdin(&["get", "-", "/credentials_secret/password"], DOC);
+    let output = run_with_stdin(&["get", "-", "/credentials_secret"], DOC);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(json_stdout(&output)["result"]["value"], "***");
 
-    let output = run_with_stdin(&["value", "-", "/credentials_secret/password"], DOC);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&output)["error"]["code"],
-        "document_secret_redacted"
-    );
+    // Whether or not the path leads anywhere: the answer would tell.
+    for command in ["get", "value"] {
+        for path in ["/credentials_secret/password", "/credentials_secret/nope"] {
+            let output = run_with_stdin(&[command, "-", path], DOC);
+            assert_eq!(output.status.code(), Some(1), "{command} {path}");
+            assert_eq!(error_code(&output), "document_secret_redacted", "{command}");
+            assert!(!format!("{output:?}").contains("hunter2"));
+        }
+    }
 
     // Explicit consent still reaches it.
     let output = run_with_stdin(
@@ -855,8 +849,11 @@ fn test_document_errors_never_echo_document_content() {
         &["get", "-", "/token_secret/inner"],
         br#"{"token_secret":"sk-live-LEAKME"}"#,
     );
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(json_stdout(&output)["result"]["value"], "***");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(error_code(&output), "document_secret_redacted");
+    let message = json_stderr(&output)["error"]["message"].to_string();
+    assert!(!message.contains("LEAKME"), "{message}");
+    assert!(!message.contains("string"), "{message}");
 }
 
 #[test]
@@ -991,20 +988,20 @@ fn test_paths_and_keys_missing_ok_and_null_separator() {
     let parse_error = run_with_stdin(&["keys", "-", "/nope", "--missing-ok"], b"not-json");
     assert!(!parse_error.status.success());
 
-    let null_sep = run_with_stdin(&["paths", "-", "--null"], br#"{"a":1,"b":2}"#);
+    let null_sep = run_with_stdin(&["paths", "-", "--nul"], br#"{"a":1,"b":2}"#);
     assert!(null_sep.status.success(), "{null_sep:?}");
     assert_eq!(null_sep.stdout, b"/a\0/b\0");
 
     // A key containing a newline needs NUL framing.
-    let newline_key = run_with_stdin(&["paths", "-", "--null"], br#"{"a":1,"b\nc":2}"#);
+    let newline_key = run_with_stdin(&["paths", "-", "--nul"], br#"{"a":1,"b\nc":2}"#);
     assert!(newline_key.status.success(), "{newline_key:?}");
     assert_eq!(newline_key.stdout, b"/a\0/b\nc\0");
 
     // A number-shaped token is a value, here a path that is not a pointer.
     let short_form = run_with_stdin(&["paths", "-", "-0"], br#"{"a":1}"#);
-    assert_eq!(short_form.status.code(), Some(1));
+    assert_eq!(short_form.status.code(), Some(2));
     assert!(short_form.stdout.is_empty());
-    assert_eq!(error_code(&short_form), "document_invalid_path");
+    assert_eq!(error_code(&short_form), "cli_invalid_argument_value");
 }
 
 #[test]
@@ -1040,9 +1037,9 @@ fn test_bare_value_overwriting_existing_scalar_of_different_type_is_guarded() {
     assert_eq!(guarded.status.code(), Some(2));
     assert!(guarded.stdout.is_empty());
     let response = json_stderr(&guarded);
-    assert_eq!(response["error"]["code"], "document_usage_error");
+    assert_eq!(response["error"]["code"], "document_kind_change");
     assert!(
-        response["error"]["message"]
+        response["error"]["hint"]
             .as_str()
             .is_some_and(|m| m.contains("--text") && m.contains("--json")),
         "{response}"
@@ -1263,7 +1260,7 @@ fn test_output_to_stdout_unifies_error_onto_stdout() {
     ]);
     assert_eq!(set.status.code(), Some(2));
     assert!(set.stderr.is_empty(), "{:?}", set.stderr);
-    assert_eq!(json_stdout(&set)["error"]["code"], "document_usage_error");
+    assert_eq!(json_stdout(&set)["error"]["code"], "document_kind_change");
 }
 
 #[test]
@@ -1293,7 +1290,7 @@ fn test_set_error_survives_stdout_redirected_to_null() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
         json_stderr(&output)["error"]["code"],
-        "document_usage_error"
+        "document_kind_change"
     );
     // The file is untouched despite the discarded stdout.
     assert_eq!(
@@ -1401,20 +1398,30 @@ fn test_lint_accepts_toml_document_via_extension_and_override() {
     );
     assert_eq!(by_override.status.code(), Some(1));
 
-    // JSON/JSONL default behavior is unchanged.
-    let jsonl = run_with_stdin(&["lint", "-"], b"{\"a\":1}\n{\"b\":2}\n");
+    let jsonl = run_with_stdin(
+        &["lint", "-", "--input-format", "jsonl"],
+        b"{\"a\":1}\n{\"b\":2}\n",
+    );
     assert!(jsonl.status.success(), "{jsonl:?}");
 }
 
 // ═══════════════════════════════════════════
-// D7: `validate --per-event` (renamed from `--event`)
+// `validate`: an event alone, or a stream
 // ═══════════════════════════════════════════
 
 #[test]
-fn test_validate_per_event_flag() {
-    let valid = br#"{"kind":"log","log":{"event":"startup"},"trace":{}}"#;
-    let output = run_with_stdin(&["validate", "-", "--strict", "--per-event"], valid);
+fn an_event_is_judged_without_the_rules_of_a_stream() {
+    let log = br#"{"kind":"log","log":{"event":"startup"},"trace":{}}"#;
+    let lines = ["--input-format", "jsonl"];
+    let event = ["validate", "-", "--contract", "event"];
+    let output = run_with_stdin(&event, log);
     assert!(output.status.success(), "{output:?}");
+    let output = run_with_stdin(&[&event[..], &lines].concat(), log);
+    assert!(output.status.success(), "{output:?}");
+    // The same line is a stream that never ends.
+    let stream = ["validate", "-", "--contract", "event-stream"];
+    let output = run_with_stdin(&[&stream[..], &lines].concat(), log);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
 }
 
 // ═══════════════════════════════════════════
@@ -1423,13 +1430,230 @@ fn test_validate_per_event_flag() {
 
 #[test]
 fn test_flags_are_per_command_not_global() {
-    // `lint` has no --secret-name.
-    let output = run_with_stdin(&["lint", "-", "--secret-name", "X"], b"{}");
+    // `lint` shows no value, so it has nothing to reveal.
+    let output = run_with_stdin(&["lint", "-", "--reveal-secret"], b"{}");
     assert_eq!(output.status.code(), Some(2));
 
-    // `validate`/`render` have no --input-format.
-    let output = run_with_stdin(&["validate", "-", "--input-format", "toml"], b"{}");
+    // `validate` judges by contract or schema, not by names.
+    let output = run_with_stdin(
+        &["validate", "-", "--contract", "event", "--secret-name", "X"],
+        b"{}",
+    );
     assert_eq!(output.status.code(), Some(2));
+}
+
+/// A listed name is held to what its suffix would declare.
+#[test]
+fn lint_judges_listed_names_as_their_suffix_would_be() {
+    let document = br#"{"endpoint":"not a url"}"#;
+    assert!(run_with_stdin(&["lint", "-"], document).status.success());
+    let suffixed = run_with_stdin(&["lint", "-"], br#"{"endpoint_url":"not a url"}"#);
+    let listed = run_with_stdin(&["lint", "-", "--url-name", "endpoint"], document);
+    let finding = |output: &std::process::Output| {
+        json_stderr(output)["error"]["violations"][0]["rule_id"].clone()
+    };
+    assert!(finding(&suffixed).is_string(), "{suffixed:?}");
+    assert_eq!(finding(&suffixed), finding(&listed));
+
+    let schema = br#"{"properties":{"token":{"type":"string","default":"canary"}}}"#;
+    let plain = ["lint", "-", "--schema-document"];
+    assert!(run_with_stdin(&plain, schema).status.success());
+    let output = run_with_stdin(&[&plain[..], &["--secret-name", "token"]].concat(), schema);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("canary"));
+}
+
+// ═══════════════════════════════════════════
+// `edit`: several changes, one write
+// ═══════════════════════════════════════════
+
+#[test]
+fn edit_makes_every_change_in_order_with_one_write() {
+    let dir = TempDir::new().unwrap();
+    let file = write_temp(
+        &dir,
+        "c.toml",
+        "# kept\nport = 80\nold = 1\n\n[db]\nname = \"a\"\n",
+    );
+    let output = run(&[
+        "edit", &file, "--unset", "/old", "--set", "/port", "--json", "443", "--set", "/db/name",
+        "--text", "b", "--set", "/tmp", "--json", "1", "--unset", "/tmp",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let result = &json_stdout(&output)["result"];
+    assert_eq!(result["code"], "document_edited");
+    assert_eq!(result["changed"], true);
+    assert_eq!(
+        result["paths"],
+        serde_json::json!(["/old", "/port", "/db/name", "/tmp", "/tmp"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "# kept\nport = 443\n\n[db]\nname = \"b\"\n"
+    );
+    // Nothing left to do is a success that changes nothing.
+    let output = run(&["edit", &file, "--unset", "/old", "--unset", "/gone"]);
+    assert_eq!(json_stdout(&output)["result"]["changed"], false);
+}
+
+#[test]
+fn edit_appends_beside_its_other_changes() {
+    let dir = TempDir::new().unwrap();
+    let source = "{\"n\":1,\"list\":[1],\"tokens_secret\":[]}\n";
+    let file = write_temp(&dir, "c.json", source);
+    let output = run(&[
+        "edit", &file, "--add", "/list", "--json", "2", "--set", "/n", "--json", "3", "--add",
+        "/list", "--text", "x",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        json_stdout(&output)["result"]["paths"],
+        serde_json::json!(["/list", "/n", "/list"])
+    );
+    let after = std::fs::read_to_string(&file).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&after).unwrap();
+    assert_eq!(value["n"], 3);
+    assert_eq!(value["list"], serde_json::json!([1, 2, "x"]));
+
+    // Refused as `add` refuses it, with the edits before it undone.
+    for (rest, code, exit) in [
+        (
+            &["--add", "/n", "--json", "1"][..],
+            "document_type_mismatch",
+            1,
+        ),
+        (
+            &["--add", "/tokens_secret", "--text", "canary"],
+            "document_secret_argv",
+            2,
+        ),
+        // `--replace` is about what `--set` finds, so it needs one.
+        (
+            &["--add", "/list", "--json", "4", "--replace"],
+            "cli_invalid_argument_value",
+            2,
+        ),
+    ] {
+        let first = ["edit", file.as_str(), "--add", "/list", "--json", "3"];
+        let output = run(&[&first[..], rest].concat());
+        assert_eq!(output.status.code(), Some(exit), "{rest:?}: {output:?}");
+        assert_eq!(error_code(&output), code, "{rest:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), after, "{rest:?}");
+    }
+}
+
+#[test]
+fn an_edit_that_is_refused_leaves_the_file_as_it_was() {
+    let dir = TempDir::new().unwrap();
+    let source = "{\"a\":1,\"b\":\"x\",\"list\":[1]}\n";
+    let file = write_temp(&dir, "c.json", source);
+    let first = ["edit", file.as_str(), "--set", "/a", "--json", "2"];
+    for (rest, code, exit) in [
+        (
+            &["--set", "/b/c", "--text", "y"][..],
+            "document_type_mismatch",
+            1,
+        ),
+        (
+            &["--set", "/api_secret", "--text", "canary"],
+            "document_secret_argv",
+            2,
+        ),
+        (
+            &["--set", "/list", "--text", "y"],
+            "document_kind_change",
+            2,
+        ),
+        (
+            &["--set", "/b", "--text-prompt"],
+            "cli_invalid_argument_value",
+            2,
+        ),
+        (
+            &["--set", "/b", "--text-env", "AFDATA_TEST_ABSENT"],
+            "value_source_unreadable",
+            1,
+        ),
+    ] {
+        let output = run(&[&first[..], rest].concat());
+        assert_eq!(output.status.code(), Some(exit), "{rest:?}: {output:?}");
+        assert_eq!(error_code(&output), code, "{rest:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), source, "{rest:?}");
+    }
+    // A path without a value, a value without a path, and nothing at all.
+    for arguments in [
+        &["edit", &file, "--set", "/a"][..],
+        &["edit", &file, "--json", "1"],
+        &["edit", &file, "--set", "/a", "--unset", "/b", "--json", "1"],
+        &["edit", &file],
+        &["edit", &file, "--unset", "/a", "--replace"],
+    ] {
+        let output = run(arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+}
+
+/// An environment variable is a source like a file: any field takes one, and
+/// the field's name alone decides what may be printed.
+#[test]
+fn an_environment_variable_feeds_any_field() {
+    let dir = TempDir::new().unwrap();
+    let source = "{\"keys_secret\":[],\"plain\":[]}";
+    let file = write_temp(&dir, "c.json", source);
+    let with_env = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_afdata"))
+            .args(arguments)
+            .env("SAMPLE_TOKEN", "canary")
+            .env("SAMPLE_JSON", "{\"port\":80,\"key_secret\":\"canary\"}")
+            .output()
+            .unwrap()
+    };
+    let env = ["--text-env", "SAMPLE_TOKEN"];
+    let json_env = ["--json-env", "SAMPLE_JSON"];
+    for arguments in [
+        &["add", &file, "/plain"][..],
+        &["add", &file, "/keys_secret"],
+        &["edit", &file, "--set", "/api_secret"],
+    ] {
+        let output = with_env(&[arguments, &env].concat());
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("canary"));
+    }
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({"keys_secret":["canary"],"plain":["canary"],"api_secret":"canary"})
+    );
+
+    let object =
+        |field, rest: &[&str]| with_env(&[&["object", "--field", field][..], &env, rest].concat());
+    let output = object("api_secret", &["--reveal-secret"]);
+    assert_eq!(json_stdout(&output)["api_secret"], "canary");
+    let output = object("api_secret", &[]);
+    assert_eq!(error_code(&output), "document_secret_redacted");
+    let output = object("name", &[]);
+    assert_eq!(json_stdout(&output), serde_json::json!({"name": "canary"}));
+
+    // Typed JSON, and the names inside it still decide.
+    let array = [&["array"][..], &env, &json_env].concat();
+    let output = with_env(&array);
+    assert_eq!(error_code(&output), "document_secret_redacted");
+    let output = with_env(&[&array[..], &["--reveal-secret"]].concat());
+    assert_eq!(
+        json_stdout(&output),
+        serde_json::json!(["canary", {"port": 80, "key_secret": "canary"}])
+    );
+    let output = with_env(&[&["emit", "result"][..], &json_env].concat());
+    assert_eq!(
+        json_stdout(&output)["result"],
+        serde_json::json!({"port": 80, "key_secret": "***"})
+    );
+    let output = with_env(&["array", "--json-env", "SAMPLE_TOKEN"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(error_code(&output), "document_parse_failed");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("canary"));
 }
 
 // ═══════════════════════════════════════════
@@ -1785,7 +2009,7 @@ fn test_secret_from_stdin_oversized_and_invalid_utf8() {
     );
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("exceeds"));
+    assert_eq!(error_code(&output), "input_too_large");
 
     let output = run_with_stdin(
         &["set", &config_path, "/password_secret", "--text-file", "-"],
@@ -1793,7 +2017,7 @@ fn test_secret_from_stdin_oversized_and_invalid_utf8() {
     );
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("UTF-8"));
+    assert_eq!(error_code(&output), "input_not_utf8");
     assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
 }
 
@@ -1819,13 +2043,7 @@ fn test_secret_preflight_rejects_hardlink_before_reading_stdin() {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let response = json_stderr(&output);
-    assert!(
-        response["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("hardlinked"),
-        "{response}"
-    );
+    assert_eq!(response["error"]["reason"], "hard_linked", "{response}");
     assert_eq!(
         std::fs::read_to_string(&original).unwrap(),
         "{\"token_secret\":\"old\"}\n"
@@ -2419,60 +2637,409 @@ fn test_markdown_reads_stdin() {
 }
 
 #[test]
-fn test_lint_reports_unlabelled_fields_without_failing() {
-    let data = br#"{"timeout":5000,"price":1200,"created":1738886400,"api_key":"example"}"#;
+fn lint_judges_only_what_a_name_declares() {
+    // A name without a listed suffix declares nothing, whatever its value
+    // looks like, so there is nothing to report and nothing to hint at.
+    let data = br#"{"timeout":5000,"rows":"1,200","temp_celsius":"warm","api_key":"example"}"#;
     let output = run_with_stdin(&["lint", "-"], data);
-    assert!(output.status.success(), "{output:?}");
-    let result = &json_stdout(&output)["result"];
-    assert_eq!(result["ok"], true);
-    assert_eq!(result["violations"], serde_json::json!([]));
-    let advisories = result["advisories"].as_array().unwrap();
-    assert_eq!(advisories.len(), 4);
-    assert!(advisories.iter().all(|a| a["rule_id"] == "missing_suffix"));
-
-    let output = run_with_stdin(&["lint", "-", "--violations-only"], data);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         json_stdout(&output)["result"],
-        serde_json::json!({"ok":true, "violations":[], "advisories":[]})
+        serde_json::json!({"code": "lint_passed", "source": "stdin"})
+    );
+
+    // A listed last word is a declaration even where the author meant prose.
+    let output = run_with_stdin(&["lint", "-"], br#"{"open_hours":"9-5"}"#);
+    assert_eq!(output.status.code(), Some(1));
+    let error = &json_stderr(&output)["error"];
+    assert_eq!(error["violations"][0]["pointer"], "/open_hours");
+    assert!(error["hint"].as_str().unwrap().contains("rename"));
+
+    // An oversized integer breaks no name, so renaming is no remedy.
+    let output = run_with_stdin(&["lint", "-"], br#"{"id":9007199254740993}"#);
+    let error = &json_stderr(&output)["error"];
+    assert_eq!(error["violations"][0]["rule_id"], "unsafe_integer");
+    assert!(error.get("hint").is_none());
+}
+
+/// `lint` reads names, so it has to be told where they stop being this
+/// document's own, in the same words as the commands that redact.
+#[test]
+fn lint_judges_no_name_inside_a_foreign_region() {
+    let data = br#"{"wait_ms":5,"rows":[{"age_ms":"3 days"}]}"#;
+    assert_eq!(
+        run_with_stdin(&["lint", "-"], data).status.code(),
+        Some(1),
+        "the control must fail"
+    );
+    let output = run_with_stdin(&["lint", "-", "--foreign-at", "/rows"], data);
+    assert!(output.status.success(), "{output:?}");
+
+    // In JSON Lines the path counts from the record, the pointer from the input.
+    let lines = b"{\"rows\":[{\"age_ms\":\"3 days\"}]}\n{\"wait_ms\":\"soon\",\"rows\":[]}\n";
+    let output = run_with_stdin(
+        &[
+            "lint",
+            "-",
+            "--input-format",
+            "jsonl",
+            "--foreign-at",
+            "/rows/-",
+        ],
+        lines,
+    );
+    let violations = &json_stderr(&output)["error"]["violations"];
+    assert_eq!(violations.as_array().map(Vec::len), Some(1));
+    assert_eq!(violations[0]["pointer"], "/1/wait_ms");
+
+    let schema = br#"{"properties":{"row":{"properties":{"age_ms":{"type":"string"}}}}}"#;
+    let output = run_with_stdin(
+        &[
+            "lint",
+            "-",
+            "--schema-document",
+            "--foreign-at",
+            "/properties/row",
+        ],
+        schema,
+    );
+    assert!(output.status.success(), "{output:?}");
+
+    let output = run_with_stdin(&["lint", "-", "--foreign-at", "rows"], data);
+    assert_eq!(
+        json_stderr(&output)["error"]["code"],
+        "cli_invalid_argument_value"
     );
 }
 
 #[test]
 fn lint_jsonl_reports_one_event_with_record_relative_pointers() {
     let data = b"\n{\"a~/rows\":\"1,200\"}\n\n{\"total_bytes\":\"8 MB\"}\n";
-    let output = run_with_stdin(&["lint", "-", "--output-to", "stdout"], data);
+    let output = run_with_stdin(
+        &[
+            "lint",
+            "-",
+            "--input-format",
+            "jsonl",
+            "--output-to",
+            "stdout",
+        ],
+        data,
+    );
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stderr.is_empty());
     let error = &json_stdout(&output)["error"];
-    assert_eq!(error["violations"][0]["pointer"], "/2/total_bytes");
-    assert_eq!(error["advisories"][0]["pointer"], "/1/a~0~1rows");
-    assert_eq!(error["advisories"][1]["pointer"], "/2/total_bytes");
+    assert_eq!(error["violations"][0]["pointer"], "/1/total_bytes");
 
     for format in ["yaml", "plain"] {
         let output = run_with_stdin(
-            &["lint", "-", "--output", format, "--output-to", "stdout"],
+            &[
+                "lint",
+                "-",
+                "--input-format",
+                "jsonl",
+                "--output",
+                format,
+                "--output-to",
+                "stdout",
+            ],
             data,
         );
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stderr.is_empty());
         let text = String::from_utf8(output.stdout).unwrap();
-        for term in [
-            "lint_failed",
-            "violations",
-            "advisories",
-            "/1/a~0~1rows",
-            "/2/total_bytes",
-        ] {
+        for term in ["lint_failed", "violations", "/1/total_bytes"] {
             assert!(text.contains(term), "{text}");
         }
     }
-    let output = run_with_stdin(&["lint", "-"], &[&data[..], b"bad"].concat());
+    let output = run_with_stdin(
+        &["lint", "-", "--input-format", "jsonl"],
+        &[&data[..], b"bad"].concat(),
+    );
     assert!(output.stdout.is_empty());
     let error = &json_stderr(&output)["error"];
-    assert_eq!(error["code"], "jsonl_parse_failed");
+    assert_eq!(error["code"], "document_parse_failed");
     assert_eq!(error["line"], 5);
-    assert!(error.get("violations").is_none() && error.get("advisories").is_none());
+    assert!(error.get("violations").is_none());
+}
+
+/// The format is declared by the caller, the extension, or the kind of input.
+/// How many records there are never changes how they are read or framed.
+#[test]
+fn json_lines_is_declared_and_never_inferred_from_the_record_count() {
+    let dir = TempDir::new().unwrap();
+    let bad = "{\"size_bytes\":\"8 MB\"}\n";
+    for name in ["one.jsonl", "one.NDJSON"] {
+        let path = write_temp(&dir, name, bad);
+        let lint = run(&["lint", &path]);
+        let pointer = &json_stderr(&lint)["error"]["violations"][0]["pointer"];
+        assert_eq!(pointer, "/0/size_bytes", "{name}");
+        assert_eq!(run(&["render", &path]).stdout, bad.as_bytes(), "{name}");
+        let yaml = run(&["render", &path, "--output", "yaml"]).stdout;
+        assert_eq!(yaml, b"---\nsize_bytes: \"8 MB\"\n", "{name}");
+    }
+    let document = write_temp(&dir, "one.json", bad);
+    let lint = run(&["lint", &document]);
+    let pointer = &json_stderr(&lint)["error"]["violations"][0]["pointer"];
+    assert_eq!(pointer, "/size_bytes");
+    assert_eq!(
+        run(&["render", &document]).stdout,
+        bad.trim_end().as_bytes()
+    );
+
+    // Two values are not one JSON document, and the refusal says what to pass.
+    let two = b"{\"a\":1}\n{\"a\":2}\n";
+    for command in ["lint", "render"] {
+        let output = run_with_stdin(&[command, "-"], two);
+        assert_eq!(output.status.code(), Some(1), "{command}");
+        let error = &json_stderr(&output)["error"];
+        assert_eq!(error["code"], "document_parse_failed", "{command}");
+        let hint = error["hint"].as_str().unwrap();
+        assert!(hint.contains("--input-format jsonl"), "{hint}");
+        let output = run_with_stdin(&[command, "-", "--input-format", "jsonl"], two);
+        assert!(output.status.success(), "{command}: {output:?}");
+    }
+    // An explicit format outranks the extension.
+    let lines = write_temp(&dir, "two.jsonl", "{\"a\":1}\n{\"a\":2}\n");
+    let output = run(&["lint", &lines, "--input-format", "json"]);
+    assert_eq!(
+        json_stderr(&output)["error"]["code"],
+        "document_parse_failed"
+    );
+}
+
+/// To the document commands a JSON Lines file is the array of its records.
+#[test]
+fn json_lines_is_a_document_whose_children_are_its_records() {
+    let dir = TempDir::new().unwrap();
+    let source =
+        "{\"kind\":\"data\",\"data\":{\"id\":7}}\n\n{\"kind\":\"result\",\"result\":null}\n";
+    let file = write_temp(&dir, "events.jsonl", source);
+    for (args, expected) in [
+        (&["count", &file][..], "2"),
+        (&["type", &file], "array"),
+        (&["keys", &file], "0\n1\n"),
+        (&["paths", &file], "/0\n/1\n"),
+        (&["value", &file, "/0/data/id"], "7"),
+        (&["values", &file, "/kind", "--each", ""], "data\nresult\n"),
+        (&["has", &file, "/2"], "false"),
+        (&["read", &file, "/0/data"], "{\"id\":7}\n"),
+        (&["count", &write_temp(&dir, "empty.ndjson", "")], "0"),
+    ] {
+        let output = run(args);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{args:?}: {output:?}"
+        );
+    }
+    let got = json_stdout(&run(&["get", &file, "/1/kind"]));
+    assert_eq!(got["result"]["format"], "jsonl");
+    assert_eq!(got["result"]["value"], "result");
+    // Stdin is JSON until it is said not to be.
+    let args = ["count", "-", "--input-format", "jsonl"];
+    assert_eq!(run_with_stdin(&args, source.as_bytes()).stdout, b"2");
+
+    // The records are another program's; no command edits or writes them.
+    let output = run(&["set", &file, "/0/kind", "log"]);
+    assert_eq!(
+        json_stderr(&output)["error"]["code"],
+        "document_unsupported_operation"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+    assert_usage_rejected(&run(&["read", &file, "--to", "jsonl"]));
+
+    // A bad record is named by its own line, without quoting it.
+    let bad = write_temp(&dir, "bad.jsonl", "{\"a\":1}\n\n{\"a\":canary}\n");
+    let output = run(&["count", &bad]);
+    let error = &json_stderr(&output)["error"];
+    assert_eq!(error["code"], "document_parse_failed");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("JSON Lines at line 3"), "{message}");
+    assert!(!message.contains("canary"), "{message}");
+}
+
+/// `validate` frames its input as `lint` and `render` do: the extension or
+/// `--input-format` says it is JSON Lines, and then every pointer starts with a
+/// record's index.
+#[test]
+fn validate_reads_lines_only_when_told() {
+    let dir = TempDir::new().unwrap();
+    let schema = write_temp(&dir, "s.json", r#"{"required":["result"]}"#);
+    let event = "{\"kind\":\"result\"}\n";
+    let lines = write_temp(&dir, "events.jsonl", event);
+    let log = write_temp(&dir, "events.log", event);
+    let document = write_temp(&dir, "event.json", event);
+    let event = ["--contract", "event"];
+    let declared = ["--contract", "event", "--input-format", "jsonl"];
+    for (file, options, expected) in [
+        (&lines, &event[..], "/0/result"),
+        (&log, &declared, "/0/result"),
+        (&document, &event, "/result"),
+        (&lines, &["--schema", &schema], "/0/result"),
+        (&document, &["--schema", &schema], "/result"),
+    ] {
+        let output = run(&[&["validate", file][..], options].concat());
+        let pointer = &json_stderr(&output)["error"]["violations"][0]["pointer"];
+        assert_eq!(pointer, expected, "{file} {options:?}");
+    }
+}
+
+/// A stream is several lines, or an array; one document is not a short stream.
+#[test]
+fn an_event_stream_is_lines_or_an_array() {
+    let stream = ["validate", "-", "--contract", "event-stream"];
+    let one = b"{\"kind\":\"result\",\"result\":1}";
+    let output = run_with_stdin(&stream, b"[{\"kind\":\"result\",\"result\":1}]");
+    assert!(output.status.success(), "{output:?}");
+    let output = run_with_stdin(&[&stream[..], &["--input-format", "jsonl"]].concat(), one);
+    assert!(output.status.success(), "{output:?}");
+    let output = run_with_stdin(&stream, one);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let finding = &json_stderr(&output)["error"]["violations"][0];
+    assert_eq!(finding["rule_id"], "stream_not_a_sequence");
+    assert!(finding["hint"].as_str().unwrap().contains("jsonl"));
+}
+
+/// `--url-name` and `--foreign-at` mean the same thing to every command that
+/// redacts: what one masks, another refuses.
+#[test]
+fn url_names_and_foreign_regions_govern_every_redacting_command() {
+    let dir = TempDir::new().unwrap();
+    let relays = write_temp(&dir, "relays.json", r#"{"relays":["wss://u:pw@h/x"]}"#);
+    assert_eq!(run(&["read", &relays]).status.code(), Some(0));
+    for args in [
+        &["get", &relays, "--url-name", "relays"][..],
+        &["render", &relays, "--url-name", "relays"],
+        &[
+            "emit",
+            "result",
+            "--json-file",
+            &relays,
+            "--url-name",
+            "relays",
+        ],
+    ] {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("wss://u:***@h/x"), "{args:?}: {text}");
+    }
+    for args in [
+        &["read", &relays, "--url-name", "relays"][..],
+        &["value", &relays, "/relays/0", "--url-name", "relays"],
+        &[
+            "object",
+            "--field",
+            "relays",
+            "--json-file",
+            &relays,
+            "--url-name",
+            "relays",
+        ],
+    ] {
+        let output = run(args);
+        assert_eq!(
+            json_stderr(&output)["error"]["code"],
+            "document_secret_redacted",
+            "{args:?}"
+        );
+    }
+
+    let rows = write_temp(
+        &dir,
+        "rows.json",
+        r#"{"rows":[{"token_secret":"t"}],"own_secret":"k"}"#,
+    );
+    let foreign = ["--foreign-at", "/rows"];
+    let run_foreign = |args: &[&str]| run(&[args, &foreign[..]].concat());
+    for args in [
+        &["get", &rows][..],
+        &["render", &rows],
+        &["emit", "result", "--json-file", &rows],
+    ] {
+        let text = String::from_utf8(run_foreign(args).stdout).unwrap();
+        assert!(text.contains(r#""rows":[{"token_secret":"t"}]"#), "{text}");
+        assert!(text.contains(r#""own_secret":"***""#), "{text}");
+    }
+    assert_eq!(
+        run_foreign(&["read", &rows, "/rows"]).stdout,
+        b"[{\"token_secret\":\"t\"}]\n"
+    );
+    assert_eq!(
+        run_foreign(&["value", &rows, "/rows/0/token_secret"]).stdout,
+        b"t"
+    );
+    let selected = run_foreign(&["get", &rows, "/rows/0/token_secret"]);
+    assert_eq!(json_stdout(&selected)["result"]["value"], "t");
+    assert_eq!(
+        run_foreign(&["type", &rows, "/rows/0/token_secret"]).stdout,
+        b"string"
+    );
+    // The rest of the document keeps its protection.
+    assert_eq!(run_foreign(&["read", &rows]).status.code(), Some(1));
+    // A name on the way to the region is the document's own.
+    let output = run(&["get", &rows, "--foreign-at", "/own_secret"]);
+    assert_eq!(json_stdout(&output)["result"]["value"]["own_secret"], "***");
+
+    // `-` is every element; a region elsewhere marks nothing.
+    let nested = write_temp(
+        &dir,
+        "nested.json",
+        r#"{"items":[{"row":{"a_secret":1},"b_secret":2},{"row":{"a_secret":3}}]}"#,
+    );
+    let output = run(&["get", &nested, "--foreign-at", "/items/-/row"]);
+    assert_eq!(
+        json_stdout(&output)["result"]["value"]["items"],
+        serde_json::json!([{"row":{"a_secret":1},"b_secret":"***"},{"row":{"a_secret":3}}])
+    );
+    let output = run(&["get", &nested, "--foreign-at", "/item/-/row"]);
+    assert_eq!(
+        json_stdout(&output)["result"]["value"]["items"][1]["row"]["a_secret"],
+        "***"
+    );
+    // On an object, `-` is the key it spells.
+    let output = run_with_stdin(
+        &["get", "-", "--foreign-at", "/m/-"],
+        br#"{"m":{"-":{"a_secret":1},"x":{"a_secret":2}}}"#,
+    );
+    assert_eq!(
+        json_stdout(&output)["result"]["value"]["m"],
+        serde_json::json!({"-":{"a_secret":1},"x":{"a_secret":"***"}})
+    );
+
+    // An edit inside a region treats its names as content.
+    let edit = ["set", &rows, "/rows/0/token_secret", "u"];
+    let error = json_stderr(&run(&edit));
+    assert_eq!(error["error"]["code"], "document_secret_argv");
+    assert!(run_foreign(&edit).status.success());
+
+    // A malformed path is refused before anything is read.
+    let output = run(&["get", "absent.json", "--foreign-at", "rows"]);
+    assert_eq!(
+        json_stderr(&output)["error"]["code"],
+        "cli_invalid_argument_value"
+    );
+}
+
+/// A declared name is about the document, not about the envelope around it.
+#[test]
+fn a_declared_name_never_masks_the_envelope() {
+    let output = run_with_stdin(
+        &[
+            "get",
+            "-",
+            "--secret-name",
+            "format",
+            "--secret-name",
+            "value",
+        ],
+        br#"{"format":"x","kept":1}"#,
+    );
+    assert_eq!(
+        json_stdout(&output)["result"],
+        serde_json::json!({"code":"document","format":"json","value":{"format":"***","kept":1}})
+    );
 }
 
 #[test]
@@ -2775,25 +3342,51 @@ fn event_output_to_a_closed_reader_is_silent_success() {
     }
 }
 
-/// An output sink that cannot be opened names the flag and the path, not just
-/// the OS error, so a caller passing both sinks knows which one to fix.
+/// Nobody reading stderr does not turn a failure into a success, whichever
+/// stream the caller asked for errors on.
+#[cfg(unix)]
+#[test]
+fn a_failure_nobody_reads_is_still_a_failure() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("missing.json").display().to_string();
+    let closed = || {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        drop(reader);
+        Stdio::from(OwnedFd::from(writer))
+    };
+    let mut split = afdata();
+    split.args(["get", missing.as_str()]).stderr(closed());
+    assert_eq!(split.output().unwrap().status.code(), Some(1));
+    let mut merged = afdata();
+    merged
+        .args(["get", missing.as_str(), "--output-to", "stdout"])
+        .stdout(closed());
+    assert_eq!(merged.output().unwrap().status.code(), Some(1));
+}
+
+/// An output sink that cannot be opened is a file failure like any other, and
+/// says which option named it, so a caller passing both knows which one to fix.
 #[cfg(all(unix, feature = "stream-redirect"))]
 #[test]
-fn an_unopenable_output_file_names_its_flag_and_path() {
+fn an_unopenable_output_file_is_a_file_error_that_names_its_argument() {
     let temp = TempDir::new().unwrap();
     let missing_dir = temp.path().join("no_such_dir");
-    for flag in ["--stdout-file", "--stderr-file"] {
+    for (flag, id) in [
+        ("--stdout-file", "stdout_file"),
+        ("--stderr-file", "stderr_file"),
+    ] {
         let sink = missing_dir.join("x").to_str().unwrap().to_string();
         let output = run(&["emit", "result", "--json", "{}", flag, &sink]);
         assert_eq!(output.status.code(), Some(1), "{flag}: {output:?}");
         assert!(output.stdout.is_empty(), "{flag}: {output:?}");
         let error = json_stderr(&output);
-        assert_eq!(error["error"]["code"], "output_setup_failed", "{flag}");
-        let message = error["error"]["message"].as_str().unwrap();
-        assert!(
-            message.starts_with(&format!("{flag} {sink}: ")),
-            "{flag}: {message}"
-        );
+        assert_eq!(error["error"]["code"], "file_io_failed", "{flag}");
+        assert_eq!(error["error"]["file"], sink, "{flag}");
+        assert_eq!(error["error"]["reason"], "not_found", "{flag}");
+        assert_eq!(error["error"]["argument_id"], id, "{flag}");
     }
 }
 
@@ -2878,17 +3471,8 @@ fn a_selected_node_reads_as_it_does_in_the_whole_document() {
         // One element of a URL collection.
         ("/mirror_url/0", &[][..], whole["mirror_url"][0].clone()),
         ("/mirror_url/1", &[][..], whole["mirror_url"][1].clone()),
-        // A child beneath a secret ancestor is hidden with it.
-        (
-            "/vault_secret/inner/leaf",
-            &[][..],
-            whole["vault_secret"].clone(),
-        ),
-        (
-            "/vault_secret/inner",
-            &[][..],
-            whole["vault_secret"].clone(),
-        ),
+        // A secret is masked whole.
+        ("/vault_secret", &[][..], whole["vault_secret"].clone()),
         // A secret field that is null stays null.
         ("/absent_secret", &[][..], whole["absent_secret"].clone()),
         // An exactly configured secret name.
@@ -3015,8 +3599,8 @@ fn an_out_of_range_byte_budget_is_refused_before_any_sink_opens() {
     for (bytes, accepted) in [
         ("0", false),
         ("1", true),
-        ("9223372036854775807", true),
-        ("9223372036854775808", false),
+        ("9007199254740991", true),
+        ("9007199254740992", false),
     ] {
         let output = run(&[
             "get",
@@ -3100,41 +3684,29 @@ fn raw_url_credentials_require_explicit_reveal() {
     }
 }
 
-/// `get` redacts a URL value it cannot read cleanly in full, but `value` asked
-/// for that one string refuses only when a credential is actually in it.
+/// `value` refuses exactly the URLs `get` changes: what one command calls
+/// protected, the other does too.
 #[test]
-fn raw_url_without_credentials_is_returned_even_when_get_redacts_it() {
-    let source = br#"{"contact_url":"mailto:x@y.z","page_url":"https://h/a b","dsn_url":"user:dsn_canary@host/db","spaced_url":"https://u:spaced_canary@h/a b","query_url":"https://h/a b?token_secret=query_canary","redirect_url":"https://h/a b?next=https://u:redirect_canary@i/","email_url":"sip:alice:sip_canary@host"}"#;
+fn a_raw_url_is_refused_exactly_when_get_changes_it() {
+    let source = br#"{"contact_url":"mailto:x@y.z","padded_url":" https://h/ ","page_url":"https://h/a b","dsn_url":"user:dsn_canary@host/db","spaced_url":"https://u:spaced_canary@h/a b","query_url":"https://h/a b?token_secret=query_canary","redirect_url":"https://h/a b?next=https://u:redirect_canary@i/","email_url":"sip:alice:sip_canary@host"}"#;
 
+    let source_value: serde_json::Value = serde_json::from_slice(source).unwrap();
     let whole = json_stdout(&run_with_stdin(&["get", "-"], source));
-    for key in ["contact_url", "page_url"] {
-        assert_eq!(
-            whole["result"]["value"][key], "***",
-            "{key}: get is unchanged"
-        );
-    }
-
-    for command in ["value", "values"] {
-        for (key, expected) in [
-            ("/contact_url", "mailto:x@y.z"),
-            ("/page_url", "https://h/a b"),
-        ] {
-            let output = run_with_stdin(&[command, "-", key], source);
-            assert!(output.status.success(), "{command} {key}: {output:?}");
-            assert_eq!(
-                String::from_utf8_lossy(&output.stdout).trim_end(),
-                expected,
-                "{command} {key}"
-            );
-        }
-        for key in [
-            "/dsn_url",
-            "/spaced_url",
-            "/query_url",
-            "/redirect_url",
-            "/email_url",
-        ] {
-            let output = run_with_stdin(&[command, "-", key], source);
+    for (key, raw) in source_value.as_object().unwrap() {
+        let shown = &whole["result"]["value"][key];
+        let clean = matches!(key.as_str(), "contact_url" | "padded_url");
+        assert_eq!(shown == raw, clean, "{key}: {shown}");
+        for command in ["value", "values"] {
+            let output = run_with_stdin(&[command, "-", &format!("/{key}")], source);
+            if clean {
+                assert!(output.status.success(), "{command} {key}: {output:?}");
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout).trim_end_matches('\n'),
+                    raw.as_str().unwrap(),
+                    "{command} {key}"
+                );
+                continue;
+            }
             assert_eq!(output.status.code(), Some(1), "{command} {key}: {output:?}");
             assert!(output.stdout.is_empty(), "{command} {key}");
             assert_eq!(
@@ -3173,7 +3745,7 @@ fn enumeration_rejects_names_that_would_split_or_truncate_output_records() {
     for command in ["keys", "paths"] {
         for (source, options) in [
             (br#"{"a":1,"b\nc":2}"#.as_slice(), vec![]),
-            (br#"{"a":1,"b\u0000c":2}"#.as_slice(), vec!["--null"]),
+            (br#"{"a":1,"b\u0000c":2}"#.as_slice(), vec!["--nul"]),
             (br#"{"a":1,"b\u0000c":2}"#.as_slice(), vec![]),
         ] {
             let mut args = vec![command, "-"];
@@ -3184,10 +3756,12 @@ fn enumeration_rejects_names_that_would_split_or_truncate_output_records() {
                 output.stdout.is_empty(),
                 "no partially framed records: {output:?}"
             );
-            assert_eq!(
-                json_stderr(&output)["error"]["code"],
-                "document_unframeable_name"
-            );
+            let error = &json_stderr(&output)["error"];
+            assert_eq!(error["code"], "document_unframeable");
+            assert_eq!(error["path"], "");
+            // --nul is the way out for a newline and for nothing else.
+            let advised = error["hint"] == "pass --nul";
+            assert_eq!(advised, source.contains(&b'n'), "{error}");
         }
     }
 }
@@ -3256,7 +3830,7 @@ fn traversal_errors_name_the_scalar_that_blocked_them() {
         assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
         let response = json_stderr(&output);
         assert_eq!(
-            response["error"]["message"], "path `/x/n` is integer, cannot traverse further",
+            response["error"]["message"], "path `/x/n` is number, cannot traverse further",
             "{arguments:?}: {response}"
         );
     }
@@ -3284,7 +3858,7 @@ fn test_not_scalar_and_not_container_messages_name_next_step() {
     let temp_dir = TempDir::new().unwrap();
     let path = write_temp(&temp_dir, "c.json", "{\"items\":[1],\"k\":\"v\"}\n");
     let out = run(&["value", &path, "/items"]);
-    let msg = json_stderr(&out)["error"]["message"]
+    let msg = json_stderr(&out)["error"]["hint"]
         .as_str()
         .unwrap()
         .to_string();
@@ -3294,7 +3868,7 @@ fn test_not_scalar_and_not_container_messages_name_next_step() {
     let err = json_stderr(&out);
     assert_eq!(err["error"]["code"], "document_not_container");
     assert!(
-        err["error"]["message"]
+        err["error"]["hint"]
             .as_str()
             .unwrap()
             .contains("read it with `value`")
@@ -3578,7 +4152,7 @@ fn test_binary_plist_reads_stdin_with_input_format() {
 fn test_binary_plist_read_as_another_format_names_the_flag() {
     let dir = TempDir::new().unwrap();
     let info_binary = binary_plist_from(&dir, INFO_PLIST, "Info.binary.plist");
-    let expected = "failed to parse JSON: the input is a binary property list; read it with --input-format plist";
+    let expected = "failed to parse JSON: the input is a property list";
     let output = run(&["get", &info_binary, "--input-format", "json"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let error = json_stderr(&output)["error"].clone();
@@ -3846,7 +4420,7 @@ fn count_refuses_scalars_and_reports_misses_unless_missing_ok() {
         let output = run(&args);
         assert_eq!(output.status.code(), Some(1), "{extra:?}");
         assert!(output.stdout.is_empty(), "{extra:?}");
-        assert_eq!(error_code(&output), "document_io_failed");
+        assert_eq!(error_code(&output), "file_io_failed");
     }
     let parse = run_with_stdin(&["count", "-", "/a"], b"{broken");
     assert_eq!(parse.status.code(), Some(1));
@@ -3858,7 +4432,7 @@ fn values_null_frames_records_with_nul_like_paths() {
     const DOC: &[u8] = br#"{"l":["a","b\nc",""],"o":[{"n":"p"},{"m":1}]}"#;
     let each = ["values", "-", "", "--each", "/l"];
     let mut args = each.to_vec();
-    args.push("--null");
+    args.push("--nul");
     let output = run_with_stdin(&args, DOC);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(output.stdout, b"a\0b\nc\0\0");
@@ -3867,7 +4441,7 @@ fn values_null_frames_records_with_nul_like_paths() {
     let lines = run_with_stdin(&each, DOC);
     assert_eq!(lines.status.code(), Some(1));
     assert!(lines.stdout.is_empty());
-    assert_eq!(error_code(&lines), "document_multiline_value");
+    assert_eq!(error_code(&lines), "document_unframeable");
 
     // An empty element from --default-text is one empty record.
     let defaulted = run_with_stdin(
@@ -3879,7 +4453,7 @@ fn values_null_frames_records_with_nul_like_paths() {
             "/o",
             "--default-text",
             "",
-            "--null",
+            "--nul",
         ],
         DOC,
     );
@@ -3894,7 +4468,7 @@ fn values_null_frames_records_with_nul_like_paths() {
             "--each",
             "/nope",
             "--missing-ok",
-            "--null",
+            "--nul",
         ],
         DOC,
     );
@@ -3905,7 +4479,46 @@ fn values_null_frames_records_with_nul_like_paths() {
     let nul = run_with_stdin(&args, br#"{"l":["a\u0000b"]}"#);
     assert_eq!(nul.status.code(), Some(1));
     assert!(nul.stdout.is_empty());
-    assert_eq!(error_code(&nul), "document_unframeable_value");
+    assert_eq!(error_code(&nul), "document_unframeable");
+}
+
+#[test]
+fn a_constructor_names_the_member_and_the_format_it_refuses() {
+    let secret = run_with_stdin(
+        &["object", "--field", "api_key_secret", "--text-file", "-"],
+        b"canary",
+    );
+    let error = &json_stderr(&secret)["error"];
+    assert_eq!(error["code"], "document_secret_redacted");
+    assert_eq!(error["path"], "/api_key_secret");
+    assert!(!error.to_string().contains("canary"));
+
+    for args in [
+        ["array", "--json", "null", "--to", "toml"].as_slice(),
+        &["object", "--field", "a", "--json", "null", "--to", "toml"],
+    ] {
+        let error = &json_stderr(&run(args))["error"];
+        assert_eq!(error["code"], "document_unrepresentable");
+        assert_eq!(error["format"], "toml");
+    }
+}
+
+#[test]
+fn text_that_is_not_utf8_says_where_it_ends_whatever_it_came_from() {
+    let temp = TempDir::new().unwrap();
+    let file = temp.path().join("a.json");
+    std::fs::write(&file, b"a\xffb").unwrap();
+    let file = file.to_str().unwrap();
+    for output in [
+        run(&["get", file]),
+        run(&["text", "find", file, "--text", "a"]),
+        run_with_stdin(&["get", "-"], b"a\xffb"),
+        run_with_stdin(&["text", "find", "-", "--text", "a"], b"a\xffb"),
+    ] {
+        let error = &json_stderr(&output)["error"];
+        assert_eq!(error["code"], "input_not_utf8");
+        assert_eq!(error["valid_bytes"], 1, "{error}");
+    }
 }
 
 #[test]
@@ -3969,12 +4582,22 @@ fn test_empty_file_is_document_empty_naming_the_path() {
 
 #[cfg(unix)]
 #[test]
-fn test_non_regular_file_hints_at_stdin_dash() {
-    let output = run(&["value", "/dev/null", "/x", "--input-format", "json"]);
-    assert_eq!(output.status.code(), Some(1));
-    let error = json_stderr(&output)["error"].clone();
-    assert_eq!(error["code"], "document_io_failed");
-    assert_eq!(error["hint"], "pass `-` to read stdin");
+fn a_special_file_points_at_stdin_only_where_stdin_is_taken() {
+    let json = ["--input-format", "json"];
+    for (arguments, hint) in [
+        (&["value", "/dev/null", "/x"][..], "pass `-` to read stdin"),
+        (&["lint", "/dev/null"], "pass `-` to read stdin"),
+        // An edit changes a file in place, so it refuses `-`.
+        (&["set", "/dev/null", "/a", "--json", "2"], ""),
+    ] {
+        let output = run(&[arguments, &json].concat());
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        let error = json_stderr(&output)["error"].clone();
+        assert_eq!(error["code"], "file_unsupported_operation", "{error}");
+        assert_eq!(error["reason"], "special_file", "{error}");
+        assert_eq!(error["file"], "/dev/null", "{error}");
+        assert_eq!(error["hint"].as_str().unwrap_or_default(), hint, "{error}");
+    }
 }
 
 // A `null` at a container position is "no value": `--missing-ok` reads it as
@@ -4038,7 +4661,7 @@ fn count_without_a_key_counts_the_document_root() {
 #[cfg(feature = "plist")]
 #[test]
 fn xml_plist_on_stdin_names_the_flag() {
-    let expected = "failed to parse JSON: the input is an XML property list; read it with --input-format plist";
+    let expected = "failed to parse JSON: the input is a property list";
     for input in [
         &b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>"[..],
         b"  <plist version=\"1.0\"><dict/></plist>",
@@ -4159,14 +4782,14 @@ fn json_inserts_follow_the_files_line_endings_and_indentation() {
     );
 }
 
-/// JSON text handed on the command line (`--default`, `--json`) that does not
+/// JSON text handed on the command line (`--default-json`, `--json`) that does not
 /// parse is an argument error too.
 #[test]
 fn malformed_embedded_json_is_an_argument_error() {
     let dir = TempDir::new().unwrap();
     let file = write_temp(&dir, "doc.json", "{\"a\":1}");
     for arguments in [
-        vec!["read", file.as_str(), "/missing", "--default", "{bad"],
+        vec!["read", file.as_str(), "/missing", "--default-json", "{bad"],
         vec!["array", "--json", "{bad"],
         vec!["object", "--field", "a", "--json", "{bad"],
         vec!["emit", "result", "--json", "{bad"],
@@ -4189,14 +4812,21 @@ fn max_file_bytes_caps_stdin() {
     for arguments in [
         vec!["value", "-", "/a", "--max-input-bytes", "8"],
         vec!["lint", "-", "--max-input-bytes", "8"],
-        vec!["validate", "-", "--max-input-bytes", "8"],
+        vec![
+            "validate",
+            "-",
+            "--contract",
+            "event",
+            "--max-input-bytes",
+            "8",
+        ],
         vec!["render", "-", "--max-input-bytes", "8"],
         #[cfg(feature = "skill")]
         vec!["skill", "validate", "-", "--max-input-bytes", "8"],
     ] {
         let output = run_with_stdin(&arguments, document);
         assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
-        assert_eq!(error_code(&output), "document_too_large", "{arguments:?}");
+        assert_eq!(error_code(&output), "input_too_large", "{arguments:?}");
     }
     let output = run_with_stdin(&["value", "-", "/a", "--max-input-bytes", "4096"], document);
     assert_eq!(output.stdout, b"1");
@@ -4307,28 +4937,148 @@ fn ini_preserves_bom_and_keeps_section_comments_attached() {
     );
 }
 
+/// Everything a read returns can be written back in one piece: an array of
+/// tables and an INI section are values like any other.
+#[cfg(all(feature = "toml", feature = "ini"))]
 #[test]
-fn unsupported_bom_is_named_in_document_errors() {
-    let output = run_with_stdin(&["get", "-"], b"\xef\xbb\xbf{}");
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        json_stderr(&output)["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("BOM")
+fn an_array_of_tables_and_an_ini_section_are_replaced_whole() {
+    let dir = TempDir::new().unwrap();
+    let tables = "a = 1\n\n# first\n[[t]]\nn = 1 # one\n\n# second\n[[t]]\nn = 2\n\n[z]\nk = 1\n";
+    let ini = "top = 1\n\n[s]\n# about a\na = 1\nb = 2\n\n[t]\nk = v\n";
+    for (name, source, path, json, expected) in [
+        (
+            "a.toml",
+            tables,
+            "/t",
+            r#"[{"n":3},{"n":2},{"n":4}]"#,
+            "a = 1\n\n# first\n[[t]]\nn = 3 # one\n\n# second\n[[t]]\nn = 2\n\n[[t]]\nn = 4\n\n[z]\nk = 1\n",
+        ),
+        (
+            "b.toml",
+            tables,
+            "/t",
+            r#"[{"n":1}]"#,
+            "a = 1\n\n# first\n[[t]]\nn = 1 # one\n\n[z]\nk = 1\n",
+        ),
+        (
+            "a.ini",
+            ini,
+            "/s",
+            r#"{"a":"5","c":"3"}"#,
+            "top = 1\n\n[s]\n# about a\na = 5\nc=3\n\n[t]\nk = v\n",
+        ),
+        (
+            "b.ini",
+            ini,
+            "/new",
+            "{}",
+            "top = 1\n\n[s]\n# about a\na = 1\nb = 2\n\n[t]\nk = v\n\n[new]\n",
+        ),
+    ] {
+        let file = write_temp(&dir, name, source);
+        let output = run(&["set", &file, path, "--json", json]);
+        assert!(output.status.success(), "{name}: {output:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected, "{name}");
+    }
+    for json in ["[]", "[1]", "5"] {
+        let file = write_temp(&dir, "c.toml", tables);
+        let output = run(&["set", &file, "/t", "--replace", "--json", json]);
+        assert!(output.status.success(), "{json}: {output:?}");
+        assert_eq!(
+            run(&["read", &file, "/t"]).stdout,
+            format!("{json}\n").as_bytes()
+        );
+        assert_eq!(run(&["value", &file, "/z/k"]).stdout, b"1");
+    }
+}
+
+/// The comments a file opens with stay first when its first entry arrives, and
+/// a file holding nothing else can receive one.
+#[test]
+fn a_first_entry_goes_below_the_comments_the_file_opens_with() {
+    let dir = TempDir::new().unwrap();
+    for (name, value, before, after) in [
+        ("a.toml", "2", "# header", "# header\ntop = 2\n"),
+        ("b.toml", "2", "# header\r\n", "# header\r\ntop = 2\r\n"),
+        (
+            "c.toml",
+            "2",
+            "# header\n\n# about t\n[t]\nz = 1\n",
+            "# header\n\ntop = 2\n# about t\n[t]\nz = 1\n",
+        ),
+        ("a.ini", "\"2\"", "# header\n", "# header\ntop=2\n"),
+        (
+            "b.ini",
+            "\"2\"",
+            "; header\n\n[t]\nz=1\n",
+            "; header\n\ntop=2\n[t]\nz=1\n",
+        ),
+        ("a.env", "\"2\"", "# header\n", "# header\ntop=2\n"),
+        ("a.yaml", "2", "# header\n", "# header\ntop: 2\n"),
+        ("b.yaml", "2", "", "top: 2\n"),
+    ] {
+        let path = write_temp(&dir, name, before);
+        let output = run(&["set", &path, "/top", "--json", value]);
+        assert!(output.status.success(), "{name}: {output:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after, "{name}");
+    }
+    let path = write_temp(&dir, "null.json", "null");
+    let output = run(&["set", &path, "/top", "2"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        json_stderr(&output)["error"]["code"],
+        "document_type_mismatch"
     );
-    #[cfg(feature = "dotenv")]
-    {
-        let output = run_with_stdin(
-            &["get", "-", "--input-format", "dotenv"],
-            b"\xef\xbb\xbfPORT=80",
-        );
-        assert!(
-            json_stderr(&output)["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("BOM")
-        );
+}
+
+/// A byte-order mark is about the file, not about its format: every reader
+/// skips it and every edit keeps it.
+#[test]
+fn a_byte_order_mark_is_skipped_by_reads_and_kept_by_edits() {
+    let dir = TempDir::new().unwrap();
+    for (name, format, before, after) in [
+        ("a.json", "json", "{\"a\":\"1\"}", "{\"a\":\"2\"}"),
+        ("a.yaml", "yaml", "a: \"1\"\n", "a: \"2\"\n"),
+        ("a.toml", "toml", "a = \"1\"\n", "a = \"2\"\n"),
+        ("a.env", "dotenv", "a=1\n", "a=2\n"),
+        ("a.ini", "ini", "a=1\n", "a=2\n"),
+        (
+            "a.md",
+            "yaml-frontmatter",
+            "---\na: \"1\"\n---\n# T\n",
+            "---\na: \"2\"\n---\n# T\n",
+        ),
+        (
+            "b.md",
+            "toml-frontmatter",
+            "+++\na = \"1\"\n+++\n# T\n",
+            "+++\na = \"2\"\n+++\n# T\n",
+        ),
+    ] {
+        let path = write_temp(&dir, name, &format!("\u{feff}{before}"));
+        let read = run(&["value", &path, "/a", "--input-format", format]);
+        assert_eq!(read.stdout, b"1", "{name}: {read:?}");
+        let set = run(&["set", &path, "/a", "--text", "2", "--input-format", format]);
+        assert!(set.status.success(), "{name}: {set:?}");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(written, format!("\u{feff}{after}"), "{name}");
+    }
+    for (format, source, path, expected) in [
+        ("jsonl", "\u{feff}{\"a\":1}\n{\"a\":2}\n", "/0/a", "1"),
+        ("markdown", "\u{feff}# T\n", "/h1/0/text", "T"),
+    ] {
+        let arguments = ["value", "-", path, "--input-format", format];
+        let read = run_with_stdin(&arguments, source.as_bytes());
+        assert_eq!(read.stdout, expected.as_bytes(), "{format}: {read:?}");
+    }
+    for command in [
+        &["lint", "-"][..],
+        &["render", "-"],
+        &["validate", "-", "--contract", "event"],
+    ] {
+        let event = "\u{feff}{\"kind\":\"result\",\"result\":{}}";
+        let output = run_with_stdin(command, event.as_bytes());
+        assert!(output.status.success(), "{command:?}: {output:?}");
     }
 }
 
@@ -4390,53 +5140,33 @@ fn yaml_writes_quote_legacy_scalar_spellings() {
 
 #[cfg(feature = "yaml")]
 #[test]
-fn get_renders_non_finite_yaml_numbers_or_reports_the_document_path() {
-    let input = b"config:\n  offsets: [.inf, -.inf, .nan, '.inf']\n  offset_secret: .nan\n";
-    let output = run_with_stdin(&["get", "-", "/config", "--input-format", "yaml"], input);
-    let error = json_stderr(&output)["error"].clone();
-    assert_eq!(error["code"], "document_non_finite_number");
-    assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains("/config/offsets/0")
-    );
-    let output = run_with_stdin(
-        &[
-            "get",
-            "-",
-            "/config",
-            "--input-format",
-            "yaml",
-            "--output",
-            "yaml",
-        ],
-        input,
-    );
-    assert!(output.status.success(), "{output:?}");
-    let yaml = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        yaml.contains("- .inf") && yaml.contains("- -.inf") && yaml.contains("- .nan"),
-        "{yaml}"
-    );
-    assert!(
-        yaml.contains("- \".inf\"") && yaml.contains("offset_secret: \"***\""),
-        "{yaml}"
-    );
-    let output = run_with_stdin(
-        &[
-            "get",
-            "-",
-            "/config/offsets/0",
-            "--input-format",
-            "yaml",
-            "--output",
-            "plain",
-        ],
-        input,
-    );
-    assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("result.value=.inf"));
+fn a_non_finite_number_is_refused_alike_in_every_output_format() {
+    let input = b"config:\n  offsets: [1, .inf]\n  offset_secret: .nan\n";
+    let reading = |arguments: &[&str]| {
+        run_with_stdin(&[arguments, &["--input-format", "yaml"]].concat(), input)
+    };
+    for format in ["json", "yaml", "plain"] {
+        for (path, place) in [
+            ("/config", "/config/offsets/1"),
+            ("/config/offsets/1", "/config/offsets/1"),
+        ] {
+            let output = reading(&["get", "-", path, "--output", format]);
+            assert_eq!(output.status.code(), Some(1), "{format} {path}");
+            assert!(output.stdout.is_empty(), "{format} {path}");
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(error.contains("document_non_finite_number"), "{error}");
+            assert!(error.contains(&format!("`{place}`")), "{error}");
+        }
+        // What redaction masks is no number any more.
+        let output = reading(&["get", "-", "/config/offset_secret", "--output", format]);
+        assert!(output.status.success(), "{output:?}");
+    }
+    for path in ["/config/offsets", "/config/offsets/1"] {
+        let error = json_stderr(&reading(&["read", "-", path]))["error"].clone();
+        assert_eq!(error["code"], "document_non_finite_number");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("`/config/offsets/1`"), "{message}");
+    }
 }
 
 #[cfg(feature = "yaml")]
@@ -4579,34 +5309,21 @@ fn toml_large_whole_number_floats_are_written_and_inexact_decimals_refused() {
 }
 
 /// A refused YAML edit says why. Merge keys are named only when one is the
-/// reason; a flow collection or tagged set that cannot take the edit is not
-/// blamed on them.
+/// reason; a tagged set that cannot take the edit is not blamed on them.
 #[cfg(feature = "yaml")]
 #[test]
 fn yaml_refusal_names_its_real_reason() {
     let dir = TempDir::new().unwrap();
-    for (contents, key, reason) in [
-        (
-            "a: {\n  k: 1,\n  # c\n  j: 2\n}\n",
-            "/a/n",
-            "the flow collection at `a` spans more than one line",
-        ),
-        (
-            "a: !!set {x, y}\n",
-            "/a/z",
-            "`a` does not address a mapping",
-        ),
-    ] {
-        let path = write_temp(&dir, "refused.yaml", contents);
-        let output = run(&["set", path.as_str(), key, "x"]);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        let response = json_stderr(&output);
-        assert_eq!(response["error"]["code"], "document_unsupported_operation");
-        let message = response["error"]["message"].as_str().unwrap();
-        assert!(message.contains(reason), "{message}");
-        assert!(!message.contains("merge"), "{message}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
-    }
+    let contents = "a: !!set {x, y}\n";
+    let path = write_temp(&dir, "refused.yaml", contents);
+    let output = run(&["set", path.as_str(), "/a/z", "x"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let response = json_stderr(&output);
+    assert_eq!(response["error"]["code"], "document_unsupported_operation");
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(message.contains("requested value"), "{message}");
+    assert!(!message.contains("merge"), "{message}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
 }
 
 #[test]
@@ -4626,7 +5343,7 @@ fn validate_checks_a_local_schema_and_enforces_the_input_limit() {
         &["validate", "-", "--schema", &schema],
         br#"{"name":["secret canary"]}"#,
     );
-    let finding = &json_stderr(&invalid)["error"]["findings"][0];
+    let finding = &json_stderr(&invalid)["error"]["violations"][0];
     assert_eq!(finding["pointer"], "/name");
     assert!(!String::from_utf8_lossy(&invalid.stderr).contains("secret canary"));
     let too_large = run_with_stdin(
@@ -4641,18 +5358,6 @@ fn validate_checks_a_local_schema_and_enforces_the_input_limit() {
         br#"{"name":"sample"}"#,
     );
     assert_eq!(too_large.status.code(), Some(1));
-}
-
-#[test]
-fn validate_keeps_protocol_stream_detection_independent_of_file_extension() {
-    let folder = TempDir::new().unwrap();
-    let stream = write_temp(
-        &folder,
-        "events.yaml",
-        "{\"kind\":\"log\",\"log\":{}}\n{\"kind\":\"result\",\"result\":{}}\n",
-    );
-    let output = run(&["validate", &stream]);
-    assert!(output.status.success(), "{output:?}");
 }
 
 #[test]
@@ -4779,7 +5484,7 @@ fn max_input_bytes_sets_the_document_read_budget() {
         assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
         let response = json_stderr(&output);
         assert_eq!(
-            response["error"]["code"], "document_too_large",
+            response["error"]["code"], "input_too_large",
             "{command}: {response}"
         );
         assert!(
@@ -4918,6 +5623,52 @@ fn an_identity_spelled_like_an_index_or_dash_is_exact() {
     assert_eq!(run(&["value", &path, "/a/0/v"]).stdout, b"1");
 }
 
+/// `-` in `--id-at` declares the array under every element at once, for reads,
+/// names and writes alike.
+#[test]
+fn one_declaration_identifies_the_arrays_under_every_element() {
+    let dir = TempDir::new().unwrap();
+    let source = r#"{"g":[{"id":"a","m":[{"n":"x","v":1}]},{"id":"b","m":[{"n":"y","v":2}]}]}"#;
+    let path = write_temp(&dir, "nested.json", source);
+    let every = ["--id-at", "/g/-/m", "--id-field", "n"];
+    let outer = ["--id-at", "/g", "--id-field", "id"];
+    let call = |command: &str, rest: &[&str]| run(&[&[command, path.as_str()], rest].concat());
+    assert_eq!(
+        call("value", &[&["/g/1/m/y/v"][..], &every].concat()).stdout,
+        b"2"
+    );
+    assert_eq!(
+        call("value", &[&["/g/b/m/y/v"][..], &every, &outer].concat()).stdout,
+        b"2"
+    );
+    assert_eq!(
+        call("keys", &[&["/g/0/m"][..], &every].concat()).stdout,
+        b"x\n"
+    );
+    // The new member is held to the identity of the array it joins.
+    let taken = call(
+        "add",
+        &[&["/g/0/m", "--json", r#"{"n":"x"}"#][..], &every].concat(),
+    );
+    assert_eq!(error_code(&taken), "document_identity_exists");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    let set = call(
+        "set",
+        &[&["/g/b/m/y/v", "--json", "3"][..], &every, &outer].concat(),
+    );
+    assert!(set.status.success(), "{set:?}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        source.replace(r#""v":2"#, r#""v":3"#)
+    );
+    // Which of two declarations holds for /g/0/m would depend on their order.
+    let one = ["--id-at", "/g/0/m", "--id-field", "v"];
+    let both = call("get", &[&["/g"][..], &every, &one].concat());
+    assert_eq!(both.status.code(), Some(2), "{both:?}");
+    // In PATH itself `-` still addresses nothing.
+    assert!(!call("value", &["/g/-/id"]).status.success());
+}
+
 #[test]
 fn identity_declarations_come_in_unambiguous_pairs() {
     let dir = TempDir::new().unwrap();
@@ -4977,7 +5728,9 @@ fn removed_spellings_are_refused() {
         vec!["add", path.as_str(), "/items", "a", "--slug-field", "id"],
         vec!["keys", path.as_str(), "/items", "--slugs"],
         vec!["get", path.as_str(), "--max-file-bytes", "9"],
-        vec!["value", path.as_str(), "/a", "--default", "x"],
+        vec!["value", path.as_str(), "/a", "--default=x"],
+        vec!["read", path.as_str(), "/a", "--default=1"],
+        vec!["keys", path.as_str(), "/items", "--null"],
         vec!["object", "--json-from", "a=stdin"],
         vec!["object", "--merge-from", "file"],
         vec!["object", "a=b"],
@@ -5026,17 +5779,17 @@ fn emit_result_carries_the_value_itself() {
 
 /// A path is empty or starts with `/`; a dotted spelling is not a path.
 #[test]
-fn a_path_that_is_not_a_json_pointer_is_a_usage_free_address_error() {
+fn a_path_that_is_not_a_json_pointer_is_a_usage_error() {
     for path in ["a", "a.b", "/a~2", "/a~"] {
         let output = run_with_stdin(&["value", "-", path], br#"{"a":{"b":1}}"#);
-        assert_ne!(output.status.code(), Some(0), "{path}: {output:?}");
+        assert_eq!(output.status.code(), Some(2), "{path}: {output:?}");
         assert!(output.stdout.is_empty());
-        assert_eq!(error_code(&output), "document_invalid_path", "{path}");
+        assert_eq!(error_code(&output), "cli_invalid_argument_value", "{path}");
     }
 }
 
-/// `--each` reads every PATH under each child of one container, grouped by
-/// PATH and then in child order.
+/// `--each` takes the children of one container in order and writes every PATH
+/// under each, so one child's values are adjacent.
 #[test]
 fn test_values_expands_each_child_of_a_collection() {
     let temp_dir = TempDir::new().unwrap();
@@ -5058,7 +5811,7 @@ fn test_values_expands_each_child_of_a_collection() {
         "--default-text",
         "-",
     ]);
-    assert_eq!(output.stdout, b"a\nb\nc\n1\n-\n3\n", "{output:?}");
+    assert_eq!(output.stdout, b"a\n1\nb\n-\nc\n3\n", "{output:?}");
 
     // The empty relative path reads the children themselves, and objects fan
     // out by key.
@@ -5164,10 +5917,10 @@ fn test_overwriting_a_container_needs_replace() {
             assert_eq!(guarded.status.code(), Some(2), "{arguments:?}: {guarded:?}");
             assert!(guarded.stdout.is_empty());
             let response = json_stderr(&guarded);
-            assert_eq!(response["error"]["code"], "document_usage_error");
-            let message = response["error"]["message"].as_str().expect("message");
-            assert!(message.contains(kind), "{message}");
-            assert!(message.contains("--replace"), "{message}");
+            assert_eq!(response["error"]["code"], "document_kind_change");
+            assert_eq!(response["error"]["actual_kind"], kind);
+            let hint = response["error"]["hint"].as_str().expect("hint");
+            assert!(hint.contains("--replace"), "{hint}");
         }
     }
     assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
@@ -5216,9 +5969,9 @@ fn add_appends_one_value_to_an_existing_array_only() {
     let config_path = write_temp(&temp_dir, "config.json", source);
     for (path, code) in [
         ("/nope", "document_path_not_found"),
-        ("/s", "document_not_container"),
-        ("/o", "document_not_container"),
-        ("", "document_not_container"),
+        ("/s", "document_type_mismatch"),
+        ("/o", "document_type_mismatch"),
+        ("", "document_type_mismatch"),
     ] {
         let output = run(&["add", &config_path, path, "x"]);
         assert_eq!(output.status.code(), Some(1), "{path}: {output:?}");
@@ -5232,8 +5985,8 @@ fn add_appends_one_value_to_an_existing_array_only() {
     assert_eq!(run(&["count", &config_path, "/items"]).stdout, b"2");
 }
 
-/// An identity is opaque: nothing about its spelling is judged, only that it
-/// is a string and unique.
+/// An identity is opaque: nothing about its spelling is judged, only that a
+/// path can spell it and that no other element has the same spelling.
 #[test]
 fn add_takes_any_string_identity_and_refuses_a_broken_one() {
     let temp_dir = TempDir::new().unwrap();
@@ -5255,10 +6008,20 @@ fn add_takes_any_string_identity_and_refuses_a_broken_one() {
         let output = add(&serde_json::json!({"id": identifier}).to_string());
         assert!(output.status.success(), "{identifier:?}: {output:?}");
     }
+    for json in [r#"{"id":8}"#, r#"{"id":-9007199254740991}"#] {
+        let output = add(json);
+        assert!(output.status.success(), "{json}: {output:?}");
+    }
     let accepted = std::fs::read_to_string(&config_path).unwrap();
     for (json, code) in [
         (r#"{"id":"7"}"#, "document_identity_exists"),
-        (r#"{"id":7}"#, "document_identity_invalid"),
+        // A path spells 7 and "7" alike.
+        (r#"{"id":7}"#, "document_identity_exists"),
+        (r#"{"id":"8"}"#, "document_identity_exists"),
+        (r#"{"id":9.5}"#, "document_identity_invalid"),
+        (r#"{"id":9007199254740992}"#, "document_identity_invalid"),
+        (r#"{"id":true}"#, "document_identity_invalid"),
+        (r#"{"id":null}"#, "document_identity_invalid"),
         (r#"{"other":"x"}"#, "document_identity_invalid"),
         (r#""bare""#, "document_identity_invalid"),
     ] {
@@ -5284,6 +6047,28 @@ fn numeric_identities_are_exact_where_declared_and_indices_elsewhere() {
     let output = run(&args);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(run(&["value", &file, "/srv/0/v"]).stdout, b"second");
+}
+
+#[test]
+fn an_integer_identity_is_spelled_as_its_decimal_text() {
+    let declared = ["--id-at", "/srv", "--id-field", "id"];
+    let read = |command: &[&str], source: &str| {
+        run_with_stdin(&[command, &declared[..]].concat(), source.as_bytes())
+    };
+    let source = r#"{"srv":[{"id":10,"v":"ten"},{"id":-2,"v":"minus"},{"id":"a","v":"text"}]}"#;
+    assert_eq!(read(&["value", "-", "/srv/10/v"], source).stdout, b"ten");
+    assert_eq!(read(&["value", "-", "/srv/-2/v"], source).stdout, b"minus");
+    assert_eq!(read(&["keys", "-", "/srv"], source).stdout, b"10\n-2\na\n");
+    assert_eq!(
+        error_code(&read(&["value", "-", "/srv/010/v"], source)),
+        "document_identity_not_found"
+    );
+    // One path would name both elements.
+    let both = r#"{"srv":[{"id":7,"v":"number"},{"id":"7","v":"text"}]}"#;
+    assert_eq!(
+        error_code(&read(&["value", "-", "/srv/7/v"], both)),
+        "document_ambiguous_match"
+    );
 }
 
 /// Adding an identity twice is an error; removing what is absent is not.
@@ -5483,7 +6268,7 @@ fn a_secret_cannot_be_written_from_argv() {
         vec!["add", &config_path, "/list_secret", canary],
     ] {
         let output = run(&arguments);
-        assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
         assert!(output.stdout.is_empty());
         assert_eq!(error_code(&output), "document_secret_argv", "{arguments:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -5499,27 +6284,19 @@ fn a_secret_cannot_be_written_from_argv() {
     }
 }
 
-/// `--text-env` and `--text-prompt` only feed secret destinations.
+/// `--text-prompt` only feeds secret destinations.
 #[test]
-fn protected_sources_are_refused_at_an_open_destination() {
+fn a_prompt_is_refused_at_an_open_destination() {
     let temp_dir = TempDir::new().unwrap();
     let source = "{\"name\":\"demo\"}\n";
     let config_path = write_temp(&temp_dir, "config.json", source);
-    for channel in [
-        &["--text-env", "AFDATA_TEST_UNSET"][..],
-        &["--text-prompt"][..],
-    ] {
-        let mut arguments = vec!["set", config_path.as_str(), "/name"];
-        arguments.extend(channel);
-        let output = run(&arguments);
-        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
-        assert_eq!(error_code(&output), "document_usage_error");
-        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
-    }
-    // And only `set` takes them.
+    let output = run(&["set", config_path.as_str(), "/name", "--text-prompt"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(error_code(&output), "cli_invalid_argument_value");
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
+    // A command whose value gets no name does not take it at all.
     for arguments in [
-        vec!["add", &config_path, "/l", "--text-env", "X"],
-        vec!["array", "--text-env", "X"],
+        vec!["array", "--text-prompt"],
         vec!["emit", "result", "--text-prompt"],
     ] {
         let output = run(&arguments);
@@ -5546,7 +6323,7 @@ fn a_secret_never_replaces_a_collection_without_replace() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert_eq!(error_code(&output), "document_usage_error");
+    assert_eq!(error_code(&output), "document_kind_change");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 }
 
@@ -5586,10 +6363,11 @@ fn test_read_commands_can_address_a_keyed_list_by_identity() {
     assert!(!String::from_utf8_lossy(&ambiguous.stderr).contains("first"));
     assert!(!String::from_utf8_lossy(&ambiguous.stderr).contains("second"));
 
-    // A missing or non-string identity is a structural fault, not a miss.
+    // An identity that is missing, or that no path spells exactly, is a
+    // structural fault, not a miss.
     for broken in [
         &br#"{"identities":[{"other":1}]}"#[..],
-        br#"{"identities":[{"identity":3}]}"#,
+        br#"{"identities":[{"identity":3.5}]}"#,
     ] {
         let output = read(&["has", "-", "/identities/me"], broken);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -5789,8 +6567,8 @@ fn test_identity_listing_errors_leave_stdout_empty() {
             "document_identity_invalid",
         ),
         (
-            "num.json",
-            "{\"a\":[{\"name\":3}]}\n",
+            "fraction.json",
+            "{\"a\":[{\"name\":3.5}]}\n",
             "document_identity_invalid",
         ),
         (
@@ -5846,11 +6624,139 @@ fn object_rejects_bad_json_duplicates_and_unpaired_fields() {
 }
 
 #[test]
-fn object_accepts_secret_named_keys_given_as_literals() {
-    // An explicit literal is built as given; nothing masks it.
-    let output = run(&["object", "--field", "api_key_secret", "sk-argv"]);
+fn a_new_document_takes_no_secret_from_argv() {
+    let nested = r#"{"a":[{"api_key_secret":"sk-canary"}]}"#;
+    let url = "https://user:sk-canary@example.com/";
+    for (arguments, place) in [
+        (
+            &["object", "--field", "api_key_secret", "sk-canary"][..],
+            "`/api_key_secret`",
+        ),
+        (
+            &["object", "--field", "api_key_secret", "--text", "sk-canary"],
+            "`/api_key_secret`",
+        ),
+        // Revealing is for a value this call read, not for one already shown.
+        (
+            &[
+                "object",
+                "--reveal-secret",
+                "--field",
+                "k",
+                "--json",
+                nested,
+            ],
+            "`/k`",
+        ),
+        (&["object", "--field", "site_url", url], "`/site_url`"),
+        (
+            &[
+                "object",
+                "--secret-name",
+                "pin",
+                "--field",
+                "pin",
+                "sk-canary",
+            ],
+            "`/pin`",
+        ),
+        (&["array", "x", "--json", nested], "`/1`"),
+    ] {
+        let output = run(arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+        let error = &json_stderr(&output)["error"];
+        assert_eq!(error["code"], "document_secret_argv", "{arguments:?}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(place), "{message}");
+        assert!(!message.contains("sk-canary"), "{message}");
+    }
+    // An absent secret is not one.
+    for (item, expected) in [
+        (&["--text", ""][..], serde_json::json!("")),
+        (&["--json", "null"], serde_json::Value::Null),
+    ] {
+        let output = run(&[&["object", "--field", "api_key_secret"][..], item].concat());
+        assert_eq!(json_stdout(&output)["api_key_secret"], expected, "{item:?}");
+    }
+}
+
+/// `emit` prints a redacted event, so it masks where a faithful document
+/// refuses: a failure report must not itself fail over what it reports.
+#[test]
+fn emit_data_carries_one_value_under_the_output_contract() {
+    let output = run(&[
+        "emit",
+        "data",
+        "--json",
+        r#"{"id":1,"api_key_secret":"sk"}"#,
+    ]);
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(json_stdout(&output)["api_key_secret"], "sk-argv");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(
+        json_stdout(&output),
+        serde_json::json!({"kind":"data","data":{"id":1,"api_key_secret":"***"}})
+    );
+    let output = run(&["emit", "data", "x", "--output-to", "stderr"]);
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(json_stderr(&output)["data"], "x");
+}
+
+/// `trace` sits beside the payload for every kind, redacted like it, and is
+/// written only when it says something.
+#[test]
+fn emit_writes_a_trace_for_every_kind() {
+    let kinds: [(&str, &[&str]); 5] = [
+        ("log", &["info", "m"]),
+        ("progress", &["m"]),
+        ("data", &["m"]),
+        ("result", &["m"]),
+        ("error", &["c", "m"]),
+    ];
+    for (kind, own) in kinds {
+        let emit = |rest: &[&str]| {
+            let mut args = vec!["emit", kind, "--output-to", "stdout"];
+            args.extend(own);
+            args.extend(rest);
+            let output = run(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(kind == "error")),
+                "{output:?}"
+            );
+            json_stdout(&output)
+        };
+        let plain = emit(&[]);
+        assert_eq!(emit(&["--trace", "{}"]), plain, "{kind}");
+        let traced = emit(&["--trace", r#"{"duration_ms":3,"api_secret":"canary"}"#]);
+        assert_eq!(traced[kind], plain[kind], "{kind}");
+        assert_eq!(
+            traced["trace"],
+            serde_json::json!({"duration_ms":3,"api_secret":"***"}),
+            "{kind}"
+        );
+        let timed = emit(&["--trace", r#"{"step":"a"}"#, "--timestamp-now"]);
+        assert_eq!(timed["trace"]["step"], "a", "{kind}");
+        assert!(timed["trace"]["timestamp_epoch_ms"].is_u64(), "{timed}");
+
+        for refused in ["[1]", "1", "{bad"] {
+            let mut args = vec!["emit", kind];
+            args.extend(own);
+            args.extend(["--trace", refused]);
+            let output = run(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "{kind} {refused}: {output:?}"
+            );
+            assert!(output.stdout.is_empty(), "{kind} {refused}");
+            assert_eq!(
+                error_code(&output),
+                "cli_invalid_argument_value",
+                "{kind} {refused}"
+            );
+        }
+    }
 }
 
 /// One item means the same value in every command that takes one.
@@ -6060,7 +6966,7 @@ fn read_default_replaces_a_missing_or_null_path_with_compact_json() {
     const DOC: &[u8] = br#"{"o":{"k":1},"z":null,"list":[{"id":"x","v":1}]}"#;
     // The default is parsed and re-serialized, not echoed byte for byte.
     for key in ["/missing", "/o/missing/deeper", "/z"] {
-        let output = run_with_stdin(&["read", "-", key, "--default", "[ 1 , 2 ]"], DOC);
+        let output = run_with_stdin(&["read", "-", key, "--default-json", "[ 1 , 2 ]"], DOC);
         assert_eq!(output.status.code(), Some(0), "{key}: {output:?}");
         assert_eq!(output.stdout, b"[1,2]\n", "{key}");
         assert!(output.stderr.is_empty(), "{key}");
@@ -6074,7 +6980,7 @@ fn read_default_replaces_a_missing_or_null_path_with_compact_json() {
             "/list",
             "--id-field",
             "id",
-            "--default",
+            "--default-json",
             "{}",
         ],
         DOC,
@@ -6083,9 +6989,9 @@ fn read_default_replaces_a_missing_or_null_path_with_compact_json() {
     assert_eq!(named.stdout, b"{}\n");
 
     // A present value ignores the default.
-    let present = run_with_stdin(&["read", "-", "/o", "--default", "[]"], DOC);
+    let present = run_with_stdin(&["read", "-", "/o", "--default-json", "[]"], DOC);
     assert_eq!(present.stdout, b"{\"k\":1}\n");
-    let present = run_with_stdin(&["read", "-", "/list/0/v", "--default", "[]"], DOC);
+    let present = run_with_stdin(&["read", "-", "/list/0/v", "--default-json", "[]"], DOC);
     assert_eq!(present.stdout, b"1\n");
 }
 
@@ -6101,7 +7007,7 @@ fn read_default_does_not_hide_ambiguity_bad_defaults_or_unreadable_documents() {
             "/list",
             "--id-field",
             "id",
-            "--default",
+            "--default-json",
             "[]",
         ],
         DOC,
@@ -6112,7 +7018,7 @@ fn read_default_does_not_hide_ambiguity_bad_defaults_or_unreadable_documents() {
 
     // An invalid default is refused even when the path exists.
     for key in ["/s", "/missing"] {
-        let bad = run_with_stdin(&["read", "-", key, "--default", "{bad"], DOC);
+        let bad = run_with_stdin(&["read", "-", key, "--default-json", "{bad"], DOC);
         assert_eq!(bad.status.code(), Some(2), "{key}");
         assert!(bad.stdout.is_empty(), "{key}");
         assert_eq!(error_code(&bad), "cli_invalid_argument_value", "{key}");
@@ -6120,17 +7026,23 @@ fn read_default_does_not_hide_ambiguity_bad_defaults_or_unreadable_documents() {
 
     let temp_dir = TempDir::new().unwrap();
     let absent = temp_dir.path().join("absent.json");
-    let unreadable = run(&["read", absent.to_str().unwrap(), "/a", "--default", "[]"]);
+    let unreadable = run(&[
+        "read",
+        absent.to_str().unwrap(),
+        "/a",
+        "--default-json",
+        "[]",
+    ]);
     assert_eq!(unreadable.status.code(), Some(1));
     assert!(unreadable.stdout.is_empty());
-    assert_eq!(error_code(&unreadable), "document_io_failed");
+    assert_eq!(error_code(&unreadable), "file_io_failed");
 
-    let parse = run_with_stdin(&["read", "-", "/a", "--default", "[]"], b"{broken");
+    let parse = run_with_stdin(&["read", "-", "/a", "--default-json", "[]"], b"{broken");
     assert_eq!(parse.status.code(), Some(1));
     assert!(parse.stdout.is_empty());
     assert_eq!(error_code(&parse), "document_parse_failed");
 
-    // Without --default a miss is still an error.
+    // Without --default-json a miss is still an error.
     let plain = run_with_stdin(&["read", "-", "/missing"], DOC);
     assert_eq!(error_code(&plain), "document_path_not_found");
 }
@@ -6219,7 +7131,7 @@ fn a_fallback_never_covers_a_path_through_a_scalar_or_null() {
             "",
         ],
         &["values", "-", "/x", "--each", "/b/x", "--missing-ok"],
-        &["read", "-", "/s/version", "--default", "[]"],
+        &["read", "-", "/s/version", "--default-json", "[]"],
         &["has", "-", "/b/version"],
         &["keys", "-", "/z/version", "--missing-ok"],
         &["count", "-", "/s/version", "--missing-ok"],
@@ -6247,9 +7159,9 @@ fn read_default_needs_a_path() {
     let file = write_temp(&dir, "doc.json", r#"{"a":1}"#);
     let output = run(&["read", &file]);
     assert_eq!(output.stdout, b"{\"a\":1}\n");
-    let output = run(&["read", &file, "/missing", "--default", "[]"]);
+    let output = run(&["read", &file, "/missing", "--default-json", "[]"]);
     assert_eq!(output.stdout, b"[]\n");
-    let output = run(&["read", &file, "--default", "[]"]);
+    let output = run(&["read", &file, "--default-json", "[]"]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert_eq!(error_code(&output), "cli_unregistered_combination");
 }
@@ -6311,8 +7223,8 @@ fn malformed_json_is_an_argument_error_before_any_io() {
 
 #[test]
 fn validate_checks_built_in_contracts_only_when_named() {
-    let spec = agent_first_data::CliSpec::new("sample", "1.0.0")
-        .command(agent_first_data::CommandSpec::root());
+    let spec = agent_first_data::cli::CliSpec::new("sample", "1.0.0")
+        .command(agent_first_data::cli::CommandSpec::root());
     let spec = serde_json::to_vec(&spec).unwrap();
     let output = run_with_stdin(&["validate", "-", "--contract", "cli-spec"], &spec);
     assert!(output.status.success(), "{output:?}");
@@ -6328,17 +7240,14 @@ fn validate_checks_built_in_contracts_only_when_named() {
         &serde_json::to_vec(&bad_help).unwrap(),
     );
     assert_eq!(
-        json_stderr(&output)["error"]["findings"][0]["pointer"],
+        json_stderr(&output)["error"]["violations"][0]["pointer"],
         "/result/help/command_path"
     );
 
-    // Without --contract a document is judged as a protocol event.
-    let output = run_with_stdin(&["validate", "-"], &spec);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_eq!(error_code(&output), "validation_failed");
+    // Nothing is judged until the call says against what.
     for arguments in [
+        vec!["validate", "-"],
         vec!["validate", "-", "--contract", "other"],
-        vec!["validate", "-", "--contract", "cli-spec", "--strict"],
         vec![
             "validate",
             "-",
@@ -6347,10 +7256,68 @@ fn validate_checks_built_in_contracts_only_when_named() {
             "--schema",
             "x.json",
         ],
-        vec!["validate", "-", "--schema", "x.json", "--per-event"],
     ] {
         let output = run_with_stdin(&arguments, &spec);
         assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+    }
+}
+
+/// A registry that satisfies the schema is still wrong when it cannot be
+/// built, so `validate` builds it and reports the rule that refused.
+#[test]
+fn validate_reports_the_rule_that_keeps_a_registry_from_building() {
+    let registry = |argument: serde_json::Value| {
+        let spec = serde_json::json!({
+            "$schema": agent_first_data::cli::CLI_SPEC_SCHEMA,
+            "name": "console",
+            "lifecycle_output": {"kind": "raw"},
+            "commands": [{
+                "command_path": [],
+                "arguments": [&argument],
+                "combinations": [{
+                    "combination_id": "run",
+                    "action_id": "run",
+                    "optional": [argument["argument_id"]],
+                    "output": {"kind": "raw"},
+                }],
+            }],
+        });
+        run_with_stdin(
+            &["validate", "-", "--contract", "cli-spec"],
+            &serde_json::to_vec(&spec).unwrap(),
+        )
+    };
+    let option = |id: &str, name: &str, value_type: &str| {
+        serde_json::json!({
+            "argument_id": id,
+            "syntax": {"kind": "long", "name": name},
+            "value_type": {"kind": value_type},
+            "value_name": "VALUE",
+        })
+    };
+    let output = registry(option("wait_ms", "--wait-ms", "integer"));
+    assert!(output.status.success(), "{output:?}");
+
+    let mut defaulted = option("token_secret", "--token-secret", "string");
+    defaulted["default"] = serde_json::json!("canary");
+    for (argument, rule) in [
+        (
+            option("wait_ms", "--wait-ms", "string"),
+            "value_type_contradicts_name",
+        ),
+        (defaulted, "sensitive_default"),
+        // `redact_argv` sees the spelling, so it has to say what the id says.
+        (
+            option("token_secret", "--token", "string"),
+            "invalid_long_argument",
+        ),
+    ] {
+        let output = registry(argument);
+        assert_eq!(output.status.code(), Some(1), "{rule}: {output:?}");
+        let violation = &json_stderr(&output)["error"]["violations"][0];
+        assert_eq!(violation["rule_id"], rule, "{output:?}");
+        assert_eq!(violation["pointer"], "", "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("canary"));
     }
 }
 
@@ -6420,13 +7387,13 @@ fn constructors_report_source_errors() {
             b"",
             2,
             "cli_invalid_argument_value",
-            "must not be empty",
+            "not empty",
         ),
         (
             &["--json-file", "-", "--max-input-bytes", "2"],
             b"[12]",
             1,
-            "document_too_large",
+            "input_too_large",
             "stdin",
         ),
         (
@@ -6434,13 +7401,13 @@ fn constructors_report_source_errors() {
             b"[",
             1,
             "document_parse_failed",
-            "stdin is not one valid JSON value",
+            "failed to parse JSON at line 1 column 1",
         ),
         (
             &["--json-file", "/nonexistent/value.json"],
             b"",
             1,
-            "value_source_unreadable",
+            "file_io_failed",
             "value.json",
         ),
     ];
@@ -6458,4 +7425,69 @@ fn constructors_report_source_errors() {
             "{diagnostic}"
         );
     }
+}
+
+/// A name declares the type of its value to the commands that write one, by the
+/// rule `lint` applies, and a refused write leaves the file alone.
+#[test]
+fn a_write_is_held_to_what_the_name_declares() {
+    let dir = TempDir::new().unwrap();
+    let source = "open_hours = {monday = \"9-17\"}\nold_ms = \"5\"\nretry_ms = [1]\nratio = inf\n";
+    let file = write_temp(&dir, "a.toml", source);
+    let refused: &[&[&str]] = &[
+        &["set", &file, "/timeout_ms", "5000"],
+        &["set", &file, "/size_bytes", "--json", "\"8 MB\""],
+        &["set", &file, "/old_ms", "6"],
+        &["set", &file, "/server", "--json", "{\"timeout_ms\":\"5\"}"],
+        &["set", &file, "/wait_ms/first", "--json", "1"],
+        &["add", &file, "/retry_ms", "2"],
+        &[
+            "edit", &file, "--set", "/a", "--json", "1", "--set", "/b_ms", "--text", "2",
+        ],
+        &["set", &file, "/link", "--json", "5", "--url-name", "link"],
+        &["object", "--field", "timeout_ms", "5000"],
+        &["array", "--json", "{\"timeout_ms\":\"5\"}"],
+    ];
+    for args in refused {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(error_code(&output), "document_suffix_mismatch", "{args:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), source, "{args:?}");
+    }
+    // `--json` is advised only where it would have been accepted.
+    let advice = |value: &str| {
+        let output = run(&["set", &file, "/timeout_ms", value]);
+        json_stderr(&output)["error"]["hint"].to_string()
+    };
+    assert!(advice("5000").contains("pass it with --json"));
+    assert!(advice("5s").contains("correct the value"));
+
+    let accepted: &[&[&str]] = &[
+        &["set", &file, "/timeout_ms", "--json", "5000"],
+        // What the document already breaks is not this write's doing.
+        &["set", &file, "/open_hours/monday", "10-18"],
+        &["set", &file, "/old_ms", "5"],
+        &[
+            "set",
+            &file,
+            "/contact_us",
+            "Write to us",
+            "--foreign-at",
+            "",
+        ],
+        &["set", &file, "/id", "--json", "9007199254740993"],
+        &["unset", &file, "/old_ms"],
+        &["object", "--field", "timeout_ms", "--json", "5000"],
+    ];
+    for args in accepted {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+
+    // Text stands for a number in a format that has only text.
+    let env = write_temp(&dir, "a.env", "A=1\n");
+    assert!(run(&["set", &env, "/TIMEOUT_MS", "5000"]).status.success());
+    let output = run(&["set", &env, "/TIMEOUT_MS", "5s"]);
+    assert_eq!(error_code(&output), "document_suffix_mismatch");
 }

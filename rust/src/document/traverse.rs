@@ -2,43 +2,41 @@
 
 use crate::document::{
     DocumentError, DocumentResult, Value,
-    identity::{Addressing, array_location, identifiers},
+    identity::{Addressing, identifiers},
     path::{PathStep, join_path, parse_path},
 };
+use std::borrow::Cow;
 
 /// Parse a canonical array index: `0`, or digits without a leading zero.
 ///
 /// Anything else that is all digits is a malformed address rather than a name,
 /// and an index too large for the platform is still an index.
-pub(super) fn array_index(segment: &str) -> DocumentResult<Option<usize>> {
+pub(super) fn array_index(segment: &str) -> Result<Option<usize>, &'static str> {
     if segment.is_empty() || !segment.bytes().all(|byte| byte.is_ascii_digit()) {
         return Ok(None);
     }
     if segment.len() > 1 && segment.starts_with('0') {
-        return Err(DocumentError::PathSyntax {
-            detail: "an array index has no leading zero".to_string(),
-        });
+        return Err("an array index has no leading zero");
     }
     segment
         .parse::<usize>()
         .map(Some)
-        .map_err(|_| DocumentError::PathSyntax {
-            detail: "array index exceeds the platform index range".to_string(),
-        })
+        .map_err(|_| "array index exceeds the platform index range")
 }
 
 /// The element of `array` that `segment` names. `prefix` is the caller's own
 /// spelling of the path to the array, which is what a declaration and every
-/// error are written against.
-fn element_index(
+/// error are written against, and `route` its structure.
+pub(super) fn element_index(
     array: &[Value],
     segment: &str,
     prefix: &[String],
+    route: &[PathStep],
     addressing: Addressing<'_>,
 ) -> DocumentResult<usize> {
-    if let Some(identity) = addressing.identity_at(prefix) {
-        let at = array_location(prefix);
-        return identifiers(array, identity.field, &at)?
+    if let Some(identity) = addressing.identity_at(prefix, route) {
+        let at = join_path(prefix);
+        return identifiers(array, &identity.field, &at)?
             .iter()
             .position(|identifier| *identifier == segment)
             .ok_or_else(|| DocumentError::IdentityNotFound {
@@ -46,13 +44,17 @@ fn element_index(
                 identifier: segment.to_string(),
             });
     }
-    if let Some(index) = array_index(segment)? {
+    let here = || join_path(&[prefix, &[segment.to_string()]].concat());
+    let index = array_index(segment).map_err(|detail| DocumentError::PathSyntax {
+        path: Some(here()),
+        detail: detail.to_string(),
+    })?;
+    if let Some(index) = index {
         return if index < array.len() {
             Ok(index)
         } else {
             Err(DocumentError::IndexOutOfBounds {
-                path: array_location(prefix),
-                index,
+                path: here(),
                 len: array.len(),
             })
         };
@@ -61,7 +63,7 @@ fn element_index(
     let heading = addressing.heading_field.filter(|_| segment != "-");
     let Some(field) = heading else {
         return Err(DocumentError::UnregisteredArray {
-            path: array_location(prefix),
+            path: join_path(prefix),
         });
     };
     let needle = segment.to_lowercase();
@@ -81,19 +83,36 @@ fn element_index(
         .collect();
     match hits.as_slice() {
         [] => Err(DocumentError::IdentityNotFound {
-            at: array_location(prefix),
+            at: join_path(prefix),
             identifier: segment.to_string(),
         }),
         [only] => Ok(*only),
         _ => Err(DocumentError::AmbiguousMatch {
-            prefix: array_location(prefix),
+            prefix: join_path(prefix),
             segment: segment.to_string(),
             indices: hits,
         }),
     }
 }
 
-fn not_traversable(prefix: &[String], value: &Value) -> DocumentError {
+/// The segments naming the elements of the array at `prefix`: the identifiers
+/// of a declared one, or the indices of any other.
+pub(super) fn element_names(
+    array: &[Value],
+    prefix: &[String],
+    route: &[PathStep],
+    addressing: Addressing<'_>,
+) -> DocumentResult<Vec<String>> {
+    Ok(match addressing.identity_at(prefix, route) {
+        Some(identity) => identifiers(array, &identity.field, &join_path(prefix))?
+            .into_iter()
+            .map(Cow::into_owned)
+            .collect(),
+        None => (0..array.len()).map(|index| index.to_string()).collect(),
+    })
+}
+
+pub(super) fn not_traversable(prefix: &[String], value: &Value) -> DocumentError {
     DocumentError::NotTraversable {
         path: join_path(prefix),
         got: value.kind_name().to_string(),
@@ -154,14 +173,14 @@ fn walk<'a>(
                 current =
                     object
                         .get(segment.as_str())
-                        .ok_or_else(|| DocumentError::UnknownSegment {
-                            path: join_path(segments),
-                            segment: segment.clone(),
+                        .ok_or_else(|| DocumentError::PathNotFound {
+                            path: join_path(&segments[..=position]),
                         })?;
             }
             Value::Array(array) => {
+                let index = element_index(array, segment, prefix, steps, addressing);
                 steps.push(PathStep::Element);
-                current = &array[element_index(array, segment, prefix, addressing)?];
+                current = &array[index?];
             }
             other => return Err(not_traversable(prefix, other)),
         }
@@ -191,16 +210,10 @@ pub fn children(
     path: &str,
     addressing: Addressing<'_>,
 ) -> DocumentResult<Vec<String>> {
-    let segments = parse_path(path)?;
-    match get_path_ref(root, path, addressing)? {
+    let located = locate(root, path, addressing)?;
+    match located.value {
         Value::Object(object) => Ok(object.keys().cloned().collect()),
-        Value::Array(array) => Ok(match addressing.identity_at(&segments) {
-            Some(identity) => identifiers(array, identity.field, path)?
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-            None => (0..array.len()).map(|index| index.to_string()).collect(),
-        }),
+        Value::Array(array) => element_names(array, &parse_path(path)?, &located.steps, addressing),
         Value::Null => Err(DocumentError::NullContainer {
             path: path.to_string(),
         }),
@@ -228,22 +241,26 @@ pub fn resolve_path(
     let segments = parse_path(path)?;
     let mut current = root;
     let mut canonical: Vec<String> = Vec::with_capacity(segments.len());
+    let mut route: Vec<PathStep> = Vec::with_capacity(segments.len());
     for (position, segment) in segments.iter().enumerate() {
         let next = match current {
-            Value::Object(object) => object
-                .get(segment.as_str())
-                .map(|next| (segment.clone(), next)),
+            Value::Object(object) => object.get(segment.as_str()).map(|next| {
+                let step = PathStep::Field(segment.clone());
+                (segment.clone(), step, next)
+            }),
             Value::Array(array) => {
-                let index = element_index(array, segment, &segments[..position], addressing)?;
-                Some((index.to_string(), &array[index]))
+                let prefix = &segments[..position];
+                let index = element_index(array, segment, prefix, &route, addressing)?;
+                Some((index.to_string(), PathStep::Element, &array[index]))
             }
             _ => None,
         };
-        let Some((spelling, next)) = next else {
+        let Some((spelling, step, next)) = next else {
             canonical.extend(segments[position..].iter().cloned());
             break;
         };
         canonical.push(spelling);
+        route.push(step);
         current = next;
     }
     Ok(join_path(&canonical))
@@ -262,16 +279,18 @@ pub fn set_path(
     if segments.is_empty() {
         return Err(DocumentError::EmptyPath);
     }
-    set_at(root, &segments, 0, addressing, value)
+    set_at(root, &segments, &mut Vec::new(), addressing, value)
 }
 
+/// `route` leads to `current`, so its length is the position in `segments`.
 fn set_at(
     current: &mut Value,
     segments: &[String],
-    position: usize,
+    route: &mut Vec<PathStep>,
     addressing: Addressing<'_>,
     value: &Value,
 ) -> DocumentResult<()> {
+    let position = route.len();
     let segment = &segments[position];
     let is_last = position + 1 == segments.len();
     match current {
@@ -280,21 +299,23 @@ fn set_at(
                 object.insert(segment.clone(), value.clone());
                 return Ok(());
             }
+            route.push(PathStep::Field(segment.clone()));
             if let Some(next) = object.get_mut(segment) {
-                return set_at(next, segments, position + 1, addressing, value);
+                return set_at(next, segments, route, addressing, value);
             }
             let mut parent = Value::Object(Default::default());
-            set_at(&mut parent, segments, position + 1, addressing, value)?;
+            set_at(&mut parent, segments, route, addressing, value)?;
             object.insert(segment.clone(), parent);
             Ok(())
         }
         Value::Array(array) => {
-            let index = element_index(array, segment, &segments[..position], addressing)?;
+            let index = element_index(array, segment, &segments[..position], route, addressing)?;
             if is_last {
                 array[index] = value.clone();
                 Ok(())
             } else {
-                set_at(&mut array[index], segments, position + 1, addressing, value)
+                route.push(PathStep::Element);
+                set_at(&mut array[index], segments, route, addressing, value)
             }
         }
         other => Err(not_traversable(&segments[..position], other)),
@@ -308,19 +329,21 @@ pub fn unset_path(root: &mut Value, path: &str, addressing: Addressing<'_>) -> D
     if segments.is_empty() {
         return Err(DocumentError::EmptyPath);
     }
-    unset_at(root, &segments, 0, addressing)
+    unset_at(root, &segments, &mut Vec::new(), addressing)
 }
 
+/// `route` is as in [`set_at`].
 fn unset_at(
     current: &mut Value,
     segments: &[String],
-    position: usize,
+    route: &mut Vec<PathStep>,
     addressing: Addressing<'_>,
 ) -> DocumentResult<()> {
+    let position = route.len();
     let segment = &segments[position];
     let is_last = position + 1 == segments.len();
     let missing = || DocumentError::PathNotFound {
-        path: join_path(segments),
+        path: join_path(&segments[..=position]),
     };
     match current {
         Value::Object(object) => {
@@ -328,16 +351,18 @@ fn unset_at(
                 object.remove(segment).map(drop).ok_or_else(missing)
             } else {
                 let next = object.get_mut(segment).ok_or_else(missing)?;
-                unset_at(next, segments, position + 1, addressing)
+                route.push(PathStep::Field(segment.clone()));
+                unset_at(next, segments, route, addressing)
             }
         }
         Value::Array(array) => {
-            let index = element_index(array, segment, &segments[..position], addressing)?;
+            let index = element_index(array, segment, &segments[..position], route, addressing)?;
             if is_last {
                 array.remove(index);
                 Ok(())
             } else {
-                unset_at(&mut array[index], segments, position + 1, addressing)
+                route.push(PathStep::Element);
+                unset_at(&mut array[index], segments, route, addressing)
             }
         }
         other => Err(not_traversable(&segments[..position], other)),
@@ -354,10 +379,9 @@ mod tests {
         crate::document::Format::Json.load(text).unwrap()
     }
 
-    const ROWS: &[ArrayIdentity<'static>] = &[ArrayIdentity {
-        at: "/rows",
-        field: "id",
-    }];
+    fn rows() -> [ArrayIdentity; 1] {
+        [ArrayIdentity::new("/rows", "id")]
+    }
 
     fn sample() -> Value {
         json(
@@ -403,7 +427,8 @@ mod tests {
     #[test]
     fn a_declared_identity_replaces_indexing() {
         let root = sample();
-        let identified = Addressing::identified(ROWS);
+        let rows = rows();
+        let identified = Addressing::identified(&rows);
         assert_eq!(
             get_path_ref(&root, "/rows/01/ports/0", identified).unwrap(),
             &Value::Integer(80)
@@ -432,12 +457,64 @@ mod tests {
         );
     }
 
+    /// `-` in a declaration is every element of an array it crosses, however
+    /// the path names that element, and an ordinary key of an object.
+    #[test]
+    fn a_declaration_reaches_through_every_element() {
+        let mut root = json(
+            r#"{"g":[{"id":"a","m":[{"id":"x","v":1}]},{"id":"b","m":[{"id":"y","v":2}]},{"id":"c"}],
+                "o":{"-":{"m":[{"id":"x"}]},"k":{"m":[{"id":"x"}]}}}"#,
+        );
+        let nested = [ArrayIdentity::new("/g/-/m", "id")];
+        let nested = Addressing::identified(&nested);
+        assert_eq!(
+            get_path_ref(&root, "/g/1/m/y/v", nested).unwrap(),
+            &Value::Integer(2)
+        );
+        assert_eq!(children(&root, "/g/0/m", nested).unwrap(), ["x"]);
+        assert_eq!(
+            resolve_path(&root, "/g/1/m/y/v", nested).unwrap(),
+            "/g/1/m/0/v"
+        );
+        let both = [
+            ArrayIdentity::new("/g/-/m", "id"),
+            ArrayIdentity::new("/g", "id"),
+        ];
+        let both = Addressing::identified(&both);
+        set_path(&mut root, "/g/b/m/y/v", &Value::Integer(3), both).unwrap();
+        assert_eq!(
+            get_path_ref(&root, "/g/1/m/0/v", Addressing::INDEX_ONLY).unwrap(),
+            &Value::Integer(3)
+        );
+        unset_path(&mut root, "/g/a/m/x/v", both).unwrap();
+        crate::document::check_identities(&root, both).unwrap();
+
+        let key = [ArrayIdentity::new("/o/-/m", "id")];
+        let key = Addressing::identified(&key);
+        assert!(get_path_ref(&root, "/o/-/m/x", key).is_ok());
+        assert!(get_path_ref(&root, "/o/k/m/x", key).is_err());
+        assert!(get_path_ref(&root, "/o/k/m/0", key).is_ok());
+
+        // Each array is held to it on its own, and the error names the element
+        // by index: its identifier is data.
+        let broken =
+            json(r#"{"g":[{"id":"a","m":[]},{"id":"canary","m":[{"id":"x"},{"id":"x"}]}]}"#);
+        let error = crate::document::check_identities(&broken, both).unwrap_err();
+        assert!(
+            matches!(&error, DocumentError::IdentityDuplicate { at, .. } if at == "/g/1/m"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn a_broken_identity_is_structural() {
-        let identified = Addressing::identified(ROWS);
+        let rows = rows();
+        let identified = Addressing::identified(&rows);
         for text in [
             r#"{"rows":[{"id":"a"},{"id":"a"}]}"#,
-            r#"{"rows":[{"id":1}]}"#,
+            r#"{"rows":[{"id":1},{"id":"1"}]}"#,
+            r#"{"rows":[{"id":1.0}]}"#,
+            r#"{"rows":[{"id":9007199254740992}]}"#,
             r#"{"rows":[{}]}"#,
         ] {
             let error = get_path_ref(&json(text), "/rows/a", identified).unwrap_err();
@@ -467,7 +544,8 @@ mod tests {
     #[test]
     fn unset_removes_one_entry_and_reports_a_miss() {
         let mut root = sample();
-        let identified = Addressing::identified(ROWS);
+        let rows = rows();
+        let identified = Addressing::identified(&rows);
         unset_path(&mut root, "/rows/01", identified).unwrap();
         assert!(
             unset_path(&mut root, "/rows/01", identified)

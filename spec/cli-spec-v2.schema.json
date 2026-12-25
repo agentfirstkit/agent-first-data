@@ -1,0 +1,508 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentfirstkit.com/spec/agent-first-data/cli-spec-v2.schema.json",
+  "title": "AFDATA closed-world CLI spec v2",
+  "type": "object",
+  "required": [
+    "$schema",
+    "name",
+    "lifecycle_output",
+    "commands"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "const": "https://agentfirstkit.com/spec/agent-first-data/cli-spec-v2.schema.json"
+    },
+    "name": {
+      "$ref": "#/$defs/nonEmpty"
+    },
+    "version": {
+      "$ref": "#/$defs/nonEmpty",
+      "description": "The program's own version. A program without one answers no `--version` and may declare an argument of that name."
+    },
+    "display_name": {
+      "$ref": "#/$defs/nonEmpty",
+      "description": "Human-facing product name, distinct from the binary identity in `name`."
+    },
+    "build": {
+      "$ref": "#/$defs/nonEmpty",
+      "description": "Opaque build identifier, such as a git commit SHA. Its meaning is the host's."
+    },
+    "about": {
+      "$ref": "#/$defs/nonEmpty"
+    },
+    "shared_arguments": {
+      "description": "Arguments every command accepts, declared once. Spliced into each command and into every combination's optional set when the registry is built, so a resolved spec behaves as if each command declared them.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/argument"
+      }
+    },
+    "lifecycle_output": {
+      "$ref": "#/$defs/output"
+    },
+    "exit_codes": {
+      "type": "array",
+      "description": "Exit codes this CLI returns beyond AFDATA's 0/1/2/4, rendered into the reference's exit-code table. AFDATA's codes may not be redeclared.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "meaning"
+        ],
+        "properties": {
+          "code": {
+            "type": "integer",
+            "minimum": 3,
+            "maximum": 255,
+            "not": {
+              "const": 4
+            }
+          },
+          "meaning": {
+            "$ref": "#/$defs/nonEmpty"
+          }
+        }
+      }
+    },
+    "commands": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/command"
+      }
+    }
+  },
+  "$defs": {
+    "nonEmpty": {
+      "type": "string",
+      "minLength": 1
+    },
+    "argumentId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
+    "command": {
+      "type": "object",
+      "required": [
+        "command_path",
+        "arguments",
+        "combinations"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "command_path": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          }
+        },
+        "about": {
+          "$ref": "#/$defs/nonEmpty"
+        },
+        "reference_note": {
+          "description": "Prose for the generated CLI reference, rendered after this command's argument table. For the paragraph that belongs to no single argument — where a default is read from, what two options mean together — which would otherwise be hand-written into a file whose header says it is generated.",
+          "$ref": "#/$defs/nonEmpty"
+        },
+        "arguments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/argument"
+          }
+        },
+        "combinations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/combination"
+          }
+        }
+      }
+    },
+    "argument": {
+      "type": "object",
+      "required": [
+        "argument_id",
+        "syntax",
+        "value_type"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "argument_id": {
+          "$ref": "#/$defs/argumentId"
+        },
+        "syntax": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": [
+                "kind",
+                "name"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "long"
+                },
+                "name": {
+                  "type": "string",
+                  "pattern": "^--[a-z0-9][a-z0-9-]*$"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind",
+                "index"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "positional"
+                },
+                "index": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          ]
+        },
+        "value_type": {
+          "$ref": "#/$defs/valueType"
+        },
+        "value_name": {
+          "$ref": "#/$defs/nonEmpty"
+        },
+        "default": true,
+        "repeatable": {
+          "type": "boolean"
+        },
+        "source": {
+          "description": "The logical operand this option supplies and the channel it arrives through. Arguments sharing an operand are alternative ways to give one value; no value is ever inspected to guess its source.",
+          "type": "object",
+          "required": [
+            "operand",
+            "channel"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "operand": {
+              "$ref": "#/$defs/argumentId"
+            },
+            "channel": {
+              "enum": [
+                "argv",
+                "env",
+                "file",
+                "fd",
+                "prompt"
+              ]
+            }
+          }
+        },
+        "about": {
+          "$ref": "#/$defs/nonEmpty"
+        }
+      }
+    },
+    "valueType": {
+      "description": "What an argument accepts, with the constraints that kind of value has.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "flag",
+                "json"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "string"
+            },
+            "nonempty": {
+              "description": "Refuse the empty string. A sourced operand's options cannot say so, because it would hold for one channel only.",
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "integer"
+            },
+            "range": {
+              "description": "Inclusive [minimum, maximum] bounds. A bound outside the interoperable JSON integer range is a decimal string, and an argument with such a bound always writes its value as a decimal string.",
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "string",
+                    "pattern": "^(?:0|-?[1-9][0-9]*)$"
+                  }
+                ]
+              },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "number"
+            },
+            "range": {
+              "description": "Inclusive [minimum, maximum] bounds.",
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "values"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "enum"
+            },
+            "values": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/nonEmpty"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "combination": {
+      "type": "object",
+      "required": [
+        "combination_id",
+        "action_id",
+        "output"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "combination_id": {
+          "$ref": "#/$defs/nonEmpty"
+        },
+        "action_id": {
+          "$ref": "#/$defs/nonEmpty"
+        },
+        "about": {
+          "$ref": "#/$defs/nonEmpty"
+        },
+        "fixed": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/nonEmpty"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "one_of"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "one_of": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "$ref": "#/$defs/nonEmpty"
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "required": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/argumentId"
+          }
+        },
+        "optional": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/argumentId"
+          }
+        },
+        "groups": {
+          "description": "Constraints over how several optional arguments may occur together, judged from argv alone.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "members"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "members": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "$ref": "#/$defs/argumentId"
+                }
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "repeatable": {
+                "type": "boolean"
+              },
+              "keys": {
+                "description": "Arguments that introduce an item: each item follows one of them immediately.",
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "$ref": "#/$defs/argumentId"
+                }
+              }
+            }
+          }
+        },
+        "output": {
+          "$ref": "#/$defs/output"
+        }
+      }
+    },
+    "fileSinks": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "stdout",
+          "stderr"
+        ]
+      }
+    },
+    "output": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "raw"
+            },
+            "file_sinks": {
+              "$ref": "#/$defs/fileSinks"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "formats",
+            "destinations",
+            "default_format",
+            "default_destination"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "protocol"
+            },
+            "formats": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "json",
+                  "yaml",
+                  "plain"
+                ]
+              }
+            },
+            "destinations": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "split",
+                  "stdout",
+                  "stderr"
+                ]
+              }
+            },
+            "default_format": {
+              "enum": [
+                "json",
+                "yaml",
+                "plain"
+              ]
+            },
+            "default_destination": {
+              "enum": [
+                "split",
+                "stdout",
+                "stderr"
+              ]
+            },
+            "file_sinks": {
+              "$ref": "#/$defs/fileSinks"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -13,39 +13,42 @@
 //! - **dotenv**: Enable source-preserving dotenv format support
 //! - **ini**: Enable INI Core v1 format support
 //! - **markdown**: Enable the read-only CommonMark block reader
-//! - **libc**: Enable nonblocking and atomic no-follow document opens on unix
 //!
 //! This module never redacts values on decode/encode/save — it returns and
 //! saves raw values as-is; redaction is the caller's responsibility.
 
-pub mod coerce;
-pub mod error;
-pub mod file;
-pub mod identity;
-pub mod path;
+mod coerce;
+mod error;
+mod file;
+mod identity;
+mod parse_error;
+mod path;
+mod records;
 mod source;
-pub mod traverse;
-pub mod typed;
-pub mod value;
+mod traverse;
+mod typed;
+mod value;
 
-pub mod format;
+mod format;
 
 pub use coerce::{
-    BareOverwrite, ScalarKind, ValueType, coerce_toward, coerce_values_toward,
-    guard_bare_overwrite, scalar_kind, value_from_type, value_matches_type,
+    BareOverwrite, ValueType, coerce_toward, coerce_values_toward, guard_bare_overwrite,
+    value_from_type, value_matches_type,
 };
-pub use error::{DocumentError, DocumentResult};
-#[cfg(any(feature = "cli", feature = "schema-validate"))]
-pub use file::read_capped_file;
-pub use file::{CreateMode, CreateOptions, Document, DocumentFile, SymlinkPolicy};
+pub use error::{DocumentError, DocumentResult, ParseError};
+pub use file::{
+    CreateOptions, DEFAULT_MAX_BYTES, Document, DocumentFile, EditOptions, OpenOptions,
+};
 pub use identity::{Addressing, ArrayIdentity, check_identities, identifiers};
 pub use path::{PathStep, join_path, parse_path};
+pub use records::Records;
 pub use traverse::{
     Located, children, get_path, get_path_ref, locate, locate_with_route, resolve_path, set_path,
     unset_path,
 };
 pub use typed::{from_value, to_value};
 pub use value::Value;
-pub(crate) use value::non_finite_spelling;
 
 pub use format::Format;
+#[cfg(feature = "skill")]
+pub(crate) use format::yaml_frontmatter;

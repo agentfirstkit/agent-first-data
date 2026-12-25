@@ -1,18 +1,25 @@
-//! Error types with context and helpful hints.
+//! Why a document could not be read, addressed or changed.
 
+pub use super::parse_error::ParseError;
+use crate::file::{FileError, INPUT_NOT_UTF8};
+use crate::secret::SecretString;
+use crate::{ErrorBuilder, json_error};
 use std::fmt;
-use std::io;
 
 pub type DocumentResult<T> = Result<T, DocumentError>;
 
-#[derive(Debug, Clone)]
+/// Why a document could not be read, addressed or changed.
+///
+/// Printing one never shows a value of the document: `Display`, `Debug` and the
+/// error chain name formats, positions, addresses, keys and kinds of value.
+/// Text that a parser or a typed decode wrote about the values is held as a
+/// [`SecretString`], for a caller that has decided it may be seen.
+#[derive(Debug)]
 pub enum DocumentError {
+    /// An edit was given the empty path. The document root holds the entries
+    /// that are set and removed, and is none itself.
     EmptyPath,
     EmptyValues,
-    UnknownSegment {
-        path: String,
-        segment: String,
-    },
     /// A segment that is not an index addressed an array nothing declares an
     /// identity for and whose format states no rule of its own.
     ///
@@ -35,9 +42,8 @@ pub enum DocumentError {
     },
     /// A non-numeric segment matched several elements of the array at `prefix`.
     ///
-    /// Substring matching can produce this, as can an explicit keyed-list field
-    /// when an externally authored document contains duplicate identities.
-    /// Naming several things at once is not an address, and picking the first
+    /// A document can repeat an identifier, or a Markdown heading. Naming
+    /// several things at once is not an address, and picking the first
     /// would silently answer a different question than the one asked, so it is
     /// refused with structural candidate indices.
     ///
@@ -71,8 +77,8 @@ pub enum DocumentError {
         path: String,
         got: String,
     },
-    /// An operation over a container's children — a `*` in a path pattern —
-    /// found `null` at `path`. Distinct from [`Self::NotContainer`] because a
+    /// An operation over a container's children found `null` at `path`.
+    /// Distinct from [`Self::NotContainer`] because a
     /// `null` is commonly an unset collection, which a caller may well want to
     /// read as empty, while a scalar there is a real shape mismatch.
     NullContainer {
@@ -84,42 +90,59 @@ pub enum DocumentError {
         path: String,
         got: String,
     },
+    /// The value at `path` is another kind than the caller stated. Both are
+    /// names of kinds, never the value.
     TypeMismatch {
         path: String,
         expected: String,
         got: String,
-        hint: Option<String>,
     },
+    /// The value at `path` does not fit the Rust type it is decoded into.
+    Decode {
+        path: String,
+        /// What does not fit, in words that quote no value; absent when only
+        /// the type's own message says it.
+        reason: Option<String>,
+        /// The full message, which can quote the value.
+        detail: SecretString,
+    },
+    /// A Rust value has no form a document can hold. `reason` and `detail` are
+    /// as in [`Self::Decode`].
+    Encode {
+        reason: Option<String>,
+        detail: SecretString,
+    },
+    /// Nothing is at `path`.
     PathNotFound {
         path: String,
     },
+    /// Nothing is at `path`, whose last segment is an index past the end of an
+    /// array of `len` elements.
     IndexOutOfBounds {
         path: String,
-        index: usize,
         len: usize,
     },
-    /// A parser rejected the source. `detail` is the parser's own text, which
-    /// quotes the offending line — see [`Self::redacted_message`].
-    ParseError {
-        format: String,
-        detail: String,
-    },
+    /// A parser rejected the source.
+    Parse(ParseError),
     /// A path is malformed: no leading `/`, a bad `~` escape, an
     /// index past the platform's range.
     ///
-    /// Distinct from [`Self::ParseError`] because nothing here came from the
+    /// Distinct from [`Self::Parse`] because nothing here came from the
     /// document — the caller's own address is what failed to parse, and
     /// `detail` is afdata's own words about it. Sharing a code with a rejected
     /// *file* sent readers to inspect the wrong thing.
     PathSyntax {
+        /// The address, up to the segment at fault. Absent when the text is no
+        /// JSON Pointer at all: then it may be anything, a secret included.
+        path: Option<String>,
         detail: String,
     },
     /// afdata declines to read a source its parser would accept, because it
     /// cannot answer honestly about it.
     ///
     /// `detail` is authored here and names the way out; it holds no document
-    /// text, so [`Self::redacted_message`] keeps it. Distinct from
-    /// [`Self::ParseError`] because the file is not malformed — reporting it as
+    /// text. Distinct from
+    /// [`Self::Parse`] because the file is not malformed — reporting it as
     /// a parse failure sends the reader hunting for a syntax error that is not
     /// there.
     SourceRefused {
@@ -144,91 +167,91 @@ pub enum DocumentError {
     /// A staged edit rendered source that this format's own parser rejects or
     /// that does not read back as the requested value, caught by the read-back
     /// in `save_atomic` before any bytes reached disk.
-    ///
-    /// `detail` is already redacted: it comes from
-    /// [`Self::redacted_message`] of the rejection, not from its `Display`.
     WriteWouldCorrupt {
         format: String,
         detail: String,
     },
     /// No format could be inferred for `path`, so nothing was parsed at all.
     ///
-    /// Distinct from [`Self::ParseError`] because it is about the file's name,
-    /// never its contents: it carries no document text, and dropping its detail
-    /// as a precaution would throw away the only actionable thing it says.
+    /// Distinct from [`Self::Parse`] because it is about the file's name,
+    /// never its contents.
     FormatUnknown {
         path: String,
     },
-    /// A create-only commit found an existing target. Kept separate from
-    /// [`Self::IoError`] so callers can safely implement idempotent create
-    /// workflows without parsing platform-specific I/O messages.
-    AlreadyExists {
-        path: String,
-    },
-    /// A capped read found more bytes than the caller allowed. Kept separate
-    /// from [`Self::IoError`] for the same reason as [`Self::AlreadyExists`]: a
-    /// caller enforcing a size budget has to tell "too big" from "missing" or
-    /// "unreadable", and should not have to match on a message to do it.
-    TooLarge {
-        path: String,
-        max_bytes: u64,
-    },
+    /// The file could not be read or written.
+    File(FileError),
     /// The source held zero bytes and its format has no empty document (an
-    /// empty JSON text is not JSON). `source` names where the bytes came from
+    /// empty JSON text is not JSON). `origin` names where the bytes came from
     /// (`stdin` or a path) so the reader looks at the producer, not at syntax.
     EmptyInput {
-        source: String,
+        origin: String,
     },
-    /// The file was installed, but its crash durability could not be confirmed.
-    CommitUncertain {
-        detail: String,
-    },
-    IoError {
-        detail: String,
+    /// The source is not UTF-8 from byte `valid_up_to` on. In a file this is
+    /// [`FileError::NotUtf8`].
+    NotUtf8 {
+        origin: String,
+        valid_up_to: usize,
     },
     #[cfg(feature = "schema-validate")]
-    SchemaValidation(Vec<crate::SchemaViolation>),
+    SchemaValidation(Vec<crate::Violation>),
+    /// The format has no way to do this, or none that keeps the rest of the
+    /// source as it is. `detail` quotes no value.
     UnsupportedOperation {
+        /// A [`Format::cli_name`](crate::document::Format::cli_name).
         format: String,
         operation: String,
+        /// The address an edit was given, as the caller spelled it; absent when
+        /// the operation is about the whole document.
+        path: Option<String>,
         detail: String,
     },
+}
+
+/// An array in a message. The empty path is the document itself, which an empty
+/// pair of backticks would not say.
+struct ArrayAt<'a>(&'a str);
+
+impl fmt::Display for ArrayAt<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            "" => f.write_str("the array at the document root"),
+            path => write!(f, "the array at `{path}`"),
+        }
+    }
 }
 
 impl fmt::Display for DocumentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DocumentError::EmptyPath => {
-                write!(f, "empty path provided")
+                write!(f, "the document root cannot be set or removed")
             }
             DocumentError::EmptyValues => {
                 write!(f, "at least one value required")
             }
-            DocumentError::UnknownSegment { path, segment } => {
-                write!(f, "path `{path}` segment `{segment}` not found")
-            }
             DocumentError::UnregisteredArray { path } => {
                 write!(
                     f,
-                    "array at `{path}` takes an index (`0`, `1`, …) unless a field that \
-                     identifies its elements is declared for it"
+                    "{} takes an index (`0`, `1`, …) unless a field that identifies its \
+                     elements is declared for it",
+                    ArrayAt(path)
                 )
             }
             DocumentError::IdentityNotFound { at, identifier } => {
-                write!(f, "no element `{identifier}` in the array at `{at}`")
+                write!(f, "no element `{identifier}` in {}", ArrayAt(at))
             }
             DocumentError::IdentityInvalid { at, field, index } => {
                 write!(
                     f,
-                    "element {index} of the array at `{at}` has no string field `{field}`"
+                    "element {index} of {} has no string or integer field `{field}`",
+                    ArrayAt(at)
                 )
             }
+            DocumentError::NonFiniteNumber { path } if path.is_empty() => {
+                write!(f, "the document root is a non-finite number")
+            }
             DocumentError::NonFiniteNumber { path } => {
-                write!(
-                    f,
-                    "non-finite number at document path `{}`",
-                    if path.is_empty() { "<root>" } else { path }
-                )
+                write!(f, "path `{path}` is a non-finite number")
             }
             DocumentError::IdentityDuplicate { at, field, indices } => {
                 let indices = indices
@@ -238,7 +261,8 @@ impl fmt::Display for DocumentError {
                     .join(", ");
                 write!(
                     f,
-                    "elements {indices} of the array at `{at}` share one value of `{field}`"
+                    "elements {indices} of {} share one value of `{field}`",
+                    ArrayAt(at)
                 )
             }
             DocumentError::IdentityChanged { path } => write!(
@@ -248,7 +272,8 @@ impl fmt::Display for DocumentError {
             DocumentError::IdentityExists { at, identifier } => {
                 write!(
                     f,
-                    "element `{identifier}` already exists in the array at `{at}`"
+                    "element `{identifier}` already exists in {}",
+                    ArrayAt(at)
                 )
             }
             DocumentError::AmbiguousMatch {
@@ -263,11 +288,9 @@ impl fmt::Display for DocumentError {
                     .join(", ");
                 write!(
                     f,
-                    "segment `{}` matches {} elements of `{}` at indices {}",
-                    segment,
+                    "segment `{segment}` matches {} elements of {} at indices {candidates}",
                     indices.len(),
-                    prefix,
-                    candidates
+                    ArrayAt(prefix)
                 )
             }
             // An empty prefix is the document itself: name it, and say what an empty
@@ -304,26 +327,42 @@ impl fmt::Display for DocumentError {
                 path,
                 expected,
                 got,
-                hint,
-            } => {
-                write!(f, "field `{path}` expects {expected}, got `{got}`")?;
-                if let Some(h) = hint {
-                    write!(f, "\n  hint: {h}")?;
+            } => match path.as_str() {
+                "" => write!(f, "the document root is {got}, expected {expected}"),
+                path => write!(f, "path `{path}` is {got}, expected {expected}"),
+            },
+            DocumentError::Decode { path, reason, .. } => {
+                match path.as_str() {
+                    "" => write!(f, "the document")?,
+                    path => write!(f, "field `{path}`")?,
                 }
-                Ok(())
+                write!(f, " does not fit the type it is read as")?;
+                match reason {
+                    Some(reason) => write!(f, ": {reason}"),
+                    None => Ok(()),
+                }
+            }
+            DocumentError::Encode { reason, .. } => {
+                write!(f, "a document cannot hold this value")?;
+                match reason {
+                    Some(reason) => write!(f, ": {reason}"),
+                    None => Ok(()),
+                }
             }
             DocumentError::PathNotFound { path } => {
-                write!(f, "path `{path}` not found in document")
+                write!(f, "path `{path}` not found")
             }
-            DocumentError::IndexOutOfBounds { path, index, len } => {
-                write!(f, "index {index} out of bounds at `{path}` (len {len})")
+            DocumentError::IndexOutOfBounds { path, len } => {
+                write!(f, "path `{path}` not found: the array has length {len}")
             }
-            DocumentError::ParseError { format, detail } => {
-                write!(f, "failed to parse {format}: {detail}")
-            }
-            DocumentError::PathSyntax { detail } => {
+            DocumentError::Parse(error) => error.fmt(f),
+            DocumentError::PathSyntax { path: None, detail } => {
                 write!(f, "invalid path: {detail}")
             }
+            DocumentError::PathSyntax {
+                path: Some(path),
+                detail,
+            } => write!(f, "invalid path `{path}`: {detail}"),
             DocumentError::SourceRefused { format, detail } => {
                 write!(f, "refusing to read this {format}: {detail}")
             }
@@ -342,26 +381,22 @@ impl fmt::Display for DocumentError {
                 )
             }
             DocumentError::FormatUnknown { path } => {
+                write!(f, "cannot detect the format of `{path}` from its extension")
+            }
+            DocumentError::File(error) => error.fmt(f),
+            DocumentError::EmptyInput { origin } => {
                 write!(
                     f,
-                    "cannot detect the format of `{path}` from its extension; pass an explicit format"
+                    "{origin} is empty (zero bytes); there is no document to read"
                 )
             }
-            DocumentError::AlreadyExists { path } => {
-                write!(f, "document target `{path}` already exists")
-            }
-            DocumentError::TooLarge { path, max_bytes } => {
-                write!(f, "`{path}` exceeds the {max_bytes}-byte read limit")
-            }
-            DocumentError::EmptyInput { source } => {
-                write!(
-                    f,
-                    "{source} is empty (zero bytes); there is no document to read"
-                )
-            }
-            DocumentError::IoError { detail } | DocumentError::CommitUncertain { detail } => {
-                write!(f, "io error: {detail}")
-            }
+            DocumentError::NotUtf8 {
+                origin,
+                valid_up_to,
+            } => write!(
+                f,
+                "{origin} is not UTF-8 (valid through byte {valid_up_to})"
+            ),
             #[cfg(feature = "schema-validate")]
             DocumentError::SchemaValidation(findings) => write!(
                 f,
@@ -371,18 +406,178 @@ impl fmt::Display for DocumentError {
             DocumentError::UnsupportedOperation {
                 format,
                 operation,
+                path,
                 detail,
-            } => write!(f, "{format} does not support {operation}: {detail}"),
+            } => match path.as_deref() {
+                None => write!(f, "cannot {operation} {format}: {detail}"),
+                Some("") => write!(
+                    f,
+                    "cannot {operation} the document root in {format}: {detail}"
+                ),
+                Some(path) => write!(f, "cannot {operation} `{path}` in {format}: {detail}"),
+            },
         }
     }
 }
 
-impl std::error::Error for DocumentError {}
+impl std::error::Error for DocumentError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::File(error) => error.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<FileError> for DocumentError {
+    fn from(error: FileError) -> Self {
+        Self::File(error)
+    }
+}
+
+impl From<ParseError> for DocumentError {
+    fn from(error: ParseError) -> Self {
+        Self::Parse(error)
+    }
+}
+
+/// The error event of a document failure; a file failure is that of the file.
+///
+/// What the message says of the case is in fields as well. `path` is the JSON
+/// Pointer the failure is about: the address that leads nowhere, or the array
+/// whose elements `index`, `indices`, `identifier` and `id_field` speak of.
+impl From<&DocumentError> for ErrorBuilder {
+    fn from(error: &DocumentError) -> Self {
+        let mut builder = json_error(error.code(), &error.to_string()).retryable(false);
+        if let Some(path) = error.path() {
+            builder = builder.field("path", path.into());
+        }
+        match error {
+            DocumentError::File(error) => return error.into(),
+            DocumentError::IndexOutOfBounds { len, .. } => {
+                builder = builder.field("length", (*len).into());
+            }
+            DocumentError::IdentityNotFound { identifier, .. }
+            | DocumentError::IdentityExists { identifier, .. } => {
+                builder = builder.field("identifier", identifier.as_str().into());
+            }
+            DocumentError::IdentityInvalid { field, index, .. } => {
+                builder = builder
+                    .field("id_field", field.as_str().into())
+                    .field("index", (*index).into());
+            }
+            DocumentError::IdentityDuplicate { field, indices, .. } => {
+                builder = builder
+                    .field("id_field", field.as_str().into())
+                    .field("indices", indices.as_slice().into());
+            }
+            DocumentError::AmbiguousMatch {
+                segment, indices, ..
+            } => {
+                builder = builder
+                    .field("segment", segment.as_str().into())
+                    .field("indices", indices.as_slice().into());
+            }
+            DocumentError::NotTraversable { got, .. } | DocumentError::NotContainer { got, .. } => {
+                builder = builder.field("actual_kind", got.as_str().into());
+            }
+            DocumentError::TypeMismatch { expected, got, .. } => {
+                builder = builder
+                    .field("expected_kind", expected.as_str().into())
+                    .field("actual_kind", got.as_str().into());
+            }
+            DocumentError::UnsupportedOperation {
+                format, operation, ..
+            } => {
+                builder = builder
+                    .field("format", format.as_str().into())
+                    .field("operation", operation.as_str().into());
+            }
+            DocumentError::NotUtf8 { valid_up_to, .. } => {
+                builder = builder.field("valid_bytes", (*valid_up_to).into());
+            }
+            #[cfg(feature = "schema-validate")]
+            DocumentError::SchemaValidation(violations) => {
+                builder = builder.field("violations", serde_json::json!(violations));
+            }
+            DocumentError::Parse(error) => {
+                for (name, number) in [("line", error.line), ("column", error.column)] {
+                    if let Some(number) = number {
+                        builder = builder.field(name, number.into());
+                    }
+                }
+                if let Some(format) = error.detected_format {
+                    builder = builder.field("detected_format", format.cli_name().into());
+                }
+            }
+            _ => {}
+        }
+        builder
+    }
+}
 
 impl DocumentError {
+    pub(crate) fn unsupported(
+        format: impl Into<String>,
+        operation: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self::UnsupportedOperation {
+            format: format.into(),
+            operation: operation.into(),
+            path: None,
+            detail: detail.into(),
+        }
+    }
+
+    /// A refusal by a source editor, in terms of the edit the caller asked for:
+    /// an editor sees one part of the source, a canonical address, and at times
+    /// another verb that it shares its work with.
+    pub(crate) fn in_edit(self, format: super::Format, operation: &str, path: &str) -> Self {
+        match self {
+            Self::UnsupportedOperation { detail, .. } => Self::UnsupportedOperation {
+                format: format.cli_name().to_string(),
+                operation: operation.to_string(),
+                path: Some(path.to_string()),
+                detail,
+            },
+            error => error,
+        }
+    }
+
+    /// The JSON Pointer the failure is about, where it is about one place in
+    /// the document. `""` is the whole document.
+    #[must_use]
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::UnregisteredArray { path }
+            | Self::IdentityNotFound { at: path, .. }
+            | Self::IdentityInvalid { at: path, .. }
+            | Self::IdentityExists { at: path, .. }
+            | Self::IdentityDuplicate { at: path, .. }
+            | Self::IdentityChanged { path }
+            | Self::AmbiguousMatch { prefix: path, .. }
+            | Self::NonFiniteNumber { path }
+            | Self::NotTraversable { path, .. }
+            | Self::NullContainer { path }
+            | Self::NotContainer { path, .. }
+            | Self::TypeMismatch { path, .. }
+            | Self::Decode { path, .. }
+            | Self::PathNotFound { path }
+            | Self::IndexOutOfBounds { path, .. }
+            | Self::SharedNode { path, .. } => Some(path),
+            Self::UnsupportedOperation { path, .. } | Self::PathSyntax { path, .. } => {
+                path.as_deref()
+            }
+            Self::EmptyPath => Some(""),
+            _ => None,
+        }
+    }
+
     /// Whether a complete new file may already have been installed.
+    #[must_use]
     pub const fn commit_uncertain(&self) -> bool {
-        matches!(self, Self::CommitUncertain { .. })
+        matches!(self, Self::File(error) if error.commit_uncertain())
     }
 
     /// Stable, program-decidable error code for this failure category.
@@ -393,19 +588,20 @@ impl DocumentError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
-            Self::ParseError { .. } => "document_parse_failed",
+            Self::Parse(_) => "document_parse_failed",
             Self::PathSyntax { .. } => "document_invalid_path",
             Self::SourceRefused { .. } => "document_source_refused",
             Self::SharedNode { .. } => "document_shared_node",
             Self::FormatUnknown { .. } => "document_format_unknown",
-            Self::AlreadyExists { .. } => "document_target_exists",
-            Self::TooLarge { .. } => "document_too_large",
+            Self::File(error) => error.code(),
+            Self::NotUtf8 { .. } => INPUT_NOT_UTF8,
             Self::WriteWouldCorrupt { .. } => "document_write_would_corrupt",
-            Self::PathNotFound { .. }
-            | Self::UnknownSegment { .. }
-            | Self::IndexOutOfBounds { .. } => "document_path_not_found",
+            Self::PathNotFound { .. } | Self::IndexOutOfBounds { .. } => "document_path_not_found",
             Self::UnregisteredArray { .. } => "document_invalid_path",
-            Self::NotTraversable { .. } | Self::TypeMismatch { .. } => "document_type_mismatch",
+            Self::NotTraversable { .. } | Self::TypeMismatch { .. } | Self::Decode { .. } => {
+                "document_type_mismatch"
+            }
+            Self::Encode { .. } => "document_unrepresentable",
             Self::NullContainer { .. } => "document_null_value",
             Self::NotContainer { .. } => "document_not_container",
             Self::IdentityNotFound { .. } => "document_identity_not_found",
@@ -417,8 +613,6 @@ impl DocumentError {
             Self::NonFiniteNumber { .. } => "document_non_finite_number",
             Self::IdentityExists { .. } => "document_identity_exists",
             Self::EmptyInput { .. } => "document_empty",
-            Self::IoError { .. } => "document_io_failed",
-            Self::CommitUncertain { .. } => "document_commit_uncertain",
             #[cfg(feature = "schema-validate")]
             Self::SchemaValidation(_) => "document_schema_invalid",
             Self::UnsupportedOperation { .. } => "document_unsupported_operation",
@@ -441,155 +635,22 @@ impl DocumentError {
         matches!(
             self,
             Self::PathNotFound { .. }
-                | Self::UnknownSegment { .. }
                 | Self::IndexOutOfBounds { .. }
                 | Self::IdentityNotFound { .. }
         )
     }
-
-    /// Best-effort, content-free source location for a parse failure.
-    ///
-    /// Returns e.g. `"line 5 column 12"` (or `"line 5"`) for a
-    /// [`DocumentError::ParseError`], and `None` for every other variant or
-    /// when the underlying parser reported no position. The returned string is
-    /// derived from the parser's position only and never contains document
-    /// content, so it is safe to surface even when the parsed file may hold
-    /// secrets.
-    #[must_use]
-    pub fn location(&self) -> Option<String> {
-        let Self::ParseError { detail, .. } = self else {
-            return None;
-        };
-        // A parser diagnostic opens with its own position and echoes the
-        // offending source on the lines below it:
-        //
-        //     TOML parse error at line 2, column 5
-        //       |
-        //     2 | note = "see at line 999 for details" bad
-        //
-        // So the position is on the first line and document content never is.
-        // Searching the whole detail — from either end — can read the echo:
-        // from the end it finds `at line 999`, which is the file's own text.
-        let head = detail.split('\n').next().unwrap_or(detail);
-        let rest = match head.split_once(" at line ") {
-            Some((_, rest)) => rest,
-            None => head.strip_prefix("line ")?,
-        };
-        let line = leading_ascii_digits(rest)?;
-        let column = rest
-            .split_once("column ")
-            .and_then(|(_, tail)| leading_ascii_digits(tail));
-        Some(match column {
-            Some(column) => format!("line {line} column {column}"),
-            None => format!("line {line}"),
-        })
-    }
-
-    /// A display message with any potentially content-bearing detail removed —
-    /// safe to surface when the document may hold secrets.
-    ///
-    /// Two variants can quote material that originates in the document and are
-    /// rewritten here:
-    ///
-    /// - [`DocumentError::ParseError`] renders as `failed to parse {format}`
-    ///   (with the [`location`](Self::location) appended when known), dropping
-    ///   the parser detail, which echoes a snippet of the source.
-    ///
-    /// [`DocumentError::PathSyntax`], [`DocumentError::SourceRefused`] and
-    /// [`DocumentError::InvalidArgument`] keep their detail in full. It is the
-    /// reason they exist as separate variants: their text is written here, about
-    /// the caller's address, argument, or file *encoding* — never lifted from
-    /// document content — and it is the only part that says what to do next.
-    /// Dropping it as a precaution against a leak that cannot happen turned an
-    /// actionable refusal into `failed to parse Markdown`.
-    /// - [`DocumentError::TypeMismatch`] drops `got` and `hint`. When built by
-    ///   [`Self::from_serde`] those carry serde's rendering of the offending
-    ///   value, which is document content.
-    ///
-    /// Every other variant renders the same as its [`std::fmt::Display`], carrying only
-    /// structural context: paths, requested slugs, indices, and type or format
-    /// names. In particular, [`Self::AmbiguousMatch`] carries candidate indices
-    /// rather than matched field values.
-    /// [`DocumentError::NotTraversable`] belongs to that group because `got` is
-    /// a [`Value::kind_name`](crate::document::Value::kind_name), not a value.
-    #[must_use]
-    pub fn redacted_message(&self) -> String {
-        match self {
-            // afdata's own sentence about a binary property list read as the
-            // wrong format: it names the flag and quotes nothing from the file.
-            #[cfg(feature = "plist")]
-            Self::ParseError { detail, .. }
-                if detail == crate::document::format::plist::WRONG_FORMAT_DETAIL
-                    || detail == crate::document::format::plist::WRONG_FORMAT_XML_DETAIL =>
-            {
-                self.to_string()
-            }
-            Self::ParseError { format, .. } => match self.location() {
-                Some(location) => format!("failed to parse {format} at {location}"),
-                None => format!("failed to parse {format}"),
-            },
-            Self::TypeMismatch { path, expected, .. } => {
-                if expected.is_empty() {
-                    format!("field `{path}` has the wrong type")
-                } else {
-                    format!("field `{path}` expects {expected}")
-                }
-            }
-            other => other.to_string(),
-        }
-    }
-
-    /// Wrap a serde deserialization failure as a `TypeMismatch` so callers that
-    /// do a read-modify-write cycle (set_path → serde round-trip) surface a
-    /// consistent error style rather than a raw serde message.
-    pub fn from_serde(path: impl Into<String>, err: impl std::fmt::Display) -> Self {
-        let msg = err.to_string();
-        // serde messages look like "invalid type: string \"x\", expected u16 at …"
-        // Strip the trailing " at line N column M" to keep the hint concise.
-        let hint = msg
-            .split(" at line ")
-            .next()
-            .unwrap_or(&msg)
-            .trim()
-            .to_string();
-        DocumentError::TypeMismatch {
-            path: path.into(),
-            expected: String::new(),
-            got: hint,
-            hint: None,
-        }
-    }
-}
-
-impl From<io::Error> for DocumentError {
-    fn from(err: io::Error) -> Self {
-        DocumentError::IoError {
-            detail: err.to_string(),
-        }
-    }
-}
-
-fn leading_ascii_digits(text: &str) -> Option<&str> {
-    let end = text.bytes().take_while(u8::is_ascii_digit).count();
-    (end > 0).then_some(&text[..end])
 }
 
 #[cfg(test)]
 mod tests {
-    use super::DocumentError;
+    use super::{DocumentError, ParseError};
+    use crate::file::FileError;
 
     #[test]
     fn document_error_codes_are_stable() {
         let cases = [
             (DocumentError::EmptyPath, "document_invalid_argument"),
             (DocumentError::EmptyValues, "document_invalid_argument"),
-            (
-                DocumentError::UnknownSegment {
-                    path: "root.key".to_string(),
-                    segment: "key".to_string(),
-                },
-                "document_path_not_found",
-            ),
             (
                 DocumentError::UnregisteredArray {
                     path: "items".to_string(),
@@ -638,7 +699,6 @@ mod tests {
                     path: "root.key".to_string(),
                     expected: "integer".to_string(),
                     got: "string".to_string(),
-                    hint: None,
                 },
                 "document_type_mismatch",
             ),
@@ -650,56 +710,34 @@ mod tests {
             ),
             (
                 DocumentError::EmptyInput {
-                    source: "stdin".to_string(),
+                    origin: "stdin".to_string(),
                 },
                 "document_empty",
             ),
             (
                 DocumentError::IndexOutOfBounds {
-                    path: "items".to_string(),
-                    index: 2,
+                    path: "/items/2".to_string(),
                     len: 1,
                 },
                 "document_path_not_found",
             ),
             (
-                DocumentError::ParseError {
-                    format: "JSON".to_string(),
-                    detail: "invalid input".to_string(),
-                },
+                ParseError::stated("JSON", "invalid input").into(),
                 "document_parse_failed",
             ),
             (
-                DocumentError::IoError {
-                    detail: "unreadable".to_string(),
+                DocumentError::NotUtf8 {
+                    origin: "stdin".to_string(),
+                    valid_up_to: 0,
                 },
-                "document_io_failed",
+                "input_not_utf8",
             ),
             (
-                DocumentError::CommitUncertain {
-                    detail: "unsynchronized".to_string(),
-                },
-                "document_commit_uncertain",
+                FileError::too_large(std::path::Path::new("config.toml"), 1024).into(),
+                "input_too_large",
             ),
             (
-                DocumentError::AlreadyExists {
-                    path: "config.toml".to_string(),
-                },
-                "document_target_exists",
-            ),
-            (
-                DocumentError::TooLarge {
-                    path: "config.toml".to_string(),
-                    max_bytes: 1024,
-                },
-                "document_too_large",
-            ),
-            (
-                DocumentError::UnsupportedOperation {
-                    format: "INI".to_string(),
-                    operation: "set".to_string(),
-                    detail: "unsupported".to_string(),
-                },
+                DocumentError::unsupported("ini", "set", "unsupported"),
                 "document_unsupported_operation",
             ),
         ];
@@ -710,78 +748,6 @@ mod tests {
     }
 
     #[test]
-    fn location_extracts_position_without_content() {
-        // The real layout a parser produces: its own position first, then the
-        // offending source echoed below. The echo here carries `at line 999`
-        // out of the document, and a search from the end reads exactly that —
-        // reporting a wrong line and leaking a document-derived number through
-        // `redacted_message`, which promises never to surface file content.
-        let err = DocumentError::ParseError {
-            format: "TOML".to_string(),
-            detail: "TOML parse error at line 5, column 12\n  |\n\
-                     5 | note = \"see at line 999 for TOPSECRET\" bad\n  |     ^"
-                .to_string(),
-        };
-        assert_eq!(err.location().as_deref(), Some("line 5 column 12"));
-        assert!(!err.redacted_message().contains("999"));
-        assert!(!err.redacted_message().contains("TOPSECRET"));
-
-        let no_column = DocumentError::ParseError {
-            format: "JSON".to_string(),
-            detail: "boom at line 3".to_string(),
-        };
-        assert_eq!(no_column.location().as_deref(), Some("line 3"));
-
-        // No position, and non-parse variants, carry no location.
-        assert!(
-            DocumentError::ParseError {
-                format: "INI".to_string(),
-                detail: "sensitive value".to_string(),
-            }
-            .location()
-            .is_none()
-        );
-        assert!(
-            DocumentError::PathNotFound {
-                path: "a.b".to_string(),
-            }
-            .location()
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn redacted_message_drops_parser_detail() {
-        let err = DocumentError::ParseError {
-            format: "YAML".to_string(),
-            detail: "unexpected TOPSECRET at line 5 column 12".to_string(),
-        };
-        let redacted = err.redacted_message();
-        assert_eq!(redacted, "failed to parse YAML at line 5 column 12");
-        assert!(!redacted.contains("TOPSECRET"));
-
-        // Structural variants pass through unchanged.
-        let path_err = DocumentError::PathNotFound {
-            path: "database.url".to_string(),
-        };
-        assert_eq!(path_err.redacted_message(), path_err.to_string());
-    }
-
-    #[test]
-    fn redacted_message_drops_the_offending_value() {
-        // `from_serde` keeps serde's rendering, which quotes the value that
-        // failed the type check — document content, and a secret as often as not.
-        let err = DocumentError::from_serde(
-            "credentials.token",
-            "invalid type: string \"sk-live-TOPSECRET\", expected u16",
-        );
-        assert!(err.to_string().contains("sk-live-TOPSECRET"));
-        let redacted = err.redacted_message();
-        assert!(!redacted.contains("sk-live-TOPSECRET"), "{redacted}");
-        assert!(redacted.contains("credentials.token"), "{redacted}");
-    }
-
-    #[test]
     fn ambiguous_match_reports_indices_without_document_content() {
         let err = DocumentError::AmbiguousMatch {
             prefix: "h1.0.h2".to_string(),
@@ -789,16 +755,14 @@ mod tests {
             indices: vec![0, 2],
         };
         assert_eq!(
-            err.redacted_message(),
-            "segment `look` matches 2 elements of `h1.0.h2` at indices 0, 2"
+            err.to_string(),
+            "segment `look` matches 2 elements of the array at `h1.0.h2` at indices 0, 2"
         );
-        assert!(!err.redacted_message().contains("Quick look"));
     }
 
     #[test]
     fn not_traversable_names_the_type_not_the_value() {
-        // This one is safe by construction rather than by redaction: `got` is a
-        // kind name, so even `Display` cannot echo the leaf.
+        // `got` is a kind name, so nothing can echo the leaf.
         let err = DocumentError::NotTraversable {
             path: "token_secret.inner".to_string(),
             got: crate::document::Value::String("sk-live-TOPSECRET".to_string())
@@ -809,7 +773,32 @@ mod tests {
             err.to_string(),
             "path `token_secret.inner` is string, cannot traverse further"
         );
-        assert_eq!(err.redacted_message(), err.to_string());
+    }
+
+    /// An empty path is said in words, never as an empty pair of backticks.
+    #[test]
+    fn an_array_at_the_root_is_named() {
+        for error in [
+            DocumentError::UnregisteredArray { path: "".into() },
+            DocumentError::IdentityNotFound {
+                at: "".into(),
+                identifier: "a".into(),
+            },
+            DocumentError::IdentityExists {
+                at: "".into(),
+                identifier: "a".into(),
+            },
+            DocumentError::IdentityInvalid {
+                at: "".into(),
+                field: "id".into(),
+                index: 0,
+            },
+            DocumentError::NonFiniteNumber { path: "".into() },
+        ] {
+            let message = error.to_string();
+            assert!(message.contains("the document root"), "{message}");
+            assert!(!message.contains("``"), "{message}");
+        }
     }
 
     #[test]

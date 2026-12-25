@@ -1,47 +1,21 @@
 # AFDATA recommended transport mappings
 
+The same AFDATA event can travel over a command line, HTTP, MCP or SSE. This page
+recommends how to map it to each.
+
 These mappings are recommendations. A tool can be AFDATA-core compliant without
 implementing any specific transport, and hosts may choose another reasonable
 mapping when their protocol requires it.
 
 ## CLI
 
-Structured CLI output uses AFDATA protocol v1 events. Finite commands split
-result data from diagnostics; ordered event streams keep all events together.
+The [specification](../spec/agent-first-data.md#cli-event-framing) defines the
+command line itself: framing, the order of events, and which stream each kind
+goes to.
 
-JSON multi-event output is JSONL/NDJSON: one complete event per line.
-Plain multi-event output is one display event per line. YAML multi-event output
-uses an explicit `---` document boundary for every event. Agent-facing machine
-input remains JSON; YAML and plain are display formats.
-
-Finite CLI executions follow:
-
-```text
-(log | progress)* -> exactly one (result | error) -> end
-```
-
-The default finite routing is:
-
-- `result` → stdout
-- `error`, `log`, and `progress` → stderr
-
-An ordered event stream routes every kind to one destination (stdout by
-default), because splitting would lose order. `--output-to split|stdout|stderr`
-selects finite split routing or a collapsed destination; an event-stream
-command rejects `split`.
-
-Routing follows `kind`, not process status. A `result` remains on the result
-channel when a tool-defined condition uses a non-zero exit code, and an `error`
-remains on the error channel. AFDATA reserves exit 2 for closed-world CLI usage
-failures but does not define a global detailed exit-code table.
-
-If a finite CLI observes cancellation before completion and its error
-destination is still writable, it may emit a tool-defined `error` event such
-as `error.code: "cancelled"` and exit non-zero. If the selected destination is
-closed first, including a broken pipe on a collapsed stdout stream, the CLI
-cannot reliably send a terminal AFDATA event; classify the run as transport
-interruption with unknown business result. Broken pipes should not produce
-panic, traceback, or stack diagnostics.
+If the stream closes before a terminal event is read, classify the run as
+transport interruption with unknown business result. A CLI whose reader has gone
+away ends without a panic, traceback, or stack diagnostic.
 
 ## HTTP
 
@@ -50,7 +24,10 @@ HTTP response bodies may use an AFDATA envelope.
 Recommended status mapping:
 
 - `result`: an appropriate `2xx`
-- accepted asynchronous work: `202` with a `progress` body when useful
+- accepted asynchronous work: `202` with a `result` body that says what was
+  accepted and where its outcome will be, such as a job id. The body is all the
+  caller gets back from this request, so it is never `progress`, which a caller
+  may drop.
 - `error`: an appropriate `4xx` or `5xx`
 
 AFDATA does not define a global mapping from `error.code` to HTTP status, and
@@ -68,7 +45,8 @@ Recommended result mapping:
 
 Keep `content` short and human-readable. JSON-RPC protocol errors are distinct
 from tool execution errors. Intermediate progress should use MCP native
-progress notifications rather than synthetic final envelopes.
+progress notifications rather than synthetic final envelopes. A tool result is
+one value, so collect `data` payloads into the final `result`.
 
 ## SSE
 

@@ -1,38 +1,24 @@
 //! JSON format backend (via serde_json).
 
-use crate::document::{DocumentError, DocumentResult, Value};
+use crate::document::{DocumentError, DocumentResult, ParseError, Value};
 
 /// Lossless JSON source document. The parsed node tree stores byte spans for
 /// every value/member, so editors can replace only the requested span while
 /// retaining untouched ordering, whitespace, escapes, and number spelling.
 #[derive(Debug)]
-pub struct JsonDocument<'a> {
-    source: &'a str,
+pub struct JsonDocument {
     root: Node,
 }
 
-impl<'a> JsonDocument<'a> {
-    pub fn parse(source: &'a str) -> DocumentResult<Self> {
-        if source.starts_with('\u{feff}') {
-            return Err(DocumentError::SourceRefused {
-                format: "JSON".to_string(),
-                detail: "line 1, column 1: unexpected UTF-8 byte-order mark (BOM)".to_string(),
-            });
-        }
+impl JsonDocument {
+    pub fn parse(source: &str) -> DocumentResult<Self> {
         let mut parser = Parser::new(source)?;
         let root = parser.parse_value(0)?;
-        if parser.skip_ws(root.end) != source.len() {
-            return Err(DocumentError::ParseError {
-                format: "JSON".to_string(),
-                detail: "trailing bytes after root value".to_string(),
-            });
+        let end = parser.skip_ws(root.end);
+        if end != source.len() {
+            return parser.error(end, "trailing bytes after root value");
         }
-        Ok(Self { source, root })
-    }
-
-    #[must_use]
-    pub fn source(&self) -> &'a str {
-        self.source
+        Ok(Self { root })
     }
 
     #[must_use]
@@ -68,18 +54,17 @@ pub(crate) fn set_preserving(content: &str, path: &str, value: &Value) -> Docume
             // chain wrapped around the leaf value — creating every missing
             // intermediate object along the way.
             let (insert_at, tail) = deepest_existing_object(root, &segments).ok_or_else(|| {
-                DocumentError::UnsupportedOperation {
-                    format: "JSON".to_string(),
-                    operation: "set".to_string(),
-                    detail: "cannot insert a new key into a non-object JSON value".to_string(),
-                }
+                DocumentError::unsupported(
+                    "json",
+                    "set",
+                    "cannot insert a new key into a non-object JSON value",
+                )
             })?;
             let NodeKind::Object(entries) = &insert_at.kind else {
                 unreachable!("deepest_existing_object only returns object nodes");
             };
             let (member_key, rest) = tail.split_first().ok_or(DocumentError::EmptyPath)?;
-            let new_key =
-                serde_json::to_string(member_key).map_err(|error| serialization_failed(&error))?;
+            let new_key = serde_json::to_string(member_key).map_err(|_| unrepresentable())?;
             let layout = Layout::of(content);
             let (position, fragment) = match entries.last() {
                 Some((_, last_node)) => {
@@ -120,23 +105,15 @@ pub(crate) fn set_preserving(content: &str, path: &str, value: &Value) -> Docume
             output.insert_str(position, &fragment);
         }
     }
-    serde_json::from_str::<serde_json::Value>(&output).map_err(|error| {
-        DocumentError::ParseError {
-            format: "JSON".to_string(),
-            detail: error.to_string(),
-        }
-    })?;
+    serde_json::from_str::<serde_json::Value>(&output)
+        .map_err(|error| ParseError::from_json(&error))?;
     Ok(output)
 }
 
 /// Compact one-line JSON rendering of a document value.
 fn compact_json(value: &Value) -> DocumentResult<String> {
     let json_value = serde_json::Value::try_from(value)?;
-    serde_json::to_string(&json_value).map_err(|error| DocumentError::UnsupportedOperation {
-        format: "JSON".to_string(),
-        operation: "set".to_string(),
-        detail: error.to_string(),
-    })
+    serde_json::to_string(&json_value).map_err(|_| unrepresentable())
 }
 
 /// The deepest node reachable along `segments` that is an object, paired with
@@ -182,11 +159,11 @@ fn nested_member_value(
         let mut serializer = serde_json::Serializer::with_formatter(&mut buffer, formatter);
         nested
             .serialize(&mut serializer)
-            .map_err(|error| serialization_failed(&error))?;
-        let pretty = String::from_utf8(buffer).map_err(|error| serialization_failed(&error))?;
+            .map_err(|_| unrepresentable())?;
+        let pretty = String::from_utf8(buffer).map_err(|_| unrepresentable())?;
         Ok(pretty.replace('\n', &format!("{}{base_indent}", layout.newline)))
     } else {
-        serde_json::to_string(&nested).map_err(|error| serialization_failed(&error))
+        serde_json::to_string(&nested).map_err(|_| unrepresentable())
     }
 }
 
@@ -232,12 +209,8 @@ impl Layout {
 
 /// serde_json could not render a value that is already in hand. Nothing was
 /// parsed, so this is not a parse failure.
-fn serialization_failed(error: &dyn std::fmt::Display) -> DocumentError {
-    DocumentError::UnsupportedOperation {
-        format: "JSON".to_string(),
-        operation: "set".to_string(),
-        detail: format!("value is not representable as JSON: {error}"),
-    }
+fn unrepresentable() -> DocumentError {
+    super::unrepresentable("JSON", "set")
 }
 
 /// Indentation of the member whose key begins at `anchor`, and whether that
@@ -309,11 +282,11 @@ pub(crate) fn append_array_item_preserving(
         path: path.to_string(),
     })?;
     let NodeKind::Array(items) = &target.kind else {
-        return Err(DocumentError::UnsupportedOperation {
-            format: "JSON".to_string(),
-            operation: "add".to_string(),
-            detail: "target is not an array".to_string(),
-        });
+        return Err(DocumentError::unsupported(
+            "json",
+            "add",
+            "target is not an array",
+        ));
     };
     let layout = Layout::of(content);
     let (position, indent, multiline) = if let Some(last) = items.last() {
@@ -323,18 +296,7 @@ pub(crate) fn append_array_item_preserving(
         let (indent, multiline) = layout.first_member(content, target);
         (target.start + 1, indent, multiline)
     };
-    let fragment = nested_member_value(&[], item, multiline, &indent, &layout).map_err(
-        |error| match error {
-            DocumentError::UnsupportedOperation { format, detail, .. } => {
-                DocumentError::UnsupportedOperation {
-                    format,
-                    detail,
-                    operation: "add".into(),
-                }
-            }
-            other => other,
-        },
-    )?;
+    let fragment = nested_member_value(&[], item, multiline, &indent, &layout)?;
     let insertion = if items.is_empty() {
         let prefix = if multiline { layout.newline } else { "" };
         format!("{prefix}{indent}{fragment}")
@@ -436,12 +398,8 @@ impl<'a> Parser<'a> {
         // Validate the complete grammar and recursion budget before scanning
         // spans. Otherwise an edit could repair malformed input silently, or
         // unbounded nesting could exhaust the stack before semantic loading.
-        serde_json::from_str::<serde_json::Value>(source).map_err(|error| {
-            DocumentError::ParseError {
-                format: "JSON".to_string(),
-                detail: error.to_string(),
-            }
-        })?;
+        serde_json::from_str::<serde_json::Value>(source)
+            .map_err(|error| ParseError::from_json(&error))?;
         Ok(Self {
             source: source.as_bytes(),
         })
@@ -485,12 +443,9 @@ impl<'a> Parser<'a> {
             }
             let key_start = *position;
             let key_end = self.parse_string(*position)?;
-            let key = serde_json::from_slice::<String>(&self.source[key_start..key_end]).map_err(
-                |error| DocumentError::ParseError {
-                    format: "JSON".to_string(),
-                    detail: error.to_string(),
-                },
-            )?;
+            let Ok(key) = serde_json::from_slice::<String>(&self.source[key_start..key_end]) else {
+                return self.error(key_start, "invalid object key");
+            };
             if !keys.insert(key.clone()) {
                 return self.error(key_start, "duplicate object key");
             }
@@ -570,12 +525,10 @@ impl<'a> Parser<'a> {
         if position == start {
             return self.error(position, "empty JSON scalar");
         }
-        serde_json::from_slice::<serde_json::Value>(&self.source[start..position])
-            .map_err(|error| DocumentError::ParseError {
-                format: "JSON".to_string(),
-                detail: error.to_string(),
-            })
-            .map(|_| position)
+        if serde_json::from_slice::<serde_json::Value>(&self.source[start..position]).is_err() {
+            return self.error(start, "invalid JSON scalar");
+        }
+        Ok(position)
     }
 
     fn skip_ws(&self, mut position: usize) -> usize {
@@ -589,11 +542,17 @@ impl<'a> Parser<'a> {
         position
     }
 
-    fn error<T>(&self, position: usize, detail: &str) -> DocumentResult<T> {
-        Err(DocumentError::ParseError {
-            format: "JSON".to_string(),
-            detail: format!("at byte {position}: {detail}"),
-        })
+    /// A rejection at a byte offset, counted in lines and bytes the way
+    /// serde_json counts its own.
+    fn error<T>(&self, position: usize, reason: &str) -> DocumentResult<T> {
+        let before = &self.source[..position.min(self.source.len())];
+        let line = before.iter().filter(|byte| **byte == b'\n').count() + 1;
+        let start = before
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |newline| newline + 1);
+        let column = before.len() - start + 1;
+        Err(ParseError::stated("JSON", reason).at(line, column).into())
     }
 }
 
@@ -601,18 +560,12 @@ pub fn load(content: &str) -> DocumentResult<Value> {
     JsonDocument::parse(content)?;
     serde_json::from_str::<serde_json::Value>(content)
         .map(Value::from)
-        .map_err(|e| DocumentError::ParseError {
-            format: "JSON".to_string(),
-            detail: e.to_string(),
-        })
+        .map_err(|error| ParseError::from_json(&error).into())
 }
 
 pub fn save(value: &Value) -> DocumentResult<String> {
     let json_val = serde_json::Value::try_from(value)?;
-    serde_json::to_string_pretty(&json_val).map_err(|e| DocumentError::ParseError {
-        format: "JSON".to_string(),
-        detail: e.to_string(),
-    })
+    serde_json::to_string_pretty(&json_val).map_err(|_| super::unrepresentable("JSON", "save"))
 }
 
 #[cfg(test)]

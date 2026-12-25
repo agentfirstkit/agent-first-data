@@ -5,6 +5,7 @@
 #![cfg(all(
     unix,
     feature = "cli",
+    feature = "file",
     feature = "slug",
     feature = "skill-admin",
     feature = "toml",
@@ -61,17 +62,25 @@ type Case = (&'static str, Args, Args, Args);
 const CASES: &[Case] = &[
     ("add", &["add", "d.json", "/l", "x"], &["add", "d.json", "/l"], &["add", "d.json", "/a", "x"]),
     ("array", &["array", "x"], &["array", "--json", "{"], &["array", "--text-file", "absent"]),
+    ("cli resolve", &["cli", "resolve", "--spec-file", "spec.json"], &["cli", "resolve"], &["cli", "resolve", "--spec", "{}"]),
     ("count", &["count", "d.json"], &["count"], &["count", "d.json", "/a"]),
-    ("emit error", &["emit", "error", "c", "m"], &["emit", "error", "c"], &[]),
+    ("edit", &["edit", "d.json", "--set", "/a", "--json", "2"], &["edit", "d.json"], &["edit", "d.json", "--unset", "/a/b"]),
+    ("emit data", &["emit", "data", "x"], &["emit", "data"], &["emit", "data", "--text-file", "absent"]),
+    ("emit error",&["emit", "error", "c", "m"], &["emit", "error", "c"], &[]),
     ("emit log", &["emit", "log", "info", "m"], &["emit", "log", "loud", "m"], &[]),
+    ("emit progress", &["emit", "progress", "m", "--field", "done_files", "--json", "3"], &["emit", "progress", "m", "--field", "done_files", "--json", "x"], &[]),
     ("emit result", &["emit", "result", "x"], &["emit", "result"], &["emit", "result", "--text-file", "absent"]),
+    ("file copy", &["file", "copy", "d.json", "new"], &["file", "copy", "d.json"], &["file", "copy", "d.json", "event.json"]),
+    ("file guard", &["file", "guard", "d.json"], &["file", "guard", "x", "y"], &["file", "guard", "/"]),
+    ("file remove", &["file", "remove", "d.json"], &["file", "remove"], &["file", "remove", "/"]),
+    ("file rename", &["file", "rename", "d.json", "new"], &["file", "rename", "d.json", "new/"], &["file", "rename", "d.json", "event.json"]),
+    ("file trash", &["file", "trash", "absent"], &["file", "trash"], &["file", "trash", "/"]),
     ("get", &["get", "d.json"], &["get"], &["get", "d.json", "/z"]),
-    ("guard", &["guard", "path", "d.json"], &["guard", "other", "x"], &["guard", "path", "/"]),
     ("has", &["has", "d.json", "/a"], &["has", "d.json"], &["has", "absent.json", "/a"]),
     ("keys", &["keys", "d.json"], &["keys"], &["keys", "d.json", "/a"]),
     ("lint", &["lint", "d.json"], &["lint"], &["lint", "absent.json"]),
     ("object", &["object", "--field", "a", "x"], &["object", "x"], &["object", "--field", "a", "--text-file", "absent"]),
-    ("path", &["path", "a"], &["path", "--null"], &[]),
+    ("path", &["path", "a"], &["path", "--nul"], &[]),
     ("paths", &["paths", "d.json"], &["paths"], &["paths", "d.json", "/a"]),
     ("read", &["read", "d.json"], &["read"], &["read", "d.json", "/z"]),
     ("render", &["render", "d.json"], &["render"], &["render", "absent.json"]),
@@ -83,9 +92,11 @@ const CASES: &[Case] = &[
     ("skill validate", &["skill", "validate", "s"], &["skill", "validate"], &["skill", "validate", "d.json"]),
     ("slug generate", &["slug", "generate", "A b"], &["slug", "generate"], &["slug", "generate", "!!!"]),
     ("slug validate", &["slug", "validate", "a"], &["slug", "validate"], &["slug", "validate", "a/b"]),
+    ("text find", &["text", "find", "d.json", "--text", "a"], &["text", "find", "d.json"], &["text", "find", "d.json", "--text", "a", "--count", "9"]),
+    ("text replace", &["text", "replace", "d.json", "--old", "a", "--new", "b"], &["text", "replace", "d.json", "--old", "a"], &["text", "replace", "d.json", "--old", "z", "--new", "b"]),
     ("type", &["type", "d.json"], &["type"], &["type", "d.json", "/z"]),
     ("unset", &["unset", "d.json", "/a"], &["unset", "d.json"], &["unset", "d.json", "/a/b"]),
-    ("validate", &["validate", "event.json"], &["validate"], &["validate", "d.json"]),
+    ("validate", &["validate", "event.json", "--contract", "event"], &["validate", "event.json"], &["validate", "d.json", "--contract", "event"]),
     ("value", &["value", "d.json", "/a"], &["value", "d.json"], &["value", "d.json", "/l"]),
     ("values", &["values", "d.json", "/a"], &["values", "d.json"], &["values", "d.json", "/z"]),
 ];
@@ -97,6 +108,12 @@ fn fixture() -> tempfile::TempDir {
         (
             "event.json",
             "{\"kind\":\"result\",\"result\":1,\"trace\":{}}",
+        ),
+        (
+            "spec.json",
+            r#"{"$schema":"https://agentfirstkit.com/spec/agent-first-data/cli-spec-v2.schema.json","name":"console","lifecycle_output":{"kind":"raw"},
+                "commands":[{"command_path":[],"arguments":[],"combinations":[
+                 {"combination_id":"run","action_id":"run","output":{"kind":"raw"}}]}]}"#,
         ),
         ("s/SKILL.md", "---\nname: s\ndescription: d\n---\nbody\n"),
     ] {
@@ -197,11 +214,9 @@ fn an_option_name_has_one_arity_across_commands() {
         let event: serde_json::Value =
             serde_json::from_slice(&run(dir.path(), &args).stdout).unwrap();
         for shape in event["result"]["help"]["shapes"].as_array().unwrap() {
-            let mut words = shape["usage"]
-                .as_str()
-                .unwrap()
-                .split_whitespace()
-                .peekable();
+            // Alternatives are glued with `|`, which separates words like a space.
+            let usage = shape["usage"].as_str().unwrap().replace('|', " | ");
+            let mut words = usage.split_whitespace().peekable();
             while let Some(word) = words.next() {
                 let word = word.trim_start_matches(['[', '(']);
                 let Some(start) = word.find("--") else {
@@ -213,8 +228,7 @@ fn an_option_name_has_one_arity_across_commands() {
                     .collect();
                 // A switch closes its own bracket or is followed by another
                 // option; anything else after it is its value.
-                let valued = !word.ends_with([']', ')', '|'])
-                    && !word.contains('|')
+                let valued = !word.ends_with([']', ')'])
                     && words.peek().is_some_and(|next| next.starts_with('<'));
                 let previous = arity.insert(name.clone(), valued);
                 assert!(
@@ -225,5 +239,5 @@ fn an_option_name_has_one_arity_across_commands() {
         }
     }
     assert_eq!(arity.get("--field"), Some(&true));
-    assert_eq!(arity.get("--null"), Some(&false));
+    assert_eq!(arity.get("--nul"), Some(&false));
 }

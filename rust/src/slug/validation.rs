@@ -4,13 +4,11 @@ use super::{
     GeneratedSlugRule, SlugConfig, SlugError, SlugNormalization, SlugValidationPolicy,
 };
 use crate::slug_value::{SlugCharacter, slug_character};
-use std::collections::BTreeSet;
-use unicode_general_category::{GeneralCategory, get_general_category};
 
 /// Check the configured fallback before any input is read.
 pub(super) fn validate_fallback(config: &SlugConfig) -> Result<(), SlugError> {
     let (fallback, generated) = match &config.empty_output_policy {
-        EmptyOutputPolicy::KeepEmptySlug => return Ok(()),
+        EmptyOutputPolicy::Reject => return Ok(()),
         EmptyOutputPolicy::UseFallbackSlug(fallback) => (fallback, true),
         EmptyOutputPolicy::UseVerbatimFallbackSlug(fallback) => (fallback, false),
     };
@@ -46,7 +44,7 @@ pub(super) fn validate_generated_grammar(
     if config.validation_policy == SlugValidationPolicy::Portable && value.ends_with('.') {
         return Err(GeneratedSlugRule::TrailingDot);
     }
-    if value.is_empty() && config.validation_policy != SlugValidationPolicy::None {
+    if value.is_empty() {
         return Err(GeneratedSlugRule::Empty);
     }
     if value.starts_with(config.replacement_delimiter)
@@ -136,20 +134,16 @@ pub(super) fn preserves_dot(
             matches!(
                 (kept_previous, next),
                 (Some(previous), Some(next))
-                    if is_decimal_digit(previous, config.allowed_character_set)
-                        && is_decimal_digit(next, config.allowed_character_set)
+                    if is_decimal_digit(previous)
+                        && is_decimal_digit(next)
                         && keeps(next, false, config.allowed_character_set)
             )
         }
     }
 }
 
-fn is_decimal_digit(ch: char, set: AllowedCharacterSet) -> bool {
-    if set == AllowedCharacterSet::Portable {
-        matches!(slug_character(ch), Some(SlugCharacter::Digit))
-    } else {
-        is_unicode_decimal_digit(ch)
-    }
+fn is_decimal_digit(ch: char) -> bool {
+    matches!(slug_character(ch), Some(SlugCharacter::Digit))
 }
 
 pub(super) fn preserves_punctuation(ch: char, config: &SlugConfig) -> bool {
@@ -166,54 +160,21 @@ pub(super) fn keeps(
     previous_kept: bool,
     allowed_character_set: AllowedCharacterSet,
 ) -> bool {
-    match allowed_character_set {
-        AllowedCharacterSet::Portable => match slug_character(ch) {
-            Some(SlugCharacter::Letter | SlugCharacter::Digit) => true,
-            Some(SlugCharacter::Mark) => previous_kept,
-            None => false,
-        },
-        AllowedCharacterSet::UnicodeAlphanumericCharacters => ch.is_alphanumeric(),
-        AllowedCharacterSet::AsciiAlphanumericCharacters => ch.is_ascii_alphanumeric(),
-        AllowedCharacterSet::UnicodeLettersAndDecimalDigits => {
-            is_unicode_letter(ch) || is_unicode_decimal_digit(ch)
-        }
-        AllowedCharacterSet::UnicodeLettersMarksAndDecimalDigits => {
-            is_unicode_letter(ch)
-                || is_unicode_decimal_digit(ch)
-                || (previous_kept && is_combining_mark(ch))
-        }
+    let marks_kept = match allowed_character_set {
+        AllowedCharacterSet::AsciiAlphanumericCharacters => return ch.is_ascii_alphanumeric(),
+        AllowedCharacterSet::UnicodeLettersAndDecimalDigits => false,
+        AllowedCharacterSet::Portable
+        | AllowedCharacterSet::UnicodeLettersMarksAndDecimalDigits => true,
+    };
+    match slug_character(ch) {
+        Some(SlugCharacter::Letter | SlugCharacter::Digit) => true,
+        Some(SlugCharacter::Mark) => marks_kept && previous_kept,
+        None => false,
     }
 }
 
 pub(super) fn is_combining_mark(ch: char) -> bool {
-    !ch.is_ascii()
-        && matches!(
-            get_general_category(ch),
-            GeneralCategory::NonspacingMark
-                | GeneralCategory::SpacingMark
-                | GeneralCategory::EnclosingMark
-        )
-}
-
-fn is_unicode_letter(ch: char) -> bool {
-    if ch.is_ascii() {
-        return ch.is_ascii_alphabetic();
-    }
-    matches!(
-        get_general_category(ch),
-        GeneralCategory::UppercaseLetter
-            | GeneralCategory::LowercaseLetter
-            | GeneralCategory::TitlecaseLetter
-            | GeneralCategory::ModifierLetter
-            | GeneralCategory::OtherLetter
-    )
-}
-
-fn is_unicode_decimal_digit(ch: char) -> bool {
-    if ch.is_ascii() {
-        return ch.is_ascii_digit();
-    }
-    get_general_category(ch) == GeneralCategory::DecimalNumber
+    matches!(slug_character(ch), Some(SlugCharacter::Mark))
 }
 
 pub(super) fn validate_local_path_segment(value: &str) -> Result<(), SlugError> {
@@ -247,19 +208,6 @@ pub(super) fn validate_url_path_segment(value: &str) -> Result<(), SlugError> {
         if matches!(ch, '?' | '#' | '%') {
             return Err(SlugError::UrlPathSegmentReservedCharacter { character: ch });
         }
-    }
-
-    Ok(())
-}
-
-/// Reject ambiguous maps before applying even an empty input.
-pub(super) fn validate_transliteration_map(map: &[(&str, &str)]) -> Result<(), SlugError> {
-    if map.iter().any(|(pattern, _)| pattern.is_empty()) {
-        return Err(SlugError::EmptyTransliterationPattern);
-    }
-    let mut patterns = BTreeSet::new();
-    if map.iter().any(|(pattern, _)| !patterns.insert(*pattern)) {
-        return Err(SlugError::DuplicateTransliterationPattern);
     }
 
     Ok(())

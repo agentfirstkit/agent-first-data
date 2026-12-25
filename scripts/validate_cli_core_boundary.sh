@@ -18,7 +18,8 @@
 # - nothing under `cli_spec/` may touch process I/O — resolving argv must not
 #   print, read files, or install sinks;
 # - nothing under `cli_spec/` may hardcode AFDATA's `_secret` naming convention;
-#   the core carries an opaque `sensitive` bit and the adapter owns the policy.
+#   the core consumes a `sensitive` bit the adapter sets from the name, and no
+#   registry can carry it.
 #
 # The complementary direction is checked by the build itself: `scripts/test.sh
 # static` builds `--no-default-features`, which links neither the compiler nor

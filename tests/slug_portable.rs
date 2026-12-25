@@ -1,9 +1,11 @@
 #![cfg(all(feature = "slug", feature = "cli"))]
 
-use agent_first_data::{
-    GeneratedSlug, LintOptions, SlugConfig, SlugValidationPolicy, SlugValue, is_valid_slug,
-    lint_field_value, slugify, validate_generated_slug, validate_protocol_event, validate_slug,
+use agent_first_data::lint::{LintOptions, lint_field_value};
+use agent_first_data::slug::{
+    GeneratedSlug, SlugConfig, SlugValidationPolicy, SlugValue, slugify, validate_generated_slug,
+    validate_slug,
 };
+use agent_first_data::{is_valid_slug, validate_protocol_event};
 use serde_json::{Value, json};
 use std::process::{Command, Output, Stdio};
 use std::{io::Write, process::Child};
@@ -30,7 +32,7 @@ fn lint(input: &Value, flags: &[&str]) -> Output {
 
 fn event(bytes: &[u8]) -> Value {
     let value: Value = serde_json::from_slice(bytes).unwrap();
-    validate_protocol_event(&value, true).unwrap();
+    validate_protocol_event(&value).unwrap();
     value
 }
 
@@ -55,15 +57,11 @@ fn default_generation_passes_shared_validation_and_is_stable() {
         let second = afdata(&["slug", "generate", "--", input]);
         assert!(first.status.success(), "{:?}", first.stderr);
         assert_eq!(first.stdout, second.stdout);
-        let result = event(&first.stdout);
-        assert_eq!(result["result"]["value_slug"], expected);
-        assert_eq!(result["result"]["validation"], "portable");
+        assert_eq!(first.stdout, expected.as_bytes());
 
         let repeat = afdata(&["slug", "generate", "--", expected]);
         assert!(repeat.status.success(), "{:?}", repeat.stderr);
-        let result = event(&repeat.stdout);
-        assert_eq!(result["result"]["value_slug"], expected);
-        assert_eq!(result["result"]["changed_from_input"], false);
+        assert_eq!(repeat.stdout, expected.as_bytes());
         assert!(
             afdata(&["slug", "validate", "--", expected])
                 .status
@@ -76,7 +74,7 @@ fn default_generation_passes_shared_validation_and_is_stable() {
     assert_eq!(truncated.slug.as_str(), "猫".repeat(85));
     let output = afdata(&["slug", "generate", "--max-bytes", "4", "--", "aก้"]);
     assert!(output.status.success(), "{:?}", output.stderr);
-    assert_eq!(event(&output.stdout)["result"]["value_slug"], "a");
+    assert_eq!(output.stdout, b"a");
 }
 
 #[test]
@@ -91,7 +89,7 @@ fn portable_validation_and_dots_are_explicit() {
         ".Cargo.toml...",
     ]);
     assert!(output.status.success(), "{:?}", output.stderr);
-    assert_eq!(event(&output.stdout)["result"]["value_slug"], ".Cargo.toml");
+    assert_eq!(output.stdout, b".Cargo.toml");
 
     for (value, expected) in [("icon@2x.png", true), ("@\u{0301}", false)] {
         assert_eq!(
@@ -129,8 +127,12 @@ fn portable_validation_and_dots_are_explicit() {
             character.map(|c| json!(format!("U+{:04X}", u32::from(c))))
         );
 
-        let findings = lint_field_value("folder_slug", &json!(value), LintOptions::new());
-        assert!(findings[0].message.ends_with(&format!("({rule})")));
+        let findings = lint_field_value("folder_slug", &json!(value), &LintOptions::new());
+        // `lint` explains it in the same words, without the rule's name.
+        let said = event["error"]["message"].as_str().unwrap();
+        let reason = findings[0].message.split_once("segment: ").unwrap().1;
+        assert!(said.contains(reason), "{said}: {reason}");
+        assert!(!reason.contains(rule), "{reason}");
     }
 
     let output = afdata(&[
@@ -175,21 +177,41 @@ fn portable_validation_and_dots_are_explicit() {
         event(&output.stderr)["error"]["code"],
         "cli_invalid_argument_value"
     );
-    let output = afdata(&["slug", "generate", "--fallback", "Bad", "--", "Good"]);
-    assert_eq!(output.status.code(), Some(2));
-    assert_eq!(
-        event(&output.stderr)["error"]["code"],
-        "fallback_violates_config"
-    );
+    for (option, value, code, rule) in [
+        (
+            "--fallback",
+            "Bad",
+            "fallback_violates_config",
+            "not_lowercase",
+        ),
+        (
+            "--fallback",
+            "a--b",
+            "fallback_violates_config",
+            "repeated_delimiter",
+        ),
+        (
+            "--delimiter",
+            "a",
+            "ambiguous_replacement_delimiter",
+            "kept_by_character_set",
+        ),
+    ] {
+        let output = afdata(&["slug", "generate", option, value, "--", "Good"]);
+        assert_eq!(output.status.code(), Some(2));
+        let error = &event(&output.stderr)["error"];
+        assert_eq!(error["code"], code);
+        assert_eq!(error["rule_id"], rule);
+    }
 }
 
 #[test]
-fn slug_lint_distinguishes_violations_from_normalization_advice() {
+fn slug_lint_judges_segments_and_leaves_normalization_alone() {
     let cases: Vec<(String, bool)> =
         serde_json::from_str(include_str!("../spec/fixtures/slug.json")).unwrap();
     for (slug, valid) in cases {
         assert_eq!(
-            lint_field_value("folder_slug", &json!(slug), LintOptions::new()).is_empty(),
+            lint_field_value("folder_slug", &json!(slug), &LintOptions::new()).is_empty(),
             valid,
             "{slug:?}"
         );
@@ -197,17 +219,30 @@ fn slug_lint_distinguishes_violations_from_normalization_advice() {
     let input = json!({"folder_slug": ["Café", "Cafe\u{301}"]});
     let output = lint(&input, &[]);
     assert!(output.status.success(), "{:?}", output.stderr);
-    let result = event(&output.stdout);
-    assert_eq!(result["result"]["advisories"][0]["rule_id"], "slug_not_nfc");
     assert_eq!(
-        result["result"]["advisories"][0]["pointer"],
-        "/folder_slug/1"
+        event(&output.stdout)["result"],
+        json!({"code": "lint_passed", "source": "stdin"})
     );
-    let output = lint(&input, &["--violations-only"]);
-    assert!(output.status.success(), "{:?}", output.stderr);
-    assert_eq!(event(&output.stdout)["result"]["advisories"], json!([]));
 
     let schema = json!({"properties": {"folder_slug": {"type": "integer"}}});
     let output = lint(&schema, &["--schema-document"]);
     assert_eq!(output.status.code(), Some(1));
+}
+
+/// The message says what is wrong in words; the rule's name is its own field.
+#[test]
+fn a_refused_slug_is_explained_in_words() {
+    for (value, said) in [
+        ("-a", "it starts with a hyphen"),
+        ("a.", "it ends in a dot"),
+        ("con", "a device name that Windows reserves"),
+        ("a/b", "`.` or `@`: `/` (U+002F)"),
+        ("\u{301}a", "follows no letter or digit: U+0301"),
+        (&"a".repeat(256), "it is longer than 255 bytes"),
+    ] {
+        let error = validate_slug(value, SlugValidationPolicy::Portable).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(said), "{message}");
+        assert!(!message.contains(error.rule_id().unwrap()), "{message}");
+    }
 }

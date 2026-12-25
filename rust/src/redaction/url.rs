@@ -1,10 +1,10 @@
 //! URL span detection and credential redaction, preserving untouched bytes.
-use super::{REDACTED_MARKER, RedactionContext};
-pub(super) fn redact_url_in_str(s: &str, context: &RedactionContext) -> Option<String> {
-    redact_url_in_str_depth(s, context, 0)
+use super::{REDACTED_MARKER, Redactor};
+pub(super) fn redact_url_in_str(s: &str, redactor: &Redactor) -> Option<String> {
+    redact_url_in_str_depth(s, redactor, 0)
 }
 
-fn redact_url_in_str_depth(s: &str, context: &RedactionContext, depth: usize) -> Option<String> {
+fn redact_url_in_str_depth(s: &str, redactor: &Redactor, depth: usize) -> Option<String> {
     // Precondition (spec): a single, whitespace-free, scheme-prefixed URL.
     // The gate is scheme + no-whitespace only — NOT "parses as a URL library
     // object". Span location below is purely byte-wise, so we never re-serialize
@@ -51,7 +51,7 @@ fn redact_url_in_str_depth(s: &str, context: &RedactionContext, depth: usize) ->
 
     Some(format!(
         "{scheme}://{new_authority}{}",
-        redact_reference_tail(remainder, context, depth)
+        redact_reference_tail(remainder, redactor, depth)
     ))
 }
 
@@ -61,7 +61,7 @@ fn redact_url_in_str_depth(s: &str, context: &RedactionContext, depth: usize) ->
 /// grammar after the authority, so they share this one rule: a relative
 /// `_url` value must not carry a secret that the same value spelled with a
 /// scheme and host would have lost.
-fn redact_reference_tail(remainder: &str, context: &RedactionContext, depth: usize) -> String {
+fn redact_reference_tail(remainder: &str, redactor: &Redactor, depth: usize) -> String {
     // `remainder` is `path[?query][#fragment]`; '#' ends the query, so split the
     // fragment off first and the query out of what is left.
     let (before_fragment, fragment) = match remainder.split_once('#') {
@@ -69,7 +69,7 @@ fn redact_reference_tail(remainder: &str, context: &RedactionContext, depth: usi
         None => (remainder, None),
     };
     let new_before_fragment = match before_fragment.split_once('?') {
-        Some((path, query)) => format!("{path}?{}", redact_query(query, context, depth)),
+        Some((path, query)) => format!("{path}?{}", redact_query(query, redactor, depth)),
         None => before_fragment.to_string(),
     };
     // A fragment gets the same treatment as the query: `k=v&k=v` after the '#'
@@ -83,10 +83,10 @@ fn redact_reference_tail(remainder: &str, context: &RedactionContext, depth: usi
     // then whatever follows the first '?' that survives.
     let new_fragment = match fragment {
         Some(fragment) => {
-            let params = redact_query(fragment, context, depth);
+            let params = redact_query(fragment, redactor, depth);
             match params.split_once('?') {
                 Some((route, query)) => {
-                    format!("#{route}?{}", redact_query(query, context, depth))
+                    format!("#{route}?{}", redact_query(query, redactor, depth))
                 }
                 None => format!("#{params}"),
             }
@@ -96,7 +96,7 @@ fn redact_reference_tail(remainder: &str, context: &RedactionContext, depth: usi
     format!("{new_before_fragment}{new_fragment}")
 }
 
-pub(super) fn redact_urls_in_text_with_context(text: &str, context: &RedactionContext) -> String {
+pub(super) fn redact_url_spans(text: &str, redactor: &Redactor) -> String {
     let mut output = String::with_capacity(text.len());
     let mut copied_through = 0;
     let mut search_from = 0;
@@ -105,7 +105,7 @@ pub(super) fn redact_urls_in_text_with_context(text: &str, context: &RedactionCo
         found = true;
         output.push_str(&text[copied_through..start]);
         let url = &text[start..end];
-        output.push_str(&redact_url_in_str(url, context).unwrap_or_else(|| url.to_string()));
+        output.push_str(&redact_url_in_str(url, redactor).unwrap_or_else(|| url.to_string()));
         copied_through = end;
         search_from = end;
     }
@@ -236,39 +236,67 @@ fn is_trailing_text_url_punctuation(character: char) -> bool {
     )
 }
 
-/// Relative references pass through. An unanchored scheme, whitespace, or
-/// bare userinfo prevents safe surgical redaction of the supplied spelling.
-enum UrlField<'a> {
-    Absolute(&'a str),
-    Relative(&'a str),
+/// How the text of a URL field reads, whitespace around it aside.
+enum UrlField {
+    /// `scheme://…`, with an authority that may hold userinfo.
+    Absolute,
+    /// No authority to scrub, only parameters: a relative reference, or the
+    /// address of a `mailto`.
+    Reference,
+    /// An unanchored scheme, whitespace, or bare userinfo prevents safe
+    /// surgical redaction of the supplied spelling.
     Invalid,
 }
 
-fn classify_url_field(s: &str) -> UrlField<'_> {
-    let trimmed = s.trim_matches(is_span_terminator_whitespace);
-    if trimmed.chars().any(is_span_terminator_whitespace) {
+fn classify_url_field(url: &str) -> UrlField {
+    if url.chars().any(is_span_terminator_whitespace) {
         UrlField::Invalid
-    } else if is_single_url(trimmed) {
-        UrlField::Absolute(trimmed)
-    } else if trimmed.contains('@') || trimmed.contains("://") {
-        UrlField::Invalid
+    } else if is_single_url(url) {
+        UrlField::Absolute
+    } else if is_mail_address(url) || !(url.contains('@') || url.contains("://")) {
+        UrlField::Reference
     } else {
-        UrlField::Relative(trimmed)
+        UrlField::Invalid
     }
+}
+
+/// Whether `url` is a `mailto`, whose `@` separates an address and not
+/// userinfo. `user:pass@host` reads as a scheme and an opaque path in just the
+/// same way, so no other scheme without `//` is taken at its word, and neither
+/// is a `mailto` with a second `:` or a `//` in the address.
+fn is_mail_address(url: &str) -> bool {
+    const SCHEME: &str = "mailto:";
+    let Some((scheme, rest)) = url.split_at_checked(SCHEME.len()) else {
+        return false;
+    };
+    let address = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    scheme.eq_ignore_ascii_case(SCHEME) && !address.contains(':') && !address.contains("//")
 }
 
 pub(crate) fn valid_url_field(s: &str) -> bool {
-    !matches!(classify_url_field(s), UrlField::Invalid)
+    let url = s.trim_matches(is_span_terminator_whitespace);
+    !matches!(classify_url_field(url), UrlField::Invalid)
 }
 
-pub(super) fn redact_url_field_value(s: &str, context: &RedactionContext) -> String {
-    match classify_url_field(s) {
-        UrlField::Absolute(url) => {
-            redact_url_in_str(url, context).unwrap_or_else(|| REDACTED_MARKER.to_owned())
+/// Scrub a URL field's text. A text with nothing to hide comes back byte for
+/// byte, so a caller can tell a protected one by comparing the two.
+pub(super) fn redact_url_field_value(s: &str, redactor: &Redactor) -> String {
+    let url = s.trim_matches(is_span_terminator_whitespace);
+    let redacted = match classify_url_field(url) {
+        // A URL whose password has no end to be found is hidden whole too.
+        UrlField::Absolute => {
+            redact_url_in_str(url, redactor).filter(|redacted| redacted != REDACTED_MARKER)
         }
-        UrlField::Relative(reference) => redact_reference_tail(reference, context, 0),
-        UrlField::Invalid => REDACTED_MARKER.to_owned(),
-    }
+        UrlField::Reference => Some(redact_reference_tail(url, redactor, 0)),
+        UrlField::Invalid => None,
+    };
+    let Some(redacted) = redacted else {
+        return REDACTED_MARKER.to_owned();
+    };
+    let from_url = s.trim_start_matches(is_span_terminator_whitespace);
+    let before = &s[..s.len() - from_url.len()];
+    let after = &from_url[url.len()..];
+    format!("{before}{redacted}{after}")
 }
 
 /// Replace the userinfo password (`user:pass@`) with `***`, preserving the
@@ -302,7 +330,7 @@ fn has_non_numeric_port(authority: &str) -> bool {
 
 /// Redact the values of secret-named query parameters, preserving raw bytes of
 /// every other segment (keys, benign values, encoding, ordering, separators).
-fn redact_query(query: &str, context: &RedactionContext, depth: usize) -> String {
+fn redact_query(query: &str, redactor: &Redactor, depth: usize) -> String {
     query
         .split('&')
         .map(|segment| {
@@ -314,13 +342,13 @@ fn redact_query(query: &str, context: &RedactionContext, depth: usize) -> String
             let (name, value) = url::form_urlencoded::parse(segment.as_bytes())
                 .next()
                 .map_or_default(|(k, v)| (k.into_owned(), v.into_owned()));
-            if context.is_secret_key(&name) {
+            if redactor.is_secret_name(&name) {
                 return format!("{raw_key}={REDACTED_MARKER}");
             }
             // A redirect target carries its own parameters: redact a nested
             // URL in place, or the whole value when it arrived encoded.
             let raw_value = &segment[eq + 1..];
-            let redacted = redact_url_in_str_depth(&value, context, depth + 1).or_else(|| {
+            let redacted = redact_url_in_str_depth(&value, redactor, depth + 1).or_else(|| {
                 (value.contains(['?', '#'])
                     && !value.contains('@')
                     && !value.contains("://")
@@ -329,7 +357,7 @@ fn redact_query(query: &str, context: &RedactionContext, depth: usize) -> String
                     if depth + 1 >= 16 {
                         REDACTED_MARKER.to_owned()
                     } else {
-                        redact_reference_tail(&value, context, depth + 1)
+                        redact_reference_tail(&value, redactor, depth + 1)
                     }
                 })
             });

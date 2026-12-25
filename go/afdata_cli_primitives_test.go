@@ -32,12 +32,9 @@ func TestCliPrimitivesFixtureLogFilters(t *testing.T) {
 		name := tc["name"].(string)
 		entries := fixtureStrings(t, tc["entries"])
 		want := fixtureStrings(t, tc["normalized"])
-		filters := CliParseLogFilters(entries)
+		filters := NewLogFilters(entries)
 		if got := filters.Values(); !reflect.DeepEqual(append([]string{}, got...), append([]string{}, want...)) {
 			t.Errorf("[%s] normalized = %q, want %q", name, got, want)
-		}
-		if got := NewLogFilters(entries).Values(); !reflect.DeepEqual(append([]string{}, got...), append([]string{}, want...)) {
-			t.Errorf("[%s] NewLogFilters = %q, want %q", name, got, want)
 		}
 		for event, expected := range tc["enabled"].(map[string]any) {
 			if got := filters.Enabled(event); got != expected.(bool) {
@@ -50,7 +47,7 @@ func TestCliPrimitivesFixtureLogFilters(t *testing.T) {
 func TestCliPrimitivesFixtureParseOutput(t *testing.T) {
 	for _, tc := range fixtureList(t, "parse_output") {
 		name := tc["name"].(string)
-		got, err := CliParseOutput(tc["input"].(string))
+		got, err := ParseOutputFormat(tc["input"].(string))
 		if want, isError := tc["error"].(string); isError {
 			if err == nil || err.Error() != want {
 				t.Errorf("[%s] error = %v, want %q", name, err, want)

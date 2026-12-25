@@ -16,6 +16,39 @@
     ]
   },
   {
+    "name": "data_among_diagnostics_then_result",
+    "valid": true,
+    "events": [
+      {"kind": "data", "data": {"id": 1}},
+      {"kind": "progress", "progress": {"message": "halfway", "percent": 50}},
+      {"kind": "data", "data": {"id": 2}},
+      {"kind": "result", "result": {"rows": 2}}
+    ]
+  },
+  {
+    "name": "data_then_error",
+    "valid": true,
+    "events": [
+      {"kind": "data", "data": {"id": 1}},
+      {"kind": "error", "error": {"code": "connection_lost", "message": "connection lost"}}
+    ]
+  },
+  {
+    "name": "data_without_terminal",
+    "valid": false,
+    "events": [
+      {"kind": "data", "data": {"id": 1}}
+    ]
+  },
+  {
+    "name": "terminal_then_data",
+    "valid": false,
+    "events": [
+      {"kind": "result", "result": {"rows": 1}},
+      {"kind": "data", "data": {"id": 1}}
+    ]
+  },
+  {
     "name": "single_error",
     "valid": true,
     "events": [

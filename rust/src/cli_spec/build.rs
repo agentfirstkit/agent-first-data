@@ -3,18 +3,23 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn validate_spec(spec: &CliSpec) -> Result<(), CliSpecError> {
-    if spec.schema != "cli-spec-v1" {
+    if spec.schema != CLI_SPEC_SCHEMA {
         return Err(CliSpecError::new(
             "invalid_schema",
-            "schema must be `cli-spec-v1`",
+            format!("`$schema` must be `{CLI_SPEC_SCHEMA}`"),
         ));
     }
-    if spec.name.trim().is_empty() || spec.version.trim().is_empty() {
+    let empty_version = spec
+        .version
+        .as_ref()
+        .is_some_and(|version| version.trim().is_empty());
+    if spec.name.trim().is_empty() || empty_version {
         return Err(CliSpecError::new(
             "empty_identity",
             "CLI name and version must be non-empty",
         ));
     }
+    validate_texts(spec)?;
     validate_output(&spec.lifecycle_output)?;
     let mut declared_exit_codes = BTreeSet::new();
     for exit in &spec.exit_codes {
@@ -67,14 +72,14 @@ pub(super) fn validate_spec(spec: &CliSpec) -> Result<(), CliSpecError> {
         if command
             .command_path
             .iter()
-            .any(|part| part.is_empty() || part.starts_with('-'))
+            .any(|part| !is_command_name(part))
         {
             return Err(CliSpecError::new(
                 "invalid_command_path",
                 format!("invalid command path {:?}", command.command_path),
             ));
         }
-        validate_command(command, &mut combination_ids)?;
+        validate_command(command, spec.version.is_some(), &mut combination_ids)?;
     }
     if !has_root {
         return Err(CliSpecError::new(
@@ -104,8 +109,70 @@ pub(super) fn validate_spec(spec: &CliSpec) -> Result<(), CliSpecError> {
     Ok(())
 }
 
+/// Optional text is either said or left out. The builders drop an empty one, so
+/// only a serialized registry can carry it.
+fn validate_texts(spec: &CliSpec) -> Result<(), CliSpecError> {
+    let arguments = |arguments: &[ArgSpec]| {
+        arguments.iter().find_map(|argument| {
+            [
+                ("value_name", &argument.value_name),
+                ("about", &argument.about),
+            ]
+            .into_iter()
+            .find(|(_, text)| is_empty_text(text))
+            .map(|(field, _)| format!("`{field}` of argument `{}`", argument.argument_id))
+        })
+    };
+    let empty = [
+        ("display_name", &spec.display_name),
+        ("build", &spec.build),
+        ("about", &spec.about),
+    ]
+    .into_iter()
+    .find(|(_, text)| is_empty_text(text))
+    .map(|(field, _)| format!("`{field}` of the registry"))
+    .or_else(|| arguments(&spec.shared_arguments))
+    .or_else(|| {
+        spec.commands.iter().find_map(|command| {
+            [
+                ("about", &command.about),
+                ("reference_note", &command.reference_note),
+            ]
+            .into_iter()
+            .find(|(_, text)| is_empty_text(text))
+            .map(|(field, _)| format!("`{field}` of command {:?}", command.command_path))
+            .or_else(|| arguments(&command.arguments))
+            .or_else(|| {
+                command
+                    .combinations
+                    .iter()
+                    .find(|combination| is_empty_text(&combination.about))
+                    .map(|combination| {
+                        format!("`about` of combination `{}`", combination.combination_id)
+                    })
+            })
+        })
+    });
+    match empty {
+        Some(place) => Err(CliSpecError::new(
+            "empty_text",
+            format!("{place} is empty; leave it out"),
+        )),
+        None => Ok(()),
+    }
+}
+
+fn is_empty_text(text: &Option<String>) -> bool {
+    text.as_deref() == Some("")
+}
+
+fn has_repeats(values: &[String]) -> bool {
+    values.iter().collect::<BTreeSet<_>>().len() != values.len()
+}
+
 fn validate_command(
     command: &CommandSpec,
+    versioned: bool,
     combination_ids: &mut BTreeSet<String>,
 ) -> Result<(), CliSpecError> {
     let mut ids = BTreeSet::new();
@@ -138,7 +205,7 @@ fn validate_command(
         }
         match &argument.syntax {
             ArgSyntax::Long { name } => {
-                if is_reserved_long(&command.command_path, name) {
+                if is_reserved_long(&command.command_path, versioned, name) {
                     return Err(CliSpecError::new(
                         "reserved_long_argument",
                         format!(
@@ -152,11 +219,7 @@ fn validate_command(
                     ));
                 }
                 let canonical_id = name.trim_start_matches("--").replace('-', "_");
-                // A sensitive field may use a short public spelling and a
-                // separate structured identifier for the host's redactor.
-                if !is_canonical_long(name)
-                    || (!argument.sensitive && argument.argument_id != canonical_id)
-                {
+                if !is_canonical_long(name) || argument.argument_id != canonical_id {
                     return Err(CliSpecError::new(
                         "invalid_long_argument",
                         format!(
@@ -295,6 +358,24 @@ fn validate_argument(argument: &ArgSpec) -> Result<(), CliSpecError> {
             ));
         }
     }
+    let ordered = match &argument.value_type {
+        ArgValueType::Integer {
+            range: Some([minimum, maximum]),
+        } => minimum <= maximum,
+        ArgValueType::Number {
+            range: Some([minimum, maximum]),
+        } => minimum.is_finite() && maximum.is_finite() && minimum <= maximum,
+        _ => true,
+    };
+    if !ordered {
+        return Err(CliSpecError::new(
+            "invalid_range",
+            format!(
+                "the range of `{}` must run from low to high between finite bounds",
+                argument.argument_id
+            ),
+        ));
+    }
     if argument.sensitive && argument.default.is_some() {
         return Err(CliSpecError::new(
             "sensitive_default",
@@ -306,11 +387,13 @@ fn validate_argument(argument: &ArgSpec) -> Result<(), CliSpecError> {
     }
     if let Some(binding) = &argument.source {
         let expected = match binding.channel {
-            SourceChannel::Fd => ArgValueType::I64,
-            SourceChannel::Prompt => ArgValueType::Flag,
-            SourceChannel::Argv | SourceChannel::Env | SourceChannel::File => ArgValueType::String,
+            SourceChannel::Fd => matches!(argument.value_type, ArgValueType::Integer { .. }),
+            SourceChannel::Prompt => argument.value_type == ArgValueType::Flag,
+            SourceChannel::Argv | SourceChannel::Env | SourceChannel::File => {
+                argument.value_type == ArgValueType::TEXT
+            }
         };
-        if argument.value_type != expected
+        if !expected
             || argument.default.is_some()
             || !matches!(argument.syntax, ArgSyntax::Long { .. })
         {
@@ -332,14 +415,14 @@ fn validate_argument(argument: &ArgSpec) -> Result<(), CliSpecError> {
             ),
         ));
     }
-    if argument.value_type == ArgValueType::Enum {
-        if argument.enum_values.is_empty() {
+    if let ArgValueType::Enum { values } = &argument.value_type {
+        if values.is_empty() {
             return Err(CliSpecError::new(
                 "empty_enum",
                 format!("enum `{}` has no values", argument.argument_id),
             ));
         }
-        if argument.enum_values.iter().any(String::is_empty) {
+        if values.iter().any(String::is_empty) {
             return Err(CliSpecError::new(
                 "empty_enum_value",
                 format!(
@@ -348,21 +431,13 @@ fn validate_argument(argument: &ArgSpec) -> Result<(), CliSpecError> {
                 ),
             ));
         }
-        let unique: BTreeSet<&String> = argument.enum_values.iter().collect();
-        if unique.len() != argument.enum_values.len() {
+        let unique: BTreeSet<&String> = values.iter().collect();
+        if unique.len() != values.len() {
             return Err(CliSpecError::new(
                 "duplicate_enum_value",
                 format!("enum `{}` has duplicate values", argument.argument_id),
             ));
         }
-    } else if !argument.enum_values.is_empty() {
-        return Err(CliSpecError::new(
-            "enum_values_on_non_enum",
-            format!(
-                "non-enum `{}` cannot declare enum values",
-                argument.argument_id
-            ),
-        ));
     }
     if let Some(default) = &argument.default {
         validate_value_type(argument, default).map_err(|message| {
@@ -427,7 +502,13 @@ fn validate_combination(
     }
     for (id, fixed_value) in &combination.fixed {
         let argument = args[id.as_str()];
-        if argument.value_type != ArgValueType::Enum || argument.repeatable {
+        let ArgValueType::Enum { values } = &argument.value_type else {
+            return Err(CliSpecError::new(
+                "invalid_fixed_argument",
+                format!("fixed `{id}` must reference a non-repeatable enum"),
+            ));
+        };
+        if argument.repeatable {
             return Err(CliSpecError::new(
                 "invalid_fixed_argument",
                 format!("fixed `{id}` must reference a non-repeatable enum"),
@@ -437,7 +518,7 @@ fn validate_combination(
             || fixed_value
                 .values()
                 .iter()
-                .any(|value| !argument.enum_values.contains(value))
+                .any(|value| !values.contains(value))
         {
             return Err(CliSpecError::new(
                 "invalid_fixed_value",
@@ -465,7 +546,7 @@ fn validate_groups(
         if group.members.is_empty() {
             return refuse("a group needs a member".into());
         }
-        for id in group.members.iter().chain(group.key.iter()) {
+        for id in group.members.iter().chain(&group.keys) {
             if !optional.contains(id.as_str()) {
                 return refuse(format!("grouped argument `{id}` must be optional"));
             }
@@ -485,11 +566,11 @@ fn validate_groups(
                 ));
             }
         }
-        if let Some(key) = &group.key
-            && args
-                .get(key.as_str())
+        let flag = group.keys.iter().find(|key| {
+            args.get(key.as_str())
                 .is_some_and(|argument| argument.value_type == ArgValueType::Flag)
-        {
+        });
+        if let Some(key) = flag {
             return refuse(format!("group key `{key}` must take a value"));
         }
     }
@@ -559,10 +640,11 @@ fn validate_output(output: &OutputSpec) -> Result<(), CliSpecError> {
         .file_sinks_ref()
         .iter()
         .any(|sink| !valid_sinks.contains(&sink.as_str()))
+        || has_repeats(output.file_sinks_ref())
     {
         return Err(CliSpecError::new(
             "invalid_file_sink",
-            "file sinks must be `stdout` and/or `stderr`",
+            "file sinks must be `stdout` and/or `stderr`, each named once",
         ));
     }
     if let OutputSpec::Protocol {
@@ -577,6 +659,8 @@ fn validate_output(output: &OutputSpec) -> Result<(), CliSpecError> {
         let valid_destinations = ["split", "stdout", "stderr"];
         if formats.is_empty()
             || destinations.is_empty()
+            || has_repeats(formats)
+            || has_repeats(destinations)
             || formats
                 .iter()
                 .any(|format| !valid_formats.contains(&format.as_str()))
@@ -595,7 +679,22 @@ fn validate_output(output: &OutputSpec) -> Result<(), CliSpecError> {
     Ok(())
 }
 
+/// Whether `combination` needs an item of a group that `other` takes none of.
+fn group_excludes(command: &CommandSpec, combination: &Combination, other: &Combination) -> bool {
+    combination.groups.iter().any(|group| {
+        group.required
+            && command
+                .arguments
+                .iter()
+                .filter(|argument| group.members.contains(&argument.argument_id))
+                .all(|argument| !combination_state(argument, other).explicit)
+    })
+}
+
 fn combinations_overlap(command: &CommandSpec, left: &Combination, right: &Combination) -> bool {
+    if group_excludes(command, left, right) || group_excludes(command, right, left) {
+        return false;
+    }
     command.arguments.iter().all(|argument| {
         let left_state = combination_state(argument, left);
         let right_state = combination_state(argument, right);

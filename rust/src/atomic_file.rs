@@ -9,33 +9,30 @@
 //! directory fsync returns success while the new directory entry may still be
 //! lost to a power cut.
 //!
-//! So the sequence lives here once, and callers bring only what is genuinely
-//! theirs: the pre-write guard (what may be overwritten is a policy question,
-//! and different writers answer it differently) and the error type. Failures
-//! name the step that failed through [`AtomicError`], whose `Display` is the
-//! tail of a caller's own message — `write: ` + `install \`p\`: …`.
+//! So the sequence lives here once, with the one rule for what may be replaced
+//! ([`replaceable`]) and the one way to install without replacing
+//! ([`rename_exclusive`]).
 
+use crate::file::{EntryKind, FileError, Unsupported};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Atomically replace a regular file, preserving its permissions. On Unix a
 /// new file starts owner-only (`0600`); Windows has no mode bits, so a new file
-/// takes the directory's inherited ACL. Symbolic links and special files are refused; parent
-/// directories must already exist. A directory-sync error reports an uncertain
-/// durable commit through [`AtomicError::commit_uncertain`].
+/// takes the directory's inherited ACL. Symbolic links, directories and special
+/// files are refused; the parent directory must already exist. When only the
+/// final directory sync fails, the new file is in place and the error is
+/// [`FileError::CommitUncertain`].
 ///
 /// This is the default form of [`AtomicWrite`]; use that for explicit
 /// permission bits or a write that refuses an existing target.
 ///
-/// Hard links are not checked. The new file is renamed over the path, so a
-/// target with other hard links is split from them: this path gets the new
-/// bytes and every other link keeps the old file. A caller that needs a
-/// hard-linked target refused writes through
-/// [`DocumentFile`](crate::document::DocumentFile) instead, whose
-/// [`ensure_mutable`](crate::document::DocumentFile::ensure_mutable) guard (run
-/// by `save` and by a replacing `create_atomic`) refuses one on Unix.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AtomicError> {
+/// Only this name is replaced. The new file is renamed over the path, so
+/// another hard link to the old file keeps the old bytes, which is what makes a
+/// link a cheap snapshot. Whoever edits a file for all of its names wants the
+/// refusal of [`DocumentFile`](crate::document::DocumentFile) instead.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FileError> {
     AtomicWrite::new(bytes).write(path)
 }
 
@@ -51,28 +48,244 @@ pub(crate) fn validate_unix_mode(mode: Option<u32>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// How the finished temporary file becomes the target.
+/// What to do when something is already at the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InstallMode {
-    /// `rename` over the target. Replaces whatever is at the path — including a
-    /// symbolic link, which is replaced rather than followed.
+pub enum ExistingTarget {
+    /// Fail and leave it untouched, whatever it is: a file, a directory, or a
+    /// symbolic link that leads nowhere. The operating system decides, in the
+    /// same step that installs, so nothing can appear in between.
+    Refuse,
+    /// Replace a regular file and keep its permissions. A symbolic link, a
+    /// directory and a special file are refused. An operation that changes what
+    /// a file holds, rather than one name of it, refuses a hard-linked file too
+    /// (Unix).
     Replace,
-    /// `hard_link`, which refuses to install over an existing target. The
-    /// caller distinguishes that refusal by [`AtomicError::target_exists`].
-    NewOnly,
+}
+
+/// The rule for changing what a file holds: a regular file with one name. Any
+/// other name of it would silently keep the old contents. The metadata comes
+/// back so that ownership and permissions can be kept; `None` when nothing is
+/// there.
+pub(crate) fn replaceable(path: &Path) -> Result<Option<fs::Metadata>, FileError> {
+    let regular = replaceable_name(path)?;
+    #[cfg(unix)]
+    if let Some(metadata) = &regular {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.nlink() > 1 {
+            return Err(FileError::unsupported(path, Unsupported::HardLinked));
+        }
+    }
+    Ok(regular)
+}
+
+/// [`replaceable`] for a file that was read and so must still be there.
+pub(crate) fn replaceable_file(path: &Path) -> Result<fs::Metadata, FileError> {
+    replaceable(path)?
+        .ok_or_else(|| FileError::io("inspect", path, std::io::ErrorKind::NotFound.into()))
+}
+
+/// The rule for replacing one name: it leads to a regular file.
+fn replaceable_name(path: &Path) -> Result<Option<fs::Metadata>, FileError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(FileError::io("inspect", path, error)),
+    };
+    let refused = |reason| Err(FileError::unsupported(path, reason));
+    match EntryKind::of(metadata.file_type()) {
+        EntryKind::File => Ok(Some(metadata)),
+        EntryKind::Symlink => refused(Unsupported::Symlink),
+        EntryKind::Directory => refused(Unsupported::Directory),
+        EntryKind::Special => refused(Unsupported::SpecialFile),
+    }
+}
+
+/// Rename `from` to `to` in one step that fails if anything is at `to`.
+///
+/// An ordinary rename replaces a file, and quietly puts a directory over an
+/// empty one. Checking first would leave a gap, and would refuse a rename that
+/// only changes case. So the operating system judges. Where it or the
+/// filesystem has no such operation the error is
+/// [`Unsupported`](std::io::ErrorKind::Unsupported).
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    exclusive::rename(from, to)
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+))]
+mod exclusive {
+    use std::ffi::CString;
+    use std::io::{Error, ErrorKind, Result};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Path;
+
+    pub(super) fn rename(from: &Path, to: &Path) -> Result<()> {
+        let from = CString::new(from.as_os_str().as_bytes())?;
+        let to = CString::new(to.as_os_str().as_bytes())?;
+        if call(&from, &to) == 0 {
+            return Ok(());
+        }
+        let error = Error::last_os_error();
+        // A filesystem without the flag answers EINVAL on Linux and ENOTSUP on
+        // macOS; a kernel without the call answers ENOSYS. The callers have
+        // already refused the other EINVAL, a directory moved into itself.
+        Err(match error.raw_os_error() {
+            Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS) => Error::new(
+                ErrorKind::Unsupported,
+                "this filesystem cannot rename without replacing",
+            ),
+            _ => error,
+        })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn call(from: &CString, to: &CString) -> i32 {
+        // SAFETY: both arguments are NUL-terminated and outlive the call.
+        unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn call(from: &CString, to: &CString) -> i64 {
+        // The system call itself: not every libc wraps it.
+        // SAFETY: both paths are NUL-terminated and outlive the call, and the
+        // other arguments are the ones renameat2(2) documents.
+        unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+            .into()
+        }
+    }
+}
+
+#[cfg(windows)]
+mod exclusive {
+    use std::io::{Error, Result};
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::Path;
+
+    /// Return only once the rename is on disk.
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+
+    pub(super) fn rename(from: &Path, to: &Path) -> Result<()> {
+        let from = wide(from)?;
+        let to = wide(to)?;
+        // Neither MOVEFILE_REPLACE_EXISTING nor MOVEFILE_COPY_ALLOWED: an
+        // existing target and another volume are both errors.
+        // SAFETY: both buffers are NUL-terminated and outlive the call.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The verbatim absolute form, which has no length limit.
+    fn wide(path: &Path) -> Result<Vec<u16>> {
+        let absolute = std::path::absolute(path)?;
+        let text = absolute.as_os_str();
+        let drive = matches!(
+            absolute.components().next(),
+            Some(std::path::Component::Prefix(prefix))
+                if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+        );
+        let mut units: Vec<u16> = Vec::new();
+        if drive {
+            units.extend(r"\\?\".encode_utf16());
+        }
+        units.extend(text.encode_wide());
+        if units.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        units.push(0);
+        Ok(units)
+    }
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android",
+    windows
+)))]
+mod exclusive {
+    use std::path::Path;
+
+    pub(super) fn rename(_from: &Path, _to: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this platform cannot rename without replacing",
+        ))
+    }
+}
+
+/// Install a finished temporary file where nothing may exist yet.
+///
+/// Where the filesystem has no exclusive rename, a hard link is refused by an
+/// existing target just as firmly. Only a file can be linked, and only a
+/// private temporary file may briefly have two names, so this belongs to
+/// installing a new file and to nothing else.
+fn install_new_file(temp_path: &Path, path: &Path) -> std::io::Result<()> {
+    match rename_exclusive(temp_path, path) {
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            if let Err(link_error) = fs::hard_link(temp_path, path) {
+                // Where links are missing too, nothing is left to try. Linux
+                // answers EPERM for a filesystem without them.
+                return Err(match link_error.kind() {
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied => error,
+                    #[cfg(unix)]
+                    _ if link_error.raw_os_error() == Some(libc::ENOTSUP) => error,
+                    _ => link_error,
+                });
+            }
+            // The file is installed from here on. Failing to unlink the
+            // temporary link leaves a stray file, but reporting an error would
+            // tell the caller the commit did not happen, and a retry would then
+            // refuse a target that this call in fact created.
+            let _ = fs::remove_file(temp_path);
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// The failure of a last step that was not allowed to replace anything.
+pub(crate) fn not_installed(target: &Path, error: std::io::Error) -> FileError {
+    match error.kind() {
+        std::io::ErrorKind::AlreadyExists => FileError::target_exists(target),
+        std::io::ErrorKind::Unsupported => {
+            FileError::unsupported(target, Unsupported::NoExclusiveRename)
+        }
+        _ => FileError::io("install", target, error),
+    }
 }
 
 /// One atomic file write and its options: [`write_atomic`] is the default form.
 ///
 /// ```no_run
-/// # use agent_first_data::AtomicWrite;
+/// # use agent_first_data::file::{AtomicWrite, ExistingTarget, FileError};
 /// # use std::path::Path;
-/// # fn demo() -> Result<(), agent_first_data::AtomicError> {
+/// # fn demo() -> Result<(), FileError> {
 /// let secret = AtomicWrite::new(b"token_secret = \"...\"\n");
 /// #[cfg(unix)]
-/// let secret = secret.mode(0o600);
-/// match secret.new_only().write(Path::new("credentials.toml")) {
-///     Err(error) if error.target_exists() => { /* keep the file that is there */ }
+/// let secret = secret.unix_mode(0o600);
+/// let secret = secret.existing_target(ExistingTarget::Refuse);
+/// match secret.write(Path::new("credentials.toml")) {
+///     Err(FileError::TargetExists { .. }) => { /* keep the file that is there */ }
 ///     other => other?,
 /// }
 /// # Ok(()) }
@@ -81,22 +294,25 @@ enum InstallMode {
 /// By default the write replaces a regular file and keeps that file's own
 /// permissions; a new file starts owner-only on Unix. The options:
 ///
-/// - [`mode`](Self::mode) sets explicit permission bits on the new file, over
+/// - [`unix_mode`](Self::unix_mode) sets explicit permission bits on the new file, over
 ///   either default. Unix only: Windows has no mode bits, so the method does
 ///   not exist there and a caller that needs one writes the `cfg(unix)` itself
 ///   rather than have the request silently ignored. A new Windows file takes
 ///   the directory's inherited ACL.
-/// - [`new_only`](Self::new_only) refuses an existing target of any kind. The
+/// - [`existing_target`](Self::existing_target) set to
+///   [`ExistingTarget::Refuse`] refuses an existing target of any kind. The
 ///   target is never touched; the refusal is
-///   [`AtomicError::target_exists`].
+///   [`FileError::TargetExists`].
 ///
 /// Every form keeps the full sequence: private same-directory temporary file,
 /// write, permissions, file fsync, atomic install, directory fsync.
 #[derive(Debug, Clone)]
 pub struct AtomicWrite<'a> {
     bytes: &'a [u8],
-    install_mode: InstallMode,
+    existing_target: ExistingTarget,
     unix_mode: Option<u32>,
+    /// What a file that replaces nothing gets instead of owner-only.
+    new_file_permissions: Option<fs::Permissions>,
     /// `Some` when the caller has already inspected the target under its own
     /// policy and hands over the metadata to keep; `None` lets
     /// [`write`](Self::write) inspect it.
@@ -108,8 +324,9 @@ impl<'a> AtomicWrite<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
         Self {
             bytes,
-            install_mode: InstallMode::Replace,
+            existing_target: ExistingTarget::Replace,
             unix_mode: None,
+            new_file_permissions: None,
             caller_guarded: None,
         }
     }
@@ -118,187 +335,68 @@ impl<'a> AtomicWrite<'a> {
     /// replaced file's permissions and the owner-only default. Unix only.
     #[cfg(unix)]
     #[must_use]
-    pub fn mode(mut self, bits: u32) -> Self {
-        self.unix_mode = Some(bits);
+    pub fn unix_mode(mut self, unix_mode: u32) -> Self {
+        self.unix_mode = Some(unix_mode);
         self
     }
 
-    /// Refuse an existing target instead of replacing it. The refusal is
-    /// reported by [`AtomicError::target_exists`], including when the name is
-    /// taken between the check and the install.
+    /// What to do when something is already at the path; by default, replace
+    /// it. A refusal is [`FileError::TargetExists`], including
+    /// when the name is taken while the new contents are being written.
     #[must_use]
-    pub fn new_only(mut self) -> Self {
-        self.install_mode = InstallMode::NewOnly;
+    pub fn existing_target(mut self, existing_target: ExistingTarget) -> Self {
+        self.existing_target = existing_target;
         self
     }
 
     /// Write `self` to `path`. Every failure before the install leaves the
-    /// original untouched and removes the temporary file. A failure at the
-    /// final parent directory fsync — the one [`AtomicError::commit_uncertain`]
-    /// reports — means the new file may already be in place without confirmed
-    /// durability.
-    pub fn write(self, path: &Path) -> Result<(), AtomicError> {
+    /// original untouched and removes the temporary file. After the install only
+    /// the parent directory's fsync can fail: [`FileError::CommitUncertain`]
+    /// means the new file is in place without confirmed durability.
+    pub fn write(self, path: &Path) -> Result<(), FileError> {
         self.write_with(path, |file, bytes| file.write_all(bytes))
     }
 
     /// Crate-internal: set unix bits without the `cfg(unix)` the public
-    /// [`mode`](Self::mode) carries; ignored where the platform has none.
+    /// [`unix_mode`](Self::unix_mode) carries; ignored where the platform has none.
     pub(crate) fn with_unix_mode(mut self, unix_mode: Option<u32>) -> Self {
         self.unix_mode = unix_mode;
         self
     }
 
-    /// Crate-internal: the caller already guarded the target under its own
-    /// policy (what may be overwritten differs between writers) and supplies
+    /// Crate-internal: permissions for a file that replaces nothing.
+    #[cfg(feature = "file")]
+    pub(crate) fn with_new_file_permissions(mut self, permissions: fs::Permissions) -> Self {
+        self.new_file_permissions = Some(permissions);
+        self
+    }
+
+    /// Crate-internal: the caller has already judged the target and supplies
     /// its metadata for ownership and permission preservation.
     pub(crate) fn with_target_metadata(mut self, metadata: Option<fs::Metadata>) -> Self {
         self.caller_guarded = Some(metadata);
         self
     }
 
-    fn write_with(
+    /// [`write`](Self::write) with contents that `write` produces, so that a
+    /// large file need not be held in memory.
+    pub(crate) fn write_with(
         mut self,
         path: &Path,
         write: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
-    ) -> Result<(), AtomicError> {
+    ) -> Result<(), FileError> {
         validate_unix_mode(self.unix_mode)
-            .map_err(|error| AtomicError::at(AtomicStep::Guard, path, error))?;
+            .map_err(|error| FileError::io("set the permissions of", path, error))?;
         if let Some(metadata) = self.caller_guarded.take() {
             return install_with_writer(path, &self, metadata, write);
         }
-        // A new-only write never looks at the target: whatever is there, even a
+        // A refusing write never looks at the target: whatever is there, even a
         // symlink or directory, is "exists" and is refused by the install.
-        let metadata = if self.install_mode == InstallMode::NewOnly {
-            None
-        } else {
-            match fs::symlink_metadata(path) {
-                Ok(metadata) if metadata.file_type().is_file() => Some(metadata),
-                Ok(_) => {
-                    return Err(AtomicError::at(
-                        AtomicStep::Guard,
-                        path,
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "atomic target must be a regular file, not a symlink, directory, or special file",
-                        ),
-                    ));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(AtomicError::at(AtomicStep::Guard, path, error)),
-            }
+        let metadata = match self.existing_target {
+            ExistingTarget::Refuse => None,
+            ExistingTarget::Replace => replaceable_name(path)?,
         };
         install_with_writer(path, &self, metadata, write)
-    }
-}
-
-/// The step of an atomic installation that failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AtomicStep {
-    /// Inspecting the target without following links.
-    Guard,
-    /// The target has no parent directory to write the temporary file into.
-    NoParent,
-    /// The target's own file name is not valid UTF-8.
-    NonUtf8Name,
-    /// Creating the private temporary file.
-    Temp,
-    /// Every candidate temporary name was taken.
-    TempExhausted,
-    /// Writing the new bytes.
-    Write,
-    /// Re-applying the replaced file's permissions.
-    PreservePermissions,
-    /// Re-applying the replaced file's Unix owner and group: a group the mode
-    /// grants access to must be kept, an owner only where the process may.
-    #[cfg(unix)]
-    PreserveOwnership,
-    /// Applying explicitly requested permission bits. Unix only, because the
-    /// bits themselves are: the step does not exist on a platform that has no
-    /// mode to set, and a variant no code can construct is a step a reader
-    /// would look for and never find.
-    #[cfg(unix)]
-    SetPermissions,
-    /// Flushing the temporary file to storage.
-    Sync,
-    /// Installing the temporary file over the target.
-    Install,
-    /// Recording the new directory entry.
-    SyncParent,
-}
-
-/// A failed atomic installation: which step, which path, and the OS error.
-#[derive(Debug)]
-pub struct AtomicError {
-    /// The step that failed.
-    pub step: AtomicStep,
-    /// The path that step was about — the target, its temporary file, or the
-    /// parent directory, depending on the step.
-    pub path: PathBuf,
-    /// The underlying OS error, absent only where the step had none.
-    pub source: Option<std::io::Error>,
-}
-
-impl AtomicError {
-    fn at(step: AtomicStep, path: &Path, source: std::io::Error) -> Self {
-        Self {
-            step,
-            path: path.to_path_buf(),
-            source: Some(source),
-        }
-    }
-
-    /// Whether this is a [`new_only`](AtomicWrite::new_only) write refusing an
-    /// existing target, which is a caller-visible outcome rather than an I/O
-    /// fault. The target was not touched. Never true for a replacing write.
-    pub fn target_exists(&self) -> bool {
-        self.step == AtomicStep::Install
-            && self
-                .source
-                .as_ref()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists)
-    }
-
-    /// Whether the target may already carry the new bytes.
-    ///
-    /// Only the final directory fsync can fail after the installation itself
-    /// succeeded: the file is complete and in place, but its survival across a
-    /// crash is unconfirmed. Every other step fails before the install and
-    /// leaves the original untouched.
-    pub fn commit_uncertain(&self) -> bool {
-        self.step == AtomicStep::SyncParent
-    }
-}
-
-impl std::fmt::Display for AtomicError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let path = self.path.display();
-        let phrase = match self.step {
-            AtomicStep::Guard => "inspect",
-            AtomicStep::NoParent => {
-                return write!(formatter, "has no parent directory for `{path}`");
-            }
-            AtomicStep::NonUtf8Name => {
-                return write!(formatter, "path is not valid UTF-8: `{path}`");
-            }
-            AtomicStep::TempExhausted => {
-                return write!(formatter, "could not allocate temporary file in `{path}`");
-            }
-            AtomicStep::Temp => "temporary file in",
-            AtomicStep::Write => "write",
-            #[cfg(unix)]
-            AtomicStep::PreserveOwnership => "preserve owner and group of",
-            AtomicStep::PreservePermissions => "preserve permissions",
-            #[cfg(unix)]
-            AtomicStep::SetPermissions => "set permissions on",
-            AtomicStep::Sync => "fsync",
-            AtomicStep::Install => "install",
-            AtomicStep::SyncParent => "fsync parent directory",
-        };
-        write!(formatter, "{phrase} `{path}`")?;
-        match &self.source {
-            Some(source) => write!(formatter, ": {source}"),
-            None => Ok(()),
-        }
     }
 }
 
@@ -322,67 +420,77 @@ fn temp_file_name(file_name: &str, pid: u32, attempt: u32) -> String {
 }
 
 /// Split a target into the directory the temporary file must share with it and
-/// the target's own name. Sharing the directory is what makes the final install
-/// a rename within one filesystem, which is the atomic operation this relies on.
-fn parent_and_name(path: &Path) -> Result<(&Path, String), AtomicError> {
-    let parent = match path.parent() {
-        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
-        Some(parent) => parent,
-        None => {
-            return Err(AtomicError {
-                step: AtomicStep::NoParent,
-                path: path.to_path_buf(),
-                source: None,
-            });
+/// the target's own name, which only labels the temporary file and so may lose
+/// what is not UTF-8. Sharing the directory is what makes the final install a
+/// rename within one filesystem, which is the atomic operation this relies on.
+pub(crate) fn parent_and_name(path: &Path) -> Result<(&Path, String), FileError> {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            Ok((parent, name.to_string_lossy().into_owned()))
         }
-    };
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| AtomicError {
-            step: AtomicStep::NonUtf8Name,
-            path: path.to_path_buf(),
-            source: None,
-        })?
-        .to_string();
-    Ok((parent, file_name))
+        _ => Err(FileError::io(
+            "find the parent directory of",
+            path,
+            std::io::Error::new(std::io::ErrorKind::NotFound, "it has none"),
+        )),
+    }
 }
 
-fn allocate_private_temp(parent: &Path, file_name: &str) -> Result<(PathBuf, File), AtomicError> {
+/// Create a private temporary entry beside the target, under the first free
+/// name.
+pub(crate) fn allocate_beside<T>(
+    parent: &Path,
+    file_name: &str,
+    create: impl Fn(&Path) -> std::io::Result<T>,
+) -> Result<(PathBuf, T), FileError> {
+    let failed = |error| FileError::io("create a temporary entry in", parent, error);
     let pid = std::process::id();
     for attempt in 0..32_u32 {
         let candidate = parent.join(temp_file_name(file_name, pid, attempt));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            // Nothing may read the new contents through the temporary name
-            // before the caller's own permissions are applied below.
-            options.mode(0o600);
-        }
-        match options.open(&candidate) {
-            Ok(file) => return Ok((candidate, file)),
+        match create(&candidate) {
+            Ok(created) => return Ok((candidate, created)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(AtomicError::at(AtomicStep::Temp, parent, error)),
+            Err(error) => return Err(failed(error)),
         }
     }
-    Err(AtomicError {
-        step: AtomicStep::TempExhausted,
-        path: parent.to_path_buf(),
-        source: None,
-    })
+    Err(failed(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "every name tried is taken",
+    )))
 }
 
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Nothing may read the new contents through the temporary name before
+        // the caller's own permissions are applied below.
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Record a directory entry that has just changed, so that `target`, which is
+/// in place, survives a crash.
 #[cfg(unix)]
-fn sync_parent(parent: &Path) -> Result<(), AtomicError> {
+pub(crate) fn sync_parent(parent: &Path, target: &Path) -> Result<(), FileError> {
     File::open(parent)
         .and_then(|directory| directory.sync_all())
-        .map_err(|error| AtomicError::at(AtomicStep::SyncParent, parent, error))
+        .map_err(|source| FileError::CommitUncertain {
+            path: target.to_path_buf(),
+            source,
+        })
 }
 
 #[cfg(not(unix))]
-fn sync_parent(_parent: &Path) -> Result<(), AtomicError> {
+pub(crate) fn sync_parent(_parent: &Path, _target: &Path) -> Result<(), FileError> {
     // Rust does not expose a portable directory handle on non-unix targets.
     // The file itself is still synced before its atomic installation.
     Ok(())
@@ -398,7 +506,11 @@ fn sync_parent(_parent: &Path) -> Result<(), AtomicError> {
 /// content to that group. So a group that cannot be restored refuses the write,
 /// unless the final `mode` grants the group nothing.
 #[cfg(unix)]
-fn preserve_ownership(file: &File, target: &fs::Metadata, mode: u32) -> std::io::Result<()> {
+pub(crate) fn preserve_ownership(
+    file: &File,
+    target: &fs::Metadata,
+    mode: u32,
+) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt as _, fchown};
     let current = file.metadata()?;
     let uid = (current.uid() != target.uid()).then_some(target.uid());
@@ -425,9 +537,9 @@ fn write_temp(
     request: &AtomicWrite<'_>,
     metadata: Option<fs::Metadata>,
     write: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
-) -> Result<(), AtomicError> {
-    write(&mut temp_file, request.bytes)
-        .map_err(|error| AtomicError::at(AtomicStep::Write, target, error))?;
+) -> Result<(), FileError> {
+    let failed = |action| move |error| FileError::io(action, target, error);
+    write(&mut temp_file, request.bytes).map_err(failed("write"))?;
     if let Some(metadata) = metadata {
         #[cfg(unix)]
         {
@@ -436,24 +548,28 @@ fn write_temp(
                 .unix_mode
                 .unwrap_or_else(|| metadata.permissions().mode());
             preserve_ownership(&temp_file, &metadata, mode)
-                .map_err(|error| AtomicError::at(AtomicStep::PreserveOwnership, target, error))?;
+                .map_err(failed("keep the owner and group of"))?;
         }
         if request.unix_mode.is_none() {
             temp_file
                 .set_permissions(metadata.permissions())
-                .map_err(|error| AtomicError::at(AtomicStep::PreservePermissions, target, error))?;
+                .map_err(failed("keep the permissions of"))?;
         }
+    } else if let Some(permissions) = &request.new_file_permissions {
+        temp_file
+            .set_permissions(permissions.clone())
+            .map_err(failed("set the permissions of"))?;
     }
     #[cfg(unix)]
     if let Some(unix_mode) = request.unix_mode {
         use std::os::unix::fs::PermissionsExt as _;
         temp_file
             .set_permissions(fs::Permissions::from_mode(unix_mode))
-            .map_err(|error| AtomicError::at(AtomicStep::SetPermissions, target, error))?;
+            .map_err(failed("set the permissions of"))?;
     }
     temp_file
         .sync_all()
-        .map_err(|error| AtomicError::at(AtomicStep::Sync, temp_path, error))
+        .map_err(|error| FileError::io("fsync", temp_path, error))
 }
 
 /// Install `request` at `path` atomically, with the caller's own guard already
@@ -467,43 +583,24 @@ fn install_with_writer(
     request: &AtomicWrite<'_>,
     metadata: Option<fs::Metadata>,
     write: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
-) -> Result<(), AtomicError> {
+) -> Result<(), FileError> {
     let (parent, file_name) = parent_and_name(path)?;
-    let (temp_path, temp_file) = allocate_private_temp(parent, &file_name)?;
-    let result = (|| -> Result<(), AtomicError> {
-        write_temp(temp_file, &temp_path, path, request, metadata, write)?;
-        match request.install_mode {
-            InstallMode::Replace => {
-                fs::rename(&temp_path, path)
-                    .map_err(|error| AtomicError::at(AtomicStep::Install, path, error))?;
+    let (temp_path, temp_file) = allocate_beside(parent, &file_name, create_private_file)?;
+    let installed =
+        write_temp(temp_file, &temp_path, path, request, metadata, write).and_then(|()| {
+            match request.existing_target {
+                ExistingTarget::Replace => fs::rename(&temp_path, path)
+                    .map_err(|error| FileError::io("install", path, error)),
+                ExistingTarget::Refuse => {
+                    install_new_file(&temp_path, path).map_err(|error| not_installed(path, error))
+                }
             }
-            InstallMode::NewOnly => {
-                fs::hard_link(&temp_path, path)
-                    .map_err(|error| AtomicError::at(AtomicStep::Install, path, error))?;
-                // The file is installed from here on. Failing to unlink the
-                // temporary link leaves a stray file, but reporting an error
-                // would tell the caller the commit did not happen — and a retry
-                // would then refuse a target that this call in fact created.
-                let _ = fs::remove_file(&temp_path);
-            }
-        }
-        sync_parent(parent)?;
-        Ok(())
-    })();
-    if let Err(error) = &result {
-        // A parent-directory fsync failure comes after the install, where the
-        // temporary name no longer refers to anything to clean up.
-        if !error.commit_uncertain() {
-            let _ = fs::remove_file(&temp_path);
-        }
+        });
+    if let Err(error) = installed {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
     }
-    result
-}
-
-impl std::error::Error for AtomicError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_ref().map(|error| error as _)
-    }
+    sync_parent(parent, path)
 }
 
 #[cfg(test)]
@@ -553,18 +650,31 @@ mod tests {
         assert!(strays.is_empty(), "temporary files left behind");
     }
 
+    /// Callers link a file to keep its old contents while the name is rewritten.
+    #[cfg(unix)]
     #[test]
-    fn new_only_refuses_an_existing_target_without_touching_it() {
+    fn a_hard_link_keeps_the_old_contents_when_a_name_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, snapshot) = (dir.path().join("file"), dir.path().join("snapshot"));
+        fs::write(&path, "old").unwrap();
+        fs::hard_link(&path, &snapshot).unwrap();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&snapshot).unwrap(), "old");
+    }
+
+    #[test]
+    fn refuse_leaves_an_existing_target_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         fs::write(&path, b"original").unwrap();
 
         let error = AtomicWrite::new(b"new")
-            .new_only()
+            .existing_target(ExistingTarget::Refuse)
             .write(&path)
             .unwrap_err();
 
-        assert!(error.target_exists());
+        assert!(matches!(error, FileError::TargetExists { .. }), "{error}");
         assert_eq!(fs::read(&path).unwrap(), b"original");
     }
 
@@ -602,7 +712,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("readable.md");
 
-        AtomicWrite::new(b"body").mode(0o644).write(&path).unwrap();
+        AtomicWrite::new(b"body")
+            .unix_mode(0o644)
+            .write(&path)
+            .unwrap();
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
@@ -615,7 +728,11 @@ mod tests {
 
         let error = AtomicWrite::new(b"new").write(&path).unwrap_err();
 
-        assert_eq!(error.step, AtomicStep::Temp);
+        assert!(matches!(
+            &error,
+            FileError::Io { path: parent, source, .. }
+                if parent == path.parent().unwrap() && source.kind() == std::io::ErrorKind::NotFound
+        ));
         assert!(!error.commit_uncertain());
         assert!(!path.exists());
     }
@@ -624,7 +741,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
         fs::write(&path, b"old complete value").unwrap();
-        for error in [
+        for cause in [
             std::io::Error::from_raw_os_error(28),
             std::io::Error::from(std::io::ErrorKind::Interrupted),
             std::io::Error::from(std::io::ErrorKind::WriteZero),
@@ -632,10 +749,19 @@ mod tests {
             let error = AtomicWrite::new(b"new")
                 .write_with(&path, |file, _| {
                     file.write_all(b"partial")?;
-                    Err(error)
+                    Err(cause)
                 })
                 .unwrap_err();
-            assert_eq!(error.step, AtomicStep::Write);
+            assert!(
+                matches!(
+                    error,
+                    FileError::Io {
+                        action: "write",
+                        ..
+                    }
+                ),
+                "{error}"
+            );
             assert!(!error.commit_uncertain());
             assert_eq!(fs::read(&path).unwrap(), b"old complete value");
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -671,7 +797,16 @@ mod tests {
             .with_target_metadata(Some(foreign))
             .write(&path)
             .unwrap_err();
-        assert_eq!(error.step, AtomicStep::PreserveOwnership);
+        assert!(
+            matches!(
+                error,
+                FileError::Io {
+                    action: "keep the owner and group of",
+                    ..
+                }
+            ),
+            "{error}"
+        );
         assert!(!error.commit_uncertain());
         assert_eq!(fs::read(&path).unwrap(), b"old complete value");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -691,7 +826,7 @@ mod tests {
         let before = fs::metadata(&path).unwrap();
         AtomicWrite::new(b"new complete value")
             .with_target_metadata(Some(foreign))
-            .mode(0o600)
+            .unix_mode(0o600)
             .write(&path)
             .unwrap();
         let after = fs::metadata(&path).unwrap();
@@ -766,7 +901,16 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
         let error = AtomicWrite::new(b"x").write(&link).unwrap_err();
-        assert_eq!(error.step, AtomicStep::Guard);
+        assert!(
+            matches!(
+                error,
+                FileError::Unsupported {
+                    reason: Unsupported::Symlink,
+                    ..
+                }
+            ),
+            "{error}"
+        );
         assert_eq!(fs::read(&outside).unwrap(), b"untouched");
     }
 
@@ -781,13 +925,16 @@ mod tests {
     fn mode_applies_to_a_new_file_and_overrides_an_existing_one() {
         let dir = tempfile::tempdir().unwrap();
         let fresh = dir.path().join("fresh");
-        AtomicWrite::new(b"x").mode(0o640).write(&fresh).unwrap();
+        AtomicWrite::new(b"x")
+            .unix_mode(0o640)
+            .write(&fresh)
+            .unwrap();
         assert_eq!(mode_of(&fresh), 0o640);
 
         let existing = dir.path().join("existing");
         write_atomic(&existing, b"old").unwrap();
         AtomicWrite::new(b"new")
-            .mode(0o604)
+            .unix_mode(0o604)
             .write(&existing)
             .unwrap();
         assert_eq!(mode_of(&existing), 0o604);
@@ -811,11 +958,11 @@ mod tests {
     }
 
     #[test]
-    fn new_only_creates_an_absent_target_and_leaves_no_temporary_file() {
+    fn refuse_creates_an_absent_target_and_leaves_no_temporary_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fresh.json");
         AtomicWrite::new(b"created")
-            .new_only()
+            .existing_target(ExistingTarget::Refuse)
             .write(&path)
             .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"created");
@@ -823,15 +970,15 @@ mod tests {
     }
 
     #[test]
-    fn public_new_only_refuses_an_existing_target_byte_identical() {
+    fn public_refuse_keeps_an_existing_target_byte_identical() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("keep.json");
         fs::write(&path, b"original").unwrap();
         let error = AtomicWrite::new(b"other")
-            .new_only()
+            .existing_target(ExistingTarget::Refuse)
             .write(&path)
             .unwrap_err();
-        assert!(error.target_exists());
+        assert!(matches!(error, FileError::TargetExists { .. }), "{error}");
         assert!(!error.commit_uncertain());
         assert_eq!(fs::read(&path).unwrap(), b"original");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);

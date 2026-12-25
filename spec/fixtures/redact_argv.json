@@ -42,30 +42,70 @@
     "expected": ["tool", "api_key_secret=sk-live", "--note", "token sk-live"]
   },
   {
-    "name": "missing secret value stays inspectable",
-    "input": ["tool", "--api-key-secret", "--domain", "example.com"],
+    "name": "double dash token after a secret flag is masked",
+    "input": ["tool", "--api-key-secret", "--sk-live", "--domain", "example.com"],
     "options": {},
-    "expected": ["tool", "--api-key-secret", "--domain", "example.com"]
+    "expected": ["tool", "--api-key-secret", "***", "--domain", "example.com"]
   },
   {
-    "name": "redaction none disables argv redaction",
-    "input": ["tool", "--api-key-secret=sk-live", "--api-key", "sk-legacy"],
-    "options": {"policy": "Off", "secret_names": ["api_key"]},
-    "expected": ["tool", "--api-key-secret=sk-live", "--api-key", "sk-legacy"]
+    "name": "consecutive secret flags mask the value of the second",
+    "input": ["tool", "--reveal-secret", "--api-key-secret", "sk-live", "example.com"],
+    "options": {},
+    "expected": ["tool", "--reveal-secret", "***", "***", "example.com"]
   },
   {
-    "name": "structured reveal names do not reveal argv",
-    "description": "Rust and Go configure argv redaction with the same Redactor that carries reveal_names, so the reveal list reaches argv and must be ignored there. Python's redact_argv takes no reveal option, and its harness asserts the keyword is refused. TypeScript's redactArgv declares none either, but an untyped JavaScript caller can pass the same options bag it gives redactedValue, so its harness runs the case with revealNames in that bag.",
-    "requires": "redactor_reveal_names",
+    "name": "trailing secret flag has nothing to mask",
+    "input": ["tool", "--api-key-secret"],
+    "options": {},
+    "expected": ["tool", "--api-key-secret"]
+  },
+  {
+    "name": "a URL flag loses the credentials of its value",
+    "input": ["tool", "--proxy-url", "http://u:pw@h:1/?a_secret=s&b=1", "--proxy-url=http://u:pw@h/", "http://u:pw@h/"],
+    "options": {},
+    "expected": ["tool", "--proxy-url", "http://u:***@h:1/?a_secret=***&b=1", "--proxy-url=http://u:***@h/", "http://u:pw@h/"]
+  },
+  {
+    "name": "a clean URL and an unreadable one read as in a URL field",
+    "input": ["tool", "--base-url", "https://h/p?x=1", "--base-url=u:pw@h", "--base-url="],
+    "options": {},
+    "expected": ["tool", "--base-url", "https://h/p?x=1", "--base-url=***", "--base-url="]
+  },
+  {
+    "name": "a listed URL name maps to its kebab flag",
+    "input": ["tool", "--http-proxy", "http://u:pw@h/", "--upstream=http://u:pw@h/"],
+    "options": {"url_names": ["http_proxy", "upstream"]},
+    "expected": ["tool", "--http-proxy", "http://u:***@h/", "--upstream=http://u:***@h/"]
+  },
+  {
+    "name": "a flag after a URL flag keeps its own meaning",
+    "input": ["tool", "--open-url", "--api-key-secret=sk-live", "--open-url", "--api-key-secret", "sk-live"],
+    "options": {},
+    "expected": ["tool", "--open-url", "--api-key-secret=***", "--open-url", "--api-key-secret", "***"]
+  },
+  {
+    "name": "a URL flag after a secret flag still protects its value",
+    "input": ["tool", "--reveal-secret", "--proxy-url", "http://u:pw@h/"],
+    "options": {},
+    "expected": ["tool", "--reveal-secret", "***", "http://u:***@h/"]
+  },
+  {
+    "name": "a name that is both is secret",
+    "input": ["tool", "--hook-url", "https://h/token"],
+    "options": {"secret_names": ["hook_url"]},
+    "expected": ["tool", "--hook-url", "***"]
+  },
+  {
+    "name": "a revealed route does not reveal argv",
+    "description": "Rust and Go configure argv redaction with the same Redactor that carries reveal_at, so the routes reach argv and must be ignored there. Python's redact_argv takes no reveal option, and its harness asserts the keyword is refused. TypeScript's redactArgv declares none either, but an untyped JavaScript caller can pass the same options bag it gives redactedValue, so its harness runs the case with revealAt in that bag.",
+    "requires": "redactor_reveal_at",
     "input": [
       "tool",
       "--handoff-secret",
       "hidden"
     ],
     "options": {
-      "reveal_names": [
-        "handoff_secret"
-      ]
+      "reveal_at": [["handoff_secret"]]
     },
     "expected": [
       "tool",
