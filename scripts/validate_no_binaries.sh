@@ -42,7 +42,9 @@ cd "$ROOTPATH"
 
 scanned=0
 offenders=""
-while IFS= read -r -d '' tracked; do
+tracked_files=()
+afdata_lines -0 tracked_files git ls-files -z
+for tracked in ${tracked_files[@]+"${tracked_files[@]}"}; do
   scanned=$((scanned + 1))
   [ -f "$tracked" ] || continue
   is_allowed_suffix "$tracked" && continue
@@ -50,7 +52,7 @@ while IFS= read -r -d '' tracked; do
     size="$(wc -c < "$tracked" | tr -d ' ')"
     offenders="$offenders$(printf '%12s  %s' "$size" "$tracked")"$'\n'
   fi
-done < <(git ls-files -z)
+done
 
 if [ -n "$offenders" ]; then
   afdata_error tracked_binaries \

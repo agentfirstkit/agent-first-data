@@ -835,8 +835,7 @@ fn recorded_assets_on_disk(
     if !is_file {
         return Ok(Vec::new());
     }
-    Ok(read_skill_text(&target.skill_path)?
-        .map_or_else(Vec::new, |text| recorded_assets(spec, &text)))
+    Ok(read_skill_text(&target.skill_path)?.map_or_default(|text| recorded_assets(spec, &text)))
 }
 
 /// The most a `SKILL.md` can hold and still be read as one.
@@ -858,7 +857,7 @@ fn validate_source(spec: &SkillSpec) -> Result<(), SkillError> {
     };
     let first = violations
         .first()
-        .map_or_else(String::new, |violation| format!(": {}", violation.message));
+        .map_or_default(|violation| format!(": {}", violation.message));
     Err(SkillError::new(
         SkillErrorKind::InvalidSpec,
         format!("invalid {} skill front matter{first}", spec.title),

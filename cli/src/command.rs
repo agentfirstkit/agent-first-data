@@ -36,6 +36,7 @@ pub(super) fn action_handlers() -> Vec<(&'static str, CliHandler<Command>)> {
         }),
         ("cli_resolve", crate::resolve::bind),
         ("shell_bash", |_| Ok(Command::ShellBash)),
+        ("shell_check", crate::shell::bind),
         ("path", |invocation| {
             document::construct::bind_path(invocation).map(Command::Raw)
         }),
@@ -45,7 +46,6 @@ pub(super) fn action_handlers() -> Vec<(&'static str, CliHandler<Command>)> {
         ("read", bind_read),
         ("value", bind_read),
         ("values", bind_read),
-        ("has", bind_read),
         ("type", bind_read),
         ("count", bind_read),
         ("paths", bind_read),
@@ -56,6 +56,7 @@ pub(super) fn action_handlers() -> Vec<(&'static str, CliHandler<Command>)> {
         ("edit", bind_edit),
     ];
     handlers.extend(crate::text::handlers());
+    handlers.extend(crate::predicate::handlers());
     #[cfg(feature = "file")]
     handlers.extend(crate::file::handlers());
     #[cfg(feature = "skill")]
@@ -119,6 +120,7 @@ pub(super) enum Command {
     /// `cli resolve`: argv judged against a serialized registry.
     Resolve(crate::resolve::Resolve),
     ShellBash,
+    ShellCheck(crate::shell::ShellCheck),
     #[cfg(feature = "skill")]
     SkillValidate {
         input: PathBuf,
@@ -131,6 +133,7 @@ pub(super) enum Command {
     #[cfg(feature = "file")]
     File(crate::file::FileCommand),
     Text(crate::text::TextCommand),
+    Predicate(crate::predicate::PredicateCommand),
     Construct(document::construct::Construct),
     Read(document::read::ReadCommand),
     Edit(document::edit::EditCommand),
@@ -171,6 +174,7 @@ pub(super) fn execute(
             const BASH_SOURCE: &str = include_str!("../../bash/afdata.sh");
             write_raw(emitter, BASH_SOURCE.as_bytes())
         }
+        Command::ShellCheck(check) => check.run(emitter),
         #[cfg(feature = "skill")]
         Command::SkillValidate { input, max_bytes } => {
             skill::run_skill_validate(&input, max_bytes, emitter)
@@ -181,6 +185,7 @@ pub(super) fn execute(
         #[cfg(feature = "file")]
         Command::File(command) => command.run(emitter),
         Command::Text(command) => command.run(emitter),
+        Command::Predicate(command) => command.run(emitter),
         Command::Read(command) => command.run(emitter),
         Command::Edit(command) => command.run(emitter),
     })

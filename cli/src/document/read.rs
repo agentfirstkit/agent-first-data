@@ -1,6 +1,5 @@
 //! Reads: the event form (`get`), the faithful raw forms (`read`, `value`,
-//! `values`), and questions about structure (`has`, `type`, `count`, `keys`,
-//! `paths`).
+//! `values`), and questions about structure (`type`, `count`, `keys`, `paths`).
 
 use super::{
     CommandError, DocumentOptions, REVEAL, at_document_path, checked_path, encode, file_argument,
@@ -8,7 +7,8 @@ use super::{
 };
 use crate::arguments::{optional_string, repeated_strings};
 use crate::input::{named_input, read_document};
-use agent_first_data::cli::{CliStop, ProcessEmitter, ResolvedInvocation};
+use crate::item::Budget;
+use agent_first_data::cli::{CliStop, ProcessEmitter, ResolvedInvocation, ValueSource};
 use agent_first_data::document::{
     Addressing, DocumentError, Format as DocumentFormat, PathStep, Value as DocumentValue,
     ValueType, children, join_path, locate_with_route, parse_path, value_from_type,
@@ -32,7 +32,6 @@ pub(crate) enum Read {
         missing_ok: bool,
         nul_separated: bool,
     },
-    Has,
     Type,
     Count {
         missing_ok: bool,
@@ -117,7 +116,6 @@ pub(crate) fn bind(invocation: &ResolvedInvocation) -> Result<ReadCommand, CliSt
                 nul_separated: flag(invocation, "nul")?,
             }
         }
-        "has" => Read::Has,
         "type" => Read::Type,
         "count" => Read::Count {
             missing_ok: flag(invocation, "missing_ok")?,
@@ -137,7 +135,7 @@ pub(crate) fn bind(invocation: &ResolvedInvocation) -> Result<ReadCommand, CliSt
         Read::Values {
             each, missing_ok, ..
         } => *missing_ok && at_root(each.as_deref()),
-        Read::Get | Read::Has | Read::Type => false,
+        Read::Get | Read::Type => false,
     };
     if fallback_for_root {
         return Err(CliStop::invalid_argument(
@@ -147,24 +145,7 @@ pub(crate) fn bind(invocation: &ResolvedInvocation) -> Result<ReadCommand, CliSt
     }
     let options = DocumentOptions::from_invocation(invocation)?;
     let requests = match &read {
-        Read::Values { paths, each, .. } => {
-            let parent = match each {
-                Some(each) => {
-                    let mut parent = requested(each)?;
-                    parent.push(None);
-                    parent
-                }
-                None => Vec::new(),
-            };
-            paths
-                .iter()
-                .map(|path| {
-                    let mut request = parent.clone();
-                    request.extend(requested(path)?);
-                    Ok(request)
-                })
-                .collect::<Result<Vec<_>, CliStop>>()?
-        }
+        Read::Values { paths, each, .. } => requests(paths, each.as_deref())?,
         _ => vec![requested(path.as_deref().unwrap_or(""))?],
     };
     options.require_in_scope(&requests)?;
@@ -176,12 +157,35 @@ pub(crate) fn bind(invocation: &ResolvedInvocation) -> Result<ReadCommand, CliSt
     })
 }
 
+/// What a command asks for: every path, under any child of `each` if given.
+pub(crate) fn requests(
+    paths: &[String],
+    each: Option<&str>,
+) -> Result<Vec<Vec<Option<String>>>, CliStop> {
+    let parent = match each {
+        Some(each) => {
+            let mut parent = requested(each)?;
+            parent.push(None);
+            parent
+        }
+        None => Vec::new(),
+    };
+    paths
+        .iter()
+        .map(|path| {
+            let mut request = parent.clone();
+            request.extend(requested(path)?);
+            Ok(request)
+        })
+        .collect()
+}
+
 fn at_root(path: Option<&str>) -> bool {
     path.is_none_or(str::is_empty)
 }
 
 /// One parsed document with everything a read judges it by.
-struct Reading<'a> {
+pub(crate) struct Reading<'a> {
     root: DocumentValue,
     format: DocumentFormat,
     addressing: Addressing<'a>,
@@ -199,7 +203,27 @@ fn secret_refused(path: &str, what: &str) -> CommandError {
         .field("path", path)
 }
 
-impl Reading<'_> {
+impl<'a> Reading<'a> {
+    pub(crate) fn open(
+        input: &ValueSource,
+        options: &'a DocumentOptions,
+        budget: &mut Budget,
+    ) -> Result<Self, CommandError> {
+        let document = read_document(input, options.input_format, budget)?;
+        let format = document.format();
+        Ok(Self {
+            root: document.value().clone(),
+            format,
+            addressing: options.addressing(format),
+            redactor: options.redactor(),
+            reveal_secret: options.reveal_secret,
+        })
+    }
+
+    pub(crate) fn redactor(&self) -> &Redactor {
+        &self.redactor
+    }
+
     /// Whether `path` goes strictly below a protected value that is there.
     fn lies_beneath_secret(&self, path: &str) -> Result<bool, CommandError> {
         let segments = parse_path(path)?;
@@ -240,7 +264,7 @@ impl Reading<'_> {
 
     /// [`locate`](Self::locate) for a question the public half answers: only a
     /// path beneath a secret is refused.
-    fn place(
+    pub(crate) fn place(
         &self,
         path: &str,
         reveal: bool,
@@ -252,7 +276,7 @@ impl Reading<'_> {
     }
 
     /// [`locate`](Self::locate) for a read that `--reveal-secret` can lift.
-    fn disclosing(
+    pub(crate) fn disclosing(
         &self,
         path: &str,
     ) -> Result<(Vec<PathStep>, Result<&DocumentValue, DocumentError>), CommandError> {
@@ -295,7 +319,21 @@ impl Reading<'_> {
         Ok(names)
     }
 
-    fn deliver(
+    /// The path of each child of the container at `parent`, in order.
+    pub(crate) fn children_of(&self, parent: &str) -> Result<Vec<String>, CommandError> {
+        let (route, found) = self.disclosing(parent)?;
+        let value = found?;
+        require_container(parent, value)?;
+        let names = self.child_names(parent, &route, value, self.reveal_secret)?;
+        Ok(names
+            .iter()
+            .map(|name| format!("{parent}{}", join_path(&[name])))
+            .collect())
+    }
+
+    /// Refuse to hand out, or answer about, protected data that
+    /// `--reveal-secret` was not given for.
+    pub(crate) fn deliver(
         &self,
         route: &mut Vec<PathStep>,
         value: &DocumentValue,
@@ -406,17 +444,9 @@ impl ReadCommand {
             options,
         } = self;
         let input = named_input(&file);
-        let document = match read_document(&input, options.input_format, options.max_bytes) {
-            Ok(document) => document,
+        let reading = match Reading::open(&input, &options, &mut options.budget()) {
+            Ok(reading) => reading,
             Err(error) => return error.finish(Some(&input), emitter),
-        };
-        let format = document.format();
-        let reading = Reading {
-            root: document.value().clone(),
-            format,
-            addressing: options.addressing(format),
-            redactor: options.redactor(),
-            reveal_secret: options.reveal_secret,
         };
         if matches!(read, Read::Get) {
             // The value arrives redacted by its own names. The rest of the
@@ -515,24 +545,17 @@ fn raw(reading: &Reading<'_>, path: Option<&str>, read: Read) -> Result<Vec<u8>,
             let targets = match each {
                 None => paths,
                 Some(each) => {
-                    let (route, found) = reading.disclosing(&each)?;
+                    let (_, found) = reading.disclosing(&each)?;
                     match found {
                         Err(error) if missing_ok && error.is_address_miss() => Vec::new(),
                         Ok(DocumentValue::Null) if missing_ok => Vec::new(),
-                        Err(error) => return Err(error.into()),
-                        Ok(value) => {
-                            require_container(&each, value)?;
-                            let names =
-                                reading.child_names(&each, &route, value, reading.reveal_secret)?;
-                            let mut targets = Vec::with_capacity(paths.len() * names.len());
-                            for name in &names {
-                                let child = format!("{each}{}", join_path(&[name]));
-                                for path in &paths {
-                                    targets.push(format!("{child}{path}"));
-                                }
-                            }
-                            targets
-                        }
+                        _ => reading
+                            .children_of(&each)?
+                            .iter()
+                            .flat_map(|child| {
+                                paths.iter().map(move |path| format!("{child}{path}"))
+                            })
+                            .collect(),
                     }
                 }
             };
@@ -544,14 +567,6 @@ fn raw(reading: &Reading<'_>, path: Option<&str>, read: Read) -> Result<Vec<u8>,
                 })
                 .collect::<Result<Vec<_>, CommandError>>()?;
             frame(&records, nul_separated, |path| format!("path `{path}`"))
-        }
-        Read::Has => {
-            let (_, found) = reading.place(at, false)?;
-            match found {
-                Ok(_) => Ok(b"true".to_vec()),
-                Err(error) if error.is_address_miss() => Ok(b"false".to_vec()),
-                Err(error) => Err(error.into()),
-            }
         }
         Read::Type => {
             let (_, found) = reading.locate(at, false)?;

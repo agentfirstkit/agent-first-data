@@ -326,7 +326,6 @@ func TestARoutedNodeEqualsTheSameNodeInTheRedactedWhole(t *testing.T) {
 		switch node := raw.(type) {
 		case map[string]any:
 			for key, child := range node {
-				key := key
 				next := shown
 				if m, ok := shown.(map[string]any); ok {
 					next = m[key]
@@ -640,7 +639,7 @@ func TestViolationsMatchSharedFixtures(t *testing.T) {
 
 func TestUnexpectedFieldViolationIsDeterministic(t *testing.T) {
 	event := map[string]any{"kind": "result", "result": 1, "zeta": 1, "alpha": 1, "mid": 1}
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		var v *Violation
 		if !errors.As(ValidateProtocolEvent(event), &v) || v.Pointer != "/alpha" {
 			t.Fatalf("got %#v", v)
@@ -886,7 +885,7 @@ func TestRedactedValueRedactsSecretSubtreeByDefault(t *testing.T) {
 
 func TestMaxDepthMarkerIsNotSecretRedactionMarker(t *testing.T) {
 	var input any = "leaf"
-	for i := 0; i < 300; i++ {
+	for range 300 {
 		input = map[string]any{"next": input}
 	}
 	out := Render(input, OutputFormatJSON, Redactor{})

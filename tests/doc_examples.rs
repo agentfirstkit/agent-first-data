@@ -63,8 +63,8 @@ fn transcript(block: &str, dir: &Path, document: &str) -> usize {
         let printed = String::from_utf8(output.stdout).unwrap();
         // A transcript cannot show whether the last line was terminated.
         assert_eq!(
-            printed.strip_suffix('\n').unwrap_or(&printed),
-            expected.strip_suffix('\n').unwrap_or(expected),
+            printed.trim_suffix('\n'),
+            expected.trim_suffix('\n'),
             "{document}: {command}"
         );
         assert_eq!(

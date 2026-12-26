@@ -115,10 +115,18 @@ fn empty_value_is_rejected_without_touching_the_filesystem() {
     assert_eq!(error_code(&output), "cli_invalid_argument_value");
 }
 
+#[cfg(unix)]
 #[test]
-fn value_containing_a_newline_is_rejected() {
-    let output = run(&["file", "guard", "line-one\nline-two"]);
-    assert_guard_failed(&output, "guard_contains_newline");
+fn only_a_newline_that_command_substitution_drops_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = dir.path().join("line-one\nline-two");
+    let output = run(&["file", "guard", inner.to_str().unwrap()]);
+    let expected = std::fs::canonicalize(dir.path()).unwrap();
+    assert_guard_ok(&output, &expected.join("line-one\nline-two"));
+    for name in ["end\n", "end\r\n"] {
+        let output = run(&["file", "guard", dir.path().join(name).to_str().unwrap()]);
+        assert_guard_failed(&output, "guard_trailing_newline");
+    }
 }
 
 #[test]

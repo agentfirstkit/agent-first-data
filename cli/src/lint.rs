@@ -22,11 +22,7 @@ pub(super) fn run(
     let options = options.untyped_text_scalars(format.is_untyped_text());
     let checked = records.check(|record| {
         let violations = lint_value(record, &options);
-        if violations.is_empty() {
-            Ok(())
-        } else {
-            Err(violations)
-        }
+        violations.is_empty().ok_or(violations)
     });
     let Err(violations) = checked else {
         let (name, value) = source.event_field();

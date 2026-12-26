@@ -695,7 +695,6 @@ func (w redactionWalk) redact(value any) any {
 	switch v := value.(type) {
 	case map[string]any:
 		for key, item := range v {
-			key := key
 			if !w.masksKey(key) {
 				v[key] = w.child(&key).redact(item)
 			} else if item != nil {

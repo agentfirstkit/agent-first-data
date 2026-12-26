@@ -43,7 +43,7 @@ source_output="$({
 } 2>&1)"
 [ -z "$source_output" ] || fail "sourcing the library produced output"
 
-legacy_bash=/bin/bash
+legacy_bash="${OLDEST_BASH:-/bin/bash}"
 [ -x "$legacy_bash" ] || legacy_bash="$(command -v bash)"
 # The single-quoted program is intentionally expanded by the child Bash.
 # shellcheck disable=SC2016
@@ -70,7 +70,32 @@ if afdata_cli slug validate -- "nul.txt" >/dev/null 2>"$TEST_TMP/slug-error.json
 fi
 actual="$(afdata_cli value "$TEST_TMP/slug-error.json" /error/code)"
 [ "$actual" = "invalid_portable_slug" ] || fail "afdata_cli slug validate lost the structured error"
-[ "$AFDATA_BASH_API_VERSION" -eq 5 ] \
+
+# errexit judges afdata_cli as it judges any command: a status the caller tests
+# never ends the script, any other failure does, and the option stays as it was.
+# GNU Bash 3.2 ends the script at a tested `command` that fails; the one macOS
+# ships does not, so OLDEST_BASH has to name a GNU build to see the difference.
+cat > "$TEST_TMP/errexit.sh" <<'CASE'
+set -euo pipefail
+source "$1"
+printf 'no\n' > "$2"
+if afdata_test has-line "$2" --text=yes; then echo wrong; fi
+if afdata_test has-line - --text=yes <<<no; then echo wrong; fi
+afdata_cli slug validate -- nul.txt 2>/dev/null || echo "tested $?"
+case "$-" in *e*) echo "still on" ;; esac
+set +e
+afdata_cli slug validate -- nul.txt 2>/dev/null
+case "$-" in *e*) echo wrong ;; *) echo "still off" ;; esac
+set -e
+afdata_cli slug validate -- nul.txt 2>/dev/null
+echo wrong
+CASE
+errexit_status=0
+actual="$("${OLDEST_BASH:-/bin/bash}" "$TEST_TMP/errexit.sh" "$ROOTPATH/bash/afdata.sh" "$TEST_TMP/errexit.txt")" || errexit_status=$?
+[ "$errexit_status:$actual" = "1:tested 1
+still on
+still off" ] || fail "errexit misjudged afdata_cli: $errexit_status: $actual"
+[ "$AFDATA_BASH_API_VERSION" -eq 6 ] \
   || fail "unexpected Bash authoring API version"
 
 cat > "$TEST_TMP/config.toml" <<'TOML'
@@ -186,7 +211,7 @@ emit_options=()
 for emit_kind in result data log progress error; do
   afdata_cli emit "$emit_kind" --help > "$TEST_TMP/emit-help.json"
   afdata_into emit_options keys "$TEST_TMP/emit-help.json" /result/help/notes
-  for emit_option in "${emit_options[@]}"; do
+  for emit_option in ${emit_options[@]+"${emit_options[@]}"}; do
     case "$emit_option" in
       --output | --output-to | --stdout-file | --stderr-file) continue ;;
       --text* | --json*)
@@ -238,6 +263,11 @@ for git_bash in msys cygwin; do
   done
   actual="$(bash "$TEST_TMP/msys-argv" "$git_bash" afdata_cli value file.json /name)"
   [ "$actual" = "*|value|file.json|/name|" ] || fail "afdata_cli value left a pointer to $git_bash: $actual"
+  for msys_role in test assert; do
+    actual="$(bash "$TEST_TMP/msys-argv" "$git_bash" "afdata_$msys_role" has file.json /name)"
+    [ "$actual" = "*|$msys_role|has|file.json|/name|" ] \
+      || fail "afdata_$msys_role left a pointer to $git_bash: $actual"
+  done
   actual="$(bash "$TEST_TMP/msys-argv" "$git_bash" afdata_log info hi --foreign-at /rows)"
   case "$actual" in
     *"|--foreign-at=/rows|"*) ;;
@@ -589,7 +619,8 @@ for bad in "--channel=nightly cli_invalid_argument_value" "--level=low --level=l
   actual="$(afdata_cli value --input-format json "$TEST_TMP/typed.stderr" /error/code)"
   [ "$actual" = "${bad##* }" ] || fail "${bad% *} gave error.code $actual"
 done
-grep -q 'pre view' <<<"$(typed --help)" || fail "help does not list the enum values"
+help="$(typed --help)"
+afdata_test contains - --text='pre view' <<<"$help" || fail "help does not list the enum values"
 # shellcheck disable=SC2016
 for declaration in \
   'afdata_args_enum mode --mode MODE "Mode" other a b' \
@@ -649,13 +680,59 @@ number() {
 actual="$(number)"; [ "$actual" = "3||" ] || fail "number defaults are wrong: $actual"
 actual="$(number --count -5 --ratio-percent 0.5 --wait-ms 10 --wait-ms 20)"
 [ "$actual" = "-5|0.5|10 20" ] || fail "number values changed: $actual"
-grep -q -- '--count=3' <<<"$(number --help)" || fail "help does not show the number default"
+help="$(number --help)"
+afdata_test contains - --text='--count=3' <<<"$help" || fail "help does not show the number default"
 for bad in --count=abc --count=1.5 --ratio-percent=half --wait-ms=soon; do
   status=0
   number "$bad" > "$TEST_TMP/number.stdout" 2> "$TEST_TMP/number.stderr" || status=$?
   [ "$status" -eq 2 ] && [ ! -s "$TEST_TMP/number.stdout" ] || fail "a number option accepted $bad"
   actual="$(afdata_cli value --input-format json "$TEST_TMP/number.stderr" /error/code)"
   [ "$actual" = cli_invalid_argument_value ] || fail "$bad gave error.code $actual"
+done
+
+# A name in place of the flag declares a positional of the same type.
+# shellcheck disable=SC2016
+typed_positional_script='
+  set -euo pipefail
+  source "$1"
+  shift
+  afdata_args_begin "positional.sh KEEP MODE [RATIO]"
+  afdata_args_integer keep KEEP "Backups to keep"
+  afdata_args_enum mode MODE "Mode" required fast "full copy"
+  afdata_args_number ratio RATIO "Ratio" optional
+  afdata_args_parse "$@"
+  printf "%s|%s|%s" "$keep" "$mode" "$ratio"
+'
+typed_positional() {
+  AFDATA_BIN="$AFDATA_BIN" AFDATA_OUTPUT=json AFDATA_OUTPUT_TO=split \
+    bash -c "$typed_positional_script" bash "$ROOTPATH/bash/afdata.sh" "$@"
+}
+actual="$(typed_positional 3 fast)"; [ "$actual" = "3|fast|" ] || fail "typed positionals gave '$actual'"
+actual="$(typed_positional 3 'full copy' 0.5)"
+[ "$actual" = "3|full copy|0.5" ] || fail "typed positionals gave '$actual'"
+help="$(typed_positional --help)"
+afdata_test contains - --text='full copy' <<<"$help" || fail "help does not list the values of a positional"
+for bad in "three fast" "1.5 fast" "'' fast" "3 slow" "3 fast half"; do
+  status=0
+  eval "typed_positional $bad" > "$TEST_TMP/typed.stdout" 2> "$TEST_TMP/typed.stderr" || status=$?
+  [ "$status" -eq 2 ] && [ ! -s "$TEST_TMP/typed.stdout" ] || fail "typed positionals accepted $bad"
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/typed.stderr" /error/code)"
+  [ "$actual" = cli_invalid_argument_value ] || fail "typed positionals $bad gave error.code $actual"
+done
+# shellcheck disable=SC2016
+for declaration in \
+  'afdata_args_integer keep KEEP' \
+  'afdata_args_integer keep KEEP "Keep" 5' \
+  'afdata_args_integer keep -k "Keep"' \
+  'afdata_args_enum mode MODE "Mode" fast full' \
+  'afdata_args_enum mode MODE "Mode" required' \
+  'afdata_args_enum mode MODE "Mode" required fast ""' \
+  'afdata_args_integer keep KEEP "Keep"; afdata_args_nonempty keep' \
+  'afdata_args_integer keep KEEP "Keep" optional; afdata_args_positional file FILE "File"'; do
+  if AFDATA_BIN="$AFDATA_BIN" bash -c 'set -e; source "$1"; afdata_args_begin "x.sh"; eval "$2"' \
+    bash "$ROOTPATH/bash/afdata.sh" "$declaration" >/dev/null 2>&1; then
+    fail "a bad positional declaration was accepted: $declaration"
+  fi
 done
 
 # An argument that may not be empty is refused when an unset variable leaves it
@@ -754,7 +831,8 @@ actual="$(sourced --token-secret-env SOURCE_TOKEN --body 'a  b' --verbose)"
 [ "$actual" = "token-canary|a  b|true" ] || fail "sources gave '$actual'"
 actual="$(printf 'piped' | sourced --token-secret-file - --body-file "$body_file")"
 [ "$actual" = $'piped|line one\nline two\n|false' ] || fail "file sources gave '$actual'"
-grep -q -- '--token-secret-env' <<<"$(sourced --help)" || fail "help does not list a channel"
+help="$(sourced --help)"
+afdata_test contains - --text='--token-secret-env' <<<"$help" || fail "help does not list a channel"
 for bad in \
   "2 cli_unregistered_combination --token-secret-env SOURCE_TOKEN --token-secret-prompt" \
   "2 cli_unknown_argument --token-secret literal-canary" \
@@ -853,7 +931,7 @@ trailing_script='
   afdata_args_rest FILE "File to read"
   afdata_args_required AFDATA_ARGS_REST
   afdata_args_nonempty AFDATA_ARGS_REST
-  (afdata_args_parse "$@"; printf "%s|" "${AFDATA_ARGS_REST[@]}")
+  (afdata_args_parse "$@"; printf "%s|" "${AFDATA_ARGS_REST[@]}") || exit
   afdata_args_begin "trailing.sh [FILE...]"
   afdata_args_rest FILE "File to read"
   afdata_args_parse
@@ -946,7 +1024,8 @@ case "$(registry test a)" in test_named:yaml:stderr\|*) ;; *) fail "an inherited
 case "$(registry test a --output json)" in test_named:json:stderr\|*) ;; *) fail "a typed output was ignored" ;; esac
 case "$(registry test --all)" in test_all:json:split\|*) ;; *) fail "a shape took an output it does not offer" ;; esac
 registry_env=()
-grep -q -- 'runner test --all' <<<"$(registry test --help)" || fail "registry help does not list a shape"
+help="$(registry test --help)"
+afdata_test contains - --text='runner test --all' <<<"$help" || fail "registry help does not list a shape"
 for bad in "test --all --dry-run" "test --all a" "test" "absent"; do
   status=0
   # shellcheck disable=SC2086
@@ -1114,7 +1193,7 @@ for leak_case in output short long long_inline positional; do
     leak_status=$?
   fi
   [ "$leak_status" -eq 2 ] || fail "$leak_case raw-value case did not exit 2"
-  if grep -q 'canary-secret' "$TEST_TMP/leak-$leak_case.stderr"; then
+  if afdata_test contains "$TEST_TMP/leak-$leak_case.stderr" --text='canary-secret'; then
     fail "$leak_case raw value entered the structured error"
   fi
 done
@@ -1137,7 +1216,7 @@ fi
   || fail "unresolved output selector redirected its own parser error"
 actual="$(afdata_cli value --input-format json "$TEST_TMP/unresolved-output.stderr" /error/code)"; [ "$actual" = cli_unexpected_positional ] \
   || fail "unresolved output selector reformatted its own parser error"
-if grep -q 'positional-canary-secret' "$TEST_TMP/unresolved-output.stderr"; then
+if afdata_test contains "$TEST_TMP/unresolved-output.stderr" --text='positional-canary-secret'; then
   fail "unresolved output selector error copied the raw positional value"
 fi
 
@@ -1170,7 +1249,7 @@ afdata_run --quiet bash -c '
   printf "quiet child stderr\n" >&2
 ' > "$TEST_TMP/quiet.stdout" 2> "$TEST_TMP/quiet.stderr"
 [ ! -s "$TEST_TMP/quiet.stdout" ] || fail "quiet afdata_run leaked successful stdout"
-if grep -q 'quiet child' "$TEST_TMP/quiet.stderr"; then
+if afdata_test contains "$TEST_TMP/quiet.stderr" --text='quiet child'; then
   fail "quiet afdata_run leaked successful child output"
 fi
 [ "$(grep -c '"kind":"log"' "$TEST_TMP/quiet.stderr")" -eq 2 ] \
@@ -1569,8 +1648,7 @@ esac
 # Text that looks like a path is not a path: Git Bash must leave it alone.
 afdata_cli text replace "$text_file" --old /usr/bin --new /opt/bin >/dev/null
 grep -qxF 'b /opt/bin' "$text_file" || fail "text beginning with / did not arrive as written"
-afdata_cli text find "$text_file" --text /usr/bin --count 0 >/dev/null \
-  || fail "afdata text find still sees the replaced text"
+afdata_assert contains "$text_file" --not --text /usr/bin
 
 # Raw-output scripts: stdout carries only the script's own bare value.
 raw_script="$TEST_TMP/raw-script.sh"
@@ -1899,22 +1977,72 @@ while IFS= read -r mktemp_path; do
   [ ! -e "$mktemp_path" ] || fail "afdata_mktemp did not remove $mktemp_path at exit"
 done < "$TEST_TMP/mktemp.paths"
 
-# No caller trap: cleanup still registers. Outside the temp area: refused, and
-# nothing is left behind.
+# No caller trap: cleanup still registers. TMPDIR may be outside the system temp
+# area, or relative: the paths stay valid after `cd`, and the cleanup removes
+# them and nothing beside them.
 outside_dir="$(mktemp -d "$ROOTPATH/.afdata-outside.XXXXXX")"
-mktemp_status=0
-# The single-quoted program is expanded by the child Bash.
-# shellcheck disable=SC2016
-mktemp_err="$(TMPDIR="$outside_dir" "$legacy_bash" -c '
-  set -euo pipefail
-  source "$1"
-  afdata_mktemp x
-' bash "$ROOTPATH/bash/afdata.sh" 2>&1)" || mktemp_status=$?
-leftovers="$(ls -A "$outside_dir")"
-rmdir "$outside_dir" 2>/dev/null || rm -rf "$outside_dir"
-[ "$mktemp_status" -ne 0 ] || fail "afdata_mktemp accepted a TMPDIR outside the platform temp area"
-case "$mktemp_err" in *tmpdir_outside_platform_temp*) ;; *) fail "afdata_mktemp did not report tmpdir_outside_platform_temp: $mktemp_err" ;; esac
-[ -z "$leftovers" ] || fail "afdata_mktemp left $leftovers behind after refusing"
+printf 'keep' > "$outside_dir/keep"
+for mktemp_root in "$outside_dir" "${outside_dir##*/}"; do
+  mktemp_status=0
+  # The single-quoted program is expanded by the child Bash.
+  # shellcheck disable=SC2016
+  mktemp_err="$(cd "$ROOTPATH" && "$legacy_bash" -c '
+    set -euo pipefail
+    source "$1"
+    TMPDIR="$2" afdata_mktemp file
+    TMPDIR="$2" afdata_mktemp -d stage
+    cd /
+    [ -f "$file" ] && [ -d "$stage" ] || exit 31
+    case "$file" in "$3"/afdata.*) ;; *) exit 32 ;; esac
+  ' bash "$ROOTPATH/bash/afdata.sh" "$mktemp_root" "$outside_dir" 2>&1)" || mktemp_status=$?
+  [ "$mktemp_status" -eq 0 ] || fail "afdata_mktemp with TMPDIR=$mktemp_root exited $mktemp_status: $mktemp_err"
+  leftovers="$(ls -A "$outside_dir")"
+  [ "$leftovers" = keep ] || fail "after afdata_mktemp with TMPDIR=$mktemp_root the directory holds: $leftovers"
+done
+rm -f "$outside_dir/keep"
+rmdir "$outside_dir"
+
+# A subshell removes its own temporary files when it ends, runs its own EXIT
+# trap, and touches neither the files nor the trap of its caller.
+cat > "$TEST_TMP/mktemp-subshell.sh" <<'CASE'
+set -euo pipefail
+source "$1"
+ended() { printf '%s\n' "$1" >> "$2"; }
+trap 'ended caller "$2"' EXIT
+use() { afdata_mktemp inner; printf '%s\n' "$inner" >> "$1"; }
+if [ "$3" = created ]; then afdata_mktemp -d outer; else outer="$4"; fi
+(use "$4/paths")
+( (use "$4/paths"); use "$4/paths")
+use "$4/paths" & wait "$!"
+: | use "$4/paths"
+ignored="$(use "$4/paths")"
+afdata_try out err status use "$4/paths"
+(trap 'ended own "$2"' EXIT; use "$4/paths")
+[ -d "$outer" ] || { echo "a subshell removed its caller's directory"; exit 1; }
+[ "$(cat "$2")" = own ] || { echo "traps run by subshells: $(cat "$2")"; exit 1; }
+count=0
+while IFS= read -r path; do
+  count=$((count + 1))
+  # Bash 3.2 runs no EXIT trap in some subshells and cannot tell whose trap it
+  # prints in others. The first three are plain ones, which it does clean up.
+  if [ "${BASH_VERSINFO[0]}" -lt 4 ] && [ "$count" -gt 3 ]; then
+    [ ! -e "$path" ] || rm -f -- "$path"
+  fi
+  [ ! -e "$path" ] || { echo "a subshell left $path"; exit 1; }
+done < "$4/paths"
+[ "$count" -eq 8 ] || { echo "$count paths, not 8"; exit 1; }
+CASE
+for case_bash in "$legacy_bash" "$BASH"; do
+  for outer_case in created none; do
+    mkdir "$TEST_TMP/mktemp-subshell"
+    : > "$TEST_TMP/mktemp-subshell.marks"
+    "$case_bash" "$TEST_TMP/mktemp-subshell.sh" "$ROOTPATH/bash/afdata.sh" \
+      "$TEST_TMP/mktemp-subshell.marks" "$outer_case" "$TEST_TMP/mktemp-subshell" \
+      > "$TEST_TMP/mktemp-subshell.out" 2>&1 \
+      || fail "afdata_mktemp in subshells ($case_bash, $outer_case): $(cat "$TEST_TMP/mktemp-subshell.out")"
+    rm -rf -- "$TEST_TMP/mktemp-subshell"
+  done
+done
 
 # A check that could not run is not a verdict on TMPDIR.
 unchecked_dir="$TEST_TMP/unchecked"
@@ -1992,6 +2120,110 @@ CASE
 [ "$(wc -l < "$TEST_TMP/spawn-trap.marks" | tr -d ' ')" = 1 ] \
   || fail "a spawned child ran the caller's EXIT trap ($(wc -l < "$TEST_TMP/spawn-trap.marks" | tr -d ' ') runs)"
 
+# afdata_test answers yes with 0 and no with 1, in silence, and ends the shell
+# on anything else, in every place where Bash would have taken it for a no.
+predicate_doc="$TEST_TMP/predicate.json"
+printf '{"port":80,"path":"/usr/bin"}\n' > "$predicate_doc"
+cat > "$TEST_TMP/predicate.sh" <<'PREDICATE'
+set -euo pipefail
+source "$1"
+doc="$2"
+if afdata_test has "$doc" /port; then echo yes; else echo no; fi
+if afdata_test has "$doc" /gone; then echo yes; else echo no; fi
+if afdata_test has "$doc" /gone --not; then echo yes; else echo no; fi
+if afdata_test equals "$doc" /path --text=/usr/bin; then echo yes; else echo no; fi
+if afdata_test has-line - --text=b <<<$'a\nb'; then echo yes; else echo no; fi
+if ! afdata_test has "$doc" /gone; then echo yes; else echo no; fi
+if afdata_ask grep -q port "$doc"; then echo yes; else echo no; fi
+if afdata_ask grep -q gone "$doc"; then echo yes; else echo no; fi
+if ! afdata_ask cmp -s "$doc" "$1"; then echo yes; else echo no; fi
+afdata_assert equals "$doc" /port --json=80
+PREDICATE
+"$legacy_bash" "$TEST_TMP/predicate.sh" "$ROOTPATH/bash/afdata.sh" "$predicate_doc" \
+  > "$TEST_TMP/predicate.out" 2>&1 \
+  || fail "afdata_test case failed ($(cat "$TEST_TMP/predicate.out"))"
+[ "$(cat "$TEST_TMP/predicate.out")" = $'yes\nno\nyes\nyes\nyes\nyes\nyes\nno\nyes' ] \
+  || fail "afdata_test answered wrongly or aloud: $(cat "$TEST_TMP/predicate.out")"
+
+# STATUS CODE SCRIPT: SCRIPT must end with STATUS, one error of CODE on stderr
+# and nothing else said. An empty CODE is a failure only Bash can report.
+stops_with() {
+  local expected="$1" code="$2" status=0 actual
+  # shellcheck disable=SC2016
+  "$legacy_bash" -c 'set -euo pipefail; source "$1"; doc="$2"; eval "$3"; echo went-on' \
+    bash "$ROOTPATH/bash/afdata.sh" "$predicate_doc" "$3" \
+    > "$TEST_TMP/stops.out" 2> "$TEST_TMP/stops.err" || status=$?
+  [ "$status" -eq "$expected" ] || fail "'$3' ended with $status, not $expected"
+  [ ! -s "$TEST_TMP/stops.out" ] || fail "'$3' went on: $(cat "$TEST_TMP/stops.out")"
+  [ -n "$code" ] || return 0
+  actual="$(afdata_cli value --input-format json "$TEST_TMP/stops.err" /error/code)"
+  [ "$actual" = "$code" ] || fail "'$3' reported $actual, not $code"
+}
+# shellcheck disable=SC2016
+{
+  stops_with 2 file_io_failed 'if afdata_test has "$doc.absent" /port; then echo a; else echo b; fi'
+  stops_with 2 file_io_failed 'if ! afdata_test has "$doc.absent" /port; then echo a; else echo b; fi'
+  stops_with 2 file_io_failed 'while afdata_test contains "$doc.absent" --not --text=x; do echo a; done'
+  stops_with 2 document_type_mismatch 'afdata_test has "$doc" /port/x || echo a'
+  stops_with 2 cli_error 'if afdata_test has; then echo a; else echo b; fi'
+  stops_with 2 cli_error 'afdata_assert has || echo a'
+  stops_with 2 cli_error 'if afdata_ask; then echo a; else echo b; fi'
+  stops_with 2 child_process_failed 'if ! afdata_ask grep -qs x "$doc.absent"; then echo a; else echo b; fi'
+  stops_with 2 child_process_failed 'check() { afdata_ask grep -qs x "$doc.absent"; echo in; }; check || echo a'
+  stops_with 127 "" 'AFDATA_BIN=afdata-that-is-not-there; if afdata_test has "$doc" /port; then echo a; else echo b; fi'
+  # Bash ignores a failing command in a function that `if` calls; an assertion
+  # ends the script all the same.
+  stops_with 1 assertion_failed 'check() { afdata_assert has "$doc" /gone; echo in; }; if check; then echo a; else echo b; fi'
+  stops_with 2 file_io_failed 'check() { afdata_assert has "$doc.absent" /port; echo in; }; check || echo a'
+}
+
+# afdata_lines keeps the status that `< <(...)` loses and makes no element of
+# no output, which `<<<""` does.
+lines_tmp="$TEST_TMP/lines-tmp"
+mkdir -p "$lines_tmp"
+cat > "$TEST_TMP/lines.sh" <<'LINES'
+set -euo pipefail
+source "$1"
+fail() { echo "$1" >&2; exit 1; }
+afdata_lines got printf 'a b\n\n*\\n\n  last '
+[ "${#got[@]}" -eq 4 ] || fail "read ${#got[@]} lines, not 4"
+[ "${got[0]}" = "a b" ] && [ -z "${got[1]}" ] && [ "${got[2]}" = '*\n' ] \
+  && [ "${got[3]}" = "  last " ] || fail "a line changed: ${got[*]}"
+afdata_lines got printf 'a\r\n'
+[ "${got[0]}" = $'a\r' ] || fail "a carriage return was dropped"
+afdata_lines got true
+[ "${#got[@]}" -eq 0 ] || fail "no output gave ${#got[@]} elements"
+for item in ${got[@]+"${got[@]}"}; do fail "looped over nothing: $item"; done
+afdata_lines -0 got printf 'a\nb\0\0c d'
+[ "${#got[@]}" -eq 3 ] && [ "${got[0]}" = $'a\nb' ] && [ -z "${got[1]}" ] \
+  && [ "${got[2]}" = "c d" ] || fail "NUL records changed"
+broken() { echo partial; false; echo more; }
+# Not tested with `||`, under which Bash ignores set -e in the function too.
+set +e
+(set -e; afdata_lines got broken; echo went-on)
+status=$?
+set -e
+[ "$status" -eq 1 ] || fail "a failing function gave $status"
+status=0; afdata_lines got bash -c 'echo x; exit 7' || status=$?
+[ "$status" -eq 7 ] && [ "${#got[@]}" -eq 0 ] || fail "a failing command gave $status"
+case "$-" in *e*) ;; *) fail "set -e did not survive" ;; esac
+for name in "a b" _afdata_internal_tmp 'x[0]'; do
+  status=0; afdata_lines "$name" true 2>/dev/null || status=$?
+  [ "$status" -eq 2 ] || fail "accepted array name $name"
+done
+status=0; afdata_lines -0 got 2>/dev/null || status=$?
+[ "$status" -eq 2 ] || fail "accepted no command"
+[ -z "$(ls -A "$TMPDIR")" ] || fail "left a temporary file behind"
+echo checked
+afdata_lines got bash -c 'exit 5'
+fail "set -e let a failure pass"
+LINES
+lines_status=0
+TMPDIR="$lines_tmp" "$legacy_bash" "$TEST_TMP/lines.sh" "$ROOTPATH/bash/afdata.sh" \
+  > "$TEST_TMP/lines.out" 2>&1 || lines_status=$?
+[ "$lines_status" -eq 5 ] && [ "$(cat "$TEST_TMP/lines.out")" = checked ] \
+  || fail "afdata_lines case ended with $lines_status: $(cat "$TEST_TMP/lines.out")"
+
 # afdata_into reads an enumeration into a Bash array through NUL framing.
 into_doc="$TEST_TMP/into.json"
 printf '%s' '{"names":["a","b\nc",""],"obj":{"x":1,"y":2},"empty":[]}' > "$into_doc"
@@ -2006,7 +2238,7 @@ case "$OSTYPE" in
       [ "$actual" = a ] || fail "Git Bash changed the JSON Pointer"
       fields=()
       afdata_into fields keys "$posix_input" /obj
-      [ "${fields[*]}" = "x y" ] || fail "Git Bash changed array input"
+      [ "${fields[*]-}" = "x y" ] || fail "Git Bash changed array input"
       actual="$(afdata_cli value - /path <<<'{"path":"/keep/me"}')"
       [ "$actual" = /keep/me ] || fail "Git Bash changed stdin lookup"
       [ -z "${MSYS2_ARG_CONV_EXCL+x}" ] || fail "kit changed caller's conversion policy"

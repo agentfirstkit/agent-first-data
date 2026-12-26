@@ -9,9 +9,11 @@ mod item;
 mod lint;
 mod names;
 mod output;
+mod predicate;
 mod registry;
 mod render;
 mod resolve;
+mod shell;
 #[cfg(feature = "skill")]
 mod skill;
 #[cfg(feature = "slug")]

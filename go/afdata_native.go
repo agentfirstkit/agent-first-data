@@ -21,11 +21,11 @@ import (
 // discarding the whole value.
 
 var (
-	jsonMarshalerType = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
-	textMarshalerType = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
-	errorType         = reflect.TypeOf((*error)(nil)).Elem()
-	timeType          = reflect.TypeOf((*time.Time)(nil)).Elem()
-	isZeroerType      = reflect.TypeOf((*interface{ IsZero() bool })(nil)).Elem()
+	jsonMarshalerType = reflect.TypeFor[json.Marshaler]()
+	textMarshalerType = reflect.TypeFor[encoding.TextMarshaler]()
+	errorType         = reflect.TypeFor[error]()
+	timeType          = reflect.TypeFor[time.Time]()
+	isZeroerType      = reflect.TypeFor[interface{ IsZero() bool }]()
 )
 
 func implementsMarshaler(t reflect.Type) bool {

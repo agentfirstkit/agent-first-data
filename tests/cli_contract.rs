@@ -793,8 +793,8 @@ fn inert_arguments_are_refused() {
             UNKNOWN,
         ),
         refused(
-            "a default on has",
-            &["has", "-", "/a", "--default-text", "x"],
+            "a default on a question",
+            &["test", "has", "-", "/a", "--default-text", "x"],
             UNKNOWN,
         ),
         refused(
@@ -901,7 +901,7 @@ fn usage_errors_come_before_domain_errors() {
         Case {
             name: "a path deeper than any document",
             argv: &[
-                "has",
+                "type",
                 "-",
                 concat!(
                     "/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a",
@@ -965,7 +965,7 @@ fn commands_and_their_framing() {
             "/rows/0\n/rows/1\n",
         ),
         read("count has no newline", &["count", "-", "/rows"], "2"),
-        read("has has no newline", &["has", "-", "/n"], "true"),
+        read("a question writes nothing", &["test", "has", "-", "/n"], ""),
         read("type has no newline", &["type", "-", ""], "object"),
         read(
             "declared identities replace indices",
@@ -1315,11 +1315,6 @@ fn disclosure() {
         refused("read of a secret", &["read", "-", "/api_secret"]),
         refused("read of a document holding one", &["read", "-"]),
         refused("value of a credential URL", &["value", "-", "/u_url"]),
-        refused("has cannot probe a hit", &["has", "-", "/api_secret/k"]),
-        refused(
-            "has cannot probe a miss",
-            &["has", "-", "/api_secret/absent"],
-        ),
         refused("type", &["type", "-", "/api_secret"]),
         refused("count", &["count", "-", "/api_secret"]),
         refused("keys", &["keys", "-", "/api_secret"]),
@@ -1540,7 +1535,10 @@ fn addressing_matrix() {
             ("value", value),
             ("read", read),
         ] {
-            let mut argv = vec![command, "-", path];
+            let mut argv = match command {
+                "has" => vec!["test", command, "-", path],
+                _ => vec![command, "-", path],
+            };
             if let Some(array) = identified {
                 argv.extend(["--id-at", array, "--id-field", "id"]);
             }
@@ -1559,10 +1557,19 @@ fn addressing_matrix() {
                     child.wait_with_output()
                 })
                 .unwrap();
-            let got = if output.status.success() {
+            let got = if command == "has" && output.stderr.is_empty() {
+                assert!(output.stdout.is_empty(), "{argv:?}");
+                Ok(match output.status.code() {
+                    Some(0) => "true",
+                    Some(1) => "false",
+                    code => panic!("{argv:?}: {code:?}"),
+                }
+                .to_owned())
+            } else if output.status.success() {
                 Ok(String::from_utf8(output.stdout).unwrap())
             } else {
-                let exit = if answer == NO_POINTER { 2 } else { 1 };
+                let judged = command != "has" && answer != NO_POINTER;
+                let exit = if judged { 1 } else { 2 };
                 assert_eq!(output.status.code(), Some(exit), "{argv:?}");
                 assert!(output.stdout.is_empty(), "{argv:?}");
                 let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
@@ -2067,16 +2074,16 @@ fn a_secrets_presence_is_public_and_its_content_is_not() {
         ..CASE
     };
     run_table(&[
-        answered("has a set secret", &["has", "-", "/api_secret"], "true"),
+        answered("has a set secret", &["test", "has", "-", "/api_secret"], ""),
         answered(
             "has an unset secret",
-            &["has", "-", "/unset_secret"],
-            "true",
+            &["test", "has", "-", "/unset_secret"],
+            "",
         ),
         answered(
-            "has a missing secret",
-            &["has", "-", "/gone_secret"],
-            "false",
+            "has no missing secret",
+            &["test", "has", "-", "/gone_secret", "--not"],
+            "",
         ),
         answered(
             "type of an unset secret",

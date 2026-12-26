@@ -63,6 +63,28 @@ pub fn find(content: &str, text: &str) -> Result<Matches, TextError> {
     Ok(Matches { start_lines })
 }
 
+/// Find every line of `content` that is exactly `line`.
+///
+/// Lines end in `\n` or `\r\n`, and neither ending belongs to the line, so the
+/// output of a native Windows program is searched like any other. A `line` with
+/// a line break in it could match none, which would pass for an absence.
+pub fn find_lines(content: &str, line: &str) -> Result<Matches, TextError> {
+    if line.is_empty() {
+        return Err(TextError::EmptySearch);
+    }
+    if line.contains(['\n', '\r']) {
+        return Err(TextError::InvalidLine);
+    }
+    Ok(Matches {
+        start_lines: content
+            .lines()
+            .zip(1..)
+            .filter(|(found, _)| *found == line)
+            .map(|(_, number)| number)
+            .collect(),
+    })
+}
+
 /// A UTF-8 file open for reading and exact replacement.
 ///
 /// Replacements are made in memory; [`save`](Self::save) installs them together
@@ -149,6 +171,8 @@ impl TextFile {
 pub enum TextError {
     /// The text to look for is empty, which would be found everywhere.
     EmptySearch,
+    /// The line to look for holds a line break, which no line does.
+    InvalidLine,
     /// The text does not occur as often as stated. Nothing was changed.
     CountMismatch { expected: usize, actual: usize },
     /// The file could not be read or replaced.
@@ -161,6 +185,7 @@ impl TextError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::EmptySearch => "text_empty_search",
+            Self::InvalidLine => "text_invalid_line",
             Self::CountMismatch { .. } => "text_count_mismatch",
             Self::File(error) => error.code(),
         }
@@ -177,6 +202,7 @@ impl std::fmt::Display for TextError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::EmptySearch => write!(f, "the text to find must not be empty"),
+            Self::InvalidLine => write!(f, "the line to find must not hold a line break"),
             Self::CountMismatch { expected, actual } => {
                 let times = |count: usize| match count {
                     1 => "once".to_owned(),
@@ -204,7 +230,7 @@ impl From<&TextError> for ErrorBuilder {
     fn from(error: &TextError) -> Self {
         let builder = || json_error(error.code(), &error.to_string()).retryable(false);
         match error {
-            TextError::EmptySearch => builder(),
+            TextError::EmptySearch | TextError::InvalidLine => builder(),
             TextError::CountMismatch { expected, actual } => builder()
                 .field("expected_count", (*expected).into())
                 .field("actual_count", (*actual).into()),
@@ -231,6 +257,22 @@ mod tests {
         assert_eq!(lines("a\r\nb\r\n", "a\nb"), [] as [usize; 0]);
         assert_eq!(lines("", "a"), [] as [usize; 0]);
         assert!(matches!(find("a", ""), Err(TextError::EmptySearch)));
+    }
+
+    #[test]
+    fn a_line_is_matched_whole_and_without_its_ending() {
+        let found = |content: &str| find_lines(content, "ab").unwrap().start_lines;
+        assert_eq!(found("ab\nabc\n ab\nab"), [1, 4]);
+        assert_eq!(found("ab\r\nx\r\nab\r\n"), [1, 3]);
+        assert_eq!(found("ab\rab\n"), [] as [usize; 0]);
+        assert_eq!(found("\n"), [] as [usize; 0]);
+        assert!(matches!(find_lines("\n", ""), Err(TextError::EmptySearch)));
+        for line in ["ab\n", "a\rb", "ab\r\n"] {
+            assert!(matches!(
+                find_lines("ab\n", line),
+                Err(TextError::InvalidLine)
+            ));
+        }
     }
 
     #[test]

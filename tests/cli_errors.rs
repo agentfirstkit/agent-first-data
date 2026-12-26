@@ -404,7 +404,8 @@ fn an_empty_path_is_a_usage_error_everywhere() {
                 &["read", ""],
                 &["value", "", "/a"],
                 &["values", "", "--path", "/a"],
-                &["has", "", "/a"],
+                &["test", "has", "", "/a"],
+                &["assert", "contains", "", "--text", "x"],
                 &["type", "", "/a"],
                 &["count", ""],
                 &["keys", ""],
@@ -895,14 +896,9 @@ fn a_refused_location_is_in_fields_and_not_only_in_the_message() {
                 &[&["file", "rename", " ", "new"]],
             ),
             fact(
-                "guard_contains_newline",
-                json!({"argument_id": "target"}),
-                &[&["file", "rename", "out", "a\nb"]],
-            ),
-            fact(
-                "guard_contains_newline",
-                json!({"argument_id": "under"}),
-                &[&["file", "remove", "out", "--under", "a\nb"]],
+                "guard_trailing_newline",
+                json!({"argument_id": "path"}),
+                &[&["file", "guard", "out\n"]],
             ),
             fact(
                 "guard_invalid_root",

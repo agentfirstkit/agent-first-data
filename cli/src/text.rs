@@ -1,4 +1,5 @@
-//! `afdata text`: find and replace exact text, held to a stated count.
+//! `afdata text`: find exact text, and replace it if it occurs as often as
+//! stated.
 
 use crate::command::Command;
 use crate::document::file_argument;
@@ -17,7 +18,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 /// The largest count every supported target's `usize` holds.
-const MAX_COUNT: i64 = u32::MAX as i64;
+pub(crate) const MAX_COUNT: i64 = u32::MAX as i64;
 
 fn operand(name: &str, about: &str) -> SourcedArg {
     SourcedArg::new(
@@ -33,8 +34,9 @@ fn operand(name: &str, about: &str) -> SourcedArg {
     .about(about)
 }
 
-fn sought() -> SourcedArg {
-    operand("--text", "Exact text to find")
+/// The `--text` of a command that looks for it.
+pub(crate) fn sought(about: &str) -> SourcedArg {
+    operand("--text", about)
 }
 
 fn old() -> SourcedArg {
@@ -46,7 +48,7 @@ fn new() -> SourcedArg {
 }
 
 pub(super) fn commands(max_input_bytes: ArgSpec, protocol: &OutputSpec) -> Vec<CommandSpec> {
-    let (sought, old, new) = (sought(), old(), new());
+    let (sought, old, new) = (sought("Exact text to find"), old(), new());
     vec![
         CommandSpec::new(["text"])
             .about("Find or replace exact text in any UTF-8 file")
@@ -64,17 +66,12 @@ pub(super) fn commands(max_input_bytes: ArgSpec, protocol: &OutputSpec) -> Vec<C
                     .about("UTF-8 file, or - for stdin"),
             )
             .sourced(&sought)
-            .arg(
-                ArgSpec::option("--count", "N")
-                    .integer_in(0..=MAX_COUNT)
-                    .about("Fail unless the text occurs exactly N times; 0 for not at all"),
-            )
             .arg(max_input_bytes.clone())
             .combination(
                 Combination::new("text-find")
                     .action("text_find")
                     .required(["file"])
-                    .optional(["count", "max_input_bytes"])
+                    .optional(["max_input_bytes"])
                     .group(sought.group().required())
                     .output(protocol.clone()),
             ),
@@ -119,7 +116,6 @@ pub(crate) struct TextCommand {
 enum Verb {
     Find {
         text: ValueSource,
-        count: Option<usize>,
     },
     Replace {
         old: ValueSource,
@@ -140,10 +136,7 @@ fn bind_find(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
     Ok(Command::Text(TextCommand {
         file,
         max_bytes: read_max_bytes(invocation)?,
-        verb: Verb::Find {
-            text,
-            count: invocation.optional_integer("count")?,
-        },
+        verb: Verb::Find { text },
     }))
 }
 
@@ -172,7 +165,10 @@ fn is_stdin(file: &Path) -> bool {
 }
 
 /// Where an operand comes from, refusing here what argv alone shows is wrong.
-fn source(invocation: &ResolvedInvocation, operand: &str) -> Result<ValueSource, CliStop> {
+pub(crate) fn source(
+    invocation: &ResolvedInvocation,
+    operand: &str,
+) -> Result<ValueSource, CliStop> {
     let source = invocation.source(operand)?;
     if operand != "new" && source == ValueSource::Literal(String::new()) {
         return Err(CliStop::invalid_argument(
@@ -183,7 +179,7 @@ fn source(invocation: &ResolvedInvocation, operand: &str) -> Result<ValueSource,
     Ok(source)
 }
 
-enum Failure {
+pub(crate) enum Failure {
     /// The text and the file do not agree, or the file could not be changed.
     Text(TextError),
     /// What to read could not be obtained: an operand, or the file searched.
@@ -209,32 +205,37 @@ impl From<SourceError> for Failure {
 }
 
 impl Failure {
-    /// `replacing` says which command asked: only one could have changed the
-    /// file, and only the other lists lines.
-    fn describe(&self, file: &ValueSource, replacing: bool) -> ErrorBuilder {
+    pub(crate) fn describe(&self, file: &ValueSource) -> ErrorBuilder {
         let error = match self {
             Self::Text(TextError::File(error)) => return file_error(error),
             Self::Source(error) => return source_error(error),
             Self::Text(error) => error,
         };
-        let hint = match (error, replacing) {
-            (TextError::CountMismatch { actual: 0, .. }, true) => {
-                "nothing was changed; compare the text with the file, line endings included"
-            }
-            (TextError::CountMismatch { .. }, true) => {
-                "nothing was changed; run `afdata text find` to see the lines"
-            }
-            (TextError::CountMismatch { actual: 0, .. }, false) => {
-                "compare the text with the file, line endings included"
-            }
-            (TextError::CountMismatch { .. }, false) => "leave out --count to see the lines",
-            _ => "pass the text to look for",
-        };
-        about(error.into(), Some(file)).hint(hint)
+        about(error.into(), Some(file)).hint(hint(error))
     }
 }
 
-fn read(operand: &str, source: &ValueSource, budget: &mut Budget) -> Result<String, Failure> {
+/// What to do about text that does not fit the file.
+pub(crate) fn hint(error: &TextError) -> &'static str {
+    match error {
+        TextError::CountMismatch { actual: 0, .. } => {
+            "nothing was changed; compare the text with the file, line endings included"
+        }
+        TextError::CountMismatch { .. } => {
+            "nothing was changed; run `afdata text find` to see the lines"
+        }
+        TextError::InvalidLine => {
+            "pass one line without its ending; `contains` finds text that spans lines"
+        }
+        _ => "pass the text to look for",
+    }
+}
+
+pub(crate) fn read(
+    operand: &str,
+    source: &ValueSource,
+    budget: &mut Budget,
+) -> Result<String, Failure> {
     // The budget is for what comes from outside argv.
     if let ValueSource::Literal(text) = source {
         return Ok(text.clone());
@@ -247,12 +248,9 @@ fn read(operand: &str, source: &ValueSource, budget: &mut Budget) -> Result<Stri
 impl TextCommand {
     pub(super) fn run(self, emitter: &mut ProcessEmitter) -> u8 {
         let file = named_input(&self.file);
-        let replacing = matches!(self.verb, Verb::Replace { .. });
         match self.apply(&file) {
             Ok(payload) => emitter.finish_result(payload),
-            Err(failure) => {
-                emitter.finish(build_error_event(failure.describe(&file, replacing)), 1)
-            }
+            Err(failure) => emitter.finish(build_error_event(failure.describe(&file)), 1),
         }
     }
 
@@ -260,12 +258,9 @@ impl TextCommand {
         let name = self.file.display().to_string();
         let mut budget = Budget::new(self.max_bytes);
         match self.verb {
-            Verb::Find { text, count } => {
+            Verb::Find { text } => {
                 let content = read("file", file, &mut budget)?;
                 let found = text::find(&content, &read("text", &text, &mut budget)?)?;
-                if let Some(count) = count {
-                    found.expect(count)?;
-                }
                 Ok(json!({
                     "code": "text_found",
                     "file": name,

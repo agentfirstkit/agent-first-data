@@ -513,11 +513,7 @@ pub fn validate_protocol_stream(events: &[Value]) -> Result<(), Vec<Violation>> 
             "event stream must contain exactly one terminal result or error",
         ));
     }
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        Err(violations)
-    }
+    violations.is_empty().ok_or(violations)
 }
 
 // ═══════════════════════════════════════════

@@ -232,10 +232,13 @@ const FILE_ABOUT: &str =
 const PATH_ABOUT: &str = "JSON Pointer such as /server/port; empty or omitted is the root";
 
 fn reading_command(name: &str, about: &str) -> CommandSpec {
+    reading_document(CommandSpec::new([name]).about(about))
+}
+
+/// `command` with the FILE it reads and the options that address into it.
+fn reading_document(command: CommandSpec) -> CommandSpec {
     with_addressing(
-        CommandSpec::new([name])
-            .about(about)
-            .arg(file_positional("file", "FILE", FILE_ABOUT)),
+        command.arg(file_positional("file", "FILE", FILE_ABOUT)),
         true,
     )
 }
@@ -464,7 +467,7 @@ pub(super) fn build() -> Result<BuiltCliSpec, CliSpecError> {
                         .output(raw.clone()),
                 )
         })
-        .command(CommandSpec::new(["shell"]).about("Export a shell authoring kit"))
+        .command(CommandSpec::new(["shell"]).about("Export the Bash authoring kit, or check Bash scripts"))
         .command(
             CommandSpec::new(["shell", "bash"])
                 .about("Print the sourceable Bash authoring kit")
@@ -474,6 +477,7 @@ pub(super) fn build() -> Result<BuiltCliSpec, CliSpecError> {
                         .output(raw.clone()),
                 ),
         )
+        .command(crate::shell::command(max_input_bytes_arg(), &protocol))
         .command(
             reading_command("get", "Read a document or one value as a redacted AFDATA result")
                 .arg(positional("path", 1, "PATH", PATH_ABOUT))
@@ -595,15 +599,6 @@ pub(super) fn build() -> Result<BuiltCliSpec, CliSpecError> {
             )
             .arg(positional("path", 1, "PATH", PATH_ABOUT))
             .combination(reading("type", "type", &["file"], &["path"]).output(raw.clone())),
-        )
-        .command(
-            reading_command(
-                "has",
-                "Print true or false, with no trailing newline, for whether PATH exists; null \
-                 counts as present",
-            )
-            .arg(positional("path", 1, "PATH", PATH_ABOUT))
-            .combination(reading("has", "has", &["file", "path"], &[]).output(raw.clone())),
         )
         .command(container_command(
             "count",
@@ -757,6 +752,14 @@ pub(super) fn build() -> Result<BuiltCliSpec, CliSpecError> {
         );
 
     for command in super::text::commands(max_input_bytes_arg(), &protocol) {
+        spec = spec.command(command);
+    }
+    for command in super::predicate::commands(
+        &max_input_bytes_arg(),
+        reading_document,
+        reading,
+        &reveal_secret_arg(),
+    ) {
         spec = spec.command(command);
     }
     #[cfg(feature = "file")]

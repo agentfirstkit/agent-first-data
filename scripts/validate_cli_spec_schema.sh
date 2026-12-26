@@ -79,13 +79,10 @@ while [ "$index" -lt "${#STRUCTS[@]}" ]; do
   path="${SCHEMA_PATHS[$index]}"
   index=$((index + 1))
 
-  if ! grep -q "^pub struct $struct {" "$SPEC_RS"; then
+  if afdata_test has-line "$SPEC_RS" --not --text="pub struct $struct {"; then
     afdata_error cli_spec_struct_missing "$SPEC_RS: cannot find \`pub struct $struct\`" || exit 1
   fi
-  declared=()
-  while IFS= read -r name; do
-    declared+=("$name")
-  done < <(rust_fields "$struct")
+  afdata_lines declared rust_fields "$struct"
   TOTAL=$((TOTAL + ${#declared[@]}))
 
   if ! afdata_into described keys "$SCHEMA" "$path" 2>/dev/null; then

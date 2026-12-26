@@ -1435,7 +1435,7 @@ fn yaml_needs_legacy_quotes(text: &str) -> bool {
     ) {
         return true;
     }
-    let unsigned = lower.strip_prefix(['+', '-']).unwrap_or(&lower);
+    let unsigned = lower.trim_prefix(['+', '-']);
     if matches!(unsigned, ".inf" | ".nan") {
         return true;
     }

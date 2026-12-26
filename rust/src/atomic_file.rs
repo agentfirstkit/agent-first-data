@@ -425,7 +425,7 @@ fn temp_file_name(file_name: &str, pid: u32, attempt: u32) -> String {
 pub(crate) fn parent_and_name(path: &Path) -> Result<(&Path, String), FileError> {
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => {
-            let parent = if parent.as_os_str().is_empty() {
+            let parent = if parent.is_empty() {
                 Path::new(".")
             } else {
                 parent

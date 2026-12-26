@@ -173,9 +173,17 @@ resolve_for_check() {
   printf '%s\n' "$binary"
 }
 
+# Every *.sh under ROOT that is not build output or a dependency.
+shell_scripts() {
+  find "$1" \
+    \( -name .git -o -name target -o -name node_modules -o -name .venv \
+      -o -name dist -o -name build -o -name __pycache__ \) -prune -o \
+    -name '*.sh' -type f -print | LC_ALL=C sort
+}
+
 check() {
   local root="${1:-.}"
-  local binary files script
+  local binary files
   binary="$(resolve_for_check)" || return 1
   if [ "$binary" = skip ]; then
     # Shell scripts are platform-independent text and the Linux and macOS runs
@@ -188,14 +196,7 @@ check() {
   # One argument list, not a loop: shellcheck reads stdin, so a `while read`
   # loop feeding it filenames has the rest of its input swallowed by the first
   # call and silently checks a single file.
-  files=()
-  while IFS= read -r script; do
-    [ -n "$script" ] || continue
-    files+=("$script")
-  done < <(find "$root" \
-    \( -name .git -o -name target -o -name node_modules -o -name .venv \
-      -o -name dist -o -name build -o -name __pycache__ \) -prune -o \
-    -name '*.sh' -type f -print 2>/dev/null | LC_ALL=C sort)
+  afdata_lines files shell_scripts "$root" || return
 
   if [ "${#files[@]}" -eq 0 ]; then
     afdata_result "ShellCheck: no shell scripts under $root"
@@ -205,7 +206,7 @@ check() {
   # Under `-x`, inheriting an interactive terminal makes ShellCheck wait for
   # input forever; CI happens to provide EOF, so close stdin explicitly and
   # keep local and CI behavior identical.
-  if ! "$binary" -x "${files[@]}" </dev/null; then
+  if ! "$binary" -x ${files[@]+"${files[@]}"} </dev/null; then
     afdata_error shellcheck_failed "ShellCheck reported findings" "fix the findings listed above" || :
     return 1
   fi

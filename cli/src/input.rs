@@ -1,4 +1,5 @@
 use crate::document::CommandError;
+use crate::item::Budget;
 use crate::output::{build_error_event, document_error};
 use agent_first_data::Event;
 use agent_first_data::cli::{CliStop, ResolvedInvocation, ValueSource};
@@ -51,14 +52,15 @@ fn document_format(
     }
 }
 
-/// Read and parse a whole document.
+/// Read and parse a whole document, charging its bytes to `budget`.
 pub(super) fn read_document(
     input: &ValueSource,
     explicit: Option<DocumentFormat>,
-    max_bytes: u64,
+    budget: &mut Budget,
 ) -> Result<Document, CommandError> {
     // The file first: a name that leads nowhere has no format to ask about.
-    let bytes = input.read_bytes_capped(max_bytes)?;
+    let bytes = input.read_bytes_capped(budget.remaining())?;
+    budget.charge(bytes.len());
     let format = document_format(input, explicit)?;
     Ok(Document::from_bytes(bytes, format, &input.describe())?)
 }
@@ -71,7 +73,7 @@ pub(super) fn read_records(
 ) -> Result<(Records, DocumentFormat), Box<Event>> {
     let input = named_input(input);
     let refused = |error: CommandError| Box::new(error.event(Some(&input)).0);
-    let document = match read_document(&input, explicit, max_bytes) {
+    let document = match read_document(&input, explicit, &mut Budget::new(max_bytes)) {
         Ok(document) => document,
         // A record may be broken, or the format may be the wrong one.
         Err(CommandError::Document(DocumentError::Parse(error))) if error.line.is_some() => {

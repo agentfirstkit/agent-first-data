@@ -218,6 +218,28 @@ what the document held before is not this write's doing, and refusing it would
 stop the edits that repair it. An event is not held to its names, for the reason
 it masks a secret: refusing one would lose a failure report.
 
+## Questions
+
+**An answer of no is not a failure, and neither is a failure an answer.** A shell
+has one branch for everything that is not 0, so a program that exits 1 for both
+"it is not there" and "the file could not be read" makes every script that asks
+it guess. `test` keeps them apart as 1 and 2. `--not` is an option because only
+the program can negate the one and leave the other.
+
+**`test` and `assert` are two commands.** To a question, no is a complete answer,
+and an error event for it would say that something went wrong. To a requirement
+it is the failure to report. A switch on one command would leave each caller to
+remember which of the two it had asked for.
+
+**A question that no input could answer is refused.** Text that is empty is found
+everywhere, and a line that holds a line break is found nowhere. Both come from
+a variable that was never set or a file read with its final newline, and both
+would pass for a real answer.
+
+**Comparing is reading.** Whoever may ask whether a secret equals a guess can go
+on guessing, so `equals` asks for the same `--reveal-secret` that printing the
+value does. That a secret is set stays public, as in every listing of names.
+
 ## Command lines
 
 **An argument's name is a declaration.** `--timeout-ms` ends in the suffix that a

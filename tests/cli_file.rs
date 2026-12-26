@@ -417,15 +417,6 @@ fn a_rename_to_another_volume_is_refused_and_the_hint_works() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_filesystem_that_cannot_refuse_an_existing_target_says_so() {
-    struct Volume(PathBuf);
-    impl Drop for Volume {
-        fn drop(&mut self) {
-            let _ = Command::new("hdiutil")
-                .args(["detach", "-quiet", "-force"])
-                .arg(&self.0)
-                .status();
-        }
-    }
     let hdiutil = |args: &[&str], paths: &[&Path]| {
         let status = Command::new("hdiutil").args(args).args(paths).status();
         assert!(status.unwrap().success(), "hdiutil {args:?}");
@@ -439,7 +430,12 @@ fn a_filesystem_that_cannot_refuse_an_existing_target_says_so() {
     hdiutil(&create, &[&image]);
     let attach = ["attach", "-quiet", "-nobrowse", "-mountpoint"];
     hdiutil(&attach, &[&mount, &image]);
-    let _volume = Volume(mount.clone());
+    let _volume = std::mem::DropGuard::new(mount.clone(), |mount| {
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-quiet", "-force"])
+            .arg(mount)
+            .status();
+    });
 
     let here = |args: &[&str]| outer.command(args).current_dir(&mount).output().unwrap();
     fs::write(mount.join("f"), "text").unwrap();
@@ -529,7 +525,6 @@ fn a_rename_source_is_held_to_the_basic_rules() {
         ("  ", "guard_empty_value"),
         ("d/..", "guard_traversal_segment"),
         (".", "guard_rejected_target"),
-        ("d\na", "guard_contains_newline"),
     ] {
         dir.refused(&["file", "rename", source, "new"], 1, code);
     }
@@ -540,11 +535,21 @@ fn a_rename_source_is_held_to_the_basic_rules() {
         .output()
         .unwrap();
     failure(&output, 1, "guard_rejected_target");
-    dir.refused(
-        &["file", "remove", "d", "--under", "a\nb"],
-        1,
-        "guard_contains_newline",
-    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_newline_is_part_of_a_name() {
+    let dir = Dir::new();
+    dir.write("in\nto/a\nb", "a");
+    let run = |args: &[&str]| dir.ok(&[args, &["--under", "in\nto"]].concat());
+    run(&["file", "copy", "in\nto/a\nb", "in\nto/c\n"]);
+    run(&["file", "rename", "in\nto/a\nb", "in\nto/d\r\ne"]);
+    assert_eq!(dir.text("in\nto/c\n"), "a");
+    assert_eq!(dir.text("in\nto/d\r\ne"), "a");
+    assert_eq!(run(&["file", "remove", "in\nto/c\n"])["changed"], true);
+    assert!(!dir.at("in\nto/c\n").exists());
+    assert_eq!(dir.text("in\nto/d\r\ne"), "a");
 }
 
 // ═══════════════════════════════════════════
@@ -740,15 +745,6 @@ fn text_is_counted_the_same_way_by_find_and_replace() {
         assert_eq!(error["actual_count"], 2);
         assert_eq!(dir.text("a"), content);
     }
-    // A search changes nothing anyway, and is not told to run itself.
-    for text in ["x.y", "absent-text"] {
-        let args = ["text", "find", "a", "--text", text, "--count", "3"];
-        let hint = dir.refused(&args, 1, "text_count_mismatch")["hint"].to_string();
-        assert!(
-            !hint.contains("changed") && !hint.contains("text find"),
-            "{hint}"
-        );
-    }
     let error = dir.refused(
         &["text", "replace", "a", "--old", "absent-text", "--new", "n"],
         1,
@@ -784,19 +780,12 @@ fn text_is_counted_the_same_way_by_find_and_replace() {
 }
 
 #[test]
-fn find_asserts_a_count_and_reads_stdin() {
+fn find_answers_for_no_match_and_reads_stdin() {
     let dir = Dir::new();
     dir.write("a", "one\n");
     assert_eq!(
         dir.ok(&["text", "find", "a", "--text", "two"])["match_count"],
         0
-    );
-    dir.ok(&["text", "find", "a", "--text", "two", "--count", "0"]);
-    dir.ok(&["text", "find", "a", "--text", "one", "--count", "1"]);
-    dir.refused(
-        &["text", "find", "a", "--text", "one", "--count", "0"],
-        1,
-        "text_count_mismatch",
     );
     dir.refused(
         &["text", "find", "absent", "--text", "x"],

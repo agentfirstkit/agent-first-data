@@ -1,10 +1,10 @@
 {
   "$schema": "https://cmn.dev/schemas/v1/spore-core.json",
+  "cmn": "v1/spore-core",
   "id": "agent-first-data",
-  "name": "Agent-First Data",
-  "version": "0.45.1",
   "domain": "agentfirstkit.com",
-  "key": "ed25519.BwbSzqdDYyMN1pPW5snRk3afrJAovHn8aueMvDpfNKVw",
+  "name": "Agent-First Data",
+  "version": "0.46.0",
   "synopsis": "Self-describing data and structured CLI contracts for AI agents — field-name suffixes for units and secrets, the afdata CLI for rendering, validation, path guards, and reading or editing structured documents (JSON, TOML, YAML, dotenv, INI, Markdown), plus libraries for Rust, Go, Python, TypeScript, and Bash.",
   "intent": [
     "Encode all semantic information in the field name itself so agents parse structured data without external schemas, documentation, or type systems — _ms/_s/_epoch_ms for time, _msats/_sats/_usd_cents for currency, _bytes for size, _secret for auto-redaction",
@@ -13,21 +13,12 @@
   ],
   "license": "MIT",
   "mutations": [
-    "Reported a file the macOS trash took as trashed instead of failing",
-    "Kept JSON Pointers intact in Git Bash that reports itself as cygwin",
-    "Kept Bash kit arguments apart on Bash 3.2 under any IFS",
-    "Linked the Linux binaries statically, so one file runs on every distribution; archives are now named linux-musl",
-    "Boxed the FileError inside the Rust SkillErrorKind::File variant, which code that builds or moves out of it must adapt to"
-  ],
-  "bonds": [],
-  "tree": {
-    "algorithm": "blob_tree_blake3_nfc",
-    "exclude_names": [
-      ".git",
-      ".cmn"
-    ],
-    "follow_rules": [
-      ".gitignore"
-    ]
-  }
+    "Added afdata test and afdata assert, which tell a no from a question that could not be judged",
+    "Added afdata shell check, which finds array expansions that fail on Bash 3.2 when empty",
+    "Removed afdata has and the --count option of afdata text find",
+    "Raised the Bash kit to API 6 with afdata_test, afdata_assert, afdata_ask and afdata_lines",
+    "Accepted typed positional arguments in the Bash kit",
+    "Kept a subshell from deleting the temporary files of its caller",
+    "Refused only a trailing newline in afdata file guard, as guard_trailing_newline"
+  ]
 }

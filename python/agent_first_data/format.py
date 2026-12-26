@@ -341,7 +341,9 @@ def validate_protocol_event(event: Any) -> None:
         key = min(unexpected, key=str)
         token = str(key).replace("~", "~0").replace("/", "~1")
         raise Violation(
-            "unexpected_field", f"/{token}", f"unexpected top-level field {_quoted(key)}"
+            "unexpected_field",
+            f"/{token}",
+            f"unexpected top-level field {_quoted(key)}",
         )
     if "trace" in event and not isinstance(event["trace"], dict):
         raise Violation(
@@ -1295,9 +1297,7 @@ class _Walk:
             self.depth + 1,
             self.in_url
             or (
-                not self.foreign
-                and step is not None
-                and self.context.is_url_key(step)
+                not self.foreign and step is not None and self.context.is_url_key(step)
             ),
             self.foreign or () in regions,
         )

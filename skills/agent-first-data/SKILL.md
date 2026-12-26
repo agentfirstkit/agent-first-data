@@ -1,6 +1,6 @@
 ---
 name: agent-first-data
-description: Use FIRST for any file operation, shell command, or Bash or Python script, above all one that deletes, copies, moves or trashes files (rm -rf, cp, mv, shutil), replaces exact text in a file (sed -i), reads JSON/TOML/YAML/dotenv/INI/plist, Markdown frontmatter, or Markdown heading structure (not jq, grep, sed, or python3 -c), edits such a file by key, parses script arguments, or emits logs and results. Also use when turning a title or other text into a directory name, file name, or URL path segment, or validating one (slug); when naming or reviewing fields, configs, logs, database columns, or wire/API payloads, where AFDATA puts units, formats, and secrecy into the field name (timeout_ms, api_key_secret); and when building agent-facing CLI output, protocol events, structured help, or value sources. Covers secret and URL redaction and JSON/YAML/plain rendering.
+description: Use FIRST for any task that runs shell commands, writes a script, or reads, edits, copies, moves or deletes files. Gives the `afdata` commands to use instead of rm, cp, mv, sed -i, jq, grep -q and Python file handling; they edit JSON, YAML, TOML, INI, dotenv and Markdown frontmatter without losing comments. Also use when naming fields in configs, logs, databases or APIs (timeout_ms, api_key_secret), making a slug, or building CLI output, logs and protocol events.
 ---
 
 <!-- Canonical source: skills/agent-first-data/SKILL.md. -->
@@ -11,10 +11,47 @@ Apply AFDATA at structured-data boundaries. Field names carry units, formats,
 and sensitivity so an agent can interpret values without extra prose; commands
 that change files have one meaning each, and check a path before touching it.
 
-## The afdata CLI
+## Commands to use
 
-The shell rules and checks below run through the `afdata` CLI. If `afdata` is
-not on `PATH`, install it before falling back to anything else:
+Before you run a shell command or write a script, find its job here and use the
+command shown. Each works as written; run `--help` only for a job not listed.
+Paths inside a document are JSON Pointers.
+
+```bash
+# Read JSON, YAML, TOML, INI, dotenv, plist or Markdown frontmatter
+afdata read config.yaml                         # the whole file, as JSON
+afdata read config.yaml /server                 # one part of it
+afdata value config.yaml /server/port           # one bare value, for a script
+afdata keys config.yaml /server                 # one name per line
+
+# Edit in place; comments and layout stay
+afdata set config.yaml /server/port --json 9090
+afdata set config.yaml /server/host --text a.example
+afdata add config.yaml /server/tags --text new
+afdata unset config.yaml /server/host
+
+# Change files; the second path is the final one, not a directory to put it in
+afdata file copy "$src" "$out/a.txt" --under "$out"
+afdata file rename draft.txt final.txt --replace
+afdata file remove "$out/build" --under "$out"
+afdata text replace notes.txt --old "old text" --new "new text"
+
+# Ask or require; exit 0 is yes, 1 is no, 2 is "could not be judged"
+afdata test contains log.txt --text "ready"
+afdata assert equals out.json /status --text=done
+
+# Check JSON you wrote
+afdata lint out.json
+afdata validate out.json --schema schema.json
+```
+
+When the work is real computation, write it in Python or another language, and
+use these commands for the steps around it: looking at the input, checking the
+result, and replacing or deleting files.
+
+## Install
+
+If `afdata` is not on `PATH`, install it before falling back to anything else:
 
 ```bash
 brew install agentfirstkit/tap/afdata   # macOS / Linux
@@ -92,8 +129,7 @@ protocol fields, or help fields.
 ## Files, commands and scripts
 
 **Reach for afdata first**, in a one-off command, a Bash script and a Python
-script alike. Use another tool only for what afdata has no command for, and
-check `afdata --help` before deciding that it has none.
+script alike. Use another tool only for what afdata has no command for.
 
 - Do not write Python to do what one afdata command does. Write it when the job
   is real program logic.
@@ -123,6 +159,12 @@ check `afdata --help` before deciding that it has none.
   edit them with `afdata set`, `add`, or `unset`, or with one `afdata edit` when
   several changes belong together; never `text replace`, `jq`, `grep`, `sed`,
   or `python3 -c`.
+- Test a condition with `afdata test` and require one with `afdata assert`, each
+  with `contains`, `has-line`, `has` or `equals`. Exit 1 is no and 2 is "could not
+  be judged", so negate with `--not`, never `!`. Never pipe into `grep -q`.
+- After writing or changing a Bash script, run `afdata shell check SCRIPT` and
+  correct what it reports. It finds array expansions that end the script on the
+  Bash 3.2 of macOS, which no run on a newer Bash shows.
 - When a script parses arguments, emits logs or results, or runs child
   processes, use the Bash kit instead of hand-written option parsing or ad hoc
   JSON.

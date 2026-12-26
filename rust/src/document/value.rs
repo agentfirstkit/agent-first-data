@@ -540,7 +540,7 @@ impl Value {
 
 fn decimal_value(text: &str) -> Option<(bool, String, i128)> {
     let negative = text.starts_with('-');
-    let text = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let text = text.trim_prefix(['-', '+']);
     let (mantissa, exponent) = match text.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i128>().ok()?),
         None => (text, 0),

@@ -154,8 +154,9 @@ check_doc_afdata_substitutions() {
 # iteration. Columns lose their alignment without any error. Use afdata_into
 # (a Bash array) or redirect the output to a file and read that.
 check_doc_afdata_here_string_loops() {
-  local file var vars hits="" found
-  while IFS= read -r file; do
+  local file files var vars hits="" found
+  afdata_lines files find "$ROOTPATH/docs" "$ROOTPATH/skills" -name '*.md'
+  for file in ${files[@]+"${files[@]}"}; do
     vars="$(grep -E '^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*="\$\(.*afdata[[:space:]].*\<(values|keys|paths)\>' "$file" \
       | sed -E 's/^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=.*/\1/' | sort -u || true)"
     while IFS= read -r var; do
@@ -163,7 +164,7 @@ check_doc_afdata_here_string_loops() {
       found="$(grep -nE "<<<[[:space:]]*\"\\$\{?${var}\}?\"" "$file" || true)"
       [ -z "$found" ] || hits="${hits}${file}: \$${var}"$'\n'"${found}"$'\n'
     done <<<"$vars"
-  done < <(find "$ROOTPATH/docs" "$ROOTPATH/skills" -name '*.md')
+  done
   if [ -n "$hits" ]; then
     afdata_error doc_afdata_here_string "Markdown feeds a loop from an afdata values/keys/paths variable with <<<" \
       "use afdata_into or a file" --field matches --text="$hits" || return 1
@@ -180,7 +181,7 @@ lint_other_platforms() {
   installed="$(rustup target list --installed)"
   for target in x86_64-unknown-linux-musl x86_64-pc-windows-msvc aarch64-apple-darwin; do
     [ "$target" != "$host" ] || continue
-    if ! grep -qxF "$target" <<<"$installed"; then
+    if afdata_test has-line - --not --text="$target" <<<"$installed"; then
       afdata_error rust_target_missing "a platform this crate ships for cannot be checked here" \
         "run \`rustup target add $target\`" --field target --text="$target" || return 1
     fi
@@ -208,10 +209,11 @@ run_static() {
   # so a plain `bash -n` certifies a file the shebang's interpreter refuses.
   # (On Linux /bin/bash is normally 5.x too; there the check is no weaker than
   # it was, and the macOS side is where the claim actually gets tested.)
-  local script
-  while IFS= read -r script; do
+  local script scripts
+  afdata_lines scripts bash_sources
+  for script in ${scripts[@]+"${scripts[@]}"}; do
     "${OLDEST_BASH:-/bin/bash}" -n "$script"
-  done < <(bash_sources)
+  done
   run_shellcheck
   check_doc_afdata_substitutions
   check_doc_afdata_here_string_loops
@@ -300,7 +302,7 @@ run_package() {
     skills/agent-first-data/references/cli-help-v3.schema.json \
     skills/agent-first-data/references/cli-spec-v2.schema.json
   do
-    if ! grep -qx "$asset" <<<"$rust_package_list"; then
+    if afdata_test has-line - --not --text="$asset" <<<"$rust_package_list"; then
       afdata_error package_asset_missing "the Rust package lacks an offline asset" \
         --field asset --text="$asset" || exit 1
     fi
@@ -327,13 +329,14 @@ run_package() {
   # the installer silently dropping bundled assets, and against a new reference
   # file drifting out of the CLI's declared asset list.
   "$afdata_bin" skill install --skills-dir "$rust_smoke/skills" --force >/dev/null
-  while IFS= read -r src_file; do
+  afdata_lines skill_files find "$ROOTPATH/skills/agent-first-data" -type f
+  for src_file in ${skill_files[@]+"${skill_files[@]}"}; do
     rel="${src_file#"$ROOTPATH/skills/agent-first-data/"}"
     if [ ! -f "$rust_smoke/skills/agent-first-data/$rel" ]; then
       afdata_error skill_asset_missing "skill install did not bundle a file" \
         --field path --text="$rel" || exit 1
     fi
-  done < <(find "$ROOTPATH/skills/agent-first-data" -type f)
+  done
   mkdir -p "$rust_smoke/lib/src"
   # Cargo reads this path natively; on Windows it must be a real drive path, not
   # the MSYS /d/a/... form (which Cargo resolves against C:\ and fails to find).

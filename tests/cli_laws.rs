@@ -351,11 +351,15 @@ fn after_unset_the_path_is_absent() {
         let path = agent_first_data::document::join_path(&[name]);
         std::fs::write(dir.path().join("d.json"), json(&Value::Object(map))).unwrap();
 
-        let has = |dir| run(&["has", "d.json", &path], b"", dir).stdout;
-        assert_eq!(has(dir.path()), b"true", "seed {seed}");
+        let has = |dir| {
+            run(&["test", "has", "d.json", &path], b"", dir)
+                .status
+                .code()
+        };
+        assert_eq!(has(dir.path()), Some(0), "seed {seed}");
         let output = run(&["unset", "d.json", &path], b"", dir.path());
         assert!(output.status.success(), "seed {seed}: {output:?}");
-        assert_eq!(has(dir.path()), b"false", "seed {seed}");
+        assert_eq!(has(dir.path()), Some(1), "seed {seed}");
         let after = std::fs::read(dir.path().join("d.json")).unwrap();
         let again = run(&["unset", "d.json", &path], b"", dir.path());
         assert!(String::from_utf8_lossy(&again.stdout).contains("\"changed\":false"));
@@ -450,10 +454,13 @@ fn raw_reads_and_diagnostics_never_leak_a_planted_secret() {
             ])
             .clone();
         let command = *random.pick(&[
-            "get", "read", "value", "values", "has", "type", "count", "keys", "paths", "each",
+            "get", "read", "value", "values", "has", "equals", "type", "count", "keys", "paths",
+            "each",
         ]);
         let mut argv = match command {
             "each" => vec!["values", "-", "", "--each", &path],
+            "has" => vec!["assert", "has", "-", &path, "--not"],
+            "equals" => vec!["assert", "equals", "-", &path, "--json", "null"],
             _ => vec![command, "-", &path],
         };
         argv.extend(["--secret-name", "pin"]);

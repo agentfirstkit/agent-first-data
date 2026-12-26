@@ -21,7 +21,7 @@ pub(super) fn resolve_targets(
             .into_iter()
             .map(|dir| SkillTarget::new(spec, dir, Some(*scope)))
             .collect(),
-        SkillLocation::Directory(dir) if dir.as_os_str().is_empty() => {
+        SkillLocation::Directory(dir) if dir.is_empty() => {
             return Err(SkillError::new(
                 SkillErrorKind::Usage,
                 "the skills directory must not be empty".to_string(),

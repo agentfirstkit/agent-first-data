@@ -317,7 +317,8 @@ CLI prints.
 The `text` module finds and replaces literal text. `TextFile::open` reads a
 UTF-8 file, `replace(old, new, count)` changes it in memory only when the text
 occurs exactly `count` times, and `save()` writes it atomically and says whether
-anything changed. Content with paths belongs to `DocumentFile`. Neither module
+anything changed. `find` locates text anywhere in a string, `find_lines` only
+where it is a whole line. Content with paths belongs to `DocumentFile`. Neither module
 exists in the other SDKs; they call the `afdata` CLI.
 
 ## Path Segments

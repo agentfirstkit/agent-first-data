@@ -132,7 +132,6 @@ fn oversized_document_reads_are_rejected_without_echoing_contents() {
         vec!["read", config_path.as_str()],
         vec!["value", config_path.as_str(), "/plain_value"],
         vec!["values", config_path.as_str(), "/plain_value"],
-        vec!["has", config_path.as_str(), "/plain_value"],
         vec!["type", config_path.as_str()],
         vec!["count", config_path.as_str()],
         vec!["paths", config_path.as_str()],
@@ -667,8 +666,8 @@ fn test_paths_never_emits_an_address_it_cannot_read() {
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(!text.is_empty());
         for path in text.lines() {
-            let read = run(&["has", &file, path]);
-            assert_eq!(read.stdout, b"true", "{path:?}");
+            let read = run(&["test", "has", &file, path]);
+            assert!(read.status.success(), "{path:?}: {read:?}");
         }
     }
     assert_eq!(run(&["value", &file, "/"]).stdout, b"1");
@@ -2822,7 +2821,7 @@ fn json_lines_is_a_document_whose_children_are_its_records() {
         (&["paths", &file], "/0\n/1\n"),
         (&["value", &file, "/0/data/id"], "7"),
         (&["values", &file, "/kind", "--each", ""], "data\nresult\n"),
-        (&["has", &file, "/2"], "false"),
+        (&["test", "has", &file, "/2", "--not"], ""),
         (&["read", &file, "/0/data"], "{\"id\":7}\n"),
         (&["count", &write_temp(&dir, "empty.ndjson", "")], "0"),
     ] {
@@ -3769,7 +3768,7 @@ fn enumeration_rejects_names_that_would_split_or_truncate_output_records() {
 #[test]
 fn enumeration_cannot_expose_keys_inside_a_secret_subtree() {
     let source = br#"{"vault_secret":{"credential_key_canary":{"nested_key_canary":1}}}"#;
-    for command in ["keys", "paths", "has", "type", "count"] {
+    for command in ["keys", "paths", "type", "count"] {
         // A present name and an absent one are refused alike.
         let mut messages = Vec::new();
         for name in ["credential_key_canary", "absent"] {
@@ -4306,52 +4305,6 @@ fn json_reads_toml_and_yaml_subtrees() {
 }
 
 #[test]
-fn has_answers_in_stdout_with_exit_zero() {
-    const DOC: &[u8] = br#"{"s":"v","o":{"k":1},"e":{},"z":null,"a":[10]}"#;
-    for (key, expected) in [
-        ("", "true"),
-        ("/s", "true"),
-        ("/o", "true"),
-        ("/o/k", "true"),
-        ("/e", "true"),
-        ("/z", "true"),
-        ("/a/0", "true"),
-        ("/missing", "false"),
-        ("/missing/child", "false"),
-        ("/a/5", "false"),
-    ] {
-        let output = run_with_stdin(&["has", "-", key], DOC);
-        assert_eq!(output.status.code(), Some(0), "{key}: {output:?}");
-        assert_eq!(output.stdout, expected.as_bytes(), "{key}");
-        assert!(output.stderr.is_empty(), "{key}");
-    }
-    // Passing through null or a scalar is structural, not an absence.
-    for key in ["/s/child", "/z/child"] {
-        let output = run_with_stdin(&["has", "-", key], DOC);
-        assert_eq!(output.status.code(), Some(1), "{key}: {output:?}");
-        assert!(output.stdout.is_empty(), "{key}");
-        assert_eq!(error_code(&output), "document_type_mismatch", "{key}");
-    }
-}
-
-#[test]
-fn has_errors_only_when_the_document_is_unreadable() {
-    let temp_dir = TempDir::new().unwrap();
-    let absent = temp_dir.path().join("absent.json");
-    let output = run(&["has", absent.to_str().unwrap(), "/a"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-
-    let output = run_with_stdin(&["has", "-", "/a"], b"{broken");
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert_eq!(
-        json_stderr(&output)["error"]["code"],
-        "document_parse_failed"
-    );
-}
-
-#[test]
 fn count_prints_direct_children_without_a_trailing_newline() {
     const DOC: &[u8] = br#"{"arr":[1,[2,3],{"k":1}],"obj":{"a":{"x":1,"y":2},"b":1},"ea":[],"eo":{},"s":"v","z":null,"list":[{"id":"p"},{"id":"q"}]}"#;
     for (key, expected) in [
@@ -4631,8 +4584,8 @@ fn null_at_a_container_position_follows_missing_ok() {
         let output = run(&["count", file, "/label", "--missing-ok"]);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert_eq!(error_code(&output), "document_not_container");
-        let output = run(&["has", file, "/items"]);
-        assert_eq!(output.stdout, b"true");
+        let output = run(&["test", "has", file, "/items"]);
+        assert!(output.status.success(), "{output:?}");
     }
 }
 
@@ -5461,7 +5414,6 @@ fn max_input_bytes_sets_the_document_read_budget() {
         vec!["read", config_path.as_str()],
         vec!["value", config_path.as_str(), "/plain_value"],
         vec!["values", config_path.as_str(), "/plain_value"],
-        vec!["has", config_path.as_str(), "/plain_value"],
         vec!["type", config_path.as_str()],
         vec!["count", config_path.as_str()],
         vec!["paths", config_path.as_str()],
@@ -6369,8 +6321,8 @@ fn test_read_commands_can_address_a_keyed_list_by_identity() {
         &br#"{"identities":[{"other":1}]}"#[..],
         br#"{"identities":[{"identity":3.5}]}"#,
     ] {
-        let output = read(&["has", "-", "/identities/me"], broken);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let output = read(&["test", "has", "-", "/identities/me"], broken);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(output.stdout.is_empty());
         assert_eq!(error_code(&output), "document_identity_invalid");
     }
@@ -6861,8 +6813,9 @@ fn construction_and_read_verbs_reject_output_options() {
         &["array", "--output-to", "stderr"][..],
         &["read", "-", "--output", "yaml"][..],
         &["read", "-", "--output-to", "stdout"][..],
-        &["has", "-", "/a", "--output", "yaml"][..],
-        &["has", "-", "/a", "--output-to", "stdout"][..],
+        &["test", "has", "-", "/a", "--output", "yaml"][..],
+        &["assert", "has", "-", "/a", "--output-to", "stdout"][..],
+        &["assert", "has", "-", "/a", "--stderr-file", "x"][..],
         &["count", "-", "/a", "--output", "yaml"][..],
         &["count", "-", "/a", "--output-to", "stdout"][..],
     ] {
@@ -7132,7 +7085,6 @@ fn a_fallback_never_covers_a_path_through_a_scalar_or_null() {
         ],
         &["values", "-", "/x", "--each", "/b/x", "--missing-ok"],
         &["read", "-", "/s/version", "--default-json", "[]"],
-        &["has", "-", "/b/version"],
         &["keys", "-", "/z/version", "--missing-ok"],
         &["count", "-", "/s/version", "--missing-ok"],
     ] {

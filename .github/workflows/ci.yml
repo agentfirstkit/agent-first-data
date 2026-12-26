@@ -71,6 +71,16 @@ jobs:
         shell: bash
         run: ./scripts/install-shellcheck.sh --install
 
+      # The runner's Bash is current and the one macOS ships is Apple's, so
+      # neither shows how the kit behaves on the Bash 3.2 that GNU released.
+      # The checks below run the kit's tests a second time on OLDEST_BASH.
+      - name: Build GNU Bash 3.2
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          oldest="$(./scripts/install-gnu-bash32.sh)"
+          echo "OLDEST_BASH=$oldest" >> "$GITHUB_ENV"
+
       - name: Fixed project checks
         shell: bash
         run: ./scripts/test.sh all

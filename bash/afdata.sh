@@ -12,7 +12,7 @@ fi
 _AFDATA_SH_LOADED=1
 # Public API marker read by callers that pin a supported helper surface.
 # shellcheck disable=SC2034
-AFDATA_BASH_API_VERSION=5
+AFDATA_BASH_API_VERSION=6
 
 # A place in the caller's event stream is for the one script that afdata_call
 # starts. The environment would hand it to every descendant, and a script whose
@@ -43,6 +43,7 @@ _AFDATA_ARGS_POSITIONAL_VARS=()
 _AFDATA_ARGS_POSITIONAL_NAMES=()
 _AFDATA_ARGS_POSITIONAL_DESCRIPTIONS=()
 _AFDATA_ARGS_POSITIONAL_MODES=()
+_AFDATA_ARGS_POSITIONAL_TYPES=()
 _AFDATA_ARGS_REST_NAME=""
 _AFDATA_ARGS_REST_DESCRIPTION=""
 _AFDATA_ARGS_REST_REQUIRED=false
@@ -53,17 +54,33 @@ AFDATA_ARGS_REST=()
 AFDATA_ARGS_ACTION=""
 AFDATA_ARGS_ORDER=()
 
+# Run the afdata CLI and return its status.
+#
+# `command` keeps a function named afdata out of the way. In Bash 3.2 it also
+# forgets that its caller tests the status: under errexit, a command that fails
+# behind it ends the script even inside `if` and before `||`. So errexit is off
+# while it runs, and the returned status is what the caller's errexit judges.
 afdata_cli() {
+  local _afdata_internal_status=0 _afdata_internal_errexit=false
+  case "$-" in *e*) _afdata_internal_errexit=true ;; esac
+  set +e
+  _afdata_cli_run "$@" || _afdata_internal_status=$?
+  if [ "$_afdata_internal_errexit" = true ]; then set -e; fi
+  return "$_afdata_internal_status"
+}
+
+_afdata_cli_run() {
   local afdata_bin="${AFDATA_BIN:-afdata}"
   # MSYS cannot distinguish a JSON Pointer from an absolute file name.
-  # With FILE first, only that operand needs translation. `text` is the same:
-  # the text itself may begin with `/`. Keep other native commands (including
+  # With FILE first, only that operand needs translation. `text`, `test` and
+  # `assert` have it after their own verb, and what they look for may begin
+  # with `/` as well. Keep other native commands (including
   # `file`, whose operands are all paths) on their normal argument conversion.
   # Git Bash calls itself either name, depending on its version.
   case "$OSTYPE" in
     msys*|cygwin*)
       case "${1:-}" in
-        add|count|edit|get|has|keys|paths|read|set|type|unset|value|values)
+        add|count|edit|get|keys|paths|read|set|type|unset|value|values)
           local verb="$1" file="${2:-}"
           case "$file" in
             /*) file="$(cygpath -m -- "$file")" || return ;;
@@ -74,14 +91,14 @@ afdata_cli() {
             return
           fi
           ;;
-        text)
+        text|test|assert)
           if [ "$#" -ge 3 ]; then
-            local text_verb="$2" text_file="$3"
-            case "$text_file" in
-              /*) text_file="$(cygpath -m -- "$text_file")" || return ;;
+            local group="$1" group_verb="$2" group_file="$3"
+            case "$group_file" in
+              /*) group_file="$(cygpath -m -- "$group_file")" || return ;;
             esac
             shift 3
-            MSYS2_ARG_CONV_EXCL='*' command "$afdata_bin" text "$text_verb" "$text_file" "$@"
+            MSYS2_ARG_CONV_EXCL='*' command "$afdata_bin" "$group" "$group_verb" "$group_file" "$@"
             return
           fi
           ;;
@@ -101,7 +118,7 @@ afdata_cli() {
           done
           # A lone `*` already excludes everything, and means so only alone.
           [ "$kept" = '*' ] || kept="${kept:+$kept;}--foreign-at="
-          MSYS2_ARG_CONV_EXCL="$kept" command "$afdata_bin" "${joined[@]}" "$@"
+          MSYS2_ARG_CONV_EXCL="$kept" command "$afdata_bin" ${joined[@]+"${joined[@]}"} "$@"
           return
           ;;
       esac
@@ -306,9 +323,9 @@ _afdata_value_event() {
     return 2
   fi
   if [ "$child" = true ]; then
-    _afdata_emit log --field result "${value[@]}" ${options[@]+"${options[@]}"} -- info "child result"
+    _afdata_emit log --field result ${value[@]+"${value[@]}"} ${options[@]+"${options[@]}"} -- info "child result"
   else
-    _afdata_emit "$kind" "${value[@]}" ${options[@]+"${options[@]}"}
+    _afdata_emit "$kind" ${value[@]+"${value[@]}"} ${options[@]+"${options[@]}"}
   fi
 }
 
@@ -424,26 +441,159 @@ afdata_into() {
   return "$_afdata_internal_status"
 }
 
+# Read a command's output into a Bash array, one element per line, or with -0
+# one per NUL-terminated record: afdata_lines [-0] ARRAY_NAME COMMAND [ARG ...]
+#
+#     afdata_lines -0 scripts git ls-files -z -- '*.sh'
+#     for script in ${scripts[@]+"${scripts[@]}"}; do ...; done
+#
+# No output is no elements, so ${#scripts[@]} is a count. The last line needs no
+# newline, and a carriage return stays part of its line. When COMMAND fails the
+# array is left empty and its status is returned, which `< <(COMMAND)` would
+# have lost. Use it as a plain command, never inside `$(...)` or a pipeline.
+#
+# COMMAND runs in a subshell, as under afdata_try: the assignments of a shell
+# function do not reach the caller, and it stops at its first failure under
+# `set -e` unless this call is itself tested (`||`, `if`). Its stderr is
+# untouched. For fields of a document use afdata_into.
+afdata_lines() {
+  local _afdata_internal_delimiter=$'\n'
+  if [ "${1:-}" = "-0" ]; then
+    _afdata_internal_delimiter=""
+    shift
+  fi
+  if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+    _afdata_function_error \
+      "afdata_lines requires ARRAY_NAME and a command" \
+      "usage: afdata_lines [-0] <ARRAY_NAME> COMMAND [ARG ...]"
+    return 2
+  fi
+  if ! _afdata_args_valid_var "$1"; then
+    _afdata_function_error \
+      "afdata_lines requires a non-reserved shell variable name" \
+      "usage: afdata_lines [-0] <ARRAY_NAME> COMMAND [ARG ...]"
+    return 2
+  fi
+  local _afdata_internal_array="$1"
+  local _afdata_internal_tmp _afdata_internal_status _afdata_internal_item
+  local _afdata_internal_errexit _afdata_internal_err_trap
+  shift
+  eval "$_afdata_internal_array=()"
+  _afdata_internal_tmp="$(mktemp "${TMPDIR:-/tmp}/afdata-lines.XXXXXX")" || return
+  _afdata_errexit_suspend
+  (_afdata_errexit_resume; "$@") > "$_afdata_internal_tmp"
+  _afdata_internal_status=$?
+  _afdata_errexit_resume
+  if [ "$_afdata_internal_status" -eq 0 ]; then
+    while IFS= read -r -d "$_afdata_internal_delimiter" _afdata_internal_item \
+      || [ -n "$_afdata_internal_item" ]; do
+      eval "$_afdata_internal_array+=(\"\$_afdata_internal_item\")"
+    done < "$_afdata_internal_tmp"
+  fi
+  rm -f -- "$_afdata_internal_tmp"
+  return "$_afdata_internal_status"
+}
+
+# Ask a question of a text or a document, for `if` and `while`:
+# afdata_test VERB FILE [ARG ...], with the verbs and arguments of `afdata test`.
+#
+#     if afdata_test has "$config" /server/port; then ...
+#     if afdata_test contains - --not --text="$name" <<<"$listing"; then ...
+#
+# Returns 0 for yes and 1 for no. Bash would take every other status for a no as
+# well, so a question that could not be judged - a missing file, a malformed
+# document, no afdata to ask - ends the shell with that status instead, and its
+# error is already on stderr. (Without an afdata there is only Bash's own message:
+# nothing could write an event.) `!` and --not negate alike. Call it in
+# the script's own shell: on the right of a pipe, or inside `(...)` or `$(...)`,
+# only that subshell would end.
+afdata_test() {
+  local _afdata_internal_status=0
+  _afdata_predicate test "$@" || _afdata_internal_status=$?
+  [ "$_afdata_internal_status" -le 1 ] || exit "$_afdata_internal_status"
+  return "$_afdata_internal_status"
+}
+
+# Ask any program that answers as afdata test does, 0 for yes, 1 for no and more
+# for neither, such as grep, cmp, diff and `git diff --quiet`:
+# afdata_ask COMMAND [ARG ...].
+#
+#     if afdata_ask grep -Eq "$pattern" "$file"; then ...
+#     if ! afdata_ask git diff --cached --quiet; then ...
+#
+# Returns 0 or 1. On any other status, such as that of grep for a file that is
+# not there, the shell ends with it and a child_process_failed error. So `!` is safe
+# here, and is the only way to negate a program without a --not. Call it as
+# afdata_test is called, and not with a shell function, in which Bash would
+# ignore `set -e`.
+afdata_ask() {
+  if [ "$#" -eq 0 ]; then
+    _afdata_function_error \
+      "afdata_ask requires a command" \
+      "usage: afdata_ask COMMAND [ARG ...]"
+    exit 2
+  fi
+  local _afdata_internal_status=0
+  "$@" || _afdata_internal_status=$?
+  if [ "$_afdata_internal_status" -gt 1 ]; then
+    afdata_error child_process_failed \
+      "${1##*/} gave no answer: exit code $_afdata_internal_status" \
+      "only 0 is a yes and only 1 a no; inspect the child output above" \
+      --field command_name --text="${1##*/}" \
+      --field exit_code --json="$_afdata_internal_status" || :
+    exit "$_afdata_internal_status"
+  fi
+  return "$_afdata_internal_status"
+}
+
+# Require what afdata_test asks: afdata_assert VERB FILE [ARG ...]. Unless it
+# holds, the shell ends with the status of `afdata assert`, which has reported
+# why. That works where `set -e` does not: in a function called by `if`, `&&` or
+# `||`, Bash ignores a failing command, and this one still ends the script.
+afdata_assert() {
+  local _afdata_internal_status=0
+  _afdata_predicate assert "$@" || _afdata_internal_status=$?
+  [ "$_afdata_internal_status" -eq 0 ] || exit "$_afdata_internal_status"
+}
+
+_afdata_predicate() {
+  local role="$1"
+  shift
+  if [ "$#" -lt 2 ]; then
+    _afdata_function_error \
+      "afdata_$role requires VERB and FILE" \
+      "usage: afdata_$role <contains|has-line|has|equals> <FILE> [ARG ...]"
+    return 2
+  fi
+  afdata_cli "$role" "$@"
+}
+
 # Create a temporary file (or directory with -d) under $TMPDIR, store its path
 # in the variable named VAR, and remove it when the shell exits.
 #
-# The path goes through `file guard --under-tmp` before anything trusts it: a $TMPDIR
-# that resolves outside the platform temp area is reported as
-# `tmpdir_outside_platform_temp` (and the file just created is deleted), so the
-# later cleanup can never be the first place that discovers it.
+# $TMPDIR may be any directory, such as one on the volume a finished file is
+# renamed into. The path goes through `file guard --under $TMPDIR` before anything
+# trusts it, and the cleanup holds it to that same directory, so the cleanup can
+# never be the first place that discovers a refusal.
 #
 # Cleanup is chained onto any EXIT trap the caller already set: the existing
 # command runs first, then the registered paths are removed. A caller that
 # replaces the EXIT trap afterwards drops the cleanup; the next afdata_mktemp
-# call re-attaches it. Call this in the main shell, never inside `$(...)`,
-# where neither VAR nor the trap would survive.
+# call re-attaches it.
+#
+# Every shell removes what it created and nothing else: a subshell `(...)` has
+# paths of its own, removed when it ends, and leaves its caller's alone. Do not
+# call this inside `$(...)`, whose end removes the path it would hand over.
+# Bash 3.2 may leave a subshell's paths behind: it runs no EXIT trap for a
+# function in the background or in a pipe, and see _afdata_attach_tmp_trap.
 _AFDATA_TMP_PATHS=()
+_AFDATA_TMP_LEVEL="$BASH_SUBSHELL"
 
 _afdata_cleanup_tmp() {
   local _afdata_internal_path
   # `${arr[@]+...}` keeps an empty array valid under `set -u` on Bash 3.2.
   for _afdata_internal_path in ${_AFDATA_TMP_PATHS[@]+"${_AFDATA_TMP_PATHS[@]}"}; do
-    afdata_cli file remove --under-tmp -- "$_afdata_internal_path" >/dev/null 2>&1 || :
+    afdata_cli file remove --under="${_afdata_internal_path%/*}" -- "$_afdata_internal_path" >/dev/null 2>&1 || :
   done
   _AFDATA_TMP_PATHS=()
 }
@@ -468,40 +618,62 @@ afdata_mktemp() {
   fi
   local _afdata_internal_var="$1" _afdata_internal_path
   local _afdata_internal_refusal _afdata_internal_status=0
+  local _afdata_internal_root="${TMPDIR:-/tmp}"
+  # A relative path would name something else once the script changes directory.
+  case "$_afdata_internal_root" in
+    /* | [A-Za-z]:[/\\]*) ;;
+    *) _afdata_internal_root="$PWD/$_afdata_internal_root" ;;
+  esac
   if [ "$_afdata_internal_dir" = true ]; then
-    _afdata_internal_path="$(mktemp -d "${TMPDIR:-/tmp}/afdata.XXXXXX")" || return
+    _afdata_internal_path="$(mktemp -d "$_afdata_internal_root/afdata.XXXXXX")" || return
   else
-    _afdata_internal_path="$(mktemp "${TMPDIR:-/tmp}/afdata.XXXXXX")" || return
+    _afdata_internal_path="$(mktemp "$_afdata_internal_root/afdata.XXXXXX")" || return
   fi
   _afdata_internal_refusal="$(
-    afdata_cli file guard --under-tmp -- "$_afdata_internal_path" 2>&1 >/dev/null
+    afdata_cli file guard --under="${_afdata_internal_path%/*}" -- "$_afdata_internal_path" 2>&1 >/dev/null
   )" || _afdata_internal_status=$?
   if [ "$_afdata_internal_status" -ne 0 ]; then
     # mktemp created it a moment ago, so deleting it directly is not the
     # removal of an unchecked path that `file remove` exists to prevent.
     rm -rf -- "$_afdata_internal_path"
-    case "$_afdata_internal_refusal" in
-      *'"guard_outside_containment"'*)
-        afdata_error tmpdir_outside_platform_temp \
-          "\$TMPDIR resolves outside the platform temp area that --under-tmp accepts" \
-          "unset TMPDIR, or point it back inside the system temp area" || :
-        return 1
-        ;;
-    esac
-    # Anything else, such as no afdata to ask, speaks for itself.
     printf '%s\n' "$_afdata_internal_refusal" >&2
     return "$_afdata_internal_status"
   fi
-  _AFDATA_TMP_PATHS+=("$_afdata_internal_path")
-  _afdata_attach_tmp_trap
+  if [ "$BASH_SUBSHELL" != "$_AFDATA_TMP_LEVEL" ]; then
+    _AFDATA_TMP_PATHS=()
+    _AFDATA_TMP_LEVEL="$BASH_SUBSHELL"
+    _AFDATA_TMP_PATHS+=("$_afdata_internal_path")
+    _afdata_attach_tmp_trap inherited
+  else
+    _AFDATA_TMP_PATHS+=("$_afdata_internal_path")
+    _afdata_attach_tmp_trap
+  fi
   printf -v "$_afdata_internal_var" '%s' "$_afdata_internal_path"
 }
 
 # Make sure the current EXIT trap runs _afdata_cleanup_tmp, keeping whatever
-# command the caller already installed.
+# command the caller already installed. With `inherited`, this is the first path
+# of a subshell, where `trap -p` can print the trap of the shell that forked it.
+# That one is not armed here, and arming it would delete what its owner still
+# uses.
 _afdata_attach_tmp_trap() {
   local _afdata_internal_current
-  _afdata_internal_current="$(trap -p EXIT)"
+  if [ "${1:-}" = inherited ]; then
+    # Bash 4+ stops printing it at the first attempt to set any trap, even one
+    # refused for its signal name.
+    trap - _AFDATA_NO_SUCH_SIGNAL 2>/dev/null || :
+    _afdata_internal_current="$(trap -p EXIT)"
+    case "$_afdata_internal_current" in
+      *_afdata_cleanup_tmp*) _afdata_internal_current="" ;;
+      ?*)
+        # Bash 3.2 does not say whose this is. A file left behind is better than
+        # running the cleanup of another shell.
+        [ "${BASH_VERSINFO[0]}" -ge 4 ] || return 0
+        ;;
+    esac
+  else
+    _afdata_internal_current="$(trap -p EXIT)"
+  fi
   case "$_afdata_internal_current" in
     *_afdata_cleanup_tmp*) return 0 ;;
   esac
@@ -975,6 +1147,7 @@ afdata_args_begin() {
   _AFDATA_ARGS_POSITIONAL_NAMES=()
   _AFDATA_ARGS_POSITIONAL_DESCRIPTIONS=()
   _AFDATA_ARGS_POSITIONAL_MODES=()
+  _AFDATA_ARGS_POSITIONAL_TYPES=()
   _AFDATA_ARGS_REST_NAME=""
   _AFDATA_ARGS_REST_DESCRIPTION=""
   _AFDATA_ARGS_REST_REQUIRED=false
@@ -1091,8 +1264,10 @@ afdata_args_option() {
   _afdata_args_single afdata_args_option string "$@"
 }
 
-# As afdata_args_option, for a value that is a whole number, or any number. A
-# name that declares a number, such as --timeout-ms, needs one of these.
+# A value that is a whole number, or any number: an option as afdata_args_option
+# declares it, or, when a NAME stands in place of the --flag, a positional as
+# afdata_args_positional does. A name that declares a number, such as
+# --timeout-ms, needs one of these.
 afdata_args_integer() {
   _afdata_args_single afdata_args_integer integer "$@"
 }
@@ -1105,6 +1280,11 @@ afdata_args_number() {
 _afdata_args_single() {
   local _afdata_internal_function="$1" _afdata_internal_type="$2"
   shift 2
+  if [ "$_afdata_internal_type" != string ] && _afdata_args_names_positional "$@"; then
+    _afdata_args_declare_positional "$_afdata_internal_function" \
+      "{\"kind\":\"$_afdata_internal_type\"}" "$@"
+    return
+  fi
   if [ "$#" -lt 4 ] || [ "$#" -gt 5 ]; then
     _afdata_function_error \
       "$_afdata_internal_function requires VARIABLE, FLAG, VALUE_NAME, DESCRIPTION, and an optional DEFAULT" \
@@ -1118,6 +1298,12 @@ _afdata_args_single() {
   fi
   _afdata_args_declare_option "$_afdata_internal_type" single "$1" "$2" "$3" "$4" "${5-}" "" || return
   printf -v "$1" '%s' "${5-}"
+}
+
+# Whether a typed declaration, VARIABLE and what follows, is of a positional:
+# what stands in the place of the flag is a name.
+_afdata_args_names_positional() {
+  case "${2-}" in "" | -*) return 1 ;; esac
 }
 
 # Whether TEXT, written bare into the registry, is a JSON value of TYPE.
@@ -1171,9 +1357,22 @@ afdata_args_source() {
   printf -v "$1" '%s' ""
 }
 
-# An option whose value is one of a closed set. An empty DEFAULT means none.
+# A value that is one of a closed set. For an option an empty DEFAULT means none.
+# With a NAME in place of the --flag it is a positional, which has no VALUE_NAME,
+# and required|optional stands where the DEFAULT does.
 afdata_args_enum() {
-  if [ "$#" -lt 6 ]; then
+  local _afdata_internal_positional=false
+  if _afdata_args_names_positional "$@"; then
+    _afdata_internal_positional=true
+    if [ "$#" -lt 5 ]; then
+      _afdata_function_error \
+        "afdata_args_enum requires VARIABLE, NAME, DESCRIPTION, required|optional, and the values" \
+        "usage: afdata_args_enum <VARIABLE> <NAME> <DESCRIPTION> <required|optional> <VALUE>..."
+      return 2
+    fi
+    # The checks below find the values after the DEFAULT of an option.
+    set -- "$1" "$2" "$4" "$3" "" "${@:5}"
+  elif [ "$#" -lt 6 ]; then
     _afdata_function_error \
       "afdata_args_enum requires VARIABLE, FLAG, VALUE_NAME, DESCRIPTION, DEFAULT, and the values" \
       "usage: afdata_args_enum <VARIABLE> <--long-flag> <VALUE_NAME> <DESCRIPTION> <DEFAULT> <VALUE>..."
@@ -1195,6 +1394,11 @@ afdata_args_enum() {
     _afdata_function_error "the default of '$2' is not one of its values" \
       "pass one of the values, or an empty DEFAULT for none"
     return 2
+  fi
+  if [ "$_afdata_internal_positional" = true ]; then
+    _afdata_args_declare_positional afdata_args_enum \
+      "{\"kind\":\"enum\",\"values\":[$_afdata_internal_choices]}" "$1" "$2" "$4" "$3"
+    return
   fi
   _afdata_args_declare_option enum single "$1" "$2" "$3" "$4" "$5" "$_afdata_internal_choices" || return
   printf -v "$1" '%s' "$5"
@@ -1316,7 +1520,8 @@ afdata_args_nonempty() {
       fi
     done
     for ((_afdata_internal_index = 0; _afdata_internal_index < ${#_AFDATA_ARGS_POSITIONAL_VARS[@]}; _afdata_internal_index++)); do
-      if [ "${_AFDATA_ARGS_POSITIONAL_VARS[_afdata_internal_index]}" = "$_afdata_internal_variable" ]; then
+      if [ "${_AFDATA_ARGS_POSITIONAL_VARS[_afdata_internal_index]}" = "$_afdata_internal_variable" ] \
+        && [ -z "${_AFDATA_ARGS_POSITIONAL_TYPES[_afdata_internal_index]}" ]; then
         _afdata_internal_found=true
       fi
     done
@@ -1368,13 +1573,21 @@ afdata_args_flag() {
 }
 
 afdata_args_positional() {
+  _afdata_args_declare_positional afdata_args_positional "" "$@"
+}
+
+# FUNCTION TYPE, then the arguments that declare a positional. TYPE is its
+# registry type as JSON, or empty for text.
+_afdata_args_declare_positional() {
+  local _afdata_internal_function="$1" _afdata_internal_type="$2"
+  shift 2
   if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
     _afdata_function_error \
-      "afdata_args_positional requires VARIABLE, NAME, DESCRIPTION, and optional|required" \
-      "usage: afdata_args_positional <VARIABLE> <NAME> <DESCRIPTION> [required|optional]"
+      "$_afdata_internal_function requires VARIABLE, NAME, DESCRIPTION, and optional|required for a positional" \
+      "usage: $_afdata_internal_function <VARIABLE> <NAME> <DESCRIPTION> [required|optional]"
     return 2
   fi
-  _afdata_args_declaring afdata_args_positional || return
+  _afdata_args_declaring "$_afdata_internal_function" || return
   if ! _afdata_args_valid_var "$1"; then
     _afdata_function_error "invalid or reserved Bash variable name '$1'" \
       "use snake_case without the _afdata_, _AFDATA_, or AFDATA_ prefix"
@@ -1406,6 +1619,7 @@ afdata_args_positional() {
   _AFDATA_ARGS_POSITIONAL_NAMES[_afdata_internal_index]="$2"
   _AFDATA_ARGS_POSITIONAL_DESCRIPTIONS[_afdata_internal_index]="$3"
   _AFDATA_ARGS_POSITIONAL_MODES[_afdata_internal_index]="$_afdata_internal_mode"
+  _AFDATA_ARGS_POSITIONAL_TYPES[_afdata_internal_index]="$_afdata_internal_type"
   printf -v "$1" '%s' ""
 }
 
@@ -1516,9 +1730,13 @@ _afdata_args_build_spec() {
   local _afdata_internal_positionals="${#_AFDATA_ARGS_POSITIONAL_VARS[@]}"
   for ((_afdata_internal_index = 0; _afdata_internal_index < _afdata_internal_positionals; _afdata_internal_index++)); do
     _afdata_internal_id="positional__$_afdata_internal_index"
-    _afdata_args_string_type "${_AFDATA_ARGS_POSITIONAL_VARS[_afdata_internal_index]}"
+    _afdata_internal_type="${_AFDATA_ARGS_POSITIONAL_TYPES[_afdata_internal_index]}"
+    if [ -z "$_afdata_internal_type" ]; then
+      _afdata_args_string_type "${_AFDATA_ARGS_POSITIONAL_VARS[_afdata_internal_index]}"
+      _afdata_internal_type="$_AFDATA_ARGS_STRING_TYPE"
+    fi
     _afdata_args_describe "$_afdata_internal_id" \
-      "{\"kind\":\"positional\",\"index\":$_afdata_internal_index}" "$_AFDATA_ARGS_STRING_TYPE" \
+      "{\"kind\":\"positional\",\"index\":$_afdata_internal_index}" "$_afdata_internal_type" \
       "${_AFDATA_ARGS_POSITIONAL_NAMES[_afdata_internal_index]}" \
       "${_AFDATA_ARGS_POSITIONAL_DESCRIPTIONS[_afdata_internal_index]}"
     if [ "${_AFDATA_ARGS_POSITIONAL_MODES[_afdata_internal_index]}" = required ]; then
@@ -1635,7 +1853,7 @@ _afdata_args_resolve() {
   # command's status, so the status travels as the last field.
   while IFS= read -r -d '' _afdata_internal_field; do
     _AFDATA_ARGS_OUTCOME[${#_AFDATA_ARGS_OUTCOME[@]}]="$_afdata_internal_field"
-  done < <(
+  done < <( # afdata-lint-allow: the status is the last field
     _afdata_internal_status=0
     if [ -n "$_afdata_internal_operand" ]; then
       afdata_cli cli resolve --nul --read-sources --spec-file="$_afdata_internal_operand" \

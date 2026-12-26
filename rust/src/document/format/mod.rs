@@ -556,7 +556,7 @@ const BOM: char = '\u{feff}';
 /// `source` without a leading byte-order mark. The mark says how the file is
 /// encoded and is no part of what any format describes, so no backend sees it.
 pub(super) fn without_bom(source: &str) -> &str {
-    source.strip_prefix(BOM).unwrap_or(source)
+    source.trim_prefix(BOM)
 }
 
 /// Split `source`, without its byte-order mark, at its YAML front matter.

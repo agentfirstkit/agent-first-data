@@ -62,6 +62,10 @@ type Case = (&'static str, Args, Args, Args);
 const CASES: &[Case] = &[
     ("add", &["add", "d.json", "/l", "x"], &["add", "d.json", "/l"], &["add", "d.json", "/a", "x"]),
     ("array", &["array", "x"], &["array", "--json", "{"], &["array", "--text-file", "absent"]),
+    ("assert contains", &["assert", "contains", "d.json", "--text", "a"], &["assert", "contains", "d.json"], &["assert", "contains", "d.json", "--text", "z"]),
+    ("assert equals", &["assert", "equals", "d.json", "/a", "--json", "1"], &["assert", "equals", "d.json", "/a"], &["assert", "equals", "d.json", "/a", "--json", "2"]),
+    ("assert has", &["assert", "has", "d.json", "/a"], &["assert", "has"], &["assert", "has", "d.json", "/z"]),
+    ("assert has-line", &["assert", "has-line", "d.json", "--text", "{\"a\":1,\"l\":[]}"], &["assert", "has-line", "d.json", "--text", "a\n"], &["assert", "has-line", "d.json", "--text", "a"]),
     ("cli resolve", &["cli", "resolve", "--spec-file", "spec.json"], &["cli", "resolve"], &["cli", "resolve", "--spec", "{}"]),
     ("count", &["count", "d.json"], &["count"], &["count", "d.json", "/a"]),
     ("edit", &["edit", "d.json", "--set", "/a", "--json", "2"], &["edit", "d.json"], &["edit", "d.json", "--unset", "/a/b"]),
@@ -76,7 +80,6 @@ const CASES: &[Case] = &[
     ("file rename", &["file", "rename", "d.json", "new"], &["file", "rename", "d.json", "new/"], &["file", "rename", "d.json", "event.json"]),
     ("file trash", &["file", "trash", "absent"], &["file", "trash"], &["file", "trash", "/"]),
     ("get", &["get", "d.json"], &["get"], &["get", "d.json", "/z"]),
-    ("has", &["has", "d.json", "/a"], &["has", "d.json"], &["has", "absent.json", "/a"]),
     ("keys", &["keys", "d.json"], &["keys"], &["keys", "d.json", "/a"]),
     ("lint", &["lint", "d.json"], &["lint"], &["lint", "absent.json"]),
     ("object", &["object", "--field", "a", "x"], &["object", "x"], &["object", "--field", "a", "--text-file", "absent"]),
@@ -86,13 +89,18 @@ const CASES: &[Case] = &[
     ("render", &["render", "d.json"], &["render"], &["render", "absent.json"]),
     ("set", &["set", "d.json", "/n", "x"], &["set", "d.json", "/n"], &["set", "d.json", "/a/b", "x"]),
     ("shell bash", &["shell", "bash"], &["shell", "bash", "extra"], &[]),
+    ("shell check", &["shell", "check", "ok.sh"], &["shell", "check"], &["shell", "check", "bad.sh"]),
     ("skill install", &["skill", "install", "--skills-dir", SKILLS], &["skill", "install", "--nope"], &["skill", "install", "--skills-dir", "d.json"]),
     ("skill status", &["skill", "status", "--skills-dir", SKILLS], &["skill", "status", "--force"], &[]),
     ("skill uninstall", &["skill", "uninstall", "--skills-dir", SKILLS], &["skill", "uninstall", "--nope"], &["skill", "uninstall", "--skills-dir", "d.json"]),
     ("skill validate", &["skill", "validate", "s"], &["skill", "validate"], &["skill", "validate", "d.json"]),
     ("slug generate", &["slug", "generate", "A b"], &["slug", "generate"], &["slug", "generate", "!!!"]),
     ("slug validate", &["slug", "validate", "a"], &["slug", "validate"], &["slug", "validate", "a/b"]),
-    ("text find", &["text", "find", "d.json", "--text", "a"], &["text", "find", "d.json"], &["text", "find", "d.json", "--text", "a", "--count", "9"]),
+    ("test contains", &["test", "contains", "d.json", "--text", "a"], &["test", "contains", "absent.json", "--text", "a"], &["test", "contains", "d.json", "--text", "z"]),
+    ("test equals", &["test", "equals", "d.json", "/a", "--json", "1"], &["test", "equals", "d.json", "/z", "--json", "1"], &["test", "equals", "d.json", "/a", "--text", "1"]),
+    ("test has", &["test", "has", "d.json", "/a"], &["test", "has", "d.json", "/a/b"], &["test", "has", "d.json", "/z"]),
+    ("test has-line", &["test", "has-line", "d.json", "--text", "z", "--not"], &["test", "has-line", "d.json"], &["test", "has-line", "d.json", "--text", "z"]),
+    ("text find", &["text", "find", "d.json", "--text", "a"], &["text", "find", "d.json"], &["text", "find", "absent.json", "--text", "a"]),
     ("text replace", &["text", "replace", "d.json", "--old", "a", "--new", "b"], &["text", "replace", "d.json", "--old", "a"], &["text", "replace", "d.json", "--old", "z", "--new", "b"]),
     ("type", &["type", "d.json"], &["type"], &["type", "d.json", "/z"]),
     ("unset", &["unset", "d.json", "/a"], &["unset", "d.json"], &["unset", "d.json", "/a/b"]),
@@ -116,6 +124,8 @@ fn fixture() -> tempfile::TempDir {
                  {"combination_id":"run","action_id":"run","output":{"kind":"raw"}}]}]}"#,
         ),
         ("s/SKILL.md", "---\nname: s\ndescription: d\n---\nbody\n"),
+        ("ok.sh", "run ${a[@]+\"${a[@]}\"}\n"),
+        ("bad.sh", "run \"${a[@]}\"\n"),
     ] {
         let file = dir.path().join(name);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -162,7 +172,10 @@ fn every_action_succeeds_refuses_and_fails() {
             let output = run(dir.path(), failing);
             let code = output.status.code().unwrap();
             assert!(code != 0 && code != 2, "{action}: {output:?}");
-            assert!(!output.stderr.is_empty(), "{action}: {output:?}");
+            // To `test` a no is an answer; anywhere else it is a failure to
+            // report.
+            let silent = action.starts_with("test ");
+            assert_eq!(output.stderr.is_empty(), silent, "{action}: {output:?}");
         }
     }
 }

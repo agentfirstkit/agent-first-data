@@ -200,11 +200,7 @@ impl Visitor for ContractChecks<'_> {
 /// Return all contract violations in typed runtime data.
 pub fn assert_no_lint_violations(value: &Value) -> Result<(), Vec<Violation>> {
     let violations = lint_value(value, &LintOptions::default());
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        Err(violations)
-    }
+    violations.is_empty().ok_or(violations)
 }
 
 /// Failure from [`assert_redaction_canary_absent`].

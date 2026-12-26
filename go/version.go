@@ -1,3 +1,3 @@
 package afdata
 
-const Version = "0.45.1"
+const Version = "0.46.0"

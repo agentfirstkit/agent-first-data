@@ -182,9 +182,7 @@ def test_redaction_options_fixtures():
                 f"[redaction_options/{name}] yaml mismatch: {got_yaml!r}"
             )
         if "expected_plain" in case:
-            got_plain = render(
-                case["input"], OutputFormat.PLAIN, redactor=redactor
-            )
+            got_plain = render(case["input"], OutputFormat.PLAIN, redactor=redactor)
             assert got_plain == case["expected_plain"], (
                 f"[redaction_options/{name}] plain mismatch: {got_plain!r}"
             )
@@ -425,10 +423,7 @@ def test_log_level_renders_as_its_value_when_nested_or_used_as_a_key():
         render(payload, OutputFormat.JSON)
         == '{"levels":["debug","error"],"info":"seen"}'
     )
-    assert (
-        render(payload, OutputFormat.PLAIN)
-        == 'info="seen" levels=["debug","error"]'
-    )
+    assert render(payload, OutputFormat.PLAIN) == 'info="seen" levels=["debug","error"]'
 
 
 def test_redacted_value_normalizes_str_enum_members_to_plain_strings():
@@ -992,8 +987,7 @@ def test_protocol_violations_match_shared_fixtures():
                 (
                     pair
                     for pair in case["violations"]
-                    if not pair[0].startswith("stream_")
-                    and pair[1].startswith(prefix)
+                    if not pair[0].startswith("stream_") and pair[1].startswith(prefix)
                 ),
                 None,
             )

@@ -36,7 +36,10 @@ def test_the_command_example_reports_every_outcome():
     assert json.loads(done.stdout)["result"]["line_count"] == GUIDE.read_bytes().count(
         b"\n"
     )
-    for args, code, exit_code in [([], "cli_error", 2), (["absent"], "file_unreadable", 1)]:
+    for args, code, exit_code in [
+        ([], "cli_error", 2),
+        (["absent"], "file_unreadable", 1),
+    ]:
         failed = run(EXAMPLES[1], *args)
         assert (failed.returncode, failed.stdout) == (exit_code, "")
         assert json.loads(failed.stderr)["error"]["code"] == code

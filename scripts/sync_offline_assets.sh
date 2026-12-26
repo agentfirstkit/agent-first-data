@@ -64,7 +64,7 @@ select_contracts() {
 
 for asset_root in "${PACKAGE_ASSET_ROOTS[@]}"; do
   select_contracts "$asset_root"
-  for canonical in "${contracts[@]}"; do
+  for canonical in ${contracts[@]+"${contracts[@]}"}; do
     target="$asset_root/${canonical##*/}"
     if [ "$check" = true ]; then
       if [ ! -e "$target" ]; then
@@ -85,7 +85,7 @@ for asset_root in "${PACKAGE_ASSET_ROOTS[@]}"; do
   for found in "$asset_root"/*.json; do
     [ -e "$found" ] || continue
     expected=false
-    for canonical in "${contracts[@]}"; do
+    for canonical in ${contracts[@]+"${contracts[@]}"}; do
       if [ "${found##*/}" = "${canonical##*/}" ]; then
         expected=true
       fi

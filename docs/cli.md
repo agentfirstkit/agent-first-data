@@ -27,6 +27,10 @@ A **shape** is one legal set of arguments that may appear together, under a stab
 
 - [`afdata add`](#afdata-add) — Append one value to an existing array
 - [`afdata array`](#afdata-array) — Build one array from values, in argument order
+- [`afdata assert contains`](#afdata-assert-contains) — Require that a UTF-8 file contains exact text
+- [`afdata assert equals`](#afdata-assert-equals) — Require that the value at PATH equals one typed value
+- [`afdata assert has`](#afdata-assert-has) — Require that PATH exists in a document; null counts as present
+- [`afdata assert has-line`](#afdata-assert-has-line) — Require that a UTF-8 file has a line that is exactly this text
 - [`afdata cli resolve`](#afdata-cli-resolve) — Judge a command line against a cli-spec-v2 registry
 - [`afdata count`](#afdata-count) — Print how many direct children a container has, with no trailing newline
 - [`afdata edit`](#afdata-edit) — Set, add and unset several values in one atomic write
@@ -41,7 +45,6 @@ A **shape** is one legal set of arguments that may appear together, under a stab
 - [`afdata file rename`](#afdata-file-rename) — Rename a file or directory to exactly DST, which must not exist
 - [`afdata file trash`](#afdata-file-trash) — Move an entry to the system trash, or fail without deleting it; succeeds when nothing is there
 - [`afdata get`](#afdata-get) — Read a document or one value as a redacted AFDATA result
-- [`afdata has`](#afdata-has) — Print true or false, with no trailing newline, for whether PATH exists; null counts as present
 - [`afdata keys`](#afdata-keys) — List child names as lines, without their parent path
 - [`afdata lint`](#afdata-lint) — Check that every value fits the type its field name declares
 - [`afdata object`](#afdata-object) — Build one object from fields, each followed by its value
@@ -51,12 +54,17 @@ A **shape** is one legal set of arguments that may appear together, under a stab
 - [`afdata render`](#afdata-render) — Render a document or JSON Lines through AFDATA redaction and formatting
 - [`afdata set`](#afdata-set) — Set one value at a path, creating missing object parents
 - [`afdata shell bash`](#afdata-shell-bash) — Print the sourceable Bash authoring kit
+- [`afdata shell check`](#afdata-shell-check) — Check Bash scripts for array expansions that fail on Bash 3.2 when empty
 - [`afdata skill install`](#afdata-skill-install) — Install the Agent-First Data skill
 - [`afdata skill status`](#afdata-skill-status) — Report whether the Agent-First Data skill is installed, valid, and current
 - [`afdata skill uninstall`](#afdata-skill-uninstall) — Remove the Agent-First Data skill that afdata installed
 - [`afdata skill validate`](#afdata-skill-validate) — Validate an Agent Skill
 - [`afdata slug generate`](#afdata-slug-generate) — Generate a slug from text with portable defaults, and print it with no trailing newline
 - [`afdata slug validate`](#afdata-slug-validate) — Validate an existing value as a path segment
+- [`afdata test contains`](#afdata-test-contains) — Exit 0 if a UTF-8 file contains exact text
+- [`afdata test equals`](#afdata-test-equals) — Exit 0 if the value at PATH equals one typed value
+- [`afdata test has`](#afdata-test-has) — Exit 0 if PATH exists in a document; null counts as present
+- [`afdata test has-line`](#afdata-test-has-line) — Exit 0 if a UTF-8 file has a line that is exactly this text
 - [`afdata text find`](#afdata-text-find) — Count exact text in a file and list the line each occurrence starts on
 - [`afdata text replace`](#afdata-text-replace) — Replace every occurrence of exact text, if there are as many as stated
 - [`afdata type`](#afdata-type) — Print the JSON type of a document or addressed value, with no trailing newline
@@ -126,6 +134,113 @@ If omitted, `--max-input-bytes` = `16777216`, `--to` = `json`.
 | `--json-fd` | One JSON value from an inherited descriptor |
 | `--text-env` | A string from an environment variable |
 | `--json-env` | One JSON value from an environment variable |
+
+### `afdata assert contains`
+
+Require that a UTF-8 file contains exact text
+
+```
+afdata assert contains <FILE> (--text <TEXT>|--text-file <PATH>|--text-fd <N>|--text-env <VAR>) [--not|--count <N>] [--max-input-bytes <BYTES>]
+```
+
+Output: raw bytes on success; rejects `--output` and `--output-to`. Failures are still strict JSON on stderr.
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `FILE` | UTF-8 file, or - for stdin |
+| `--text` | Exact text to look for |
+| `--text-file` | Exact text to look for, from a file, or - for stdin |
+| `--text-fd` | Exact text to look for, from an inherited file descriptor |
+| `--text-env` | Exact text to look for, from an environment variable |
+| `--not` | Hold only if there is no occurrence |
+| `--count` | Hold only for exactly N occurrences instead of at least one |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+
+### `afdata assert equals`
+
+Require that the value at PATH equals one typed value
+
+```
+afdata assert equals <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>] [--each <PARENT>] [--not] [--reveal-secret] (--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>|--text-env <VAR>|--json-env <VAR>)
+```
+
+Output: raw bytes on success; rejects `--output` and `--output-to`. Failures are still strict JSON on stderr.
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
+| `--input-format` | Document format override |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `PATH` | JSON Pointer to the value, which must exist; with --each, relative to each child, where a missing one is unequal |
+| `--each` | Ask about PATH under each child of the container at PARENT; one that answers yes is enough |
+| `--not` | Hold only if the value differs, under every child with --each |
+| `--reveal-secret` | Deliver protected values and URL credentials |
+| `--text` | A string, stating the type |
+| `--json` | One JSON value |
+| `--text-file` | A string from a file, or - for stdin |
+| `--json-file` | One JSON value from a file, or - for stdin |
+| `--text-fd` | A string from an inherited descriptor |
+| `--json-fd` | One JSON value from an inherited descriptor |
+| `--text-env` | A string from an environment variable |
+| `--json-env` | One JSON value from an environment variable |
+
+### `afdata assert has`
+
+Require that PATH exists in a document; null counts as present
+
+```
+afdata assert has <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>] [--each <PARENT>] [--not]
+```
+
+Output: raw bytes on success; rejects `--output` and `--output-to`. Failures are still strict JSON on stderr.
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
+| `--input-format` | Document format override |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `PATH` | JSON Pointer such as /server/port; with --each, relative to each child |
+| `--each` | Ask about PATH under each child of the container at PARENT; one that answers yes is enough |
+| `--not` | Hold only if PATH is missing, under every child with --each |
+
+### `afdata assert has-line`
+
+Require that a UTF-8 file has a line that is exactly this text
+
+```
+afdata assert has-line <FILE> (--text <TEXT>|--text-file <PATH>|--text-fd <N>|--text-env <VAR>) [--not|--count <N>] [--max-input-bytes <BYTES>]
+```
+
+Output: raw bytes on success; rejects `--output` and `--output-to`. Failures are still strict JSON on stderr.
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `FILE` | UTF-8 file, or - for stdin |
+| `--text` | The whole line, without its line ending |
+| `--text-file` | The whole line, without its line ending, from a file, or - for stdin |
+| `--text-fd` | The whole line, without its line ending, from an inherited file descriptor |
+| `--text-env` | The whole line, without its line ending, from an environment variable |
+| `--not` | Hold only if there is no occurrence |
+| `--count` | Hold only for exactly N occurrences instead of at least one |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 
 ### `afdata cli resolve`
 
@@ -493,30 +608,6 @@ If omitted, `--max-input-bytes` = `16777216`.
 | `--id-field` | The identifying field of the array --id-at names just before |
 | `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
 
-### `afdata has`
-
-Print true or false, with no trailing newline, for whether PATH exists; null counts as present
-
-```
-afdata has <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] <PATH>
-```
-
-Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
-
-If omitted, `--max-input-bytes` = `16777216`.
-
-| Argument | Meaning |
-|---|---|
-| `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
-| `--input-format` | Document format override |
-| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
-| `--secret-name` | Extra exact field name to protect |
-| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
-| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
-| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
-| `--id-field` | The identifying field of the array --id-at names just before |
-| `PATH` | JSON Pointer such as /server/port; empty or omitted is the root |
-
 ### `afdata keys`
 
 List child names as lines, without their parent path
@@ -762,6 +853,23 @@ afdata shell bash
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
 
+### `afdata shell check`
+
+Check Bash scripts for array expansions that fail on Bash 3.2 when empty
+
+```
+afdata shell check <FILE>... [--max-input-bytes <BYTES>]
+```
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `FILE` | Bash script, or - for stdin |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+
+Under `set -u`, Bash before 4.4 ends the script at `"${files[@]}"` when the array is empty; macOS has Bash 3.2. `bash -n` cannot tell. Write `${files[@]+"${files[@]}"}`, or `${files[*]-}` for `${files[*]}`. An array is left alone when each `files=(...)` in the file lists a word that cannot vanish and no command is given its bare name.
+
 ### `afdata skill install`
 
 Install the Agent-First Data skill
@@ -896,12 +1004,119 @@ If omitted, `--policy` = `portable`.
 | `VALUE` | Value to validate as a path segment |
 | `--policy` | Path-segment kind to validate against |
 
+### `afdata test contains`
+
+Exit 0 if a UTF-8 file contains exact text
+
+```
+afdata test contains <FILE> (--text <TEXT>|--text-file <PATH>|--text-fd <N>|--text-env <VAR>) [--not|--count <N>] [--max-input-bytes <BYTES>]
+```
+
+Output: raw bytes on success; rejects `--output` and `--output-to`. Failures are still strict JSON on stderr.
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `FILE` | UTF-8 file, or - for stdin |
+| `--text` | Exact text to look for |
+| `--text-file` | Exact text to look for, from a file, or - for stdin |
+| `--text-fd` | Exact text to look for, from an inherited file descriptor |
+| `--text-env` | Exact text to look for, from an environment variable |
+| `--not` | Hold only if there is no occurrence |
+| `--count` | Hold only for exactly N occurrences instead of at least one |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+
+### `afdata test equals`
+
+Exit 0 if the value at PATH equals one typed value
+
+```
+afdata test equals <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>] [--each <PARENT>] [--not] [--reveal-secret] (--text <TEXT>|--json <JSON>|--text-file <FILE>|--json-file <FILE>|--text-fd <N>|--json-fd <N>|--text-env <VAR>|--json-env <VAR>)
+```
+
+Output: raw bytes on success; rejects `--output` and `--output-to`. Failures are still strict JSON on stderr.
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
+| `--input-format` | Document format override |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `PATH` | JSON Pointer to the value, which must exist; with --each, relative to each child, where a missing one is unequal |
+| `--each` | Ask about PATH under each child of the container at PARENT; one that answers yes is enough |
+| `--not` | Hold only if the value differs, under every child with --each |
+| `--reveal-secret` | Deliver protected values and URL credentials |
+| `--text` | A string, stating the type |
+| `--json` | One JSON value |
+| `--text-file` | A string from a file, or - for stdin |
+| `--json-file` | One JSON value from a file, or - for stdin |
+| `--text-fd` | A string from an inherited descriptor |
+| `--json-fd` | One JSON value from an inherited descriptor |
+| `--text-env` | A string from an environment variable |
+| `--json-env` | One JSON value from an environment variable |
+
+### `afdata test has`
+
+Exit 0 if PATH exists in a document; null counts as present
+
+```
+afdata test has <FILE> [--input-format <json|toml|yaml|dotenv|ini|toml-frontmatter|yaml-frontmatter|jsonl|markdown|plist>] [--max-input-bytes <BYTES>] [--secret-name <FIELD>...] [--url-name <FIELD>...] [--foreign-at <PATH>...] [--id-at <PATH>...] [--id-field <FIELD>...] [<PATH>] [--each <PARENT>] [--not]
+```
+
+Output: raw bytes on success; rejects `--output` and `--output-to`. Failures are still strict JSON on stderr.
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `FILE` | Document file, or - for stdin (read as JSON unless --input-format is given) |
+| `--input-format` | Document format override |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+| `--secret-name` | Extra exact field name to protect |
+| `--url-name` | Extra exact field name whose strings are URLs that may carry credentials |
+| `--foreign-at` | Where data with names of its own begins, such as query rows or schema properties: no name below declares anything here; - stands for every element of an array |
+| `--id-at` | Array whose elements PATH names by --id-field; - is any outer element |
+| `--id-field` | The identifying field of the array --id-at names just before |
+| `PATH` | JSON Pointer such as /server/port; with --each, relative to each child |
+| `--each` | Ask about PATH under each child of the container at PARENT; one that answers yes is enough |
+| `--not` | Hold only if PATH is missing, under every child with --each |
+
+### `afdata test has-line`
+
+Exit 0 if a UTF-8 file has a line that is exactly this text
+
+```
+afdata test has-line <FILE> (--text <TEXT>|--text-file <PATH>|--text-fd <N>|--text-env <VAR>) [--not|--count <N>] [--max-input-bytes <BYTES>]
+```
+
+Output: raw bytes on success; rejects `--output` and `--output-to`. Failures are still strict JSON on stderr.
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+| Argument | Meaning |
+|---|---|
+| `FILE` | UTF-8 file, or - for stdin |
+| `--text` | The whole line, without its line ending |
+| `--text-file` | The whole line, without its line ending, from a file, or - for stdin |
+| `--text-fd` | The whole line, without its line ending, from an inherited file descriptor |
+| `--text-env` | The whole line, without its line ending, from an environment variable |
+| `--not` | Hold only if there is no occurrence |
+| `--count` | Hold only for exactly N occurrences instead of at least one |
+| `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
+
 ### `afdata text find`
 
 Count exact text in a file and list the line each occurrence starts on
 
 ```
-afdata text find <FILE> (--text <TEXT>|--text-file <PATH>|--text-fd <N>|--text-env <VAR>) [--count <N>] [--max-input-bytes <BYTES>]
+afdata text find <FILE> (--text <TEXT>|--text-file <PATH>|--text-fd <N>|--text-env <VAR>) [--max-input-bytes <BYTES>]
 ```
 
 If omitted, `--max-input-bytes` = `16777216`.
@@ -913,7 +1128,6 @@ If omitted, `--max-input-bytes` = `16777216`.
 | `--text-file` | Exact text to find, from a file, or - for stdin |
 | `--text-fd` | Exact text to find, from an inherited file descriptor |
 | `--text-env` | Exact text to find, from an environment variable |
-| `--count` | Fail unless the text occurs exactly N times; 0 for not at all |
 | `--max-input-bytes` | Bytes this call may read from files, streams, and the environment together |
 
 ### `afdata text replace`

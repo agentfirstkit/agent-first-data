@@ -13,6 +13,7 @@ custom long-option parsing or ad hoc JSON.
 - [Config and events](#config-and-events)
 - [Portable path segments](#portable-path-segments)
 - [Changing files](#changing-files)
+- [Conditions, assertions and captured output](#conditions-assertions-and-captured-output)
 - [Child processes](#child-processes)
 - [Scripts that print a bare value](#scripts-that-print-a-bare-value)
 - [Forwarding trailing arguments](#forwarding-trailing-arguments)
@@ -54,7 +55,10 @@ an option given several times use `afdata_args_list VAR FLAG NAME DESC [TYPE]`,
 never a delimited string: `VAR` becomes an array, expanded as
 `${VAR[@]+"${VAR[@]}"}`. Declare a number with `afdata_args_integer` or
 `afdata_args_number` instead of testing it in the script; a flag such as
-`--timeout-ms`, whose suffix declares a number, accepts nothing else.
+`--timeout-ms`, whose suffix declares a number, accepts nothing else. For a
+positional, give its name in place of the flag:
+`afdata_args_integer keep KEEP "Backups to keep"`,
+`afdata_args_enum mode MODE "Mode" required fast full`.
 
 Make options mandatory with `afdata_args_required VAR...` after declaring them,
 and refuse an empty string with `afdata_args_nonempty VAR...`, instead of testing
@@ -224,6 +228,33 @@ invocation so JSON Pointers arrive unchanged. Use Windows paths such as
 input. For direct binary calls, scope the setting to the command, for example
 `MSYS2_ARG_CONV_EXCL='*' afdata value C:/data/input.json /name`.
 
+## Conditions, assertions and captured output
+
+Bash takes every status but 0 for "no", ignores `set -e` in a function that `if`
+calls, and loses the status of a command in several places. Use one form for
+each job:
+
+| Job | Write | Never |
+|---|---|---|
+| Branch on a document or event stream | `if afdata_test has FILE /p; then`, `if afdata_test equals FILE /p --json=true; then` | `grep -q '"k":true'`, `[ "$(cmd)" = ... ]`, `2>/dev/null \|\| x=false` |
+| Require something of one | `afdata_assert equals FILE /error/code --each '' --input-format jsonl --text=code` | `cmd \| grep -q`, counting lines to find an index |
+| Branch on or require text | capture it, then `afdata_test contains - --text="$want" <<<"$out"`, or `has-line` for a whole line; `afdata_assert` takes the same | `cmd \| grep -q`, `printf '%s' "$out" \| grep -q`: `grep` stops early, the writer dies of `SIGPIPE`, and `pipefail` turns the match into a failure. Without the kit, `cmd \| grep ... >/dev/null` reads to the end |
+| Search with a pattern or in several files, compare files, ask git | `if afdata_ask grep -Eq "$pattern" "$file"; then`, `if ! afdata_ask cmp -s a b; then`, `afdata_ask git diff --quiet` | a bare `if grep -q ... "$file"`: a missing file passes for "not found", and a check that should fail passes |
+| Negate | `--not`, or `!` before `afdata_test` and `afdata_ask` | `! afdata test ...`, `! grep ... "$file"`: "could not be judged" becomes yes; `! afdata_assert` |
+| Collect what a search finds | `afdata_lines hits grep -n ... \|\| [ "$?" -eq 1 ]` | `hits="$(grep ... \|\| true)"`: a search that did not run finds nothing |
+| Capture into a local variable | `local out`, then `out="$(cmd)"`; `afdata_try out err status cmd` when failure is expected | `local out="$(cmd)"`, `export out="$(cmd)"`, `<<<"$(cmd)"`: the status is lost |
+| Read lines or records, and count them | `afdata_lines arr cmd ...`, `afdata_lines -0 arr cmd ...`, then `${#arr[@]}`; `afdata_into` for a document | `mapfile` (not in Bash 3.2), `cmd \| while read` (a subshell), `< <(cmd)` (no status), a loop over `<<<"$out"` (runs once for nothing), `grep -c` (exits 1 for none) |
+| Loop over an array, or pass it on, when it may be empty | `for x in ${arr[@]+"${arr[@]}"}; do`, `all+=(${arr[@]+"${arr[@]}"})` | a plain `"${arr[@]}"`: on Bash 3.2, which macOS has, `set -u` ends the script when nothing was found |
+| Take the first lines | `head -n 3 <<<"$out"`, or `cmd \| sed -n 1,3p`, which reads to the end | `cmd \| head -n 3`: `SIGPIPE` again |
+
+`afdata_test` and `afdata_ask` return 0 or 1 and end the script on anything else.
+`afdata_assert` ends it unless the condition holds. Both print their own error,
+so add no `2>/dev/null`, and no `|| fail` to an assertion. Call them in the script's own shell,
+never on the right of a pipe or inside `$(...)`. Join a value from a variable
+with `=`. Capture a command's output before searching it, `<<<"$out"`.
+Without the kit, `afdata test` and `afdata assert` take the same arguments; tell
+exit 1 from 2 yourself.
+
 ## Child processes
 
 Use `afdata_run command args...`. It executes the child directly, preserving
@@ -260,7 +291,8 @@ Always stop what you spawn before the script exits.
 `afdata_timeout` stops the whole process group of the command, and the command
 runs in a subshell, so a function's assignments do not reach the caller. For
 scratch space use `afdata_mktemp [-d] VAR` (guarded, removed at exit, chained onto
-your EXIT trap) instead of hand-written `mktemp` plus a trap. To capture a
+your EXIT trap) instead of hand-written `mktemp` plus a trap; to stage beside the
+final place, write `TMPDIR="$parent" afdata_mktemp -d VAR`. To capture a
 command's output and status without tripping `set -e`, use
 `afdata_try OUT_VAR ERR_VAR STATUS_VAR COMMAND ...` (`&1` as `ERR_VAR` merges stderr into `OUT_VAR`).
 
@@ -284,11 +316,15 @@ printf '%s' "/opt/tools/${name}"
 
 Bash 3.2 — the stock macOS shell — treats `"${arr[@]}"` on an *empty* array as
 an unbound variable under `set -u`, aborting the script mid-run. Always expand a
-possibly-empty array with the guarded form:
+possibly-empty array with the guarded form, here and in every loop:
 
 ```bash
 afdata_run cargo build ${AFDATA_ARGS_REST[@]+"${AFDATA_ARGS_REST[@]}"}
 ```
+
+Run `afdata shell check SCRIPT` on every Bash script you write or change, before
+you run it or hand it over, and make each correction it gives. It checks this one
+rule only, so test the script as well.
 
 Prefer plain branches over building an array when the choice is a single flag.
 

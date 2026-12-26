@@ -79,7 +79,7 @@ default). Set in the environment, they apply to the script you start and not to
 the scripts it starts in turn.
 
 After loading, `AFDATA_BASH_API_VERSION` contains the integer API version of
-the helper surface (currently `5`). A script that depends on a pinned helper
+the helper surface (currently `6`). A script that depends on a pinned helper
 contract can check this value immediately after sourcing; incompatible helper
 changes increment it. `afdata_cli` is the public escape hatch for invoking the
 selected `AFDATA_BIN` without duplicating its path lookup.
@@ -137,6 +137,16 @@ those every JSON reader keeps exact, ±(2^53−1); a larger one, such as an
 ```bash
 afdata_args_integer jobs --jobs N "Parallel jobs" 4
 afdata_args_number timeout_ms --timeout-ms MS "Deadline" 5000
+```
+
+A positional has a type too. With its name in place of the flag,
+`afdata_args_integer`, `afdata_args_number` and `afdata_args_enum` declare a
+positional and take what `afdata_args_positional` takes; the values of an
+enumeration follow `required` or `optional`:
+
+```bash
+afdata_args_integer keep KEEP "Backups to keep"
+afdata_args_enum channel CHANNEL "Release channel" optional stable beta
 ```
 
 `afdata_args_required VAR...` makes options declared before it mandatory, so the
@@ -438,6 +448,109 @@ afdata emit result --json '{"count":3}' --trace '{"duration_ms":12}'
 afdata emit error build_failed "Build failed" --hint "Inspect compiler output"
 ```
 
+### Reading lines of any command
+
+`afdata_lines [-0] ARRAY_NAME COMMAND [ARG ...]` does the same for the output of
+any command, one element per line, or per NUL-terminated record with `-0`:
+
+```bash
+afdata_lines -0 scripts git ls-files -z -- '*.sh'
+for script in ${scripts[@]+"${scripts[@]}"}; do
+  bash -n "$script"
+done
+afdata_log info "Checked scripts" --field script_count --json="${#scripts[@]}"
+```
+
+It exists because each usual way loses something. `mapfile` is not in the Bash
+3.2 of macOS. A loop fed by `< <(command)` never learns that the command failed.
+One at the end of a pipe runs in a subshell and loses its variables. One fed by
+`<<<"$out"` runs once for no output at all.
+
+The command's exit status is returned, with the array left empty when it is not
+0. A last line without a newline is still a line, and a carriage return stays in
+its line. A shell function runs in a subshell, as in `afdata_try`.
+
+### Arrays that may be empty
+
+Under `set -u`, Bash before 4.4 ends the script at `"${files[@]}"` when `files`
+is empty, and macOS has Bash 3.2. Neither `bash -n` nor a run on a newer Bash
+shows it. `${files[@]+"${files[@]}"}` gives the same words and works on every
+version. `afdata shell check` finds what is not written that way:
+
+```bash
+afdata shell check scripts/build.sh scripts/deploy.sh
+```
+
+It exits 0, or 1 with a `shell_check_failed` error whose `violations` each name
+the `file`, `line` and `rule_id`, and for an array the `replacement`:
+
+- `unguarded_array_expansion`: `${name[@]}` or `${name[*]}` outside
+  `${name[@]+...}`. For `*` the replacement is `${name[*]-}`, which stays one word
+  in quotes. Counting with `${#name[@]}`, listing with `${!name[@]}`, a
+  slice, and `"$@"` accept an empty list and pass.
+- `unterminated_syntax`: a quote, expansion, here-document or parenthesis has no
+  end, so the script could not be judged.
+
+An array passes unguarded only when the file itself shows that it has an
+element: each `name=(...)` lists a word that cannot vanish, unlike `$x`, `*.txt`
+or `"$@"`, and no command is given the bare name, as in `read -a name` or
+`local name`. A test such as `[ "${#name[@]}" -gt 0 ]` is not followed, so write
+the guard there too.
+
+This is the only rule. A script that passes may still be wrong in any other
+way, and text for another shell, as in `bash -c '...'`, is not read.
+
+## Conditions and assertions
+
+`afdata_test CONDITION FILE [ARG ...]` is [`afdata
+test`](document-cli.md#testing-and-asserting) for `if` and `while`, and
+`afdata_assert` is `afdata assert` for a script's requirements:
+
+```bash
+if afdata_test has "$config" /server/port; then
+  port="$(afdata_cli value "$config" /server/port)"
+fi
+if afdata_test has-line - --not --text="$target" <<<"$installed"; then
+  afdata_run rustup target add "$target"
+fi
+afdata_assert equals "$events" /error/code --each '' --input-format jsonl --text=not_found
+```
+
+Bash knows only success and failure, and takes "the file is not there" for "no".
+So both end the shell, with the error on stderr and afdata's exit status, when
+the question could not be judged. `afdata_test` returns 0 for yes and 1 for no
+and writes nothing for either. `afdata_assert` ends the shell for a no as well.
+It does so even inside a function that `if`, `&&` or `||` tests, where Bash
+ignores `set -e` and any other failing command would be passed over.
+
+- `--not` and `!` both negate `afdata_test`, since the shell has ended before `!`
+  could turn an error into a yes. `afdata_assert` negates with `--not` only.
+- Call them in the script's own shell. On the right of a pipe, or inside `(...)`
+  or `$(...)`, only the subshell would end. Capture the output first, then pass
+  it with `<<<"$out"`.
+- Never pipe into `grep -q`, `head` or another program that stops early. The
+  writer is killed by `SIGPIPE`, and `pipefail` makes a match look like a
+  failure whenever the output is long or the machine is busy.
+
+They take no pattern, and only one file. `afdata_ask COMMAND [ARG ...]` makes any
+program that answers with 0, 1 and more behave like `afdata_test`: `grep`, `cmp`,
+`diff`, `git diff --quiet`, `git merge-base --is-ancestor`:
+
+```bash
+if afdata_ask grep -Eq '^version = "0\.' "$manifest"; then
+  afdata_log info "Still before 1.0"
+fi
+if ! afdata_ask git diff --cached --quiet; then
+  git commit -m "$message"
+fi
+```
+
+A bare `if grep -q "$key" "$log"; then fail ...` passes when `$log` is not there.
+With `afdata_ask` the shell ends with the program's status and a
+`child_process_failed` error. For the lines themselves, `afdata_lines hits grep
+...` returns 1 when there are none; write `|| [ "$?" -eq 1 ]` after it when
+that is no error.
+
 ## Portable path segments
 
 The kit adds no functions here either. `afdata_cli slug generate` writes the
@@ -474,7 +587,7 @@ script. `>/dev/null 2>&1` silences both and keeps the status.
 | `file rename SRC DST` | Rename to exactly `DST`, on the same volume |
 | `file remove PATH` | Delete it. Nothing there is success, with `changed: false` |
 | `file trash PATH` | Move it to the trash, or refuse. It never deletes instead |
-| `text find FILE --text TEXT` | Count literal text; `--count N` asserts the count |
+| `text find FILE --text TEXT` | Count literal text and list the lines it starts on |
 | `text replace FILE --old TEXT --new TEXT` | Replace literal text that occurs exactly once, or `--count N` times |
 
 `DST` is the final path, never a directory to put something into, and its parent
@@ -512,7 +625,8 @@ location, a volume whose trash is switched off, or an entry too large for it.
 retrying.
 
 For a command that is not here, `file guard PATH` runs the same checks and
-prints the resolved path. Assign it first. Inside another command's argument its
+prints the resolved path. A path that ends with a newline is refused
+(`guard_trailing_newline`), since `$(...)` would drop it. Assign it first. Inside another command's argument its
 exit status is lost, and `rm -f` succeeds on an operand that names nothing:
 
 ```bash
@@ -521,13 +635,21 @@ tar -xf "$archive" -C "$target"
 ```
 
 `afdata_mktemp [-d] VAR` creates a temporary file (directory with `-d`) under
-`$TMPDIR`, checks it with `file guard --under-tmp`, stores the path in `VAR`, and removes
-it when the shell exits. A `$TMPDIR` outside the platform temp area is reported
-as `tmpdir_outside_platform_temp` and nothing is left behind. The cleanup is
+`$TMPDIR` (`/tmp` when unset), stores the absolute path in `VAR`, and removes it
+when the shell exits. To prepare something beside its final place, so that
+`file rename` stays on one volume, set `TMPDIR` for that call:
+`TMPDIR="$parent" afdata_mktemp -d stage`. The cleanup deletes only inside the
+directory the path was created in. It is
 chained onto an `EXIT` trap the caller already set, which runs first and must
 not call `exit` (the cleanup would be skipped); a trap set afterwards
-replaces it, and the next `afdata_mktemp` call re-attaches it. Call it in the
-main shell, not inside `$(...)`, where neither `VAR` nor the trap would survive.
+replaces it, and the next `afdata_mktemp` call re-attaches it.
+
+Each shell removes only what it created: a subshell `(...)`, or a function run by
+`afdata_try`, removes its own paths when it ends and leaves its caller's files
+and `EXIT` trap alone. So do not call `afdata_mktemp` inside `$(...)` to hand the
+path out, since it is gone by then. On Bash 3.2 a path can stay behind when the
+subshell is a function in the background or in a pipe, or when an `EXIT` trap was
+set before the subshell's first `afdata_mktemp`.
 
 `afdata_try OUT_VAR ERR_VAR STATUS_VAR COMMAND [ARG ...]` captures stdout into
 `OUT_VAR`, stderr into `ERR_VAR` and the exit status into `STATUS_VAR`, and

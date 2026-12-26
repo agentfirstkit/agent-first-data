@@ -159,7 +159,7 @@ fn path_file_name(path: &Path) -> Result<String, FileError> {
     let path = if path.file_name().is_some() {
         path
     } else {
-        resolved = std::fs::canonicalize(if path.as_os_str().is_empty() {
+        resolved = std::fs::canonicalize(if path.is_empty() {
             Path::new(".")
         } else {
             path

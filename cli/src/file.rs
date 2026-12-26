@@ -183,7 +183,7 @@ fn bind(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
 fn placement(invocation: &ResolvedInvocation) -> Result<Placement, CliStop> {
     let target = invocation.text("target")?;
     // Elsewhere this spelling means "put it inside", which is not on offer.
-    let bare = target.strip_suffix('.').unwrap_or(target);
+    let bare = target.trim_suffix('.');
     if target.ends_with(std::path::is_separator)
         || (bare.len() > 1 && bare.ends_with(std::path::is_separator))
     {
@@ -206,9 +206,9 @@ fn placement(invocation: &ResolvedInvocation) -> Result<Placement, CliStop> {
 /// Why a command did nothing or stopped. A refused argument is named by its id:
 /// `rename` changes two locations, and a blank one has no path to show.
 enum Failure {
-    /// A value a shell variable is suspected of holding several lines in. The
-    /// library accepts such a name; no shell call ever means one.
-    Newline(&'static str),
+    /// `guard` prints the path for `$(...)`, which drops trailing newlines. The
+    /// other commands use such a name as it is.
+    TrailingNewline,
     Guard(&'static str, GuardError),
     File(FileError),
 }
@@ -223,6 +223,9 @@ impl FileCommand {
     pub(super) fn run(self, emitter: &mut ProcessEmitter) -> u8 {
         let result = match &self.verb {
             Verb::Guard(path) => match self.check("path", path) {
+                // `$(...)` drops trailing newlines, so the caller would get
+                // the name of another file.
+                Ok(checked) if ends_with_newline(&checked) => Err(Failure::TrailingNewline),
                 Ok(checked) => {
                     return write_raw(emitter, checked.as_path().as_os_str().as_encoded_bytes());
                 }
@@ -269,12 +272,6 @@ impl FileCommand {
 
     /// Hold the location that argument `operand` names to every rule.
     fn check(&self, operand: &'static str, path: &str) -> Result<CheckedPath, Failure> {
-        let given = [(operand, Some(path)), ("under", self.under.as_deref())];
-        for (argument_id, text) in given {
-            if text.is_some_and(|text| text.contains(['\n', '\r'])) {
-                return Err(Failure::Newline(argument_id));
-            }
-        }
         let mut guard = Guard::new();
         if let Some(root) = &self.under {
             guard = guard.under(root);
@@ -292,6 +289,11 @@ impl FileCommand {
             error => Failure::Guard(operand, error),
         })
     }
+}
+
+fn ends_with_newline(checked: &CheckedPath) -> bool {
+    let path = checked.as_path().as_os_str();
+    path.as_encoded_bytes().ends_with(b"\n")
 }
 
 fn placed(code: &str, placed: &Placed) -> Value {
@@ -314,11 +316,11 @@ fn cleared(code: &str, cleared: &Cleared) -> Value {
 impl Failure {
     fn describe(&self, places_directory: bool) -> ErrorBuilder {
         match self {
-            Self::Newline(argument_id) => json_error(
-                "guard_contains_newline",
-                "a path must not contain a newline",
+            Self::TrailingNewline => json_error(
+                "guard_trailing_newline",
+                "a path that ends with a newline cannot be printed: `$(...)` would drop it",
             )
-            .field("argument_id", (*argument_id).into())
+            .field("argument_id", "path".into())
             .retryable(false),
             Self::Guard(argument_id, error) => {
                 ErrorBuilder::from(error).field("argument_id", (*argument_id).into())

@@ -29,7 +29,7 @@ pub(super) fn run(
                 let rendered = render(value, format, &redactor);
                 if idx > 0 && format == OutputFormat::Yaml {
                     out.push_str("---\n");
-                    out.push_str(rendered.strip_prefix("---\n").unwrap_or(&rendered));
+                    out.push_str(rendered.trim_prefix("---\n"));
                 } else {
                     out.push_str(&rendered);
                 }

@@ -852,11 +852,9 @@ where
 {
     type Error = DecodeError;
     fn unit_variant(self) -> Result<(), Self::Error> {
-        if self.value.is_none() {
-            Ok(())
-        } else {
-            Err(de::Error::custom("expected unit variant"))
-        }
+        self.value
+            .is_none()
+            .ok_or_else(|| de::Error::custom("expected unit variant"))
     }
     fn newtype_variant_seed<T: serde::de::DeserializeSeed<'de>>(
         self,

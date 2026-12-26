@@ -551,8 +551,8 @@ fn normalize_target(value: &Path, cwd: &Path) -> io::Result<PathBuf> {
 /// Join `name` onto `parent` the way the filesystem spells it, without
 /// following a final symlink.
 ///
-/// On a case-insensitive filesystem (APFS, NTFS) `/Users/ROGER` names the home
-/// directory as surely as `/Users/roger` does, and Windows also answers to 8.3
+/// On a case-insensitive filesystem (APFS, NTFS) `/Users/ADA` names the home
+/// directory as surely as `/Users/ada` does, and Windows also answers to 8.3
 /// short names. Every comparison after this one is component-wise, so a leaf
 /// kept as typed would walk a protected directory straight past the reject
 /// set. A real entry is canonicalized; a symlink is looked up among its
@@ -744,7 +744,7 @@ fn home_dir() -> Option<PathBuf> {
 fn non_empty_env(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .map(PathBuf::from)
-        .filter(|value| !value.as_os_str().is_empty())
+        .filter(|value| !value.is_empty())
 }
 
 /// The temporary area's containment roots, in the platform's own fixed structure or

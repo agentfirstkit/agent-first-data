@@ -59,7 +59,7 @@ for sdk in rust go python typescript; do
   head_file="$TEST_TMP/$sdk.head"
 
   set +e
-  "probe_$sdk" 2>"$stderr_file" | head -c 10 >"$head_file"
+  "probe_$sdk" 2>"$stderr_file" | head -c 10 >"$head_file" # afdata-lint-allow: a reader that stops early is the case under test
   status="${PIPESTATUS[0]}"
   set -e
 

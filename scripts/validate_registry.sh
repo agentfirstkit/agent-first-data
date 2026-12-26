@@ -89,13 +89,13 @@ suffixes_json="$(raw_value /suffixes)"
 case "$suffixes_json" in '['*) : ;; *) fail "suffixes must be a non-empty list" ;; esac
 
 SUFFIXES=()
-for path in "${indexes[@]}"; do
+for path in ${indexes[@]+"${indexes[@]}"}; do
   entry_json="$(raw_value "$path")"
   case "$entry_json" in '{'*) : ;; *) fail "$path must be an object" ;; esac
   require_keys "$path" "$path" "$REQUIRED_SUFFIX_KEYS"
   suffix="$(afdata_cli value "$REGISTRY" "$path/suffix")" || fail "$path/suffix must be a string"
   case "$suffix" in _*) : ;; *) fail "$path.suffix must be an underscore-prefixed string" ;; esac
-  if [ "${#SUFFIXES[@]}" -gt 0 ] && in_list "$suffix" "${SUFFIXES[*]}"; then
+  if [ "${#SUFFIXES[@]}" -gt 0 ] && in_list "$suffix" "${SUFFIXES[*]-}"; then
     fail "duplicate suffix $suffix"
   fi
   SUFFIXES+=("$suffix")
@@ -116,11 +116,11 @@ frontmatter_sorted="$(printf '%s\n' "$frontmatter_keys" | LC_ALL=C sort | tr '\n
   fail "standard Skill frontmatter must contain only name and description, got: $frontmatter_sorted"
 
 skill_text="$(cat "$SKILL")"
-while IFS= read -r ref; do
+for ref in "$SKILL_DIR"/references/*.md "$SKILL_DIR"/references/*.json; do
   skill_text="$skill_text"$'\n'"$(cat "$ref")"
-done < <(find "$SKILL_DIR/references" -maxdepth 1 -type f \( -name '*.md' -o -name '*.json' \) | LC_ALL=C sort)
+done
 
-for suffix in "${SUFFIXES[@]}"; do
+for suffix in ${SUFFIXES[@]+"${SUFFIXES[@]}"}; do
   grep -qF -- "\`$suffix\`" "$SPEC" || fail "$suffix missing from formal spec"
   grep -qF -- "\`$suffix\`" <<<"$skill_text" || fail "$suffix missing from Skill text"
 done
@@ -130,7 +130,7 @@ done
 matched=()
 afdata_into matched values "$FIXTURES/suffix_match.json" /suffix --each "" --default-text "" ||
   fail "cannot read suffix_match.json"
-for suffix in "${SUFFIXES[@]}"; do
+for suffix in ${SUFFIXES[@]+"${SUFFIXES[@]}"}; do
   in_list "$suffix" "${matched[*]:-}" || fail "$suffix has no case in suffix_match.json"
 done
 

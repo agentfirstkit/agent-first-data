@@ -121,6 +121,8 @@ afdata file rename "$old" "$new" --replace            # replacing a file is aske
 afdata file remove "$out_dir/$name" --under "$out_dir"
 afdata file trash  "$document" --under "$library"     # or refuse, never delete instead
 afdata text replace src/main.rs --old 'foo(x)' --new 'bar(x)'   # exactly one, or no change
+afdata test has config.json /server/port              # 0 yes, 1 no, 2 could not be judged
+afdata assert contains build.log --not --text 'warning:'
 ```
 
 Where something is about to change, an empty value, a `..` segment, the

@@ -76,7 +76,9 @@ BANNED_WHY=(
 
 FAILURES=""
 CHECKED=0
-while IFS= read -r path; do
+core_sources() { find "$CORE" -name '*.rs' -type f | LC_ALL=C sort; }
+afdata_lines SOURCES core_sources
+for path in ${SOURCES[@]+"${SOURCES[@]}"}; do
   CHECKED=$((CHECKED + 1))
   rel="${path#"$ROOTPATH"/}"
   # Source lines with comments stripped, so prose may discuss the rules: a line
@@ -92,17 +94,25 @@ while IFS= read -r path; do
   ' "$path")"
   index=0
   while [ "$index" -lt "${#BANNED_PATTERNS[@]}" ]; do
-    while IFS= read -r numbered; do
+    # grep exits 1 for no match; anything above is a rule that did not run.
+    hits=()
+    afdata_lines hits grep -E -- "${BANNED_PATTERNS[$index]}" <<<"$stripped" || [ "$?" -eq 1 ] || {
+      afdata_error cli_core_rule_unusable "a boundary rule could not be searched for" \
+        --field pattern --text="${BANNED_PATTERNS[$index]}" || :
+      exit 1
+    }
+    for numbered in ${hits[@]+"${hits[@]}"}; do
       number="${numbered%%:*}"
       line="${numbered#*:}"
       trimmed="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
       FAILURES="$FAILURES$rel:$number: ${BANNED_WHY[$index]}"$'\n'"    $trimmed"$'\n'
-    done < <(printf '%s\n' "$stripped" | grep -E -- "${BANNED_PATTERNS[$index]}" || :)
+    done
     index=$((index + 1))
   done
-done < <(find "$CORE" -name '*.rs' -type f | LC_ALL=C sort)
+done
 
-if ! grep -q 'crate::cli_spec' "$ADAPTER" || ! grep -q 'crate::protocol' "$ADAPTER"; then
+if afdata_test contains "$ADAPTER" --not --text=crate::cli_spec \
+  || afdata_test contains "$ADAPTER" --not --text=crate::protocol; then
   FAILURES="$FAILURES$ADAPTER_REL: the adapter must bridge crate::cli_spec and crate::protocol; if it no longer does, the boundary moved"$'\n'
 fi
 

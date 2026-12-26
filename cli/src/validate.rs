@@ -7,6 +7,7 @@
 
 use crate::document::CommandError;
 use crate::input::{named_input, read_document, read_records};
+use crate::item::Budget;
 use agent_first_data::cli::{BuiltCliSpec, CliSpec, ProcessEmitter, ValueSource, build_afdata_cli};
 use agent_first_data::document::{Format as DocumentFormat, Records};
 use agent_first_data::schema::{Schema, emit_validation_result};
@@ -47,7 +48,7 @@ pub(super) fn run(
     emitter: &mut ProcessEmitter,
 ) -> u8 {
     let source = named_input(input);
-    let mut remaining = max_bytes;
+    let mut budget = Budget::new(max_bytes);
     let schema = match against {
         Against::Event | Against::EventStream => None,
         Against::CliSpec => Some(registry_schema()),
@@ -56,7 +57,7 @@ pub(super) fn run(
         ))),
         Against::Schema(path) => {
             let input = named_input(path);
-            match read_schema(&input, &mut remaining) {
+            match read_schema(&input, &mut budget) {
                 Ok(schema) => Some(Ok(schema)),
                 Err(error) => return error.finish(Some(&input), emitter),
             }
@@ -66,7 +67,7 @@ pub(super) fn run(
         Ok(schema) => schema,
         Err(violation) => return emit_validation_result(Err(vec![violation]), &source, emitter),
     };
-    let records = match read_records(input, input_format, remaining) {
+    let records = match read_records(input, input_format, budget.remaining()) {
         Ok((records, _)) => records,
         Err(event) => return emitter.finish(*event, 1),
     };
@@ -84,9 +85,8 @@ pub(super) fn run(
 
 /// A schema of the caller's own. One that cannot be read or used is no verdict
 /// on INPUT, so it is an error and not a violation.
-fn read_schema(input: &ValueSource, remaining: &mut u64) -> Result<Schema, CommandError> {
-    let document = read_document(input, Some(DocumentFormat::Json), *remaining)?;
-    *remaining = remaining.saturating_sub(document.source().len() as u64);
+fn read_schema(input: &ValueSource, budget: &mut Budget) -> Result<Schema, CommandError> {
+    let document = read_document(input, Some(DocumentFormat::Json), budget)?;
     Schema::from_value(document.to_json()?)
         .and_then(|schema| schema.check_definition().map(|()| schema))
         .map_err(|violation| {

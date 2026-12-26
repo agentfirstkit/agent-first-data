@@ -30,7 +30,10 @@ Edits preserve unrelated comments, order, quoting, anchors, and body text.
 | A document or subtree as a new document | `read FILE [PATH] [--to FORMAT] [--default-json JSON]` |
 | One scalar for shell use | `value FILE PATH [--default-text TEXT]` |
 | Many scalars from one parse | `values FILE PATH... [--each PARENT] [--nul] [--missing-ok] [--default-text TEXT]` |
-| Presence, type, number of children | `has FILE PATH`, `type FILE [PATH]`, `count FILE [PATH] [--missing-ok]` |
+| Whether a path exists, or holds a value | `test has FILE PATH [--not]`, `test equals FILE PATH --json=VALUE [--not]` |
+| Require it, with an error when it is not so | `assert has`, `assert equals`, same arguments |
+| The same of any child of a container or any event of a stream | `test equals FILE PATH --each PARENT --text=VALUE` |
+| Type, number of children | `type FILE [PATH]`, `count FILE [PATH] [--missing-ok]` |
 | Children as literal names, or as reusable paths | `keys FILE [PATH]`, `paths FILE [PATH]` |
 | Build a path from free text | `path -- SEGMENT...` |
 | Build a JSON object or array | `object (--field NAME ITEM)...`, `array ITEM... [--to FORMAT]` |
@@ -42,6 +45,13 @@ Edits preserve unrelated comments, order, quoting, anchors, and body text.
 Run `afdata <command> --help` for the exact arguments. Reads accept `-` for
 stdin and parse it as JSON unless `--input-format` says otherwise. Edits take a
 file.
+
+`test` and `assert` write nothing to stdout. Exit 0 is yes, 1 is no, and 2 is
+"could not be judged": an unreadable file, a path through a scalar, a secret,
+or, for `equals` without `--each`, a path that is not there. `--not` exchanges 0
+and 1 only; never write `! afdata test`. `equals` compares types too: `--text 80`
+is a string and `--json 80` a number. It compares a secret only with
+`--reveal-secret` and a value from `--text-env`, a file or a descriptor.
 
 ## Addresses
 

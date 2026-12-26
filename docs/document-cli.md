@@ -57,7 +57,8 @@ A document's input format is independent of the rendering of a CLI event.
 | Preserve types for another program | `read FILE [PATH] [--to FORMAT]` | A new document; JSON is one compact line |
 | Capture a scalar in a shell | `value FILE PATH` | Scalar bytes with no added newline |
 | Read several scalars in one parse | `values FILE PATH...` | One record per value, newline or `--nul` framing |
-| Test existence, type or size | `has`, `type`, `count` | A boolean, type name or count with no added newline |
+| Ask type or size | `type`, `count` | A type name or count with no added newline |
+| Test or require a condition | `test`, `assert` | Nothing. The exit code is the answer |
 | Enumerate children | `keys`, `paths` | Literal names or identifiers, or reusable paths |
 | Construct a new value | `object`, `array` | A JSON document, or another format with `--to` |
 
@@ -71,21 +72,21 @@ can contain newlines but no NUL. See [Bash authoring](bash.md).
 
 This table assumes a readable document, an ordinary non-sensitive field, and
 no fallback options. Quotation marks in the first column describe the input.
-The `value` column shows raw output.
+The `test has` column shows the exit code, and the `value` column raw output.
 
-| Selected input | `has` | `type` | `count` | `value` | `read` |
+| Selected input | `test has` | `type` | `count` | `value` | `read` |
 | --- | --- | --- | --- | --- | --- |
-| Missing member, index or identity | false | error | error | error | error |
-| `null` | true | null | error | error | `null` |
-| `""` | true | string | error | zero bytes | `""` |
-| `"false"` | true | string | error | `false` | `"false"` |
-| `false` | true | boolean | error | `false` | `false` |
-| `0` | true | number | error | `0` | `0` |
-| `[]` | true | array | 0 | error | `[]` |
-| `{}` | true | object | 0 | error | `{}` |
+| Missing member, index or identity | 1 | error | error | error | error |
+| `null` | 0 | null | error | error | `null` |
+| `""` | 0 | string | error | zero bytes | `""` |
+| `"false"` | 0 | string | error | `false` | `"false"` |
+| `false` | 0 | boolean | error | `false` | `false` |
+| `0` | 0 | number | error | `0` | `0` |
+| `[]` | 0 | array | 0 | error | `[]` |
+| `{}` | 0 | object | 0 | error | `{}` |
 
-- `has` exits successfully for either boolean. A path that runs through a
-  scalar or null is a structural error for every command, not an absence.
+- A path that runs through a scalar or null is a structural error for every
+  command, not an absence, and `test has` exits 2 for it.
 - `type` uses the six JSON categories. Integer and floating-point storage
   both report `number`.
 - `count` counts immediate children. A string has no child count, even when
@@ -93,19 +94,6 @@ The `value` column shows raw output.
 - `value --default-text TEXT` and `read --default-json JSON` replace a missing or
   null selection. Empty strings, zero and false survive. A fallback cannot
   repair invalid syntax or a structural error, and the root takes none.
-
-Check the status of `has` before testing the answer. In Bash, a failed
-command inside a string comparison can otherwise look like a missing key.
-
-```bash
-present="$(afdata has settings.json /enabled)" || exit "$?"
-if [ "$present" = true ]; then
-  afdata type settings.json /enabled
-fi
-```
-
-For the example above this prints `boolean`, even though the stored value
-is false. A missing file stops the script before the comparison.
 
 A fallback stands in for a missing or null value and nothing else.
 
@@ -119,6 +107,58 @@ $ afdata count settings.json /absent --missing-ok
 $ afdata value settings.json /label/x --default-text none
 {"error":{"actual_kind":"string","code":"document_type_mismatch","file":"settings.json","message":"path `/label` is string, cannot traverse further","path":"/label","retryable":false},"kind":"error"}
 ```
+
+## Testing and asserting
+
+`afdata test` asks a question and `afdata assert` states a requirement. Both
+take the same four conditions and answer with the same exit codes:
+
+| Condition | Holds when |
+| --- | --- |
+| `contains FILE --text TEXT` | The exact text occurs in a UTF-8 file |
+| `has-line FILE --text LINE` | A whole line is exactly this text. The line ending is not part of it |
+| `has FILE [PATH]` | `PATH` exists in a document. Null counts as present |
+| `equals FILE [PATH] --json JSON` | The value at `PATH` is this typed value. `--text` compares with a string |
+
+| Exit code | Meaning | `test` writes | `assert` writes |
+| --- | --- | --- | --- |
+| 0 | It holds | nothing | nothing |
+| 1 | It was judged, and does not hold | nothing | an `assertion_failed` error |
+| 2 | It could not be judged | the error | the error |
+
+`--not` exchanges 0 and 1 and leaves 2 alone. A shell's `!` turns 2 into success
+as well, so a missing file would pass for a file without the text. For the two
+text conditions, `--count N` asks for exactly `N` occurrences instead.
+
+```console
+$ afdata assert equals settings.json /enabled --text false
+{"error":{"actual_kind":"boolean","code":"assertion_failed","expected_kind":"string","file":"settings.json","hint":"--text compares with a string; --json compares with any type","message":"path `/enabled` does not hold the expected value","negated":false,"path":"/enabled","predicate":"equals","retryable":false},"kind":"error"}
+$ afdata test equals settings.json /enabeld --not --json true
+{"error":{"code":"document_path_not_found","file":"settings.json","message":"path `/enabeld` not found","path":"/enabeld","retryable":false},"kind":"error"}
+```
+
+`equals` needs the path to exist, or a misspelled one would pass as unequal. Ask
+`has` first about an optional field.
+
+`--each PARENT` asks about `PATH` under every child of a container, and one that
+answers yes is enough. With `--not`, none may. Children need not share a shape:
+one without `PATH` is a no. This is how to look for an event in a stream:
+
+```bash
+afdata assert equals events.jsonl /error/code --each '' --text not_found
+```
+
+A search for nothing, or for a line with a line break in it, exits 2, since no
+input could answer it. The whole input is read before the answer, so a program
+that pipes into `-` is never cut off.
+
+Comparing with a secret confirms or denies a guess at it, so `equals` refuses
+protected values without `--reveal-secret`, and takes the secret itself only
+from a file, a descriptor or `--text-env`. An `assertion_failed` error holds
+neither the text sought nor what the input held.
+
+In a script that loads the Bash kit, use [`afdata_test` and
+`afdata_assert`](bash.md#conditions-and-assertions).
 
 ## What each format can represent
 

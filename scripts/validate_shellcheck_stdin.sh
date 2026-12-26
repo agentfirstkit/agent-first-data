@@ -51,7 +51,7 @@ status=0
 afdata_timeout "$DEADLINE_S" bash -c '
   trap : TERM
   gate_status=0
-  bash "$2" --check "$3" < <(sleep "$1") || gate_status=$?
+  bash "$2" --check "$3" < <(sleep "$1" || true) || gate_status=$?
   kill -TERM -- "-$$" 2>/dev/null || :
   exit "$gate_status"
 ' _ $((DEADLINE_S + 30)) "$INSTALLER" "$FIXTURE_DIR" \
@@ -71,7 +71,7 @@ fi
 # ShellCheck's own stdin, and on a platform upstream publishes no build for
 # there is none to hold open. Say that, rather than report a pass earned by the
 # gate having had nothing to do.
-if grep -q "ShellCheck skipped" "$WORK/out"; then
+if afdata_test contains "$WORK/out" --text="ShellCheck skipped"; then
   afdata_log warn "no pinned ShellCheck on this platform, so the gate has no stdin to inherit; the Linux and macOS runs carry this check"
 fi
 afdata_result "ShellCheck gate finishes with an open stdin"

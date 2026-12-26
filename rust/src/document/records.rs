@@ -73,11 +73,7 @@ impl Records {
                 violations.push(violation);
             }
         }
-        if violations.is_empty() {
-            Ok(())
-        } else {
-            Err(violations)
-        }
+        violations.is_empty().ok_or(violations)
     }
 }
 
