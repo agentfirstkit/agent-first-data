@@ -19,6 +19,7 @@
     "Raised the Bash kit to API 6 with afdata_test, afdata_assert, afdata_ask and afdata_lines",
     "Accepted typed positional arguments in the Bash kit",
     "Kept a subshell from deleting the temporary files of its caller",
-    "Refused only a trailing newline in afdata file guard, as guard_trailing_newline"
+    "Refused only a trailing newline in afdata file guard, as guard_trailing_newline",
+    "Converted the paths of afdata file in Git Bash whatever the caller excludes"
   ]
 }

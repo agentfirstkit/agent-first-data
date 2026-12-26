@@ -74,8 +74,9 @@ _afdata_cli_run() {
   # MSYS cannot distinguish a JSON Pointer from an absolute file name.
   # With FILE first, only that operand needs translation. `text`, `test` and
   # `assert` have it after their own verb, and what they look for may begin
-  # with `/` as well. Keep other native commands (including
-  # `file`, whose operands are all paths) on their normal argument conversion.
+  # with `/` as well. Every operand of `file` is a path, so MSYS converts them
+  # all, even for a caller that switched the conversion off. Other commands keep
+  # what the caller chose.
   # Git Bash calls itself either name, depending on its version.
   case "$OSTYPE" in
     msys*|cygwin*)
@@ -102,6 +103,8 @@ _afdata_cli_run() {
             return
           fi
           ;;
+        # Not cygpath: it would resolve the `..` that `file` refuses.
+        file) MSYS2_ARG_CONV_EXCL='' command "$afdata_bin" "$@"; return ;;
         # The arguments `cli` judges belong to the script, unconverted.
         cli|path) MSYS2_ARG_CONV_EXCL='*' command "$afdata_bin" "$@"; return ;;
         # These may name files as well; `=` tells their pointers from them.

@@ -252,6 +252,7 @@ OSTYPE="$1"
 shift
 AFDATA_BIN="${0%/*}/argv-probe"
 unset MSYS2_ARG_CONV_EXCL
+[ -z "${PROBE_CONV_EXCL:-}" ] || export MSYS2_ARG_CONV_EXCL="$PROBE_CONV_EXCL"
 "$@"
 STUB
 # Git Bash calls itself either name, depending on its version.
@@ -263,6 +264,12 @@ for git_bash in msys cygwin; do
   done
   actual="$(bash "$TEST_TMP/msys-argv" "$git_bash" afdata_cli value file.json /name)"
   [ "$actual" = "*|value|file.json|/name|" ] || fail "afdata_cli value left a pointer to $git_bash: $actual"
+  # The operands of `file` are paths, converted whatever the caller excludes.
+  for msys_excluded in '' '*'; do
+    actual="$(PROBE_CONV_EXCL="$msys_excluded" bash "$TEST_TMP/msys-argv" "$git_bash" afdata_cli file remove /c/x --under /c)"
+    [ "$actual" = "|file|remove|/c/x|--under|/c|" ] \
+      || fail "afdata_cli file kept $git_bash from converting its paths: $actual"
+  done
   for msys_role in test assert; do
     actual="$(bash "$TEST_TMP/msys-argv" "$git_bash" "afdata_$msys_role" has file.json /name)"
     [ "$actual" = "*|$msys_role|has|file.json|/name|" ] \
@@ -1993,7 +2000,8 @@ for mktemp_root in "$outside_dir" "${outside_dir##*/}"; do
     TMPDIR="$2" afdata_mktemp -d stage
     cd /
     [ -f "$file" ] && [ -d "$stage" ] || exit 31
-    case "$file" in "$3"/afdata.*) ;; *) exit 32 ;; esac
+    # Git Bash spells one directory /c/... and C:/..., so ask whether it is one file.
+    [ "$file" -ef "$3/${file##*/}" ] || exit 32
   ' bash "$ROOTPATH/bash/afdata.sh" "$mktemp_root" "$outside_dir" 2>&1)" || mktemp_status=$?
   [ "$mktemp_status" -eq 0 ] || fail "afdata_mktemp with TMPDIR=$mktemp_root exited $mktemp_status: $mktemp_err"
   leftovers="$(ls -A "$outside_dir")"
