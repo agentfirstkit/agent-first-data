@@ -320,16 +320,15 @@ run_package() {
   afdata_cli assert same-bytes "$ROOTPATH/docs/cli.md" "$rust_smoke/cli.md" >/dev/null
   "$afdata_bin" skill validate "$ROOTPATH/skills/agent-first-data"
   "$afdata_bin" skill install --skills-dir "$rust_smoke/skills" --force >/dev/null
-  local src_file found_skill_files="" skill_files=()
-  found_skill_files="$(afdata_cli file list "$ROOTPATH/skills/agent-first-data" --recursive --raw --to lines)"
+  local rel found_skill_files="" skill_files=()
+  found_skill_files="$(afdata_cli file list "$ROOTPATH/skills/agent-first-data" --recursive --relative --raw --to lines)"
   if [ -n "$found_skill_files" ]; then
-    while IFS= read -r src_file; do
-      [ -n "$src_file" ] || continue
-      skill_files+=("$src_file")
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      skill_files+=("$rel")
     done <<<"$found_skill_files"
   fi
-  for src_file in ${skill_files[@]+"${skill_files[@]}"}; do
-    rel="${src_file#"$ROOTPATH/skills/agent-first-data/"}"
+  for rel in ${skill_files[@]+"${skill_files[@]}"}; do
     if [ ! -f "$rust_smoke/skills/agent-first-data/$rel" ]; then
       afdata_error skill_asset_missing "skill install did not bundle a file" \
         --field path --text="$rel" || exit 1
