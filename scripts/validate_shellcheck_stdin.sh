@@ -30,14 +30,15 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/afdata-sc-stdin.XXXXXX")"
 trap 'afdata_cli file remove "$WORK" --under-tmp >/dev/null 2>&1' EXIT
 
 status=0
-python3 - "$DEADLINE_S" "$INSTALLER" "$FIXTURE_DIR" "$WORK/out" "$WORK/err" <<'PY' || status=$?
+python3 - "$BASH" "$DEADLINE_S" "$INSTALLER" "$FIXTURE_DIR" "$WORK/out" "$WORK/err" <<'PY' || status=$?
 import subprocess
 import sys
 
-deadline = int(sys.argv[1])
-installer, fixture_dir, out_path, err_path = sys.argv[2:6]
+bash_bin = sys.argv[1]
+deadline = int(sys.argv[2])
+installer, fixture_dir, out_path, err_path = sys.argv[3:7]
 proc = subprocess.Popen(
-    ["bash", installer, "--check", fixture_dir],
+    [bash_bin, installer, "--check", fixture_dir],
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
