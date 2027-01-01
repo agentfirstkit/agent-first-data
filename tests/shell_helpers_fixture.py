@@ -31,14 +31,38 @@ def resolve_afdata_bin() -> str:
     raise SystemExit("Set AFDATA_BIN or build target/debug/afdata first")
 
 
+def _working_bash(candidate: str | None) -> str | None:
+    if not candidate:
+        return None
+    if os.name == "nt" and not os.path.isfile(candidate) and os.path.isfile(candidate + ".exe"):
+        candidate += ".exe"
+    if not os.path.isfile(candidate):
+        return None
+    res = subprocess.run(
+        [candidate, "-c", 'printf "%s" "$BASH_VERSION"'],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    return candidate if res.returncode == 0 and res.stdout.strip() else None
+
+
 def detect_shells() -> list[tuple[str, str, list[str]]]:
     """Return `(label, family, command_prefix)` for every shell on this host."""
     shells: list[tuple[str, str, list[str]]] = []
-    bash = shutil.which("bash")
+    bash_candidates = [shutil.which("bash")]
+    if os.name == "nt":
+        bash_candidates.extend(
+            [
+                r"C:\Program Files\Git\bin\bash.exe",
+                r"C:\Program Files\Git\usr\bin\bash.exe",
+            ]
+        )
+    bash = next((b for c in bash_candidates if (b := _working_bash(c))), None)
     if bash:
         shells.append(("bash", "unix", [bash]))
-        oldest = os.environ.get("OLDEST_BASH", "/bin/bash")
-        if os.path.isfile(oldest) and os.access(oldest, os.X_OK):
+        oldest = _working_bash(os.environ.get("OLDEST_BASH", "/bin/bash"))
+        if oldest:
             v_default = subprocess.check_output([bash, "-c", 'echo "$BASH_VERSION"'], text=True).strip()
             v_oldest = subprocess.check_output([oldest, "-c", 'echo "$BASH_VERSION"'], text=True).strip()
             if v_oldest != v_default:

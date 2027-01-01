@@ -29,12 +29,20 @@ fi
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/afdata-sc-stdin.XXXXXX")"
 trap 'afdata_cli file remove "$WORK" --under-tmp >/dev/null 2>&1' EXIT
 
+BASH_BIN="$BASH"
+if command -v cygpath >/dev/null 2>&1; then
+  BASH_BIN="$(cygpath -w "$BASH_BIN")"
+fi
+
 status=0
-python3 - "$BASH" "$DEADLINE_S" "$INSTALLER" "$FIXTURE_DIR" "$WORK/out" "$WORK/err" <<'PY' || status=$?
+python3 - "$BASH_BIN" "$DEADLINE_S" "$INSTALLER" "$FIXTURE_DIR" "$WORK/out" "$WORK/err" <<'PY' || status=$?
+import os
 import subprocess
 import sys
 
 bash_bin = sys.argv[1]
+if os.name == "nt" and not os.path.isfile(bash_bin) and os.path.isfile(bash_bin + ".exe"):
+    bash_bin += ".exe"
 deadline = int(sys.argv[2])
 installer, fixture_dir, out_path, err_path = sys.argv[3:7]
 proc = subprocess.Popen(
