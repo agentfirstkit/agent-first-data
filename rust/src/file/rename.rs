@@ -22,6 +22,26 @@ pub fn rename(
     target: &CheckedPath,
     existing_target: ExistingTarget,
 ) -> Result<Placed, FileError> {
+    rename_inner(source, target, existing_target, false)
+}
+
+/// Like [`rename`], except that under [`ExistingTarget::Replace`] the source
+/// file keeps its own permissions and ownership instead of inheriting the
+/// replaced target's mode.
+pub fn rename_preserving_source_mode(
+    source: &CheckedPath,
+    target: &CheckedPath,
+    existing_target: ExistingTarget,
+) -> Result<Placed, FileError> {
+    rename_inner(source, target, existing_target, true)
+}
+
+fn rename_inner(
+    source: &CheckedPath,
+    target: &CheckedPath,
+    existing_target: ExistingTarget,
+    preserve_source_mode: bool,
+) -> Result<Placed, FileError> {
     let from = source.as_path();
     let to = target.as_new_name();
     let metadata = inspect_source(from)?;
@@ -43,7 +63,11 @@ pub fn rename(
     let to = match &replaced {
         Some(old) => {
             // The contents change; the name stays as it is on disk.
-            replace(from, target.as_path(), &metadata, old)?;
+            if preserve_source_mode {
+                replace_keeping_source_mode(from, target.as_path(), &metadata, old)?;
+            } else {
+                replace(from, target.as_path(), &metadata, old)?;
+            }
             target.as_path().to_path_buf()
         }
         None => {
@@ -97,6 +121,35 @@ fn on_different_drives(from: &Path, to: &Path) -> bool {
         _ => None,
     };
     drive(from) != drive(to)
+}
+
+/// Rename `from` over `to` while preserving `from`'s own permissions and
+/// ownership (for atomic replacement of security-sensitive files).
+#[cfg(unix)]
+fn replace_keeping_source_mode(
+    from: &Path,
+    to: &Path,
+    metadata: &fs::Metadata,
+    old: &fs::Metadata,
+) -> Result<(), FileError> {
+    use std::os::unix::fs::MetadataExt as _;
+    if metadata.dev() != old.dev() {
+        return Err(FileError::unsupported(to, Unsupported::CrossVolume));
+    }
+    let failed = |action, path| move |error| FileError::io(action, path, error);
+    let (file, _) = crate::open_file::open_regular(from, crate::file::SymlinkPolicy::NoFollow)?;
+    file.sync_all().map_err(failed("fsync", from))?;
+    fs::rename(from, to).map_err(|error| rename_failed(from, to, error))
+}
+
+#[cfg(not(unix))]
+fn replace_keeping_source_mode(
+    from: &Path,
+    to: &Path,
+    _metadata: &fs::Metadata,
+    _old: &fs::Metadata,
+) -> Result<(), FileError> {
+    fs::rename(from, to).map_err(|error| rename_failed(from, to, error))
 }
 
 /// Rename the file `from` over the file `to`, which `old` describes.

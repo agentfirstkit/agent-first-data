@@ -1,5 +1,5 @@
 //! Single-writer batches. Record only completed operations in the rollback prefix.
-use super::{Budget, Path, PathBuf, ResultOf, count, failure, file, invalid, json};
+use super::{Budget, Error, Path, PathBuf, ResultOf, count, failure, file, invalid, json};
 use crate::{
     document::edit::stage_set,
     file::hash::{FileDigest, digest_file},
@@ -602,9 +602,34 @@ pub(super) fn copy(
     root: Option<&Path>,
     (guard, replace): (&Guard, bool),
     required: Option<usize>,
+    min_required: Option<usize>,
 ) -> ResultOf<Value> {
-    if !dir.is_dir() || crate::file::list::is_link(&fs::symlink_metadata(&dir).map_err(failure)?) {
-        return Err(invalid("Destination directory does not exist"));
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::runtime(
+                "destination_not_found",
+                "Destination directory does not exist",
+            )
+            .field("file", dir.display().to_string()));
+        }
+        Err(e) => {
+            return Err(failure(e).field("file", dir.display().to_string()));
+        }
+        Ok(meta) if crate::file::list::is_link(&meta) => {
+            return Err(Error::runtime(
+                "destination_is_link",
+                "Destination directory must not be a symbolic link",
+            )
+            .field("file", dir.display().to_string()));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(Error::runtime(
+                "destination_not_directory",
+                "Destination path exists but is not a directory",
+            )
+            .field("file", dir.display().to_string()));
+        }
+        Ok(_) => {}
     }
     let mut missing = BTreeSet::new();
     let mut stage = Staging {
@@ -653,6 +678,7 @@ pub(super) fn copy(
         )?;
     }
     count(required, n)?;
+    super::min_count(min_required, n)?;
     let mut created = Vec::new();
     let result = (|| {
         for parent in missing {

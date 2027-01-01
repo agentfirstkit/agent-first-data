@@ -30,12 +30,14 @@ A **shape** is one legal set of arguments under a stable id. Choose one usage an
 - [`afdata assert compare`](#afdata-assert-compare) — Require that all numeric, timestamp, string or regex tests hold at PATH
 - [`afdata assert contains`](#afdata-assert-contains) — Require that a UTF-8 file contains text
 - [`afdata assert equals`](#afdata-assert-equals) — Require that all typed equality or inequality tests hold at PATH
+- [`afdata assert file-hash`](#afdata-assert-file-hash) — Require that a file's SHA-256 or SHA-512 digest matches --equals
 - [`afdata assert has`](#afdata-assert-has) — Require that PATH exists in a document; null counts as present
 - [`afdata assert has-line`](#afdata-assert-has-line) — Require that a UTF-8 file has a line that is exactly this text
 - [`afdata assert same-bytes`](#afdata-assert-same-bytes) — Require that two inputs contain identical bytes
 - [`afdata bool compare`](#afdata-bool-compare) — Return whether all numeric, timestamp, string or regex tests hold at PATH
 - [`afdata bool contains`](#afdata-bool-contains) — Return whether a UTF-8 file contains text
 - [`afdata bool equals`](#afdata-bool-equals) — Return whether all typed equality or inequality tests hold at PATH
+- [`afdata bool file-hash`](#afdata-bool-file-hash) — Return whether a file's SHA-256 or SHA-512 digest matches --equals
 - [`afdata bool has`](#afdata-bool-has) — Return whether PATH exists in a document; null counts as present
 - [`afdata bool has-line`](#afdata-bool-has-line) — Return whether a UTF-8 file has a line that is exactly this text
 - [`afdata bool same-bytes`](#afdata-bool-same-bytes) — Return whether two inputs contain identical bytes
@@ -284,6 +286,23 @@ If omitted, `--max-input-bytes` = `16777216`.
 | `--not-equals-text` | Case-sensitive string comparison |
 | `--not-equals-json` | Different value of the same type |
 
+### `afdata assert file-hash`
+
+Require that a file's SHA-256 or SHA-512 digest matches --equals
+
+```
+afdata assert file-hash <FILE> --equals <HEX> [--algorithm <sha256|sha512>] [--not]
+```
+
+If omitted, `--algorithm` = `sha256`.
+
+| Argument | Meaning |
+|---|---|
+| `FILE` | File to hash, or - for stdin |
+| `--equals` | Expected hexadecimal digest (case-insensitive) |
+| `--algorithm` | Digest algorithm |
+| `--not` | Require a different digest |
+
 ### `afdata assert has`
 
 Require that PATH exists in a document; null counts as present
@@ -500,6 +519,46 @@ Arguments across every shape above:
 | `--equals-json` | Typed equality. Wrong type fails |
 | `--not-equals-text` | Case-sensitive string comparison |
 | `--not-equals-json` | Different value of the same type |
+| `--raw` | Export bare bytes instead of events |
+
+### `afdata bool file-hash`
+
+Return whether a file's SHA-256 or SHA-512 digest matches --equals
+
+#### `bool-file-hash` — Return protocol events
+
+```
+afdata bool file-hash <FILE> --equals <HEX>
+```
+
+Output: protocol events; `--output` json/yaml/plain (default `json`), `--output-to` split/stdout/stderr (default `split`); redirect with `--stdout-file` or `--stderr-file`.
+
+#### `bool-file-hash-raw` — Export bare bytes
+
+```
+afdata bool file-hash <FILE> --equals <HEX> --raw
+```
+
+Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
+
+#### Options for every shape
+
+```
+[--algorithm <sha256|sha512>] [--not]
+```
+
+#### Shared defaults
+
+If omitted, `--algorithm` = `sha256`.
+
+Arguments across every shape above:
+
+| Argument | Meaning |
+|---|---|
+| `FILE` | File to hash, or - for stdin |
+| `--equals` | Expected hexadecimal digest (case-insensitive) |
+| `--algorithm` | Digest algorithm |
+| `--not` | Require a different digest |
 | `--raw` | Export bare bytes instead of events |
 
 ### `afdata bool has`
@@ -1035,7 +1094,7 @@ Output: raw bytes on success; rejects `--output` and `--output-to`; redirect wit
 #### Options for every shape
 
 ```
-[--output-file <FILE>] [--replace] [--relative] [--require-count <N>] [--to <json|lines|nul>] [--name <NAME>] [--suffix <TEXT>] [--recursive] [--exclude-dir <NAME>...] [--max-depth <N>] [--min-bytes <N>] [--max-bytes <N>] [--modified-since <RFC3339>] [--modified-before <RFC3339>] [--permissions <OCTAL>] [--under <ROOT>] [--under-tmp]
+[--output-file <FILE>] [--replace] [--relative] [--require-count <N>] [--min-count <N>] [--to <json|lines|nul>] [--name <NAME>] [--suffix <TEXT>] [--recursive] [--exclude-dir <NAME>...] [--max-depth <N>] [--min-bytes <N>] [--max-bytes <N>] [--modified-since <RFC3339>] [--modified-before <RFC3339>] [--permissions <OCTAL>] [--under <ROOT>] [--under-tmp]
 ```
 
 #### Shared defaults
@@ -1051,6 +1110,7 @@ Arguments across every shape above:
 | `--replace` | Permit replacing an existing output file |
 | `--relative` | Relative to DIR, / separators |
 | `--require-count` | Exact files [any] |
+| `--min-count` | Minimum files [0] |
 | `--to` | Path encoding |
 | `--name` | Exact case-sensitive filename |
 | `--suffix` | Literal case-sensitive suffix |
@@ -1087,7 +1147,7 @@ afdata file remove <PATH> [--under <ROOT>] [--under-tmp]
 Rename on one volume [refuse existing DST]
 
 ```
-afdata file rename <SRC> <DST> [--replace] [--under <ROOT>] [--under-tmp]
+afdata file rename <SRC> <DST> [--replace] [--under <ROOT>] [--under-tmp] [--preserve-source-mode]
 ```
 
 | Argument | Meaning |
@@ -1097,6 +1157,7 @@ afdata file rename <SRC> <DST> [--replace] [--under <ROOT>] [--under-tmp]
 | `--replace` | Replace a regular file and keep its permissions |
 | `--under` | Constrain changes to ROOT. Both bounds apply if given |
 | `--under-tmp` | All changes strictly inside system temp |
+| `--preserve-source-mode` | With --replace, keep SRC permissions instead of DST permissions |
 
 It happens in one step or not at all, within one volume. For another volume, write `afdata file copy SRC DST && afdata file remove SRC`.
 
@@ -1107,30 +1168,36 @@ Preflight and copy a set of regular files into an existing directory
 #### `file_copy_many-directory` — Scan a directory
 
 ```
-afdata file stage --destination <DIR> [--name <NAME>] [--suffix <TEXT>] [--recursive] [--exclude-dir <NAME>...] [--max-depth <N>] [--min-bytes <N>] [--max-bytes <N>] [--modified-since <RFC3339>] [--modified-before <RFC3339>] [--permissions <OCTAL>] --directory <DIR>
+afdata file stage [--name <NAME>] [--suffix <TEXT>] [--recursive] [--exclude-dir <NAME>...] [--max-depth <N>] [--min-bytes <N>] [--max-bytes <N>] [--modified-since <RFC3339>] [--modified-before <RFC3339>] [--permissions <OCTAL>] --destination <DIR> --directory <DIR> [--preserve-tree]
 ```
 
 #### `file_copy_many-files` — Read a JSON manifest
 
 ```
-afdata file stage --destination <DIR> --files <FILE> --root <DIR> [--leaf-only]
+afdata file stage --destination <DIR> --files <FILE> --root <DIR> [--leaf-only] [--preserve-tree] [--max-input-bytes <BYTES>]
 ```
+
+If omitted, `--max-input-bytes` = `16777216`.
 
 #### `file-copy-lines` — Copy paths from UTF-8 lines
 
 ```
-afdata file stage --destination <DIR> --root <DIR> [--leaf-only] --from-lines <FILE> [--skip-empty]
+afdata file stage --destination <DIR> --root <DIR> [--leaf-only] [--preserve-tree] --from-lines <FILE> [--skip-empty] [--max-input-bytes <BYTES>]
+```
+
+If omitted, `--max-input-bytes` = `16777216`.
+
+#### `file-copy-named` — Copy named files into --destination
+
+```
+afdata file stage --destination <DIR> --file <FILE>...
 ```
 
 #### Options for every shape
 
 ```
-[--under <ROOT>] [--under-tmp] [--preserve <times|owner|acl>...] [--replace] [--require-count <N>] [--max-input-bytes <BYTES>] [--preserve-tree]
+[--under <ROOT>] [--under-tmp] [--preserve <times|owner|acl>...] [--replace] [--require-count <N>] [--min-count <N>]
 ```
-
-#### Shared defaults
-
-If omitted, `--max-input-bytes` = `16777216`.
 
 Arguments across every shape above:
 
@@ -1138,9 +1205,6 @@ Arguments across every shape above:
 |---|---|
 | `--under` | Constrain changes to ROOT. Both bounds apply if given |
 | `--under-tmp` | All changes strictly inside system temp |
-| `--preserve` | Preserve source metadata on new files |
-| `--replace` | Permit replacing existing regular files |
-| `--destination` | Existing directory for verified copies by basename |
 | `--name` | Exact case-sensitive filename |
 | `--suffix` | Literal case-sensitive suffix |
 | `--recursive` | Include subdirectories |
@@ -1151,15 +1215,20 @@ Arguments across every shape above:
 | `--modified-since` | Inclusive |
 | `--modified-before` | Exclusive |
 | `--permissions` | Exact Unix mode |
-| `--directory` | Scan regular files, including hidden names |
+| `--preserve` | Preserve source metadata on new files |
+| `--replace` | Permit replacing existing regular files |
+| `--destination` | Existing directory for verified copies by basename |
+| `--directory` | Directory to scan |
 | `--files` | JSON array of paths relative to --root. - for stdin |
 | `--root` | Base directory for manifest entries |
+| `--file` | Source regular file to copy into --destination (repeat for multiple files) |
 | `--leaf-only` | Reject directory components in manifest names |
-| `--require-count` | Exact matched files [any] |
-| `--max-input-bytes` | Total bytes |
 | `--preserve-tree` | Create missing relative parent directories |
 | `--from-lines` | UTF-8, LF or CRLF. - for stdin |
 | `--skip-empty` | Ignore empty lines, retaining whitespace |
+| `--require-count` | Exact matched files [any] |
+| `--min-count` | Minimum matched files [0] |
+| `--max-input-bytes` | Maximum manifest or line-list bytes (copied files are streamed without this limit) |
 
 ### `afdata file trash`
 
@@ -1968,10 +2037,20 @@ Under `set -u`, Bash before 4.4 ends the script at `"${files[@]}"` when the arra
 
 Run PROGRAM directly and publish stdout only on the expected exit
 
-#### `run` — Return protocol events
+#### `run` — Capture stdout and publish only on expected exit
 
 ```
-afdata shell exec <PROGRAM>...
+afdata shell exec <PROGRAM>... [--max-output-bytes <BYTES>] [--output-file <FILE>] [--replace]
+```
+
+Output: protocol events; `--output` json/yaml/plain (default `json`), `--output-to` split/stdout/stderr (default `split`); redirect with `--stdout-file` or `--stderr-file`.
+
+If omitted, `--max-output-bytes` = `16777216`.
+
+#### `run-quiet` — Buffer stdout and stderr silently; replay to stderr only on failure
+
+```
+afdata shell exec <PROGRAM>... --quiet
 ```
 
 Output: protocol events; `--output` json/yaml/plain (default `json`), `--output-to` split/stdout/stderr (default `split`); redirect with `--stdout-file` or `--stderr-file`.
@@ -1979,7 +2058,17 @@ Output: protocol events; `--output` json/yaml/plain (default `json`), `--output-
 #### `run-raw` — Export bare bytes
 
 ```
-afdata shell exec <PROGRAM>... --raw
+afdata shell exec <PROGRAM>... [--max-output-bytes <BYTES>] [--output-file <FILE>] [--replace] --raw
+```
+
+Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
+
+If omitted, `--max-output-bytes` = `16777216`.
+
+#### `run-quiet-raw` — Export bare bytes
+
+```
+afdata shell exec <PROGRAM>... --quiet --raw
 ```
 
 Output: raw bytes on success; rejects `--output` and `--output-to`; redirect with `--stdout-file` or `--stderr-file`. Failures are still strict JSON on stderr.
@@ -1987,19 +2076,21 @@ Output: raw bytes on success; rejects `--output` and `--output-to`; redirect wit
 #### Options for every shape
 
 ```
-[--timeout-ms <MS>] [--expect-exit <CODE>] [--output-file <FILE>] [--replace] [--under <ROOT>] [--under-tmp]
+[--timeout-ms <MS>] [--expect-exit <CODE>] [--under <ROOT>] [--under-tmp]
 ```
 
 #### Shared defaults
 
-If omitted, `--expect-exit` = `0`, `--timeout-ms` = `30000`.
+If omitted, `--expect-exit` = `0`.
 
 Arguments across every shape above:
 
 | Argument | Meaning |
 |---|---|
-| `PROGRAM` | After --, program and args. Stdout limit 16 MiB |
-| `--timeout-ms` | Wall time limit |
+| `PROGRAM` | After --, program and args |
+| `--timeout-ms` | Wall time limit [30000; unlimited with --quiet] |
+| `--max-output-bytes` | Maximum captured stdout bytes |
+| `--quiet` | Silence stdout and stderr on expected exit; replay combined output to stderr on failure |
 | `--expect-exit` | Accepted exit status |
 | `--output-file` | Publish atomically, refusing existing files unless --replace |
 | `--replace` | Permit replacing an existing output file |
@@ -2007,7 +2098,7 @@ Arguments across every shape above:
 | `--under-tmp` | Contain output below system temp |
 | `--raw` | Export bare bytes instead of events |
 
-Use -- before PROGRAM and its arguments. Stdin is closed and stderr inherited. Stdout must reach EOF before the deadline, with a 16 MiB acceptance limit. Timeouts terminate the child and attempt to stop descendants.
+Use -- before PROGRAM and its arguments. Stdin is closed. In default mode stderr is inherited and stdout must reach EOF before the deadline within --max-output-bytes (default 16 MiB). With --quiet, both stdout and stderr are buffered to a temporary file without a byte limit, discarded on the expected exit, and replayed to stderr on failure; there is no default timeout unless --timeout-ms is passed. Timeouts terminate the child and attempt to stop descendants.
 
 ### `afdata shell powershell`
 
@@ -2670,6 +2761,6 @@ Every structural failure emits one strict JSON `kind:"error"` event on stderr, l
 
 `cli_invocation_invalid` (exit 1) describes the tool itself rather than the call: the program misread its own resolved invocation — an unknown action id, or an argument id the selected combination cannot produce. It is a defect to report, not an input to correct; retrying the same command cannot help. A file for `--stdout-file` or `--stderr-file` that cannot be opened is a file error (exit 1), usually `file_io_failed` with a `reason` such as `not_found` or `permission_denied`: `file` is the path and `argument_id` says which option named it. `output_setup_failed` (exit 1) means the streams could not be redirected for any other reason, such as a platform that does not support it.
 
-A tool may also exit 1 with a code of its own for a usage error its argument grammar cannot express — two arguments that are each valid but cannot be combined, or a value whose meaning depends on the target. Such a call is likewise refused before anything is changed.
+A tool may also refuse a usage error its argument grammar cannot express — two arguments that are each valid but cannot be combined, or a value whose meaning depends on the target — with an error code of its own (exit 1). Such a call is likewise refused before anything is changed.
 
 Domain failures (exit 1) carry their own stable `error.code` instead, drawn from whatever this tool defines rather than from the `cli_*` set. Error events are routinely logged, so a message never quotes a value that came from an argument able to carry a credential — a header, a cookie, a token, a password, a proxy URL, an environment value, a form field. Such an error names the argument and the shape that was wrong, and stops there. A value that cannot be a secret — a file path, a JSON Pointer, a field name — is quoted, because an error that cannot say which one it means is not worth logging either.

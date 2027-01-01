@@ -10,7 +10,9 @@ import sys
 PACKAGE = pathlib.Path(__file__).resolve().parents[1]
 GUIDE = PACKAGE / "README.md"
 EXAMPLES = re.findall(
-    r"^```python\n(.*?)^```", GUIDE.read_text(encoding="utf-8"), re.S | re.M
+    r"^```python\n(.*?)^```",
+    GUIDE.read_text(encoding="utf-8"),
+    re.DOTALL | re.MULTILINE,
 )
 
 
@@ -20,6 +22,7 @@ def run(example, *args):
         cwd=PACKAGE,
         env={**os.environ, "PYTHONPATH": str(PACKAGE)},
         capture_output=True,
+        check=False,
         encoding="utf-8",
     )
 

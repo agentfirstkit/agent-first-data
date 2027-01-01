@@ -147,11 +147,7 @@ fn parsed(format: Format, bytes: &[u8]) -> Value {
 }
 
 fn refused(output: &Output, context: &str) {
-    assert_eq!(
-        output.status.code().map(|c| c == 1 || c == 2),
-        Some(true),
-        "{context}: {output:?}"
-    );
+    assert_eq!(output.status.code(), Some(1), "{context}: {output:?}");
     assert!(output.stdout.is_empty(), "{context}: {output:?}");
 }
 

@@ -40,6 +40,7 @@ $bin = if ($env:AFDATA_BIN) { $env:AFDATA_BIN } else { 'afdata' }
 | Resolve argv | `afdata_resolve VAR --spec-file FILE -- "$@"` | `$r = Resolve-AfdataArgs -SpecFile FILE -Argv $args` |
 | Read resolved arg | `afdata_arg VAR "$args" KEY [DEFAULT]`, `afdata_arg_lines ARR "$args" KEY` | `$r.Values.<key>`, `$r.ActionId` |
 | Silent internal step | `afdata_step ...` | `Invoke-AfdataStep ...` |
+| Quiet external command | `afdata_cli shell exec --quiet --raw -- PROG ...` | `Invoke-Afdata shell exec --quiet --raw -- PROG ...` |
 | Fail-closed boolean test | `afdata_test ...` | `Test-Afdata ...` |
 | Emit events | `afdata_log`, `afdata_progress`, `afdata_data`, `afdata_result`, `afdata_error` | `Write-AfdataLog`, `Write-AfdataProgress`, `Write-AfdataData`, `Write-AfdataResult`, `Write-AfdataError` |
 
@@ -53,6 +54,7 @@ values under `/result/values/<id>`) that pipes directly into `afdata set`/`edit 
 Bash (inline YAML spec):
 
 ```bash
+args=""
 afdata_resolve args --spec-file - --spec-format yaml --read-sources -- "$@" <<'YAML'
 name: deploy.sh
 args:
@@ -104,10 +106,13 @@ Write-AfdataResult "Done"
 ## Portability and checks
 
 - Run `afdata shell check SCRIPT` on Bash scripts (guards Bash 3.2 empty arrays
-  as `${arr[@]+"${arr[@]}"}` and checks every `afdata` call).
+  as `${arr[@]+"${arr[@]}"}`, validates every `afdata` call, and rejects unknown
+  `afdata_*` helper calls not in the kit or defined in the script).
 - Run `afdata shell check --shell zsh SCRIPT` on Zsh scripts (flags assignments
   to Zsh's read-only `status` variable and checks every `afdata` call).
 - Run `afdata shell check --shell powershell SCRIPT` on PowerShell scripts
   (checks `$LASTEXITCODE` handling and `afdata` calls).
 - Assign command substitutions before testing them (`val="$(afdata ...)"`).
 - Never pipe into `grep -q`; use `afdata_test` / `Test-Afdata` or `afdata assert`.
+- Log per-item no-op checks at `debug`; reserve `info` for actual changes and
+  final summaries.

@@ -51,6 +51,6 @@ pub use guard::{CheckedPath, Containment, Guard, GuardError};
 #[cfg(feature = "file")]
 pub use operations::{Cleared, Placed, remove};
 #[cfg(feature = "file")]
-pub use rename::rename;
+pub use rename::{rename, rename_preserving_source_mode};
 #[cfg(feature = "file")]
 pub use trash::trash;

@@ -57,7 +57,13 @@ impl Step {
         };
         let registry = crate::registry::build().map_err(|_| unavailable())?;
         let CliOutcome::Run(invocation) = registry
-            .resolve_from(std::iter::once("afdata").chain(self.args.iter().map(String::as_str)))?
+            .resolve_from(std::iter::once("afdata").chain(self.args.iter().map(String::as_str)))
+            .map_err(|mut error| {
+                if error.rule == agent_first_data::cli::CliErrorRule::UnknownCommand {
+                    error.hint = "shell step runs afdata subcommands only; run `afdata --help` for subcommands, or use `afdata shell exec -- PROGRAM ...` for external programs".to_owned();
+                }
+                CliStop::from(error)
+            })?
         else {
             return Err(CliStop::invalid_argument(
                 "A step requires an operation",

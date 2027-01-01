@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOTPATH="$(cd "$SCRIPT_DIR/.." && pwd)"
 AFDATA_BIN="${AFDATA_BIN:?set AFDATA_BIN to the afdata executable under test}"
 TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/afdata-shell-e2e.XXXXXX")"
-trap 'rm -rf "$TEST_TMP"' EXIT
+trap '"$AFDATA_BIN" file remove "$TEST_TMP" --under-tmp >/dev/null 2>&1' EXIT
 
 fail() {
   printf 'Shell e2e failed: %s\n' "$1" >&2

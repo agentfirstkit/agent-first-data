@@ -38,8 +38,13 @@ subprocess.run(["afdata", "file", "stage", "--files", "-", "--root", src,
 
 ## Coordinate files
 
-Use `file stage` to copy a checked file selection. For mixed edits, build a
-plan using [the bundled schema](plan-v1.schema.json), installed as
+Use `file stage` to copy a checked file selection into an existing directory
+(`--directory`, `--files`, `--from-lines`, or repeatable `--file PATH`), and
+pass `--min-count N` on `file stage` or `file list` to catch empty matches.
+For `file rename --replace`, pass `--preserve-source-mode` when replacing a
+target with a freshly chmodded source file (such as `0600`) so stale target
+permissions are not inherited. For mixed edits, build a plan using
+[the bundled schema](plan-v1.schema.json), installed as
 `references/plan-v1.schema.json`. Run `plan check` and `plan apply` with
 the same plan, `--root` and `--under`. Keep other writers out. On failure,
 verify the files and recovery report before attempting another write.
@@ -150,7 +155,9 @@ afdata skill validate skills/example-skill
   custom JSON Schema. Validation runs offline and reports `violations` with rule
   IDs and JSON Pointers.
 - `lint`, `render` and `validate` read `-` as stdin and take one JSON document
-  there; pass `--input-format jsonl` for one value per line.
+  there; pass `--input-format jsonl` for one value per line. `lint` and `query`
+  stream JSONL (and `query --from-events`) line-by-line, so `--max-input-bytes`
+  caps each individual line rather than the total stream size.
 - Use `render` to redact a document and write it as JSON, YAML, or plain.
 - `skill validate` checks metadata and directory naming, not the Markdown body's
   instructions, links, or bundled references. Review those and verify an actual

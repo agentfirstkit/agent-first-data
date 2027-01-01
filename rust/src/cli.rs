@@ -319,7 +319,8 @@ impl<W: std::io::Write> CliEmitter<W> {
     ///
     /// A refused event — a protocol violation or a second terminal event — is
     /// the command's own failure and returns `1`. Otherwise this is
-    /// [`exit_code`](Self::exit_code) with `success_code`.
+    /// [`exit_code`](Self::exit_code) with `success_code` (protocol v1
+    /// normalizes every non-zero status to `1`).
     pub fn finish(&mut self, event: Event, success_code: u8) -> u8 {
         match self.emit(event) {
             Ok(()) | Err(CliEmitterError::Write(_)) => self.exit_code(success_code),

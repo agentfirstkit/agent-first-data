@@ -44,6 +44,12 @@ pub(crate) fn count_arg(what: &str) -> ArgSpec {
         .about(format!("Exact {what} [any]"))
 }
 
+pub(crate) fn min_count_arg(what: &str) -> ArgSpec {
+    ArgSpec::option("--min-count", "N")
+        .integer_in(0..=ArgSpec::MAX_INTEGER)
+        .about(format!("Minimum {what} [0]"))
+}
+
 pub(crate) fn count(expected: Option<usize>, actual: usize) -> ResultOf<()> {
     if let Some(n) = expected
         && actual != n
@@ -53,6 +59,20 @@ pub(crate) fn count(expected: Option<usize>, actual: usize) -> ResultOf<()> {
             format!("Expected {n} matches, found {actual}"),
         )
         .field("expected_count", n)
+        .field("matched_count", actual));
+    }
+    Ok(())
+}
+
+pub(crate) fn min_count(minimum: Option<usize>, actual: usize) -> ResultOf<()> {
+    if let Some(n) = minimum
+        && actual < n
+    {
+        return Err(Error::runtime(
+            "count_mismatch",
+            format!("Expected at least {n} matches, found {actual}"),
+        )
+        .field("min_count", n)
         .field("matched_count", actual));
     }
     Ok(())
@@ -115,42 +135,119 @@ pub(crate) fn preserve_arg() -> ArgSpec {
         .about("Preserve source metadata on new files")
 }
 pub(crate) fn stage_spec(cmd: CommandSpec, out: &OutputSpec) -> CommandSpec {
-    let cmd = cmd
+    let manifest_limit = ArgSpec::option("--max-input-bytes", "BYTES")
+        .integer_in(1..=ArgSpec::MAX_INTEGER)
+        .default_integer(agent_first_data::document::DEFAULT_MAX_BYTES as i64)
+        .about(
+            "Maximum manifest or line-list bytes (copied files are streamed without this limit)",
+        );
+    list::with_filters(cmd)
         .arg(preserve_arg())
         .arg(ArgSpec::flag("--replace").about("Permit replacing existing regular files"))
         .arg(
             ArgSpec::option("--destination", "DIR")
                 .nonempty()
                 .about("Existing directory for verified copies by basename"),
-        );
-    with_sources(cmd, "file_copy_many", out, |shape| {
-        shape.required(["destination"]).optional([
-            "preserve_tree",
-            "preserve",
-            "under",
-            "under_tmp",
-            "replace",
-        ])
-    })
-    .arg(ArgSpec::flag("--preserve-tree").about("Create missing relative parent directories"))
-    .arg(lines_arg())
-    .arg(ArgSpec::flag("--skip-empty").about("Ignore empty lines, retaining whitespace"))
-    .combination(
-        Combination::new("file-copy-lines")
-            .action("file_copy_many")
-            .about("Copy paths from UTF-8 lines")
-            .optional(["under", "under_tmp", "replace"])
-            .required(["from_lines", "root", "destination"])
-            .optional([
-                "preserve_tree",
-                "preserve",
-                "leaf_only",
-                "skip_empty",
-                "require_count",
-                "max_input_bytes",
-            ])
-            .output(out.clone()),
-    )
+        )
+        .arg(
+            ArgSpec::option("--directory", "DIR")
+                .nonempty()
+                .about("Directory to scan"),
+        )
+        .arg(
+            ArgSpec::option("--files", "FILE")
+                .nonempty()
+                .about("JSON array of paths relative to --root. - for stdin"),
+        )
+        .arg(
+            ArgSpec::option("--root", "DIR")
+                .nonempty()
+                .about("Base directory for manifest entries"),
+        )
+        .arg(
+            ArgSpec::option("--file", "FILE")
+                .nonempty()
+                .repeatable()
+                .about(
+                    "Source regular file to copy into --destination (repeat for multiple files)",
+                ),
+        )
+        .arg(ArgSpec::flag("--leaf-only").about("Reject directory components in manifest names"))
+        .arg(ArgSpec::flag("--preserve-tree").about("Create missing relative parent directories"))
+        .arg(lines_arg())
+        .arg(ArgSpec::flag("--skip-empty").about("Ignore empty lines, retaining whitespace"))
+        .arg(count_arg("matched files"))
+        .arg(min_count_arg("matched files"))
+        .arg(manifest_limit)
+        .combination(
+            Combination::new("file_copy_many-directory")
+                .action("file_copy_many")
+                .about("Scan a directory")
+                .required(["directory", "destination"])
+                .optional(list::FILTERS)
+                .optional([
+                    "preserve_tree",
+                    "preserve",
+                    "under",
+                    "under_tmp",
+                    "replace",
+                    "require_count",
+                    "min_count",
+                ])
+                .output(out.clone()),
+        )
+        .combination(
+            Combination::new("file_copy_many-files")
+                .action("file_copy_many")
+                .about("Read a JSON manifest")
+                .required(["files", "root", "destination"])
+                .optional([
+                    "leaf_only",
+                    "preserve_tree",
+                    "preserve",
+                    "under",
+                    "under_tmp",
+                    "replace",
+                    "require_count",
+                    "min_count",
+                    "max_input_bytes",
+                ])
+                .output(out.clone()),
+        )
+        .combination(
+            Combination::new("file-copy-lines")
+                .action("file_copy_many")
+                .about("Copy paths from UTF-8 lines")
+                .required(["from_lines", "root", "destination"])
+                .optional([
+                    "preserve_tree",
+                    "preserve",
+                    "leaf_only",
+                    "skip_empty",
+                    "under",
+                    "under_tmp",
+                    "replace",
+                    "require_count",
+                    "min_count",
+                    "max_input_bytes",
+                ])
+                .output(out.clone()),
+        )
+        .combination(
+            Combination::new("file-copy-named")
+                .action("file_copy_many")
+                .about("Copy named files into --destination")
+                .required(["file", "destination"])
+                .optional([
+                    "preserve",
+                    "under",
+                    "under_tmp",
+                    "replace",
+                    "require_count",
+                    "min_count",
+                ])
+                .output(out.clone()),
+        )
 }
 
 fn lines_arg() -> ArgSpec {
@@ -357,6 +454,7 @@ pub(crate) fn commands(raw: &OutputSpec, out: &OutputSpec) -> Vec<CommandSpec> {
 
 pub(crate) struct Batch {
     required: Option<usize>,
+    min_required: Option<usize>,
     limit: u64,
     operation: Operation,
 }
@@ -409,7 +507,11 @@ enum Source {
 
 impl Source {
     fn bind(a: &ResolvedInvocation) -> Result<Self, CliStop> {
-        if a.declares("directory") {
+        if a.declares("file") {
+            Ok(Self::Named(
+                a.texts("file")?.into_iter().map(PathBuf::from).collect(),
+            ))
+        } else if a.declares("directory") {
             Ok(Self::Directory(Directory::bind(a, "directory")?))
         } else {
             let lines = a.declares("from_lines");
@@ -429,7 +531,11 @@ impl Source {
                 let root = std::env::current_dir().map_err(failure)?;
                 files
                     .iter()
-                    .map(|file| transaction::relative(&root, file).map(|p| p.into_path_buf()))
+                    .map(|file| {
+                        transaction::relative(&root, file)
+                            .map(|p| p.into_path_buf())
+                            .map_err(|e| e.field("file", file.display().to_string()))
+                    })
                     .collect()
             }
             Self::Directory(directory) => directory.scan().map_err(failure),
@@ -453,39 +559,74 @@ impl Source {
                     serde_json::from_slice(json)
                         .map_err(|_| invalid("Expected a JSON array of paths"))?
                 };
-                let regular = |p: &Path| std::fs::symlink_metadata(p).map_err(failure);
-                let base = regular(&root)?;
+                let base = std::fs::symlink_metadata(&root)
+                    .map_err(|e| failure(e).field("file", root.display().to_string()))?;
                 if !base.is_dir() || list::is_link(&base) {
-                    return Err(invalid("Expected a directory root without links"));
+                    return Err(invalid("Expected a directory root without links")
+                        .field("file", root.display().to_string()));
                 }
                 let mut paths = Vec::new();
                 let mut seen = std::collections::BTreeSet::new();
                 for (index, entry) in entries.into_iter().enumerate() {
-                    let bad = || {
-                        invalid(
-                            "Expected a unique relative regular file under --root without links",
-                        )
-                        .field("item_index", index)
+                    let entry_label = entry.display().to_string();
+                    let bad = |msg: &str| {
+                        invalid(msg)
+                            .field("item_index", index)
+                            .field("file", entry_label.as_str())
                     };
-                    if entry.as_os_str().is_empty()
-                        || (leaf && entry.file_name() != Some(entry.as_os_str()))
-                    {
-                        return Err(bad());
+                    if entry.as_os_str().is_empty() {
+                        return Err(invalid("Manifest entry is empty").field("item_index", index));
+                    }
+                    if leaf && entry.file_name() != Some(entry.as_os_str()) {
+                        return Err(bad(
+                            "Manifest entry contains directory components (--leaf-only)",
+                        ));
                     }
                     let mut full = root.clone();
                     for component in entry.components() {
                         let std::path::Component::Normal(name) = component else {
-                            return Err(bad());
+                            return Err(bad(
+                                "Manifest entry must be a relative path without '..' or root components",
+                            ));
                         };
                         full.push(name);
-                        if list::is_link(&regular(&full)?) {
-                            return Err(bad());
+                        let meta = std::fs::symlink_metadata(&full).map_err(|e| {
+                            let (msg, report_path) = if e.kind() == std::io::ErrorKind::NotFound {
+                                ("Manifest file does not exist".to_owned(), root.join(&entry))
+                            } else {
+                                (e.to_string(), full.clone())
+                            };
+                            invalid(msg)
+                                .field("item_index", index)
+                                .field("file", report_path.display().to_string())
+                        })?;
+                        if list::is_link(&meta) {
+                            return Err(invalid(
+                                "Manifest path must not be or traverse a symbolic link",
+                            )
+                            .field("item_index", index)
+                            .field("file", full.display().to_string()));
                         }
                     }
-                    if !regular(&full)?.is_file()
-                        || !seen.insert(full.canonicalize().map_err(failure)?)
-                    {
-                        return Err(bad());
+                    let final_meta = std::fs::symlink_metadata(&full).map_err(|e| {
+                        invalid(e.to_string())
+                            .field("item_index", index)
+                            .field("file", full.display().to_string())
+                    })?;
+                    if !final_meta.is_file() {
+                        return Err(invalid("Manifest path is not a regular file")
+                            .field("item_index", index)
+                            .field("file", full.display().to_string()));
+                    }
+                    let canonical = full.canonicalize().map_err(|e| {
+                        invalid(e.to_string())
+                            .field("item_index", index)
+                            .field("file", full.display().to_string())
+                    })?;
+                    if !seen.insert(canonical) {
+                        return Err(invalid("Manifest contains duplicate file path")
+                            .field("item_index", index)
+                            .field("file", full.display().to_string()));
                     }
                     paths.push(full)
                 }
@@ -748,7 +889,7 @@ pub(crate) fn bind(a: &ResolvedInvocation) -> Result<Command, CliStop> {
             },
             replace: a.flag("replace")?,
             destination: a.text("destination")?.into(),
-            preserve_tree: a.flag("preserve_tree")?,
+            preserve_tree: a.declares("preserve_tree") && a.flag("preserve_tree")?,
         },
         _ if a.declares("set") => Operation::SetFiles {
             guards: Box::new(document::edit::Guards::bind(a)?),
@@ -775,8 +916,21 @@ pub(crate) fn bind(a: &ResolvedInvocation) -> Result<Command, CliStop> {
     };
     Ok(Command::Batch(Box::new(Batch {
         operation,
-        limit: crate::input::read_max_bytes(a)?,
-        required: a.optional_integer("require_count")?,
+        limit: if a.declares("max_input_bytes") {
+            crate::input::read_max_bytes(a)?
+        } else {
+            agent_first_data::document::DEFAULT_MAX_BYTES
+        },
+        required: if a.declares("require_count") {
+            a.optional_integer("require_count")?
+        } else {
+            None
+        },
+        min_required: if a.declares("min_count") {
+            a.optional_integer("min_count")?
+        } else {
+            None
+        },
     })))
 }
 
@@ -889,21 +1043,47 @@ impl Batch {
                 preserve_tree,
             } => {
                 let root = match &source {
-                    Source::Directory(dir) => dir.root.clone(),
-                    Source::Manifest { root, .. } => root.clone(),
-                    Source::Named(_) => return Err(invalid("Missing copy root")),
+                    Source::Directory(dir) => Some(dir.root.clone()),
+                    Source::Manifest { root, .. } => Some(root.clone()),
+                    Source::Named(_) => None,
                 };
                 if let Source::Directory(dir) = &source {
                     dir.protect_destination(&destination)?;
                 }
-                let paths = source.paths(&mut budget)?;
+                let paths = match source {
+                    Source::Named(files) => {
+                        let mut resolved = Vec::with_capacity(files.len());
+                        for file in files {
+                            let meta = std::fs::symlink_metadata(&file).map_err(|e| {
+                                let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                                    "Source file does not exist".to_owned()
+                                } else {
+                                    e.to_string()
+                                };
+                                invalid(msg).field("file", file.display().to_string())
+                            })?;
+                            if list::is_link(&meta) {
+                                return Err(invalid("Source file must not be a symbolic link")
+                                    .field("file", file.display().to_string()));
+                            }
+                            if !meta.is_file() {
+                                return Err(invalid("Source path is not a regular file")
+                                    .field("file", file.display().to_string()));
+                            }
+                            resolved.push(file);
+                        }
+                        resolved
+                    }
+                    other => other.paths(&mut budget)?,
+                };
                 transaction::copy(
                     paths,
                     destination,
                     options,
-                    preserve_tree.then_some(root.as_path()),
+                    preserve_tree.then_some(root.as_deref()).flatten(),
                     (&guard, replace),
                     self.required,
+                    self.min_required,
                 )
                 .map(Output::Report)
             }
@@ -1016,6 +1196,7 @@ impl Projection {
                     let array = self.read(root, &path, false)?.as_array().ok_or_else(|| {
                         Error::runtime("stream_expected_array", "Expected an array of items")
                             .field("path", path.as_str())
+                            .hint("Point --items at an array, or use --within PATH for a single object")
                     })?;
                     for n in 0..array.len() {
                         self.walk(root, &format!("{path}/{n}"), &steps[index + 1..], values)?;

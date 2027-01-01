@@ -17,11 +17,49 @@ pub(crate) enum Algorithm {
 }
 
 impl Algorithm {
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Sha256 => "sha256",
             Self::Sha512 => "sha512",
         }
+    }
+}
+
+pub(crate) fn parse_algorithm(value: &str) -> Result<Algorithm, CliStop> {
+    match value {
+        "sha256" => Ok(Algorithm::Sha256),
+        "sha512" => Ok(Algorithm::Sha512),
+        other => Err(CliStop::invalid_argument(
+            &format!("Unsupported hash algorithm: {other}"),
+            "Use sha256 or sha512",
+        )),
+    }
+}
+
+pub(crate) fn validate_hex(flag: &str, algorithm: Algorithm, hex: &str) -> Result<(), CliStop> {
+    let expected_len = match algorithm {
+        Algorithm::Sha256 => 64,
+        Algorithm::Sha512 => 128,
+    };
+    if hex.len() != expected_len || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CliStop::invalid_argument(
+            &format!(
+                "{flag} must be {expected_len} hexadecimal characters for {}",
+                algorithm.name()
+            ),
+            "Supply a complete lowercase or uppercase hexadecimal digest",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn hash_path(path: &Path, algorithm: Algorithm) -> io::Result<(String, u64)> {
+    if path == Path::new("-") {
+        let stdin = io::stdin();
+        let mut lock = stdin.lock();
+        hash_reader(&mut lock, algorithm)
+    } else {
+        File::open(path).and_then(|mut file| hash_reader(&mut file, algorithm))
     }
 }
 
@@ -61,31 +99,10 @@ pub(super) fn spec(raw: &OutputSpec) -> CommandSpec {
 }
 
 pub(super) fn bind(args: &ResolvedInvocation) -> Result<Command, CliStop> {
-    let algorithm = match args.text("algorithm")? {
-        "sha256" => Algorithm::Sha256,
-        "sha512" => Algorithm::Sha512,
-        other => {
-            return Err(CliStop::invalid_argument(
-                &format!("Unsupported hash algorithm: {other}"),
-                "Use sha256 or sha512",
-            ));
-        }
-    };
+    let algorithm = parse_algorithm(args.text("algorithm")?)?;
     let expect = crate::arguments::optional_string(args, "expect")?;
     if let Some(hex) = expect.as_deref() {
-        let expected_len = match algorithm {
-            Algorithm::Sha256 => 64,
-            Algorithm::Sha512 => 128,
-        };
-        if hex.len() != expected_len || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(CliStop::invalid_argument(
-                &format!(
-                    "--expect must be {expected_len} hexadecimal characters for {}",
-                    algorithm.name()
-                ),
-                "Supply a complete lowercase or uppercase hexadecimal digest",
-            ));
-        }
+        validate_hex("--expect", algorithm, hex)?;
     }
     Ok(Command::HashFile(HashCommand {
         file: PathBuf::from(args.text("file")?),
@@ -97,13 +114,7 @@ pub(super) fn bind(args: &ResolvedInvocation) -> Result<Command, CliStop> {
 
 impl HashCommand {
     pub(crate) fn run(self, emitter: &mut ProcessEmitter) -> u8 {
-        let result = if self.file == Path::new("-") {
-            let stdin = io::stdin();
-            let mut lock = stdin.lock();
-            hash_reader(&mut lock, self.algorithm)
-        } else {
-            File::open(&self.file).and_then(|mut file| hash_reader(&mut file, self.algorithm))
-        };
+        let result = hash_path(&self.file, self.algorithm);
         let (digest, size_bytes) = match result {
             Ok(outcome) => outcome,
             Err(source) => {

@@ -58,18 +58,19 @@ select_contracts() {
 
 for asset_root in "${PACKAGE_ASSET_ROOTS[@]}"; do
   select_contracts "$asset_root"
+  if [ "$check" != true ]; then
+    mkdir -p "$asset_root"
+    printf '%s\n' ${contracts[@]+"${contracts[@]}"} | afdata_cli file stage --root "$ROOTPATH" --from-lines - \
+      --destination "$asset_root" --replace --under "$ROOTPATH" >/dev/null
+    continue
+  fi
   for canonical in ${contracts[@]+"${contracts[@]}"}; do
     target="$asset_root/${canonical##*/}"
-    if [ "$check" = true ]; then
-      if [ ! -e "$target" ]; then
-        fail "missing $target"
-      elif ! afdata_test same-bytes "$canonical" "$target"; then
-        fail "stale $target; run scripts/sync_offline_assets.sh"
-      fi
-      continue
+    if [ ! -e "$target" ]; then
+      fail "missing $target"
+    elif ! afdata_test same-bytes "$canonical" "$target"; then
+      fail "stale $target; run scripts/sync_offline_assets.sh"
     fi
-    mkdir -p "$asset_root"
-    afdata_cli file copy "$canonical" "$target" --replace --under "$ROOTPATH" >/dev/null
   done
 done
 

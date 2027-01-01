@@ -59,7 +59,7 @@ fn two_paths(
     output: &OutputSpec,
 ) -> CommandSpec {
     let action = format!("file_{name}");
-    with_containment(
+    let cmd = with_containment(
         CommandSpec::new(["file", name])
             .about(about)
             .reference_note(note)
@@ -76,8 +76,16 @@ fn two_paths(
             .arg(
                 ArgSpec::flag("--replace").about("Replace a regular file and keep its permissions"),
             ),
-    )
-    .combination(
+    );
+    let cmd = if name == "rename" {
+        cmd.arg(
+            ArgSpec::flag("--preserve-source-mode")
+                .about("With --replace, keep SRC permissions instead of DST permissions"),
+        )
+    } else {
+        cmd
+    };
+    cmd.combination(
         Combination::new(format!("file-{name}"))
             .action(action)
             .about("Place one source at exactly DST")
@@ -87,7 +95,7 @@ fn two_paths(
                 if name == "copy" {
                     &["replace", "verify_content", "preserve"][..]
                 } else {
-                    &["replace"][..]
+                    &["replace", "preserve_source_mode"][..]
                 }
                 .iter()
                 .copied(),
@@ -173,6 +181,7 @@ struct Placement {
     target: String,
     options: file::CopyOptions,
     existing_target: ExistingTarget,
+    preserve_source_mode: bool,
 }
 
 fn bind(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
@@ -234,15 +243,25 @@ fn placement(invocation: &ResolvedInvocation) -> Result<Placement, CliStop> {
             "write the complete name, such as DIRECTORY/NAME",
         ));
     }
+    let replace = invocation.flag("replace")?;
+    let preserve_source_mode =
+        invocation.declares("preserve_source_mode") && invocation.flag("preserve_source_mode")?;
+    if preserve_source_mode && !replace {
+        return Err(CliStop::invalid_argument(
+            "--preserve-source-mode requires --replace",
+            "Pass --replace together with --preserve-source-mode",
+        ));
+    }
     Ok(Placement {
         options: copy_options(invocation)?,
         source: invocation.text("source")?.to_owned(),
         target: target.to_owned(),
-        existing_target: if invocation.flag("replace")? {
+        existing_target: if replace {
             ExistingTarget::Replace
         } else {
             ExistingTarget::Refuse
         },
+        preserve_source_mode,
     })
 }
 
@@ -287,10 +306,12 @@ impl FileCommand {
             }),
             Verb::Rename(place) => self.check("source", &place.source).and_then(|source| {
                 let target = self.check("target", &place.target)?;
-                Ok(placed(
-                    "file_renamed",
-                    &file::rename(&source, &target, place.existing_target)?,
-                ))
+                let placed_result = if place.preserve_source_mode {
+                    file::rename_preserving_source_mode(&source, &target, place.existing_target)?
+                } else {
+                    file::rename(&source, &target, place.existing_target)?
+                };
+                Ok(placed("file_renamed", &placed_result))
             }),
             Verb::Remove(path) => self
                 .check("path", path)

@@ -6,7 +6,7 @@ use super::{
     ProcessEmitter, Publication, ResolvedInvocation, ResultOf, Source, TableFormat, Value, json,
     named_input, read_bytes, read_document, with_sources,
 };
-use crate::events::{Selection, consume};
+use crate::events::{Selection, consume_streaming};
 use agent_first_data::cli::ArgGroup;
 
 pub(super) fn to_arg() -> ArgSpec {
@@ -188,6 +188,61 @@ impl Input {
             }
             Origin::Raw(path, format, required, within, redactor) => {
                 protect(output, &path)?;
+                let resolved_format = format.or_else(|| {
+                    if path == Path::new("-") {
+                        Some(Format::Json)
+                    } else {
+                        Format::for_path(&path).ok()
+                    }
+                });
+                if resolved_format == Some(Format::JsonLines)
+                    && within.is_empty()
+                    && required.is_empty()
+                {
+                    let source = named_input(&path);
+                    let mut route = vec![agent_first_data::document::PathStep::Element];
+                    let mut index = 0usize;
+                    crate::input::for_each_line_capped(
+                        &source,
+                        budget.remaining(),
+                        |line_no, line| {
+                            if line.trim_ascii().is_empty() {
+                                return Ok(());
+                            }
+                            let item = Format::Json.load(line).map_err(|error| {
+                                let error = match error {
+                                    agent_first_data::document::DocumentError::Parse(parse) => {
+                                        agent_first_data::document::DocumentError::Parse(
+                                            agent_first_data::document::ParseError {
+                                                format: "JSON Lines",
+                                                line: Some(line_no),
+                                                ..parse
+                                            },
+                                        )
+                                    }
+                                    other => other,
+                                };
+                                Error::Value {
+                                    source: source.clone(),
+                                    error: Box::new(error),
+                                }
+                            })?;
+                            if matches!(item, agent_first_data::document::Value::String(_))
+                                && crate::document::holds_protected(&redactor, &mut route, &item)
+                            {
+                                return Err(Error::runtime(
+                                    "document_secret_redacted",
+                                    "Array element contains protected data",
+                                )
+                                .field("item_index", index));
+                            }
+                            let current = index;
+                            index += 1;
+                            visit(&item).map_err(|e| e.field("item_index", current))
+                        },
+                    )?;
+                    return Ok(None);
+                }
                 let doc = read_document(&named_input(&path), format, budget)?;
                 let columns = doc.table_columns().unwrap_or_default();
                 for name in required {
@@ -224,10 +279,7 @@ impl Input {
             }
             Origin::Events { path, selection } => {
                 protect(output, &path)?;
-                let bytes = read_bytes(&path, budget)?;
-                let text = std::str::from_utf8(&bytes)
-                    .map_err(|_| Error::runtime("stream_invalid_utf8", "Expected UTF-8 events"))?;
-                consume(text, selection, visit)?;
+                consume_streaming(&named_input(&path), budget.remaining(), selection, visit)?;
             }
         }
         Ok(None)
@@ -242,10 +294,10 @@ fn protect(output: &Publication, path: &PathBuf) -> ResultOf<()> {
 }
 
 fn array(value: &Value) -> ResultOf<&[Value]> {
-    value
-        .as_array()
-        .map(Vec::as_slice)
-        .ok_or_else(|| Error::runtime("stream_expected_array", "Expected an array of items"))
+    value.as_array().map(Vec::as_slice).ok_or_else(|| {
+        Error::runtime("stream_expected_array", "Expected an array of items")
+            .hint("Point --items at an array, or use --within PATH for a single object")
+    })
 }
 
 pub(super) fn emit(values: Vec<Value>, emitter: &mut ProcessEmitter) -> u8 {

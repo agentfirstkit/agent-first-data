@@ -6,6 +6,9 @@ use agent_first_data::cli::{CliStop, ResolvedInvocation, ValueSource};
 use agent_first_data::document::{
     Document, DocumentError, Format as DocumentFormat, OpenOptions, Records,
 };
+use agent_first_data::file::FileError;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
 /// The parsed `--input-format`, when the combination takes one.
@@ -103,4 +106,95 @@ pub(super) fn open_options(input_format: Option<DocumentFormat>, max_bytes: u64)
         Some(format) => options.format(format),
         None => options,
     }
+}
+
+/// Stream lines from `source`, capping each individual line at `max_line_bytes`
+/// rather than capping the entire stream.
+pub(crate) fn for_each_line_capped(
+    source: &ValueSource,
+    max_line_bytes: u64,
+    mut on_line: impl FnMut(usize, &str) -> Result<(), CommandError>,
+) -> Result<(), CommandError> {
+    match source {
+        ValueSource::File(path) => {
+            let file = File::open(path).map_err(|err| {
+                CommandError::Document(DocumentError::File(FileError::Io {
+                    action: "read",
+                    path: path.clone(),
+                    source: err,
+                }))
+            })?;
+            let mut reader = BufReader::new(file);
+            stream_buf_lines(&mut reader, source, max_line_bytes, &mut on_line)
+        }
+        ValueSource::Stdin => {
+            let stdin = io::stdin();
+            let mut reader = BufReader::new(stdin.lock());
+            stream_buf_lines(&mut reader, source, max_line_bytes, &mut on_line)
+        }
+        other => {
+            let bytes = other.read_bytes_capped(max_line_bytes)?;
+            let mut cursor = io::Cursor::new(bytes);
+            stream_buf_lines(&mut cursor, source, max_line_bytes, &mut on_line)
+        }
+    }
+}
+
+fn stream_buf_lines(
+    reader: &mut impl BufRead,
+    source: &ValueSource,
+    max_line_bytes: u64,
+    on_line: &mut impl FnMut(usize, &str) -> Result<(), CommandError>,
+) -> Result<(), CommandError> {
+    let mut buf = Vec::new();
+    let mut line_no = 0usize;
+    loop {
+        buf.clear();
+        let mut limited = reader.take(max_line_bytes.saturating_add(1));
+        let n = limited.read_until(b'\n', &mut buf).map_err(|err| {
+            CommandError::Document(DocumentError::File(FileError::Io {
+                action: "read",
+                path: source.describe().into(),
+                source: err,
+            }))
+        })?;
+        if n == 0 {
+            break;
+        }
+        if buf.ends_with(b"\n") {
+            buf.pop();
+            if buf.ends_with(b"\r") {
+                buf.pop();
+            }
+        } else if buf.len() as u64 > max_line_bytes {
+            return Err(CommandError::Document(DocumentError::File(
+                FileError::TooLarge {
+                    path: source.describe().into(),
+                    max_bytes: max_line_bytes,
+                },
+            )));
+        }
+        if buf.len() as u64 > max_line_bytes {
+            return Err(CommandError::Document(DocumentError::File(
+                FileError::TooLarge {
+                    path: source.describe().into(),
+                    max_bytes: max_line_bytes,
+                },
+            )));
+        }
+        line_no += 1;
+        let text = std::str::from_utf8(&buf).map_err(|err| {
+            CommandError::Document(DocumentError::File(FileError::NotUtf8 {
+                path: source.describe().into(),
+                valid_up_to: err.valid_up_to(),
+            }))
+        })?;
+        let text = if line_no == 1 {
+            text.strip_prefix('\u{feff}').unwrap_or(text)
+        } else {
+            text
+        };
+        on_line(line_no, text)?;
+    }
+    Ok(())
 }

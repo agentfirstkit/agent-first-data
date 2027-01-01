@@ -53,6 +53,10 @@ pub struct CliStop {
 }
 
 impl CliStop {
+    /// Construct a stop from an event and intended exit status.
+    ///
+    /// Protocol v1 uses only `0` (success) and `1` (failure), so any non-zero
+    /// `exit_code` is normalized to `1`.
     pub fn new(event: Event, exit_code: u8) -> Self {
         Self {
             event,

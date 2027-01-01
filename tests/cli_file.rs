@@ -3910,13 +3910,33 @@ fn file_stage_replace_repeats_without_charging_file_bytes_to_input_budget() {
         payload.len() as u64
     );
 
-    // Explicitly passing a tiny --max-input-bytes still succeeds because file
-    // payloads are streamed rather than charged to the input budget.
+    // `--directory` does not read a manifest, so it rejects `--max-input-bytes`.
+    failure(
+        &d.run(&[
+            "file",
+            "stage",
+            "--directory",
+            "src",
+            "--destination",
+            "dst",
+            "--replace",
+            "--max-input-bytes",
+            "64",
+        ]),
+        1,
+        "cli_unregistered_combination",
+    );
+
+    // `--files` accepts `--max-input-bytes` for the manifest only; the 10 MiB
+    // payload is still streamed without being charged to that budget.
+    d.write("manifest.json", r#"["blob.bin"]"#);
     assert_eq!(
         d.ok(&[
             "file",
             "stage",
-            "--directory",
+            "--files",
+            "manifest.json",
+            "--root",
             "src",
             "--destination",
             "dst",
@@ -3977,4 +3997,324 @@ fn plan_copy_rename_and_remove_stream_without_charging_file_bytes_to_budget() {
         .collect();
     entries.sort();
     assert_eq!(entries, vec!["copied.bin", "moved.bin", "src.bin"]);
+}
+
+#[test]
+fn file_stage_named_files_min_count_and_accurate_errors() {
+    let d = Dir::new();
+    d.write("a.txt", "alpha");
+    d.write("b.txt", "beta");
+    d.write("not_a_dir", "file");
+    fs::create_dir(d.at("out")).unwrap();
+
+    // Multi-file copy via repeatable --file into --destination.
+    let res = d.ok(&[
+        "file",
+        "stage",
+        "--file",
+        "a.txt",
+        "--file",
+        "b.txt",
+        "--destination",
+        "out",
+        "--min-count",
+        "2",
+    ]);
+    assert_eq!(res["changed_count"], 2);
+    assert_eq!(d.text("out/a.txt"), "alpha");
+    assert_eq!(d.text("out/b.txt"), "beta");
+
+    // Destination is a regular file -> destination_not_directory with file field.
+    let not_dir = failure(
+        &d.run(&[
+            "file",
+            "stage",
+            "--file",
+            "a.txt",
+            "--destination",
+            "not_a_dir",
+        ]),
+        1,
+        "destination_not_directory",
+    );
+    assert_eq!(not_dir["file"], "not_a_dir");
+
+    // Destination missing -> destination_not_found with file field.
+    let missing = failure(
+        &d.run(&[
+            "file",
+            "stage",
+            "--file",
+            "a.txt",
+            "--destination",
+            "missing_dir",
+        ]),
+        1,
+        "destination_not_found",
+    );
+    assert_eq!(missing["file"], "missing_dir");
+
+    // Manifest missing file includes item_index and file path.
+    fs::create_dir(d.at("root")).unwrap();
+    d.write("root/ok.txt", "ok");
+    d.write("manifest.json", r#"["ok.txt","css/nope.css"]"#);
+    let err = failure(
+        &d.run(&[
+            "file",
+            "stage",
+            "--files",
+            "manifest.json",
+            "--root",
+            "root",
+            "--destination",
+            "out",
+            "--replace",
+        ]),
+        1,
+        "batch_failed",
+    );
+    assert_eq!(err["item_index"], 1);
+    assert!(
+        err["file"].as_str().unwrap_or("").contains("nope.css"),
+        "{err}"
+    );
+
+    // --min-count rejects 0 matches on both file stage and file list.
+    failure(
+        &d.run(&[
+            "file",
+            "stage",
+            "--directory",
+            "root",
+            "--suffix",
+            ".typo",
+            "--destination",
+            "out",
+            "--min-count",
+            "1",
+        ]),
+        1,
+        "count_mismatch",
+    );
+    failure(
+        &d.run(&[
+            "file",
+            "list",
+            "root",
+            "--suffix",
+            ".typo",
+            "--min-count",
+            "1",
+        ]),
+        1,
+        "count_mismatch",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_rename_preserve_source_mode_keeps_source_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let d = Dir::new();
+    d.write("src.secret", "new");
+    d.write("dst.secret", "old");
+    fs::set_permissions(d.at("src.secret"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(d.at("dst.secret"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Without --replace, --preserve-source-mode is rejected.
+    failure(
+        &d.run(&[
+            "file",
+            "rename",
+            "src.secret",
+            "dst.secret",
+            "--preserve-source-mode",
+        ]),
+        1,
+        "cli_invalid_argument_value",
+    );
+
+    d.ok(&[
+        "file",
+        "rename",
+        "src.secret",
+        "dst.secret",
+        "--replace",
+        "--preserve-source-mode",
+    ]);
+    assert_eq!(d.text("dst.secret"), "new");
+    let mode = fs::metadata(d.at("dst.secret"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn bool_and_assert_file_hash_stream_without_error_on_bool_mismatch() {
+    let d = Dir::new();
+    d.write("data.txt", "hello\n");
+    let digest = d.ok(&["file", "hash", "data.txt"])["hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wrong = "0".repeat(64);
+
+    assert_eq!(
+        d.ok(&["bool", "file-hash", "data.txt", "--equals", &digest])["matched"],
+        true
+    );
+    let mismatch = d.run(&["bool", "file-hash", "data.txt", "--equals", &wrong, "--raw"]);
+    assert!(mismatch.status.success(), "{mismatch:?}");
+    assert_eq!(String::from_utf8_lossy(&mismatch.stdout), "false");
+    assert!(mismatch.stderr.is_empty());
+
+    assert_eq!(
+        d.ok(&["bool", "file-hash", "data.txt", "--equals", &wrong, "--not"])["matched"],
+        true
+    );
+    failure(
+        &d.run(&["assert", "file-hash", "data.txt", "--equals", &wrong]),
+        1,
+        "assertion_failed",
+    );
+}
+
+#[test]
+fn query_and_lint_stream_jsonl_and_events_beyond_total_max_input_bytes() {
+    let d = Dir::new();
+    // 20 lines of ~40 bytes each (~800 bytes total), while max-input-bytes is 128 (per line).
+    let mut jsonl = String::new();
+    let mut events = String::new();
+    for i in 0..20 {
+        let line = format!(r#"{{"index":{i},"label":"item-{i:02}"}}"#);
+        jsonl.push_str(&line);
+        jsonl.push('\n');
+        events.push_str(&format!(r#"{{"kind":"data","data":{line},"trace":{{}}}}"#));
+        events.push('\n');
+    }
+    events
+        .push_str(r#"{"kind":"result","result":{"code":"collection","item_count":20},"trace":{}}"#);
+    events.push('\n');
+    d.write("many.jsonl", &jsonl);
+    d.write("many.events.jsonl", &events);
+
+    // Total file is > 128 bytes, but each line is < 128 bytes -> both query and lint succeed!
+    let out = d.run(&[
+        "query",
+        "many.jsonl",
+        "--max-input-bytes",
+        "128",
+        "--select",
+        "/index",
+        "--raw",
+        "--to",
+        "lines",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 20);
+
+    let ev_out = d.run(&[
+        "query",
+        "--from-events",
+        "many.events.jsonl",
+        "--max-input-bytes",
+        "128",
+        "--select",
+        "/index",
+        "--raw",
+        "--to",
+        "lines",
+    ]);
+    assert!(ev_out.status.success(), "{ev_out:?}");
+    assert_eq!(String::from_utf8_lossy(&ev_out.stdout).lines().count(), 20);
+
+    assert_eq!(
+        d.ok(&["lint", "many.jsonl", "--max-input-bytes", "128"])["code"],
+        "lint_passed"
+    );
+
+    // A single line exceeding --max-input-bytes still fails with input_too_large.
+    failure(
+        &d.run(&["lint", "many.jsonl", "--max-input-bytes", "10"]),
+        1,
+        "input_too_large",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_exec_quiet_and_max_output_bytes_and_step_hint() {
+    let d = Dir::new();
+
+    // --quiet is silent on success (both stdout and stderr).
+    let ok = d.run(&[
+        "shell",
+        "exec",
+        "--quiet",
+        "--raw",
+        "--",
+        "/bin/sh",
+        "-c",
+        "echo loud_out; echo loud_err >&2",
+    ]);
+    assert!(ok.status.success(), "{ok:?}");
+    assert!(ok.stdout.is_empty());
+    assert!(ok.stderr.is_empty());
+
+    // --quiet replays both stdout and stderr to stderr on failure.
+    let fail = d.run(&[
+        "shell",
+        "exec",
+        "--quiet",
+        "--raw",
+        "--",
+        "/bin/sh",
+        "-c",
+        "echo tsc_style_stdout_error; echo stderr_detail >&2; exit 2",
+    ]);
+    assert_eq!(fail.status.code(), Some(1));
+    assert!(fail.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(stderr.contains("tsc_style_stdout_error"), "{stderr}");
+    assert!(stderr.contains("stderr_detail"), "{stderr}");
+    assert!(stderr.contains("run_unexpected_exit"), "{stderr}");
+
+    // --max-output-bytes caps stdout and hints how to raise it.
+    let capped = failure(
+        &d.run(&[
+            "shell",
+            "exec",
+            "--max-output-bytes",
+            "5",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf 1234567890",
+        ]),
+        1,
+        "run_output_too_large",
+    );
+    assert!(
+        capped["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--max-output-bytes"),
+        "{capped}"
+    );
+
+    // shell step with external command hints shell exec.
+    let step_err = failure(
+        &d.run(&["shell", "step", "--", "nonexistent_external_tool"]),
+        1,
+        "cli_unknown_command",
+    );
+    assert!(
+        step_err["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("shell exec"),
+        "{step_err}"
+    );
 }

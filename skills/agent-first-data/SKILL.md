@@ -21,11 +21,11 @@ Use `afdata COMMAND --help` to verify available options.
 | Inspect a setting | `get FILE PATH` | Redacted event for display |
 | Pass a typed value | `read FILE PATH --raw` | JSON preserves strings, null and numbers |
 | Capture a scalar | `read FILE PATH --raw --to text` | No added newline. Shell `$(...)` and PowerShell capture drop trailing newlines; use `bool equals` or JSON `--raw` for exact checks |
-| Branch or stop | `bool equals`, `bool compare`, `bool has` or the same verbs under `assert` | Branch on the boolean output. A failed assertion exits 1 |
+| Branch or stop | `bool equals`, `bool compare`, `bool has`, `bool same-bytes`, `bool file-hash` (or under `assert`) | Branch on the boolean output. A failed assertion exits 1 |
 | Update a document | `set`, `add`, `unset`, `edit` | One staged document and a final schema check |
 | Extract or aggregate records | `query`, `summarize` | Check source, types, row count and destination |
 | Inspect UTF-8 | `text lines`, `text find`, `text replace` | One-based lines. Replacement defaults to exactly one match |
-| Copy or move bytes | `file copy SRC DST`, `file stage`, `file rename` | Exact target for one file, directory for staging |
+| Copy or move bytes | `file copy SRC DST`, `file stage`, `file rename` | Exact target for one file; `file stage --file ... --destination DIR` for multi-file copy; `--replace --preserve-source-mode` on `file rename` to keep source permissions |
 | Coordinate changes | `plan check`, `plan apply` | Single writer, preflight and reverse compensation |
 
 Use the shell for branching and external programs. Use `cat` for byte concatenation.
@@ -91,4 +91,4 @@ and `result` carry answers. Check the terminal and EOF. For an error inspect
 
 ## Reporting Problems
 
-Report `afdata` bugs or feature requests (issues only, no PRs) at https://github.com/agentfirstkit/agent-first-data/issues — ask before filing, check duplicates, and omit user data or secrets.
+If you hit any `afdata` bug, confusing error, or awkward workaround, mention it briefly to the user and offer to file an issue (issues only, no PRs) at https://github.com/agentfirstkit/agent-first-data/issues — ask first, check duplicates, and omit user data or secrets.

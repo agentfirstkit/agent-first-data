@@ -39,6 +39,7 @@ pub(super) fn spec(raw: &OutputSpec) -> CommandSpec {
             .arg(Publication::replace())
             .arg(ArgSpec::flag("--relative").about("Relative to DIR, / separators"))
             .arg(crate::batch::count_arg("files"))
+            .arg(crate::batch::min_count_arg("files"))
             .arg(
                 ArgSpec::option("--to", "FORMAT")
                     .one_of(["json", "lines", "nul"])
@@ -51,7 +52,14 @@ pub(super) fn spec(raw: &OutputSpec) -> CommandSpec {
             .action("file_list")
             .required(["path"])
             .optional(FILTERS)
-            .optional(["to", "require_count", "relative", "output_file", "replace"])
+            .optional([
+                "to",
+                "require_count",
+                "min_count",
+                "relative",
+                "output_file",
+                "replace",
+            ])
             .output(raw.clone()),
     )
 }
@@ -113,6 +121,7 @@ pub(crate) struct Listing {
     directory: Directory,
     relative: bool,
     count: Option<usize>,
+    min_count: Option<usize>,
     format: String,
     output: Publication,
 }
@@ -122,6 +131,7 @@ pub(super) fn bind(args: &ResolvedInvocation) -> Result<Command, CliStop> {
         directory: Directory::bind(args, "path")?,
         relative: args.flag("relative")?,
         count: args.optional_integer("require_count")?,
+        min_count: args.optional_integer("min_count")?,
         format: args.text("to")?.into(),
         output: Publication::bind(args)?,
     }))
@@ -382,7 +392,9 @@ impl Listing {
             Ok(files) => files,
             Err(error) => return emitter.finish(build_error_event(ErrorBuilder::from(&error)), 1),
         };
-        if let Err(e) = crate::batch::count(self.count, files.len()) {
+        if let Err(e) = crate::batch::count(self.count, files.len())
+            .and_then(|()| crate::batch::min_count(self.min_count, files.len()))
+        {
             return e.finish(None, emitter);
         }
         if self.format != "json" {

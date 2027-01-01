@@ -281,6 +281,12 @@ enum Finding {
         rule: &'static str,
         message: &'static str,
     },
+    /// Call to an `afdata_*` name that is neither in the shell kit nor defined
+    /// in the script itself.
+    UnknownHelper {
+        line: usize,
+        name: String,
+    },
     /// `${name[@]}`, or with `*`, of an array that may be empty.
     Array {
         line: usize,
@@ -311,6 +317,15 @@ impl Finding {
                 rule,
                 message,
             } => json!({"line":line,"rule_id":rule,"message":message}),
+            Self::UnknownHelper { line, name } => json!({
+                "line": line,
+                "rule_id": "unknown_afdata_helper",
+                "message": format!(
+                    "`{name}` is not a helper in the afdata shell kit and is not defined in this \
+                     script; available helpers: {}",
+                    KNOWN_AFDATA_HELPERS.join(", ")
+                ),
+            }),
             Self::Array { line, name, all } => {
                 let plain = format!("${{{name}[{all}]}}");
                 // `*` joins, so it stays one word where it is quoted.
@@ -381,6 +396,18 @@ fn check_shell(source: &[u8], zsh: bool, calls: Option<&mut Vec<(String, usize)>
             message,
         })
         .chain(
+            scan.afdata_helper_calls
+                .into_iter()
+                .filter(|(_, name)| {
+                    !KNOWN_AFDATA_HELPERS.contains(&name.as_str())
+                        && !scan.defined_functions.contains(name)
+                })
+                .map(|(at, name)| Finding::UnknownHelper {
+                    line: line_of(at),
+                    name,
+                }),
+        )
+        .chain(
             scan.invalid_calls
                 .into_iter()
                 .map(|(at, error)| Finding::Invocation {
@@ -422,6 +449,20 @@ impl Invocation {
 }
 
 /// One pass over a script, following quoting as Bash/Zsh do.
+const KNOWN_AFDATA_HELPERS: &[&str] = &[
+    "afdata_cli",
+    "afdata_resolve",
+    "afdata_arg",
+    "afdata_arg_lines",
+    "afdata_step",
+    "afdata_test",
+    "afdata_log",
+    "afdata_progress",
+    "afdata_data",
+    "afdata_result",
+    "afdata_error",
+];
+
 #[derive(Default)]
 struct Scan<'a> {
     registry: std::cell::OnceCell<Option<BuiltCliSpec>>,
@@ -429,6 +470,8 @@ struct Scan<'a> {
     record_calls: bool,
     zsh: bool,
     calls: Vec<(usize, String)>,
+    defined_functions: BTreeSet<String>,
+    afdata_helper_calls: Vec<(usize, String)>,
     commands_found: Vec<(usize, &'static str, &'static str)>,
     source: &'a [u8],
     at: usize,
@@ -617,11 +660,15 @@ impl Scan<'_> {
                     if std::mem::take(&mut redirect_target) {
                         continue;
                     }
+                    let raw = &self.source[at..self.at];
                     if std::mem::take(&mut function_name) {
+                        let name = raw.strip_suffix(b"()").unwrap_or(raw);
+                        if !name.is_empty() {
+                            self.defined_functions.insert(name_of(name));
+                        }
                         leading = true;
                         continue;
                     }
-                    let raw = &self.source[at..self.at];
                     if leading && !condition && open.last() != Some(&Open::Pattern) && !word.quoted
                     {
                         if raw == b"function" {
@@ -632,6 +679,7 @@ impl Scan<'_> {
                             .iter()
                             .skip_while(|b| matches!(b, b' ' | b'\t'));
                         if tail.next() == Some(&b'(') && tail.next() == Some(&b')') {
+                            self.defined_functions.insert(name_of(raw));
                             leading = false;
                             continue;
                         }
@@ -743,13 +791,17 @@ impl Scan<'_> {
                             | b"{" | b"!" | b"time" | b"fi" | b"done" | b"}",
                         ) if reserved => leading = true,
                         _ => {
-                            if self.record_calls
-                                && command_position
+                            if command_position
                                 && !condition
                                 && !text.is_empty()
                                 && !text.contains(&b'=')
                             {
-                                self.calls.push((at, name_of(text)));
+                                if self.record_calls {
+                                    self.calls.push((at, name_of(text)));
+                                }
+                                if text.starts_with(b"afdata_") {
+                                    self.afdata_helper_calls.push((at, name_of(text)));
+                                }
                             }
                             self.mention(text);
                         }

@@ -7,8 +7,10 @@ fn lines(script: &str) -> Option<Vec<usize>> {
     check(script.as_bytes(), None)
         .into_iter()
         .map(|finding| match finding {
-            Finding::Invocation { line, .. } => Some(line),
-            Finding::Command { line, .. } | Finding::Array { line, .. } => Some(line),
+            Finding::Invocation { line, .. }
+            | Finding::Command { line, .. }
+            | Finding::Array { line, .. }
+            | Finding::UnknownHelper { line, .. } => Some(line),
             Finding::Unterminated { .. } => None,
         })
         .collect()
@@ -256,4 +258,26 @@ fn zsh_checks_afdata_calls_and_readonly_status_without_bash32_array_errors() {
     let issues = super::check_shell(bad_call, true, None);
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].describe()["code"], "cli_unknown_argument");
+}
+
+#[test]
+fn shell_check_flags_unknown_afdata_helpers_without_blocking_script_defined_ones() {
+    for bad in [
+        "afdata_args_begin",
+        "afdata_run --quiet -- cargo test",
+        "afdata_reslove args --spec-file s.yaml -- \"$@\"",
+    ] {
+        let issues = super::check(bad.as_bytes(), None);
+        assert_eq!(issues.len(), 1, "{bad}: {issues:?}");
+        assert_eq!(issues[0].describe()["rule_id"], "unknown_afdata_helper");
+    }
+
+    // Current kit helpers are accepted.
+    accepts(
+        "afdata_log info hi\nafdata_result --json '{}'\nafdata_arg x \"$args\" k\nafdata_arg_lines arr \"$args\" k",
+    );
+
+    // Script-defined afdata_* functions are accepted.
+    accepts("afdata_custom() {\n  afdata_log info ok\n}\nafdata_custom");
+    accepts("function afdata_custom {\n  afdata_log info ok\n}\nafdata_custom");
 }

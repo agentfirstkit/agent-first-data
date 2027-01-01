@@ -126,6 +126,37 @@ pub(super) fn commands(
                         .output(output.clone()),
                 ),
         );
+        #[cfg(feature = "file")]
+        commands.push(
+            CommandSpec::new([role, "file-hash"])
+                .about(format!(
+                    "{verb} a file's SHA-256 or SHA-512 digest matches --equals"
+                ))
+                .arg(
+                    ArgSpec::positional("file", 0, "FILE")
+                        .nonempty()
+                        .about("File to hash, or - for stdin"),
+                )
+                .arg(
+                    ArgSpec::option("--equals", "HEX")
+                        .nonempty()
+                        .about("Expected hexadecimal digest (case-insensitive)"),
+                )
+                .arg(
+                    ArgSpec::option("--algorithm", "ALG")
+                        .one_of(["sha256", "sha512"])
+                        .default("sha256")
+                        .about("Digest algorithm"),
+                )
+                .arg(not_arg("Require a different digest"))
+                .combination(
+                    Combination::new(format!("{role}-file-hash"))
+                        .action(format!("{role}_file_hash"))
+                        .required(["file", "equals"])
+                        .optional(["algorithm", NOT])
+                        .output(output.clone()),
+                ),
+        );
         let path = |about: &str| ArgSpec::positional("path", 1, "PATH").about(about);
         let quantified = |cmd: CommandSpec| {
             cmd.arg(ArgSpec::option("--any", "PARENT").about("At least one child must match"))
@@ -203,8 +234,9 @@ pub(super) fn commands(
     commands
 }
 
-pub(super) fn handlers() -> [(&'static str, CliHandler<Command>); 12] {
-    [
+pub(super) fn handlers() -> Vec<(&'static str, CliHandler<Command>)> {
+    #[cfg_attr(not(feature = "file"), allow(unused_mut))]
+    let mut handlers: Vec<(&'static str, CliHandler<Command>)> = vec![
         ("bool_same_bytes", |call| bind_bytes(Role::Bool, call)),
         ("assert_same_bytes", |call| bind_bytes(Role::Assert, call)),
         ("bool_compare", |call| bind_comparison(Role::Bool, call)),
@@ -225,7 +257,19 @@ pub(super) fn handlers() -> [(&'static str, CliHandler<Command>); 12] {
             bind_document(Role::Assert, call, Vec::new())
         }),
         ("assert_equals", |call| bind_comparison(Role::Assert, call)),
-    ]
+    ];
+    #[cfg(feature = "file")]
+    handlers.extend([
+        (
+            "bool_file_hash",
+            (|call| bind_file_hash(Role::Bool, call)) as CliHandler<Command>,
+        ),
+        (
+            "assert_file_hash",
+            (|call| bind_file_hash(Role::Assert, call)) as CliHandler<Command>,
+        ),
+    ]);
+    handlers
 }
 
 pub(crate) struct PredicateCommand {
@@ -249,6 +293,11 @@ enum Question {
     Bytes {
         other: ValueSource,
         max_bytes: Option<u64>,
+    },
+    #[cfg(feature = "file")]
+    FileHash {
+        algorithm: crate::file::hash::Algorithm,
+        expected: String,
     },
     Text {
         whole_line: bool,
@@ -305,6 +354,23 @@ fn bind_bytes(role: Role, invocation: &ResolvedInvocation) -> Result<Command, Cl
         question: Question::Bytes {
             other,
             max_bytes: invocation.optional_integer::<u64>("max_input_bytes")?,
+        },
+    }))
+}
+
+#[cfg(feature = "file")]
+fn bind_file_hash(role: Role, invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let algorithm = crate::file::hash::parse_algorithm(invocation.text("algorithm")?)?;
+    let expected = invocation.text("equals")?.to_owned();
+    crate::file::hash::validate_hex("--equals", algorithm, &expected)?;
+    Ok(Command::Predicate(PredicateCommand {
+        role,
+        raw: invocation.declares("raw") && invocation.flag("raw")?,
+        negated: invocation.flag(NOT)?,
+        file: file_argument(invocation)?,
+        question: Question::FileHash {
+            algorithm,
+            expected,
         },
     }))
 }
@@ -398,6 +464,36 @@ impl PredicateCommand {
             Question::Bytes { other, max_bytes } => compare_bytes(&file, &other, max_bytes)
                 .map(|same| simple(same, "same_bytes"))
                 .map_err(|error| error.event(Some(&file)).0),
+            #[cfg(feature = "file")]
+            Question::FileHash {
+                algorithm,
+                expected,
+            } => crate::file::hash::hash_path(&self.file, algorithm)
+                .map(|(digest, _)| {
+                    let holds = digest.eq_ignore_ascii_case(&expected);
+                    Judged {
+                        holds,
+                        predicate: "file_hash",
+                        message: "Computed file digest does not match --equals".to_owned(),
+                        hint: None,
+                        fields: vec![
+                            ("algorithm", Value::String(algorithm.name().to_owned())),
+                            (
+                                "expected_hash",
+                                Value::String(expected.to_ascii_lowercase()),
+                            ),
+                            ("actual_hash", Value::String(digest)),
+                        ],
+                    }
+                })
+                .map_err(|source| {
+                    let error = agent_first_data::file::FileError::Io {
+                        action: "hash",
+                        path: self.file.clone(),
+                        source,
+                    };
+                    build_error_event(ErrorBuilder::from(&error))
+                }),
             Question::Text {
                 whole_line,
                 text,

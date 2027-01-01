@@ -113,6 +113,7 @@ _AFDATA_BASH_SOURCE="$("${AFDATA_BIN:-afdata}" shell bash)"
 source /dev/stdin <<<"$_AFDATA_BASH_SOURCE"
 unset _AFDATA_BASH_SOURCE
 
+args=""
 afdata_resolve args --spec-file "$(dirname "$0")/deploy.cli.yaml" --read-sources -- "$@"
 
 # Pipe resolved arguments directly into a comment-preserving atomic edit.
@@ -129,6 +130,7 @@ afdata_result --json "{\"project\":\"$project\"}"
 Small scripts can embed the spec inline via stdin without a sidecar file:
 
 ```bash
+args=""
 afdata_resolve args --spec-file - --spec-format yaml -- "$@" <<'YAML'
 name: check.sh
 args:
