@@ -302,8 +302,10 @@ fn is_ambiguous_yaml_key(key: &str) -> bool {
     matches!(
         lower.as_str(),
         "true" | "false" | "null" | "~" | ".nan" | ".inf" | "+.inf" | "-.inf"
-    ) || matches!(lower.trim_prefix(['+', '-']), "inf" | "infinity" | "nan")
-        || is_decimal_yaml_key(key)
+    ) || matches!(
+        lower.strip_prefix(['+', '-']).unwrap_or(&lower),
+        "inf" | "infinity" | "nan"
+    ) || is_decimal_yaml_key(key)
         || is_radix_yaml_key(key)
 }
 

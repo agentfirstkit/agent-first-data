@@ -1,7 +1,7 @@
 {
-  "description": "What one cli-spec-v2 registry makes of a command line, with declared sources read. A case holds `argv` without the program name, the environment it needs in `env`, and one outcome. `run` is the whole answer for a legal call. `text` is what `--help`, `--version` or `--docs` prints before exit 0: its format and destination (null when the output contract has none), and `contains`, a part of the text. `error` is the code and exit status of a refusal.",
+  "description": "What one cli-spec-v3 registry makes of a command line, with declared sources read. A case holds `argv` without the program name, the environment it needs in `env`, and one outcome. `run` is the whole answer for a legal call. `text` is what `--help`, `--version` or `--docs` prints before exit 0: its format and destination (null when the output contract has none), and `contains`, a part of the text. `error` is the code and exit status of a refusal.",
   "registry": {
-    "$schema": "https://agentfirstkit.com/spec/agent-first-data/cli-spec-v2.schema.json",
+    "$schema": "https://agentfirstkit.com/spec/agent-first-data/cli-spec-v3.schema.json",
     "name": "console",
     "version": "1.2.0",
     "lifecycle_output": {
@@ -141,42 +141,42 @@
     {
       "name": "an unknown command",
       "argv": ["sned"],
-      "error": {"code": "cli_unknown_command", "argument_position": 1, "exit_code": 2}
+      "error": {"code": "cli_unknown_command", "argument_position": 1, "exit_code": 1}
     },
     {
       "name": "an unknown argument",
       "argv": ["send", "a", "--force"],
-      "error": {"code": "cli_unknown_argument", "argument_position": 3, "exit_code": 2}
+      "error": {"code": "cli_unknown_argument", "argument_position": 3, "exit_code": 1}
     },
     {
       "name": "an argument without its value",
       "argv": ["send", "a", "--retries"],
-      "error": {"code": "cli_missing_argument_value", "argument_position": 3, "exit_code": 2}
+      "error": {"code": "cli_missing_argument_value", "argument_position": 3, "exit_code": 1}
     },
     {
       "name": "a value outside the range",
       "argv": ["send", "a", "--retries", "10"],
-      "error": {"code": "cli_invalid_argument_value", "argument_position": 4, "exit_code": 2}
+      "error": {"code": "cli_invalid_argument_value", "argument_position": 4, "exit_code": 1}
     },
     {
       "name": "a value that does not fit the suffix",
       "argv": ["send", "a", "--timeout-ms", "5s"],
-      "error": {"code": "cli_invalid_argument_value", "argument_position": 4, "exit_code": 2}
+      "error": {"code": "cli_invalid_argument_value", "argument_position": 4, "exit_code": 1}
     },
     {
       "name": "a repeated argument",
       "argv": ["send", "a", "--dry-run", "--dry-run"],
-      "error": {"code": "cli_duplicate_argument", "argument_position": 4, "exit_code": 2}
+      "error": {"code": "cli_duplicate_argument", "argument_position": 4, "exit_code": 1}
     },
     {
       "name": "a mixture of two shapes",
       "argv": ["send", "--all", "--dry-run"],
-      "error": {"code": "cli_unregistered_combination", "exit_code": 2}
+      "error": {"code": "cli_unregistered_combination", "exit_code": 1}
     },
     {
       "name": "two sources for one operand",
       "argv": ["send", "a", "--region", "eu", "--region-env", "CONSOLE_REGION"],
-      "error": {"code": "cli_unregistered_combination", "exit_code": 2}
+      "error": {"code": "cli_unregistered_combination", "exit_code": 1}
     },
     {
       "name": "a source that cannot be read",
@@ -187,12 +187,12 @@
       "name": "a source whose value does not fit the operand's name",
       "argv": ["send", "a", "--wait-ms-env", "CONSOLE_WAIT"],
       "env": {"CONSOLE_WAIT": "5s"},
-      "error": {"code": "cli_invalid_argument_value", "exit_code": 2}
+      "error": {"code": "cli_invalid_argument_value", "exit_code": 1}
     },
     {
       "name": "an empty string where one is refused",
       "argv": ["send", ""],
-      "error": {"code": "cli_invalid_argument_value", "argument_position": 2, "exit_code": 2}
+      "error": {"code": "cli_invalid_argument_value", "argument_position": 2, "exit_code": 1}
     }
   ]
 }

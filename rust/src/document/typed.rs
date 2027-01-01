@@ -854,6 +854,7 @@ where
     fn unit_variant(self) -> Result<(), Self::Error> {
         self.value
             .is_none()
+            .then_some(())
             .ok_or_else(|| de::Error::custom("expected unit variant"))
     }
     fn newtype_variant_seed<T: serde::de::DeserializeSeed<'de>>(

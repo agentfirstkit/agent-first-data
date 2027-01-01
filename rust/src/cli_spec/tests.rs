@@ -91,6 +91,87 @@ fn source_bindings_are_held_to_their_channel() {
 }
 
 #[test]
+fn companions_are_scoped_ordered_and_preserved_by_the_registry() {
+    let build = |group: ArgGroup| {
+        CliSpec::new("demo", "1").command(
+            CommandSpec::root()
+                .arg(ArgSpec::option("--file", "FILE").repeatable())
+                .arg(ArgSpec::option("--event", "FILE").repeatable())
+                .arg(ArgSpec::option("--text", "TEXT").repeatable())
+                .arg(ArgSpec::option("--path", "PATH").repeatable())
+                .arg(ArgSpec::option("--key", "NAME").repeatable())
+                .arg(ArgSpec::flag("--quiet"))
+                .combination(
+                    Combination::new("run")
+                        .action("run")
+                        .optional(["quiet"])
+                        .group(group)
+                        .output(protocol()),
+                ),
+        )
+    };
+    let group = ArgGroup::new(["file", "event", "text"])
+        .required()
+        .repeatable()
+        .keyed_by("key")
+        .paired("file", "path")
+        .paired("event", "path");
+    let spec = build(group.clone());
+    let data = serde_json::to_value(&spec).unwrap();
+    let restored = serde_json::from_value::<CliSpec>(data).unwrap();
+    assert_eq!(restored, spec);
+    let cli = restored.build().unwrap();
+    let CliOutcome::Help(help) = cli.resolve_from(["demo", "--help"]).unwrap() else {
+        panic!("expected help");
+    };
+    let usage = &help.model().shapes[0].usage;
+    assert!(
+        usage.contains("--file <FILE> --path <PATH>|--event <FILE> --path <PATH>|--text <TEXT>"),
+        "{usage}"
+    );
+    assert!(!usage.contains("[--path"));
+    for fixture in cli.synthetic_invocations() {
+        cli.resolve_from(fixture.argv).unwrap();
+    }
+    cli.resolve_from([
+        "demo", "--key", "a", "--file", "doc", "--quiet", "--path", "/name", "--key", "b",
+        "--text", "ok", "--key", "c", "--event", "-", "--path", "/result",
+    ])
+    .unwrap();
+    for wrong in [
+        vec!["demo", "--key", "a", "--file", "doc"],
+        vec!["demo", "--key", "a", "--text", "x", "--path", "/a"],
+        vec![
+            "demo", "--key", "a", "--event", "-", "--key", "b", "--text", "x", "--path", "/a",
+        ],
+        vec![
+            "demo", "--key", "a", "--event", "-", "--path", "/a", "--path", "/b",
+        ],
+    ] {
+        let error = cli.resolve_from(wrong).unwrap_err();
+        assert_eq!(error.rule, CliErrorRule::InvalidArgumentValue);
+        assert!(error.hint.contains("--path"));
+    }
+    for bad in [
+        group.clone().paired("quiet", "path"),
+        group.clone().paired("event", "quiet"),
+        group.clone().paired("event", "key"),
+    ] {
+        assert_eq!(
+            build(bad).build().unwrap_err().rule,
+            "invalid_argument_group"
+        );
+    }
+    assert_eq!(
+        build(group.paired("file", "unknown"))
+            .build()
+            .unwrap_err()
+            .rule,
+        "unknown_combination_argument"
+    );
+}
+
+#[test]
 fn argument_groups_pair_and_exclude() {
     let items = |repeatable: bool| {
         let text = ArgSpec::option("--text", "TEXT");
@@ -471,6 +552,77 @@ fn help_is_generated_from_combinations() {
     );
     assert_eq!(shapes[1].defaults, defaults(&[("--output-to", "stdout")]));
     assert!(shapes.iter().all(|shape| shape.about.is_some()));
+}
+
+#[test]
+fn shared_help_keeps_groups_and_conditional_options_intact() {
+    let mut command = CommandSpec::new(["run"])
+        .arg(ArgSpec::flag("--left"))
+        .arg(ArgSpec::flag("--right"))
+        .arg(
+            ArgSpec::option("--limit", "N")
+                .integer()
+                .default_integer(12)
+                .about("Total bytes"),
+        )
+        .arg(ArgSpec::option("--local", "N").integer().default_integer(1))
+        .arg(ArgSpec::flag("--a"))
+        .arg(ArgSpec::flag("--b"))
+        .arg(ArgSpec::positional("tail", 0, "TAIL"));
+    for name in ["left", "right"] {
+        let mut shape = Combination::new(name)
+            .about(format!("Use {name}"))
+            .action(name)
+            .required([name])
+            .optional(["limit", "tail"])
+            .group(ArgGroup::new(["a", "b"]));
+        if name == "left" {
+            shape = shape.optional(["local"]);
+        }
+        command = command.combination(shape);
+    }
+    let spec = CliSpec::new("demo", "1")
+        .command(CommandSpec::root())
+        .command(command)
+        .build()
+        .unwrap();
+    let CliOutcome::Help(help) = spec.resolve_from(["demo", "run", "--help"]).unwrap() else {
+        panic!("expected help");
+    };
+    let model = help.model();
+    assert!(model.options.iter().any(|option| option == "[--a|--b]"));
+    assert!(
+        model
+            .shapes
+            .iter()
+            .all(|shape| shape.usage.contains("[<TAIL>]")
+                && !shape.usage.contains("--limit")
+                && !shape.usage.contains("--a"))
+    );
+    assert_eq!(model.defaults["--limit"], CliValue::Integer(12));
+    assert_eq!(help.plain().matches("--limit").count(), 1);
+    assert!(help.plain().contains("[--limit=12]  Total bytes"));
+    assert!(!model.shapes[0].usage.contains("--local"));
+    assert!(!model.shapes[1].usage.contains("--local"));
+    assert_eq!(model.shapes[0].defaults["--local"], CliValue::Integer(1));
+    assert!(!model.shapes[1].defaults.contains_key("--local"));
+    assert!(help.plain().contains("[--local=1]  (default in left)"));
+
+    // Hiding a default must restore the operand placeholder.
+    let mut spec = spec;
+    spec.hide_help_defaults(|arg| arg.argument_id == "limit");
+    let CliOutcome::Help(hidden) = spec.resolve_from(["demo", "run", "--help"]).unwrap() else {
+        panic!("expected help");
+    };
+    assert!(
+        hidden
+            .model()
+            .options
+            .iter()
+            .any(|part| part == "[--limit <N>]")
+    );
+    assert!(!hidden.model().defaults.contains_key("--limit"));
+    assert!(!hidden.plain().contains("12"));
 }
 
 #[test]
@@ -1285,35 +1437,6 @@ fn an_empty_registry_is_rejected() {
     assert_eq!(error.rule, "missing_commands");
 }
 
-#[test]
-fn a_cli_cannot_redeclare_or_repeat_an_exit_code() {
-    let build = |codes: &[(u8, &str)]| {
-        let mut spec = CliSpec::new("demo", "1.0.0").lifecycle_output(protocol());
-        for (code, meaning) in codes {
-            spec = spec.exit_code(*code, *meaning);
-        }
-        spec.command(CommandSpec::root()).build()
-    };
-    // 0/1/2/4 are the protocol's; a tool restating one could contradict it.
-    for reserved in [0u8, 1, 2, 4] {
-        assert_eq!(
-            build(&[(reserved, "mine now")]).unwrap_err().rule,
-            "reserved_exit_code",
-            "{reserved}"
-        );
-    }
-    assert_eq!(
-        build(&[(3, "partial"), (3, "also partial")])
-            .unwrap_err()
-            .rule,
-        "duplicate_exit_code"
-    );
-    assert_eq!(
-        build(&[(3, "  ")]).unwrap_err().rule,
-        "empty_exit_code_meaning"
-    );
-}
-
 /// A shared argument is accepted at every command, wherever the user puts it on
 /// the command line — which is the point: without it a root `--config` has to be
 /// redeclared on every leaf, and users who typed `tool --config x sub` before
@@ -1516,7 +1639,7 @@ fn nonempty_text_is_refused_empty_wherever_it_comes_from() {
     for refused in [vec!["demo", ""], vec!["demo", "a", "--target="]] {
         let error = spec.resolve_from(refused).unwrap_err();
         assert_eq!(error.rule, CliErrorRule::InvalidArgumentValue);
-        assert_eq!(error.exit_code(), 2);
+        assert_eq!(error.exit_code(), 1);
     }
     let build = |argument: ArgSpec| {
         CliSpec::new("demo", "1")
@@ -1575,7 +1698,7 @@ fn an_integer_range_is_enforced_at_parse_time() {
     for bad in ["0", "1001", "-1", "99999999999"] {
         let error = spec.resolve_from(["demo", "--limit", bad]).unwrap_err();
         assert_eq!(error.rule, CliErrorRule::InvalidArgumentValue, "{bad:?}");
-        assert_eq!(error.exit_code(), 2);
+        assert_eq!(error.exit_code(), 1);
     }
 }
 
@@ -1949,7 +2072,7 @@ fn an_integer_range_accepts_both_bounds_and_rejects_either_side() {
         let error = spec.resolve_from(["demo", "--limit", bad]).unwrap_err();
         assert_eq!(error.rule, CliErrorRule::InvalidArgumentValue, "{bad}");
         assert_eq!(error.rule.code(), "cli_invalid_argument_value");
-        assert_eq!(error.exit_code(), 2);
+        assert_eq!(error.exit_code(), 1);
     }
 }
 
@@ -2037,7 +2160,7 @@ fn stdout_file_conflict_uses_registered_stream_destinations() {
     let CliOutcome::Help(help) = spec.resolve_from(["demo", "--help"]).unwrap() else {
         panic!("expected help");
     };
-    let expected = "Cannot be combined with --output-to stderr.";
+    let expected = "Append stdout. Incompatible with --output-to stderr.";
     assert_eq!(help.model().notes["--stdout-file"], expected);
     assert!(help.plain().contains(expected));
     let error = spec

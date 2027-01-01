@@ -1,37 +1,22 @@
-//! `afdata test` and `afdata assert`: one question about a text or a document,
-//! answered by the exit code.
-//!
-//! Exit 0 is "it holds", 1 is "it was judged and does not hold", and 2 is "it
-//! could not be judged": a bad call, an unreadable or malformed input, a path
-//! that cannot be asked about. `--not` turns 0 and 1 around and leaves 2 where
-//! it is, which negating the exit code in a shell does not.
-//!
-//! The two commands differ in what a 1 means. To `test` it is an answer, so
-//! nothing is written. To `assert` it is a failure, so it is reported.
-
+//! Boolean answers and assertions share parsing and evaluation.
 use crate::command::Command;
+use crate::document::condition::{self, Condition};
 use crate::document::read::{Reading, requests};
-use crate::document::{
-    CommandError, DocumentOptions, REVEAL, checked_path, file_argument, holds_protected,
-};
+use crate::document::{CommandError, DocumentOptions, checked_path, file_argument};
 use crate::input::{named_input, read_max_bytes};
-use crate::item::{self, Budget, Channels, Input};
+use crate::item::Budget;
 use crate::output::{about, build_error_event};
 use crate::text;
 use agent_first_data::cli::{
-    ArgGroup, ArgSpec, CliHandler, CliStop, Combination, CommandSpec, OutputSpec, ProcessEmitter,
+    ArgGroup, ArgSpec, CliHandler, CliStop, Combination, CommandSpec, ProcessEmitter,
     ResolvedInvocation, ValueSource,
 };
-use agent_first_data::document::{DocumentError, Value as DocumentValue};
+
 use agent_first_data::{ErrorBuilder, Event, json_error};
 use serde_json::Value;
 use std::path::PathBuf;
 
-const NOTE: &str = "Exit 0 means the condition holds, 1 that it was judged and does not hold, and \
-2 that it could not be judged: a wrong call, an input that cannot be read or parsed, a path that \
-runs through a scalar or into a secret. `--not` exchanges 0 and 1 and never touches 2, unlike `!` \
-in a shell. Nothing is ever written to stdout. The whole input is read before the answer, so a \
-program piping into `-` is never cut off.";
+const NOTE: &str = "Use --when to skip a write, --expect to reject a write, assert to require truth. Capture bool --raw and check for errors before comparing with true or false.";
 
 /// `not` alone, or beside a count it contradicts.
 const NOT: &str = "not";
@@ -43,7 +28,7 @@ fn not_arg(about: &str) -> ArgSpec {
 fn count_arg() -> ArgSpec {
     ArgSpec::option("--count", "N")
         .integer_in(0..=text::MAX_COUNT)
-        .about("Hold only for exactly N occurrences instead of at least one")
+        .about("Exact count, zero allowed [at least one]")
 }
 
 /// The four commands of both roles. `max_input_bytes` is for the text ones;
@@ -53,21 +38,18 @@ pub(super) fn commands(
     max_input_bytes: &ArgSpec,
     document: impl Fn(CommandSpec) -> CommandSpec,
     reading: impl Fn(&str, &str, &[&str], &[&str]) -> Combination,
-    reveal_secret: &ArgSpec,
 ) -> Vec<CommandSpec> {
-    // No file sinks: a redirect that cannot be opened exits 1, which here
-    // would read as an answer.
-    let output = OutputSpec::raw();
+    let output = crate::registry::protocol_output();
     let mut commands = Vec::new();
     for (role, about, verb) in [
         (
-            "test",
-            "Answer whether a condition holds, by exit code alone",
-            "Exit 0 if",
+            "bool",
+            "True and false both exit 0. Use assert for truth, --when or --expect for writes.",
+            "Return whether",
         ),
         (
             "assert",
-            "Require that a condition holds, and report it when it does not",
+            "Require truth. False and errors exit 1.",
             "Require that",
         ),
     ] {
@@ -76,8 +58,8 @@ pub(super) fn commands(
             (
                 "contains",
                 "contains",
-                text::sought("Exact text to look for"),
-                "a UTF-8 file contains exact text",
+                text::sought("Text to look for"),
+                "a UTF-8 file contains text",
             ),
             (
                 "has-line",
@@ -86,9 +68,14 @@ pub(super) fn commands(
                 "a UTF-8 file has a line that is exactly this text",
             ),
         ] {
+            let mut spec = CommandSpec::new([role, name]);
+            let mut shape = Combination::new(format!("{role}-{name}"));
+            if name == "contains" {
+                spec = spec.arg(text::regex_arg());
+                shape = shape.optional(["regex"]);
+            }
             commands.push(
-                CommandSpec::new([role, name])
-                    .about(format!("{verb} {condition}"))
+                spec.about(format!("{verb} {condition}"))
                     .arg(
                         ArgSpec::positional("file", 0, "FILE")
                             .nonempty()
@@ -99,7 +86,7 @@ pub(super) fn commands(
                     .arg(count_arg())
                     .arg(max_input_bytes.clone())
                     .combination(
-                        Combination::new(format!("{role}-{name}"))
+                        shape
                             .action(format!("{role}_{action}"))
                             .required(["file"])
                             .optional(["max_input_bytes"])
@@ -109,85 +96,134 @@ pub(super) fn commands(
                     ),
             );
         }
+        commands.push(
+            CommandSpec::new([role, "same-bytes"])
+                .about(format!("{verb} two inputs contain identical bytes"))
+                .arg(
+                    ArgSpec::positional("file", 0, "FILE")
+                        .nonempty()
+                        .about("First input"),
+                )
+                .arg(
+                    ArgSpec::positional("other", 1, "OTHER")
+                        .nonempty()
+                        .about("Second input"),
+                )
+                .arg(not_arg("Require different bytes"))
+                .arg(max_input_bytes.clone())
+                .combination(
+                    Combination::new(format!("{role}-same-bytes"))
+                        .action(format!("{role}_same_bytes"))
+                        .required(["file", "other"])
+                        .optional([NOT, "max_input_bytes"])
+                        .output(output.clone()),
+                ),
+        );
         let path = |about: &str| ArgSpec::positional("path", 1, "PATH").about(about);
-        let each = || {
-            ArgSpec::option("--each", "PARENT").about(
-                "Ask about PATH under each child of the container at PARENT; one that answers yes \
-                 is enough",
-            )
+        let quantified = |cmd: CommandSpec| {
+            cmd.arg(ArgSpec::option("--any", "PARENT").about("At least one child must match"))
+                .arg(ArgSpec::option("--all", "PARENT").about(
+                    "Every child must match, including vacuous success for an empty container",
+                ))
+                .arg(ArgSpec::option("--none", "PARENT").about("No child may match"))
         };
         commands.push(
-            document(CommandSpec::new([role, "has"]).about(format!(
+            quantified(document(CommandSpec::new([role, "has"]).about(format!(
                 "{verb} PATH exists in a document; null counts as present"
-            )))
+            ))))
             .arg(path(
-                "JSON Pointer such as /server/port; with --each, relative to each child",
+                "JSON Pointer such as /server/port; with a quantifier, relative to each child",
             ))
-            .arg(each())
             .arg(not_arg(
-                "Hold only if PATH is missing, under every child with --each",
+                "Negate final answer, including any quantifier. Errors stay errors",
             ))
             .combination(
                 reading(
                     &format!("{role}-has"),
                     &format!("{role}_has"),
                     &["file"],
-                    &["path", "each", NOT],
+                    &["path", NOT],
                 )
+                .group(ArgGroup::new(["any", "all", "none"]))
                 .output(output.clone()),
             ),
         );
-        let mut equals = document(
-            CommandSpec::new([role, "equals"])
-                .about(format!("{verb} the value at PATH equals one typed value")),
-        )
-        .arg(path(
-            "JSON Pointer to the value, which must exist; with --each, relative to each child, \
-             where a missing one is unequal",
-        ))
-        .arg(each())
-        .arg(not_arg(
-            "Hold only if the value differs, under every child with --each",
-        ))
-        .arg(reveal_secret.clone());
-        for argument in item::args(2, Channels::Typed, false) {
-            equals = equals.arg(argument);
+        let terminal = || {
+            ArgSpec::flag("--result")
+                .about("Single result, no data. PATH from result payload. Excludes --input-format")
+        };
+        for (name, ids, description) in [
+            (
+                "equals",
+                condition::EQUALITY.as_slice(),
+                "all typed equality or inequality tests hold at PATH",
+            ),
+            (
+                "compare",
+                condition::ORDERED.as_slice(),
+                "all numeric, timestamp, string or regex tests hold at PATH",
+            ),
+        ] {
+            let mut cmd = quantified(document(
+                CommandSpec::new([role, name]).about(format!("{verb} {description}")),
+            ))
+            .arg(path("JSON Pointer, relative to each child when quantified"))
+            .arg(not_arg("Negate the combined answer"))
+            .arg(terminal());
+            for id in ids {
+                cmd = cmd.arg(condition::argument(id).repeatable());
+            }
+            commands.push(
+                cmd.combination(
+                    reading(
+                        &format!("{role}-{name}"),
+                        &format!("{role}_{name}"),
+                        &["file"],
+                        &["path", NOT, "result"],
+                    )
+                    .group(ArgGroup::new(["any", "all", "none"]))
+                    .group(ArgGroup::new(ids.iter().copied()).repeatable().required())
+                    .output(output.clone()),
+                ),
+            );
         }
-        commands.push(
-            equals.combination(
-                reading(
-                    &format!("{role}-equals"),
-                    &format!("{role}_equals"),
-                    &["file"],
-                    &["path", "each", NOT, "reveal_secret"],
-                )
-                .group(item::group(Channels::Typed).required())
-                .output(output.clone()),
-            ),
-        );
+        if role == "bool" {
+            for cmd in commands.iter_mut().filter(|c| !c.combinations.is_empty()) {
+                crate::registry::allow_raw(cmd);
+            }
+        }
     }
     commands
 }
 
-pub(super) fn handlers() -> [(&'static str, CliHandler<Command>); 8] {
+pub(super) fn handlers() -> [(&'static str, CliHandler<Command>); 12] {
     [
-        ("test_contains", |call| bind_text(Role::Test, call, false)),
-        ("test_has_line", |call| bind_text(Role::Test, call, true)),
-        ("test_has", |call| bind_document(Role::Test, call, None)),
-        ("test_equals", |call| bind_equals(Role::Test, call)),
+        ("bool_same_bytes", |call| bind_bytes(Role::Bool, call)),
+        ("assert_same_bytes", |call| bind_bytes(Role::Assert, call)),
+        ("bool_compare", |call| bind_comparison(Role::Bool, call)),
+        ("assert_compare", |call| bind_comparison(Role::Assert, call)),
+        ("bool_contains", |call| bind_text(Role::Bool, call, false)),
+        ("bool_has_line", |call| bind_text(Role::Bool, call, true)),
+        ("bool_has", |call| {
+            bind_document(Role::Bool, call, Vec::new())
+        }),
+        ("bool_equals", |call| bind_comparison(Role::Bool, call)),
         ("assert_contains", |call| {
             bind_text(Role::Assert, call, false)
         }),
         ("assert_has_line", |call| {
             bind_text(Role::Assert, call, true)
         }),
-        ("assert_has", |call| bind_document(Role::Assert, call, None)),
-        ("assert_equals", |call| bind_equals(Role::Assert, call)),
+        ("assert_has", |call| {
+            bind_document(Role::Assert, call, Vec::new())
+        }),
+        ("assert_equals", |call| bind_comparison(Role::Assert, call)),
     ]
 }
 
 pub(crate) struct PredicateCommand {
     role: Role,
+    raw: bool,
     negated: bool,
     file: PathBuf,
     question: Question,
@@ -197,23 +233,28 @@ pub(crate) struct PredicateCommand {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     /// An answer like any other.
-    Test,
+    Bool,
     /// A failure to report.
     Assert,
 }
 
 enum Question {
+    Bytes {
+        other: ValueSource,
+        max_bytes: u64,
+    },
     Text {
         whole_line: bool,
-        text: ValueSource,
+        text: text::Search,
         count: Option<usize>,
         max_bytes: u64,
     },
     Document {
         path: String,
-        each: Option<String>,
+        terminal: bool,
+        each: Option<(&'static str, String)>,
         /// The value to equal, or none to ask only whether PATH exists.
-        expected: Option<Input>,
+        expected: Vec<Condition>,
         options: DocumentOptions,
     },
 }
@@ -233,46 +274,82 @@ fn bind_text(
     refuse_second_stdin(&file, &text)?;
     Ok(Command::Predicate(PredicateCommand {
         role,
+        raw: invocation.declares("raw") && invocation.flag("raw")?,
         negated: invocation.flag(NOT)?,
         file,
         question: Question::Text {
             whole_line,
-            text,
+            text: text::Search::bind(invocation, text)?,
             count: invocation.optional_integer("count")?,
             max_bytes: read_max_bytes(invocation)?,
         },
     }))
 }
 
-fn bind_equals(role: Role, invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
-    let (_, expected) = item::bind(invocation, Channels::Typed)?
-        .pop()
-        .ok_or_else(item::missing)?;
-    bind_document(role, invocation, Some(expected))
+fn bind_bytes(role: Role, invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let file = file_argument(invocation)?;
+    let other = named_input(std::path::Path::new(invocation.text("other")?));
+    refuse_second_stdin(&file, &other)?;
+    Ok(Command::Predicate(PredicateCommand {
+        role,
+        raw: invocation.declares("raw") && invocation.flag("raw")?,
+        negated: invocation.flag(NOT)?,
+        file,
+        question: Question::Bytes {
+            other,
+            max_bytes: read_max_bytes(invocation)?,
+        },
+    }))
+}
+fn bind_comparison(role: Role, a: &ResolvedInvocation) -> Result<Command, CliStop> {
+    let ids = if a.action_id().ends_with("_equals") {
+        condition::EQUALITY.as_slice()
+    } else {
+        condition::ORDERED.as_slice()
+    };
+    let comparisons = a
+        .occurrences(ids)?
+        .into_iter()
+        .map(|arg| Condition::new("", arg.argument_id, arg.text.unwrap_or_default()))
+        .collect::<Result<Vec<_>, _>>()?;
+    bind_document(role, a, comparisons)
 }
 
 fn bind_document(
     role: Role,
     invocation: &ResolvedInvocation,
-    expected: Option<Input>,
+    expected: Vec<Condition>,
 ) -> Result<Command, CliStop> {
     let file = file_argument(invocation)?;
-    if let Some(Input::Source { source, .. }) = &expected {
-        refuse_second_stdin(&file, source)?;
-    }
     let path = checked_path("PATH", invocation.optional_text("path")?.unwrap_or(""))?;
-    let each = invocation
-        .optional_text("each")?
-        .map(|parent| checked_path("--each", parent))
-        .transpose()?;
+    let mut each = None;
+    for key in ["any", "all", "none"] {
+        if invocation.declares(key)
+            && let Some(parent) = invocation.optional_text(key)?
+        {
+            each = Some((key, checked_path(&format!("--{key}"), parent)?));
+        }
+    }
     let options = DocumentOptions::from_invocation(invocation)?;
-    options.require_in_scope(&requests(std::slice::from_ref(&path), each.as_deref())?)?;
+    let terminal = invocation.declares("result") && invocation.flag("result")?;
+    if terminal && options.input_format.is_some() {
+        return Err(CliStop::invalid_argument(
+            "Conflicting formats",
+            "Use --result alone for event input",
+        ));
+    }
+    options.require_in_scope(&requests(
+        std::slice::from_ref(&path),
+        each.as_ref().map(|v| v.1.as_str()),
+    )?)?;
     Ok(Command::Predicate(PredicateCommand {
         role,
+        raw: invocation.declares("raw") && invocation.flag("raw")?,
         negated: invocation.flag(NOT)?,
         file,
         question: Question::Document {
             path,
+            terminal,
             each,
             expected,
             options,
@@ -303,34 +380,57 @@ struct Judged {
 impl PredicateCommand {
     pub(super) fn run(self, emitter: &mut ProcessEmitter) -> u8 {
         let file = named_input(&self.file);
+        let simple = |holds: bool, predicate: &'static str| Judged {
+            holds,
+            predicate,
+            message: format!("Condition {predicate} failed"),
+            fields: Vec::new(),
+            hint: None,
+        };
         let judged = match self.question {
+            Question::Bytes { other, max_bytes } => (|| -> Result<Judged, CommandError> {
+                let left = file.read_bytes_capped(max_bytes)?;
+                let right = other.read_bytes_capped(max_bytes - left.len() as u64)?;
+                Ok(simple(left == right, "same_bytes"))
+            })()
+            .map_err(|error| error.event(Some(&file)).0),
             Question::Text {
                 whole_line,
                 text,
                 count,
                 max_bytes,
-            } => judge_text(&file, whole_line, &text, count, self.negated, max_bytes)
+            } => judge_text(&file, whole_line, text, count, self.negated, max_bytes)
                 .map_err(|failure| build_error_event(failure.describe(&file))),
             Question::Document {
                 path,
+                terminal,
                 each,
                 expected,
                 options,
             } => judge_document(
                 &file,
                 &path,
-                each.as_deref(),
+                each,
                 expected,
                 self.negated,
                 &options,
+                terminal,
             )
             .map_err(|error| error.event(Some(&file)).0),
         };
         match judged {
-            Err(event) => emitter.finish(event, 2),
-            Ok(judged) if judged.holds != self.negated => 0,
-            Ok(_) if self.role == Role::Test => 1,
-            Ok(judged) => emitter.finish(judged.failure(self.negated, &file), 1),
+            Err(event) => emitter.finish(event, 1),
+            Ok(judged) => {
+                let matched = judged.holds != self.negated;
+                if self.role == Role::Assert && !matched {
+                    return emitter.finish(judged.failure(self.negated, &file), 1);
+                }
+                if self.raw {
+                    crate::output::write_raw(emitter, matched.to_string().as_bytes())
+                } else {
+                    emitter.finish_result(serde_json::json!({"matched":matched}))
+                }
+            }
         }
     }
 }
@@ -353,20 +453,15 @@ impl Judged {
 fn judge_text(
     file: &ValueSource,
     whole_line: bool,
-    text: &ValueSource,
+    text: text::Search,
     count: Option<usize>,
     negated: bool,
     max_bytes: u64,
 ) -> Result<Judged, text::Failure> {
     let mut budget = Budget::new(max_bytes);
     let content = text::read("file", file, &mut budget)?;
-    let sought = text::read("text", text, &mut budget)?;
-    let found = if whole_line {
-        agent_first_data::text::find_lines(&content, &sought)?
-    } else {
-        agent_first_data::text::find(&content, &sought)?
-    };
-    let actual = found.count();
+    let needle = text.resolve("text", &mut budget)?;
+    let actual = needle.count_all(&content, whole_line)?;
     let times = |count: usize| match count {
         1 => "once".to_owned(),
         count => format!("{count} times"),
@@ -397,39 +492,56 @@ fn judge_text(
     })
 }
 
+fn open<'a>(
+    file: &ValueSource,
+    options: &'a DocumentOptions,
+    budget: &mut Budget,
+    terminal: bool,
+) -> Result<Reading<'a>, CommandError> {
+    if terminal {
+        Reading::terminal(file, options, budget)
+    } else {
+        Reading::open(file, options, budget)
+    }
+}
+
 fn judge_document(
     file: &ValueSource,
     path: &str,
-    each: Option<&str>,
-    expected: Option<Input>,
+    each: Option<(&'static str, String)>,
+    expected: Vec<Condition>,
     negated: bool,
     options: &DocumentOptions,
+    terminal: bool,
 ) -> Result<Judged, CommandError> {
     let mut budget = options.budget();
-    let reading = Reading::open(file, options, &mut budget)?;
-    let literal = expected.as_ref().is_some_and(Input::is_literal);
-    let expected = expected.map(|input| input.read(&mut budget)).transpose()?;
-    let holds_at = |path: &str| match &expected {
-        None => exists(&reading, path),
-        Some(expected) => equal(&reading, path, expected, literal),
+    let reading = open(file, options, &mut budget, terminal)?;
+    let holds_at = |path: &str| -> Result<bool, CommandError> {
+        if expected.is_empty() {
+            return match reading.place(path, false)?.1 {
+                Ok(_) => Ok(true),
+                Err(e) if e.is_address_miss() => Ok(false),
+                Err(e) => Err(e.into()),
+            };
+        }
+        let (mut route, found) = reading.disclosing(path)?;
+        let v = found?;
+        reading.deliver(&mut route, v, path)?;
+        let mut matched = true;
+        for cond in &expected {
+            matched &= cond.matches(v, path)?;
+        }
+        Ok(matched)
     };
-    let predicate = if expected.is_some() { "equals" } else { "has" };
+    let predicate = if expected.is_empty() {
+        "has"
+    } else {
+        "comparison"
+    };
     let mut fields = vec![("path", path.into())];
-    let Some(each) = each else {
-        let mut hint = None;
-        let holds = match (holds_at(path)?, &expected) {
-            (Answer::Missing(error), Some(_)) => return Err(error.into()),
-            (Answer::Differs { actual_kind }, Some(expected)) => {
-                let expected_kind = expected.kind_name();
-                if actual_kind != expected_kind {
-                    hint = Some("--text compares with a string; --json compares with any type");
-                }
-                fields.push(("expected_kind", expected_kind.into()));
-                fields.push(("actual_kind", actual_kind.into()));
-                false
-            }
-            (answer, _) => matches!(answer, Answer::Holds),
-        };
+    let Some((mode, each)) = each else {
+        let hint = None;
+        let holds = holds_at(path)?;
         let place = place(path);
         return Ok(Judged {
             holds,
@@ -444,24 +556,23 @@ fn judge_document(
             fields,
         });
     };
-    fields.push(("each", each.into()));
-    // Every child is judged, so that a fault under a later one is not hidden by
-    // the answer of an earlier one.
-    let mut holds = false;
-    for child in reading.children_of(each)? {
-        holds |= matches!(holds_at(&format!("{child}{path}"))?, Answer::Holds);
+    fields.push((mode, each.clone().into()));
+    let mut holds = mode != "any";
+    for child in reading.children_of(&each)? {
+        let hit = holds_at(&format!("{child}{path}"))?;
+        match mode {
+            "all" => holds &= hit,
+            "none" => holds &= !hit,
+            _ => holds |= hit,
+        }
     }
-    let quantity = if negated { "a" } else { "no" };
-    let parent = place(each);
-    let condition = match (path, &expected) {
-        ("", Some(_)) => format!("child of {parent} is the value asked about"),
-        (_, Some(_)) => format!("child of {parent} holds the value asked about at `{path}`"),
-        (_, None) => format!("child of {parent} has `{path}`"),
-    };
     Ok(Judged {
         holds,
         predicate,
-        message: format!("{quantity} {condition}"),
+        message: format!(
+            "Condition --{mode} at {} did not meet the assertion",
+            place(&each)
+        ),
         hint: None,
         fields,
     })
@@ -474,55 +585,4 @@ fn place(path: &str) -> String {
     } else {
         format!("path `{path}`")
     }
-}
-
-enum Answer {
-    Holds,
-    Missing(DocumentError),
-    Differs { actual_kind: &'static str },
-}
-
-fn exists(reading: &Reading<'_>, path: &str) -> Result<Answer, CommandError> {
-    match reading.place(path, false)?.1 {
-        Ok(_) => Ok(Answer::Holds),
-        Err(error) if error.is_address_miss() => Ok(Answer::Missing(error)),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Whether the value at `path` is `expected`. An answer about protected data is
-/// a guess confirmed or denied, so it needs `--reveal-secret` like reading it.
-fn equal(
-    reading: &Reading<'_>,
-    path: &str,
-    expected: &DocumentValue,
-    literal: bool,
-) -> Result<Answer, CommandError> {
-    let (mut route, found) = reading.disclosing(path)?;
-    let value = match found {
-        Ok(value) => value,
-        Err(error) if error.is_address_miss() => return Ok(Answer::Missing(error)),
-        Err(error) => return Err(error.into()),
-    };
-    reading.deliver(&mut route, value, path)?;
-    if literal
-        && expected.as_str() != Some("")
-        && holds_protected(reading.redactor(), &mut route, expected)
-    {
-        return Err(CommandError::refused(
-            "document_secret_argv",
-            format!("a secret to compare with `{path}` cannot be given on argv"),
-        )
-        .field("path", path)
-        .hint(format!(
-            "read it from a file, a descriptor, or --text-env, and {REVEAL}"
-        )));
-    }
-    Ok(if value.equivalent(expected) {
-        Answer::Holds
-    } else {
-        Answer::Differs {
-            actual_kind: value.kind_name(),
-        }
-    })
 }

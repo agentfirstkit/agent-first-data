@@ -200,7 +200,7 @@ impl Visitor for ContractChecks<'_> {
 /// Return all contract violations in typed runtime data.
 pub fn assert_no_lint_violations(value: &Value) -> Result<(), Vec<Violation>> {
     let violations = lint_value(value, &LintOptions::default());
-    violations.is_empty().ok_or(violations)
+    violations.is_empty().then_some(()).ok_or(violations)
 }
 
 /// Failure from [`assert_redaction_canary_absent`].
@@ -304,7 +304,7 @@ fn decode_output_escapes(text: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy_owned(out)
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Decode one escape body (the bytes after a `\`), returning it with the number
@@ -740,7 +740,7 @@ fn decimal_number_is_integer(text: &str) -> bool {
 /// The mantissa of an unsigned reading of `text`, and the power of ten its
 /// digits, read without the point, are multiplied by.
 fn decimal_parts(text: &str) -> (&str, i128) {
-    let unsigned = text.trim_prefix('-');
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
     let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
     let fraction_digits = mantissa
         .split_once('.')
@@ -786,7 +786,7 @@ fn exceeds_portable_range(text: &str) -> bool {
 }
 
 fn decimal_number_is_zero(text: &str) -> bool {
-    let unsigned = text.trim_prefix('-');
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
     let mantissa = unsigned
         .split_once(['e', 'E'])
         .map_or(unsigned, |(mantissa, _)| mantissa);
@@ -799,7 +799,7 @@ fn decimal_number_is_zero(text: &str) -> bool {
 /// `0`, or an optional `-` and digits that do not start with `0`: one spelling
 /// per integer, so equal values are equal strings.
 fn is_canonical_decimal_integer(text: &str) -> bool {
-    let digits = text.trim_prefix('-');
+    let digits = text.strip_prefix('-').unwrap_or(text);
     text == "0"
         || (!digits.is_empty()
             && !digits.starts_with('0')

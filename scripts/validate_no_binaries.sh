@@ -1,11 +1,6 @@
 #!/bin/bash
 # Fail when a build artifact is tracked in the package.
 #
-# A release stages the whole spore tree, so anything tracked ships to crates.io,
-# npm, and PyPI. `go build` inside an example directory writes a binary beside
-# its source, and a stray `python3` run writes `__pycache__`; both have reached
-# a published release this way. Detect them from content, not from a name list.
-#
 # Usage: validate_no_binaries.sh
 set -euo pipefail
 
@@ -13,12 +8,13 @@ ROOTPATH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source-path=SCRIPTDIR source=in_tree_afdata.sh
 . "$ROOTPATH/scripts/in_tree_afdata.sh"
 
-afdata_args_begin "validate_no_binaries.sh [OPTIONS]"
-afdata_args_parse "$@"
+afdata_resolve - --spec-file - --spec-format yaml -- "$@" >/dev/null <<'YAML'
+name: validate_no_binaries.sh
+about: Fail when a binary build artifact is tracked in Git
+YAML
 
 PROBE_BYTES=8000
 
-# Binary formats that are legitimately part of a package.
 is_allowed_suffix() {
   case "$(printf '%s' "${1##*.}" | tr '[:upper:]' '[:lower:]')" in
     png|jpg|jpeg|gif|ico|webp|pdf|woff|woff2|ttf|otf) return 0 ;;
@@ -26,11 +22,6 @@ is_allowed_suffix() {
   esac
 }
 
-# A NUL in the probe means binary. Compare the probe's length with its length
-# after NULs are stripped rather than matching a NUL directly, which portable
-# grep cannot do. LC_ALL=C keeps `tr` byte-oriented: in a UTF-8 locale it
-# rejects any non-UTF-8 byte with "Illegal byte sequence", the counts then
-# differ for a reason that is not a NUL, and ordinary source is called binary.
 has_nul_byte() {
   local raw stripped
   raw="$(head -c "$PROBE_BYTES" "$1" 2>/dev/null | wc -c | tr -d ' ')"
@@ -43,7 +34,13 @@ cd "$ROOTPATH"
 scanned=0
 offenders=""
 tracked_files=()
-afdata_lines -0 tracked_files git ls-files -z
+list_file="$(mktemp "${TMPDIR:-/tmp}/afdata-tracked.XXXXXX")"
+trap 'afdata_cli file remove "$list_file" --under-tmp >/dev/null 2>&1' EXIT
+git ls-files -z > "$list_file"
+while IFS= read -r -d '' tracked; do
+  tracked_files+=("$tracked")
+done < "$list_file"
+
 for tracked in ${tracked_files[@]+"${tracked_files[@]}"}; do
   scanned=$((scanned + 1))
   [ -f "$tracked" ] || continue
@@ -57,7 +54,7 @@ done
 if [ -n "$offenders" ]; then
   afdata_error tracked_binaries \
     "Binary files are tracked and would be published:"$'\n'"$(printf '%s' "$offenders" | sort -rn)" \
-    "Remove them and add an ignore rule before releasing." || :
+    --hint "Remove them and add an ignore rule before releasing." || :
   exit 1
 fi
 

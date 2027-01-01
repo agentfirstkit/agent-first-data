@@ -9,11 +9,12 @@ tree is judged by its own code rather than by an installed release.
 """
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-AFDATA = ROOT / "target" / "debug" / "afdata"
+AFDATA = Path(os.environ.get("AFDATA_BIN", ROOT / "target" / "debug" / "afdata"))
 SECTION_KEYS = tuple(f"h{level}" for level in range(1, 7))
 
 
@@ -24,7 +25,7 @@ def code_blocks(path: Path) -> list[dict]:
     `source_start_line` / `source_end_line`.
     """
     run = subprocess.run(
-        [str(AFDATA), "read", str(path), "--input-format", "markdown"],
+        [str(AFDATA), "read", "--raw", str(path), "--input-format", "markdown"],
         capture_output=True,
         encoding="utf-8",
         check=False,

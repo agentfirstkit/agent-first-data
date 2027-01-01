@@ -7,6 +7,37 @@ use super::format::edit_text;
 use super::format::frontmatter::{Delimiter, edit as edit_frontmatter};
 use super::{Addressing, ArrayIdentity, DocumentError, DocumentResult, Format, Value};
 
+/// Keep only the branches containing native kinds lost during conversion.
+/// Children are keyed by decoded field name or decimal array index.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SourceTypes {
+    pub(super) kind: Option<&'static str>,
+    children: std::collections::BTreeMap<String, Self>,
+}
+
+impl SourceTypes {
+    fn is_empty(&self) -> bool {
+        self.kind.is_none() && self.children.is_empty()
+    }
+
+    #[cfg(any(feature = "toml", feature = "plist"))]
+    pub(super) fn child<T>(
+        &mut self,
+        key: impl ToString,
+        decode: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let mut child = Self::default();
+        let result = decode(&mut child);
+        if !child.is_empty() {
+            self.children.insert(key.to_string(), child);
+        } else if !self.children.is_empty() {
+            // XML plists keep the last value of a repeated field.
+            self.children.remove(&key.to_string());
+        }
+        result
+    }
+}
+
 /// A format-neutral in-memory document: the original source text, its parsed
 /// [`Value`], and the [`Format`] both came from. Has no file coupling —
 /// construct it from a string or from bytes the caller has read,
@@ -19,6 +50,8 @@ pub struct Document {
     source: String,
     value: Value,
     format: Format,
+    columns: Option<Vec<String>>,
+    source_types: SourceTypes,
     identities: Vec<ArrayIdentity>,
 }
 
@@ -29,11 +62,14 @@ impl Document {
     /// `format` argument, so it is not the single-argument `std::str::FromStr`
     /// contract that `from_str` would imply.
     pub fn parse(source: &str, format: Format) -> DocumentResult<Document> {
-        let value = format.load(source)?;
+        let mut source_types = SourceTypes::default();
+        let (value, columns) = format.load_with_columns(source, &mut source_types)?;
         Ok(Document {
             source: source.to_string(),
             value,
             format,
+            columns,
+            source_types,
             identities: Vec::new(),
         })
     }
@@ -82,10 +118,13 @@ impl Document {
         if format != Format::Plist {
             return Err(plist::wrong_format(format.name()));
         }
+        let mut source_types = SourceTypes::default();
         Ok(Some(Document {
             source: String::new(),
-            value: plist::load_binary(bytes)?,
+            value: plist::load_binary(bytes, &mut source_types)?,
             format,
+            columns: None,
+            source_types,
             identities: Vec::new(),
         }))
     }
@@ -99,6 +138,12 @@ impl Document {
     /// Borrow the parsed value (reflects the last successful edit).
     pub fn value(&self) -> &Value {
         &self.value
+    }
+
+    /// Original column order, including for a table with no data rows.
+    #[must_use]
+    pub fn table_columns(&self) -> Option<&[String]> {
+        self.columns.as_deref()
     }
 
     /// Borrow the current source text — the original bytes with every
@@ -143,6 +188,29 @@ impl Document {
     /// [`addressing`](Document::addressing).
     pub fn value_at(&self, path: &str) -> DocumentResult<Value> {
         crate::document::get_path(&self.value, path, self.addressing())
+    }
+
+    /// Kind before conversion to the JSON model. Integers report `integer`.
+    /// TOML dates and times report `datetime`, plist dates, data and UIDs
+    /// report `date`, `data` and `uid`. Other values use [`Value::kind_name`].
+    pub fn source_type_at(&self, path: &str) -> DocumentResult<&'static str> {
+        let value = self.locate(path)?.value;
+        if !self.source_types.is_empty() {
+            let path = super::resolve_path(&self.value, path, self.addressing())?;
+            let node = super::parse_path(&path)?
+                .iter()
+                .try_fold(&self.source_types, |node, segment| {
+                    node.children.get(segment)
+                });
+            if let Some(kind) = node.and_then(|node| node.kind) {
+                return Ok(kind);
+            }
+        }
+        Ok(if value.is_integer() {
+            "integer"
+        } else {
+            value.kind_name()
+        })
     }
 
     /// [`value_at`](Document::value_at) that also returns the structural route
@@ -225,7 +293,10 @@ impl Document {
     /// formatting are not retained. Use [`source`](Document::source) after
     /// source-preserving edits to keep the original formatting.
     pub fn encode(&self) -> DocumentResult<String> {
-        self.format.save(&self.value)
+        match self.format {
+            Format::Table(format) => format.save(&self.value, self.table_columns()),
+            _ => self.format.save(&self.value),
+        }
     }
 }
 
@@ -273,8 +344,9 @@ impl Document {
         }
         let target = value;
         #[allow(unreachable_patterns)]
-        let output = edit_text(&self.source, |source| {
+        let output = edit_text(self.format, &self.source, |source| {
             Ok(match self.format {
+                Format::Table(format) => format.set_preserving(source, key, &target)?,
                 #[cfg(feature = "toml")]
                 Format::Toml => {
                     crate::document::format::toml::set_preserving(source, key, &target)?
@@ -303,8 +375,19 @@ impl Document {
                 _ => self.format.save(&new_doc)?,
             })
         })?;
+        self.accept_edit(output, new_doc)
+    }
+
+    fn accept_edit(&mut self, output: String, value: Value) -> DocumentResult<()> {
+        // Indices may shift and dates can turn into strings. A JSON operand
+        // cannot introduce a native date where none existed.
+        if !self.source_types.is_empty() {
+            let mut types = SourceTypes::default();
+            self.format.load_with_columns(&output, &mut types)?;
+            self.source_types = types;
+        }
         self.source = output;
-        self.value = new_doc;
+        self.value = value;
         Ok(())
     }
 
@@ -388,8 +471,11 @@ impl Document {
         // editor. A build with only JSON has none left to catch, which makes it
         // unreachable there and reachable everywhere else — the arm stays.
         #[allow(unreachable_patterns)]
-        let output = edit_text(&self.source, |source| {
+        let output = edit_text(self.format, &self.source, |source| {
             Ok(match self.format {
+                Format::Table(format) => {
+                    format.append_preserving(source, &item, items.len() + 1)?
+                }
                 Format::Json => {
                     crate::document::format::json::append_array_item_preserving(source, key, &item)?
                 }
@@ -418,9 +504,7 @@ impl Document {
                 }
             })
         })?;
-        self.source = output;
-        self.value = value;
-        Ok(())
+        self.accept_edit(output, value)
     }
 
     /// Remove the entry at `path` — a key, an index, or an identified element —
@@ -449,8 +533,9 @@ impl Document {
         crate::document::check_identities(&value, addressing)?;
         let key = &crate::document::resolve_path(&self.value, path, addressing)?;
         #[allow(unreachable_patterns)]
-        let output = edit_text(&self.source, |source| {
+        let output = edit_text(self.format, &self.source, |source| {
             Ok(match self.format {
+                Format::Table(format) => format.unset_preserving(source, key)?,
                 Format::Json => crate::document::format::json::unset_preserving(source, key)?,
                 #[cfg(feature = "toml")]
                 Format::Toml => crate::document::format::toml::unset_preserving(source, key)?,
@@ -471,14 +556,14 @@ impl Document {
                 _ => self.format.save(&value)?,
             })
         })?;
-        self.source = output;
-        self.value = value;
+        self.accept_edit(output, value)?;
         Ok(true)
     }
 }
 
 impl Document {
-    pub(super) fn validate_round_trip(&self) -> DocumentResult<()> {
+    /// Verify that parsing the staged source reproduces the edited document.
+    pub fn validate_round_trip(&self) -> DocumentResult<()> {
         let format = self.format();
         let reparsed = Document::parse(self.source(), format).map_err(|error| {
             DocumentError::WriteWouldCorrupt {
@@ -500,6 +585,23 @@ impl Document {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[cfg(feature = "toml")]
+    #[test]
+    fn native_kinds_follow_source_edits_and_array_indices() {
+        let mut doc = Document::parse(
+            "a = [ '2024-01-01', 2024-01-01, '2024-01-01' ]\n",
+            Format::Toml,
+        )
+        .unwrap();
+        assert_eq!(doc.source_type_at("/a/1").unwrap(), "datetime");
+        assert!(doc.unset("/a/0").unwrap());
+        assert_eq!(doc.source_type_at("/a/0").unwrap(), "datetime");
+        assert_eq!(doc.source_type_at("/a/1").unwrap(), "string");
+        doc.set("/a/0", Value::String("next".into())).unwrap();
+        assert_eq!(doc.source_type_at("/a/0").unwrap(), "string");
+        assert!(doc.source_type_at("/a/2").is_err());
+    }
 
     #[test]
     fn source_value_comparison_preserves_numeric_precision() {

@@ -187,6 +187,7 @@ type CliEmitter struct {
 	format            OutputFormat
 	redactor          Redactor
 	terminalEmitted   bool
+	errorEmitted      bool
 	outputFailure     error
 	diagnosticFailure error
 	failureReported   bool
@@ -287,6 +288,7 @@ func (e *CliEmitter) writeEvent(event any) error {
 	// A terminal event that failed to write still ends the command: the
 	// caller's outcome is now an output failure, not a second attempt.
 	if terminal {
+		e.errorEmitted = kind == "error"
 		e.terminalEmitted = true
 	}
 	if err == nil {
@@ -413,7 +415,7 @@ func (e *CliEmitter) Finish(event Event, successCode int) int {
 // ERROR_BROKEN_PIPE or ERROR_NO_DATA; `tool | head`): 0, silently — reading part of the output is not a failure.
 // A closed reader of the diagnostics counts as no failed write: it says nothing
 // about the output or the outcome.
-// Any other failed write: 4, after reporting output_write_failed once as an
+// Any other failed write: 1, after reporting output_write_failed once as an
 // error event, on the diagnostic writer of a split emitter, or on the process's
 // stderr when NewCliEmitterFromOutputTo merged onto stdout. A merged emitter over
 // a writer of the caller's own has nowhere to report and leaves only the code.
@@ -426,7 +428,10 @@ func (e *CliEmitter) ExitCode(intended int) int {
 	}
 	switch {
 	case failure == nil:
-		return intended
+		if intended != 0 || e.errorEmitted {
+			return 1
+		}
+		return 0
 	case isClosedReader(failure):
 		return 0
 	}
@@ -434,7 +439,7 @@ func (e *CliEmitter) ExitCode(intended int) int {
 		e.failureReported = true
 		e.reportOutputWriteFailed()
 	}
-	return 4
+	return 1
 }
 
 func (e *CliEmitter) reportOutputWriteFailed() {
@@ -457,7 +462,7 @@ func (e *CliEmitter) reportOutputWriteFailed() {
 
 // FinishResult builds a result event for payload, emits it to the primary
 // (stdout) sink, and returns the exit code: 0 on success or a broken-pipe
-// shutdown, 4 on any other write failure.
+// shutdown, 1 on any other write failure.
 //
 // Errors — simple or rich — go through the error builder instead: build the
 // event with NewJSONError(code, message).Hint(...).Retryable(...).Build() (the

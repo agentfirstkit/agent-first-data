@@ -112,10 +112,10 @@ impl CliError {
 
     /// Fixed process exit status for every closed-world CLI error.
     ///
-    /// Derived rather than stored: every rule in [`CliErrorRule`] exits 2, and
+    /// Derived rather than stored: every rule in [`CliErrorRule`] exits 1, and
     /// a field would only be somewhere for that to drift.
     pub const fn exit_code(&self) -> u8 {
-        2
+        1
     }
 }
 

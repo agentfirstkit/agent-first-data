@@ -42,7 +42,7 @@ pub fn cli_output_write_failed_event() -> Event {
 /// outcome: an argv rejection, a refused pre-run check, a handler's projection
 /// that cannot proceed, or a defect in how the program read its invocation.
 ///
-/// Built from a [`CliError`] (the registry's own usage errors, exit 2), from an
+/// Built from a [`CliError`] (the registry's own usage errors, exit 1), from an
 /// [`InvocationReadError`] (`cli_invocation_invalid`, exit 1), with
 /// [`CliStop::invalid_argument`] for a value constraint the registry cannot
 /// express, or from any event and code with [`CliStop::new`].
@@ -54,19 +54,22 @@ pub struct CliStop {
 
 impl CliStop {
     pub fn new(event: Event, exit_code: u8) -> Self {
-        Self { event, exit_code }
+        Self {
+            event,
+            exit_code: u8::from(exit_code != 0),
+        }
     }
 
     /// A value the registry's types cannot judge — exactly one character, a
     /// well-formed address — refused under the same classification the parser
-    /// uses for its own value errors: `cli_invalid_argument_value`, exit 2.
+    /// uses for its own value errors: `cli_invalid_argument_value`, exit 1.
     pub fn invalid_argument(message: &str, hint: &str) -> Self {
         let event = json_error(CliErrorRule::InvalidArgumentValue.code(), message)
             .hint(hint)
             .retryable(false)
             .build()
             .unwrap_or_else(|_| cli_invocation_invalid_event("could not construct usage error"));
-        Self::new(event, 2)
+        Self::new(event, 1)
     }
 
     pub fn event(&self) -> &Event {
@@ -127,7 +130,7 @@ type CheckHook<'a, C> =
 /// command, the invocation and an emitter built from the plan; that emitter
 /// is the only route to stdout and stderr, raw bytes included. Whatever
 /// `execute` returns is settled against what the emitter wrote: a closed reader
-/// of the output is exit 0, any other failed write exit 4 with
+/// of the output is exit 0, any other failed write exit 1 with
 /// `output_write_failed`.
 pub struct CliMain<'a, C> {
     bound: Result<BoundCliSpec<Result<C, CliStop>>, CliStop>,
@@ -186,7 +189,7 @@ impl<'a, C> CliMain<'a, C> {
             Err(error) => Err(startup_stop(
                 "cli_spec_invalid",
                 &error.to_string(),
-                "fix the program's cli-spec-v2 registry",
+                "fix the program's cli-spec-v3 registry",
             )),
             Ok(cli) => cli.bind_actions(actions(&cli)).map_err(|error| {
                 startup_stop(
@@ -518,7 +521,7 @@ pub fn build_afdata_cli(mut spec: CliSpec) -> Result<BuiltCliSpec, CliSpecError>
     Ok(cli)
 }
 
-/// Wrap a resolved help response in a `cli-help-v3` result event.
+/// Wrap a resolved help response in a `cli-help-v4` result event.
 pub fn cli_help_event(help: &ResolvedHelp) -> Event {
     json_result(serde_json::json!({
         "code": "help",
@@ -558,7 +561,7 @@ const CLI_ERRORS_PROSE: &str = include_str!("cli_reference/cli-errors.md");
 
 /// Render an offline Markdown reference for a whole registry.
 ///
-/// help-v3 is deliberately lossy: it answers "how do I call this" one command
+/// help-v4 is deliberately lossy: it answers "how do I call this" one command
 /// at a time, in as few tokens as possible. A reference manual wants the
 /// opposite, so it is a separate capability rather than a format on the
 /// discovery path — the agent's `--help` never grows a documentation mode, and
@@ -598,7 +601,7 @@ pub fn render_cli_reference(cli: &BuiltCliSpec) -> String {
         out.push_str(&format!("{about}\n\n"));
     }
     out.push_str(&format!(
-        "`{name}` is compiled from a closed `cli-spec-v2` registry: one source for argv parsing, \
+        "`{name}` is compiled from a closed `cli-spec-v3` registry: one source for argv parsing, \
          typed invocation values, which parameter combinations are legal, output contracts, and \
          help. An invocation runs only when it matches exactly one registered combination.\n\n"
     ));
@@ -703,6 +706,12 @@ pub fn render_cli_reference(cli: &BuiltCliSpec) -> String {
             render_reference_defaults(&mut out, &shape.defaults);
         }
 
+        if !model.options.is_empty() {
+            out.push_str("#### Options for every shape\n\n");
+            let syntax = model.options.join(" ");
+            let fence = "`".repeat(backtick_fence_len(&syntax).max(3));
+            out.push_str(&format!("{fence}\n{syntax}\n{fence}\n\n"));
+        }
         if !output_varies {
             let contract = describe_output(&command.combinations[0].output);
             if Some(&contract) != baseline_line.as_ref() {
@@ -745,33 +754,7 @@ pub fn render_cli_reference(cli: &BuiltCliSpec) -> String {
         }
     }
 
-    out.push_str("## Exit codes\n\n");
-    out.push_str(
-        "| Code | Meaning |\n|---|---|\n\
-         | 0 | The command ran and succeeded. |\n\
-         | 1 | The command ran and failed. The event carries a domain `error.code`. |\n\
-         | 2 | The invocation was rejected before anything ran. `error.code` is one of the \
-         `cli_*` codes below. |\n",
-    );
-    // Sorted rather than left in declaration order: the table is read by code,
-    // and a registry author's ordering is not the reader's.
-    let mut declared_exit_codes: Vec<(u8, &str)> = spec
-        .exit_codes
-        .iter()
-        .map(|exit| (exit.code, exit.meaning.as_str()))
-        .collect();
-    declared_exit_codes.push((
-        4,
-        "Output could not be written (`output_write_failed`); a reader that stops reading the output is success.",
-    ));
-    declared_exit_codes.sort_by_key(|(code, _)| *code);
-    for (code, meaning) in declared_exit_codes {
-        out.push_str(&format!("| {code} | {meaning} |\n"));
-    }
-    out.push_str(
-        "\nThe split is the useful one for a caller: exit 2 means the call was never made, so \
-         retrying it unchanged cannot help, while exit 1 means it was.\n\n",
-    );
+    out.push_str("## Exit codes\n\nExit: 0 success, 1 failure. See error.code for details.\n\n");
 
     out.push_str("## CLI errors\n\n");
     out.push_str(CLI_ERRORS_PROSE);
@@ -939,7 +922,7 @@ pub fn cli_error_event(error: &CliError) -> Event {
 /// and exit status have to say so. Reporting it as a usage error tells the
 /// caller to fix their command line and retry, and retrying cannot help — a
 /// mistake that has already been made in the wild, as
-/// `cli_invalid_argument_value` at exit 2. Emit this and exit 1; the
+/// `cli_invalid_argument_value` at exit 1. Emit this and exit 1; the
 /// application still owns the exit.
 pub fn cli_invocation_invalid_event(detail: &str) -> Event {
     let builder = json_error("cli_invocation_invalid", detail)
@@ -992,27 +975,6 @@ mod tests {
                     .output(output()),
             ),
         )
-    }
-
-    #[test]
-    fn a_cli_declares_exit_codes_beyond_afdatas_own() {
-        let spec = CliSpec::new("demo", "1.0.0")
-            .lifecycle_output(output())
-            .exit_code(5, "An application-specific failure.")
-            .exit_code(3, "The command ran and partly succeeded.")
-            .command(CommandSpec::root())
-            .build()
-            .unwrap();
-        let reference = render_cli_reference(&spec);
-        let table = reference
-            .split("## Exit codes")
-            .nth(1)
-            .expect("the reference documents exit codes");
-        // Sorted by code, not by declaration order: the table is read by code.
-        let partial = table.find("| 3 | The command ran and partly succeeded. |");
-        let write_failed = table.find("| 5 | An application-specific failure. |");
-        assert!(partial.is_some() && write_failed.is_some(), "{table}");
-        assert!(partial < write_failed, "{table}");
     }
 
     fn sourced_spec(operand: &SourcedArg) -> CliSpec {
@@ -1439,13 +1401,13 @@ mod tests {
     #[test]
     fn an_invalid_argument_stop_is_a_usage_error() {
         let stop = CliStop::invalid_argument("expected one character", "pass a single character");
-        assert_eq!(stop.exit_code(), 2);
+        assert_eq!(stop.exit_code(), 1);
         let value = stop.event().as_value();
         assert_eq!(value["kind"], "error");
         assert_eq!(value["error"]["code"], "cli_invalid_argument_value");
         assert_eq!(value["error"]["hint"], "pass a single character");
         let (event, code) = stop.into_parts();
-        assert_eq!(code, 2);
+        assert_eq!(code, 1);
         assert_eq!(
             event.as_value()["error"]["message"],
             "expected one character"
@@ -1478,13 +1440,13 @@ mod tests {
     }
 
     #[test]
-    fn an_argv_rejection_stops_with_its_rule_code_and_exit_two() {
+    fn an_argv_rejection_stops_with_its_rule_code_and_exit_one() {
         let built = build_afdata_cli(spec_with(ArgSpec::option("--label", "LABEL"))).unwrap();
         let error = built
             .resolve_from(["demo", "--nope"])
             .expect_err("unknown argument");
         let stop = CliStop::from(error);
-        assert_eq!(stop.exit_code(), 2);
+        assert_eq!(stop.exit_code(), 1);
         assert_eq!(
             stop.event().as_value()["error"]["code"],
             "cli_unknown_argument"

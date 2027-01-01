@@ -427,8 +427,8 @@ describe("CliEmitter", () => {
     assert.deepEqual(JSON.parse(out[0]!).result, { rows: 2 });
 
     const error = jsonError("failed", "Failed").build();
-    assert.equal(CliEmitter.split(() => {}, closed, "json").finish(error, 3), 3);
-    assert.equal(CliEmitter.merged(closed, "json").finish(error, 3), 3);
+    assert.equal(CliEmitter.split(() => {}, closed, "json").finish(error, 1), 1);
+    assert.equal(CliEmitter.merged(closed, "json").finish(error, 1), 1);
 
     // Any other failure is reported by the exit code, after the output.
     out = [];
@@ -436,7 +436,7 @@ describe("CliEmitter", () => {
       throw new Error("disk full");
     }, "json");
     assert.throws(() => emitter.emitProgress("one"), /disk full/);
-    assert.equal(emitter.finishResult({ rows: 2 }), 4);
+    assert.equal(emitter.finishResult({ rows: 2 }), 1);
     assert.equal(out.length, 1);
   });
 
@@ -447,7 +447,7 @@ describe("CliEmitter", () => {
     assert.equal(reported.error.code, "output_write_failed");
   };
 
-  it("finish maps any other write failure to exit code 4 and reports it on stderr when merged onto stdout", () => {
+  it("finish maps any other write failure to exit code 1 and reports it on stderr when merged onto stdout", () => {
     const stderr: string[] = [];
     const emitter = CliEmitter.fromOutputTo("stdout", "json");
     const internals = emitter as unknown as { writer: () => void; writeFailureDiagnostic?: (line: string) => void };
@@ -456,7 +456,7 @@ describe("CliEmitter", () => {
       throw new Error("disk full");
     };
     internals.writeFailureDiagnostic = (line) => stderr.push(String(line));
-    assert.equal(emitter.finish(jsonResult({ ok: true }).build(), 0), 4);
+    assert.equal(emitter.finish(jsonResult({ ok: true }).build(), 0), 1);
     assertOutputWriteFailed(stderr);
   });
 
@@ -465,7 +465,7 @@ describe("CliEmitter", () => {
       throw new Error("disk full");
     }, "json");
     assert.equal((emitter as unknown as { writeFailureDiagnostic?: unknown }).writeFailureDiagnostic, undefined);
-    assert.equal(emitter.finish(jsonResult({ ok: true }).build(), 0), 4);
+    assert.equal(emitter.finish(jsonResult({ ok: true }).build(), 0), 1);
   });
 
   it("finish reports an unwritable result on the diagnostic sink, and a closed reader stays silent", () => {
@@ -477,7 +477,7 @@ describe("CliEmitter", () => {
       (line) => diagnostic.push(String(line)),
       "json",
     );
-    assert.equal(failing.finishResult({ rows: 2 }), 4);
+    assert.equal(failing.finishResult({ rows: 2 }), 1);
     assertOutputWriteFailed(diagnostic);
 
     diagnostic = [];
@@ -515,8 +515,8 @@ describe("CliEmitter", () => {
       throw new Error("disk full");
     }, (t) => diagnostic.push(String(t)), "json");
     assert.throws(() => failed.writeRaw("x"), /disk full/);
-    assert.equal(failed.exitCode(0), 4);
-    assert.equal(failed.exitCode(0), 4);
+    assert.equal(failed.exitCode(0), 1);
+    assert.equal(failed.exitCode(0), 1);
     assertOutputWriteFailed(diagnostic);
   });
 

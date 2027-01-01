@@ -8,7 +8,7 @@ use crate::file::{EntryKind, FileError, Unsupported};
 use crate::{ErrorBuilder, json_error};
 use std::fs::{File, OpenOptions};
 use std::io;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -55,7 +55,7 @@ pub enum StreamRedirectError {
     },
     /// This process already redirects its streams.
     AlreadyInstalled,
-    /// Streams are redirected on Unix only.
+    /// Streams are redirected on Unix and Windows.
     UnsupportedPlatform,
     /// The system refused to exchange the descriptors.
     Descriptor(io::Error),
@@ -80,7 +80,7 @@ impl std::fmt::Display for StreamRedirectError {
             Self::File { error, .. } => error.fmt(f),
             Self::AlreadyInstalled => f.write_str("stream redirection already installed"),
             Self::UnsupportedPlatform => {
-                f.write_str("stream redirection is only supported on Unix platforms")
+                f.write_str("stream redirection is only supported on Unix and Windows")
             }
             Self::Descriptor(error) => write!(f, "redirect the process streams: {error}"),
         }
@@ -119,20 +119,22 @@ impl From<&StreamRedirectError> for ErrorBuilder {
 /// Guard for installed stream redirection.
 ///
 /// Keep this value alive for as long as stdout/stderr should stay redirected.
-/// On drop it restores the original process fds.
-#[cfg_attr(not(unix), derive(Clone, Debug, PartialEq, Eq))]
+/// On drop it restores the original process streams.
+#[cfg_attr(not(any(unix, windows)), derive(Clone, Debug, PartialEq, Eq))]
 pub struct InstalledStreamRedirect {
     /// File receiving stdout bytes, if stdout redirection is enabled.
     pub stdout_file: Option<PathBuf>,
     /// File receiving stderr bytes, if stderr redirection is enabled.
     pub stderr_file: Option<PathBuf>,
+    #[cfg(windows)]
+    targets: Vec<windows::Target>,
     #[cfg(unix)]
     stdout_restore: Option<std::os::fd::OwnedFd>,
     #[cfg(unix)]
     stderr_restore: Option<std::os::fd::OwnedFd>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl std::fmt::Debug for InstalledStreamRedirect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InstalledStreamRedirect")
@@ -156,7 +158,7 @@ impl Drop for InstalledStreamRedirect {
 
         self.stdout_restore.take();
         self.stderr_restore.take();
-        unix::mark_uninstalled();
+        mark_uninstalled();
     }
 }
 
@@ -183,16 +185,37 @@ pub fn install_from_plan(
     install(&config).map(Some)
 }
 
-/// Install stdout/stderr redirection for a resolved config.
-#[cfg(unix)]
-pub fn install(
-    config: &StreamRedirectConfig,
-) -> Result<InstalledStreamRedirect, StreamRedirectError> {
-    unix::install(config)
+#[cfg(any(unix, windows))]
+static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(unix, windows))]
+fn mark_uninstalled() {
+    INSTALLED.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Install stdout/stderr redirection for a resolved config.
-#[cfg(not(unix))]
+/// On Windows this changes the process standard handles. It cannot change
+/// handles cached earlier by callers or by a separate C runtime.
+#[cfg(any(unix, windows))]
+pub fn install(
+    config: &StreamRedirectConfig,
+) -> Result<InstalledStreamRedirect, StreamRedirectError> {
+    use std::sync::atomic::Ordering;
+    INSTALLED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .map_err(|_| StreamRedirectError::AlreadyInstalled)?;
+    #[cfg(unix)]
+    let result = unix::install_once(config);
+    #[cfg(windows)]
+    let result = windows::install_once(config);
+    if result.is_err() {
+        mark_uninstalled();
+    }
+    result
+}
+
+/// Install stdout/stderr redirection for a resolved config.
+#[cfg(not(any(unix, windows)))]
 pub fn install(
     config: &StreamRedirectConfig,
 ) -> Result<InstalledStreamRedirect, StreamRedirectError> {
@@ -200,9 +223,9 @@ pub fn install(
     Err(StreamRedirectError::UnsupportedPlatform)
 }
 
-// On non-Unix targets `install` returns before ever calling this, but it stays
+// On unsupported targets `install` returns before ever calling this, but it stays
 // compiled so `File`/`OpenOptions` remain used there.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn open_append(path: &Path) -> Result<File, FileError> {
     let opening = |error| FileError::io("open", path, error);
     let mut options = OpenOptions::new();
@@ -238,30 +261,11 @@ mod unix {
         StreamRedirectError, Write, io, open_append,
     };
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     const STDOUT_FD: RawFd = libc::STDOUT_FILENO;
     const STDERR_FD: RawFd = libc::STDERR_FILENO;
 
-    static INSTALLED: AtomicBool = AtomicBool::new(false);
-
-    pub(super) fn install(
-        config: &StreamRedirectConfig,
-    ) -> Result<InstalledStreamRedirect, StreamRedirectError> {
-        INSTALLED
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .map_err(|_| StreamRedirectError::AlreadyInstalled)?;
-
-        match install_once(config) {
-            Ok(installed) => Ok(installed),
-            Err(err) => {
-                INSTALLED.store(false, Ordering::SeqCst);
-                Err(err)
-            }
-        }
-    }
-
-    fn install_once(
+    pub(super) fn install_once(
         config: &StreamRedirectConfig,
     ) -> Result<InstalledStreamRedirect, StreamRedirectError> {
         let mut stdout_target = prepare_target(
@@ -335,10 +339,6 @@ mod unix {
         }
     }
 
-    pub(super) fn mark_uninstalled() {
-        INSTALLED.store(false, Ordering::SeqCst);
-    }
-
     fn set_cloexec(fd: RawFd) -> io::Result<()> {
         let current = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         if current < 0 {
@@ -353,6 +353,101 @@ mod unix {
     }
 }
 
+#[cfg(windows)]
+mod windows {
+    use super::{
+        File, InstalledStreamRedirect, RedirectedStream, StreamRedirectConfig, StreamRedirectError,
+        Write, io, open_append,
+    };
+    use std::os::windows::io::AsRawHandle;
+
+    const STD_OUTPUT_HANDLE: u32 = (-11_i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12_i32) as u32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(kind: u32) -> isize;
+        fn SetStdHandle(kind: u32, handle: isize) -> i32;
+    }
+
+    // SetStdHandle borrows its file. Keep it open until the original
+    // process handle has been restored, also on partial installation.
+    pub(super) struct Target {
+        kind: u32,
+        previous: isize,
+        file: File,
+        installed: bool,
+    }
+
+    impl Drop for Target {
+        fn drop(&mut self) {
+            if self.installed {
+                // SAFETY: this is the original handle of this stream.
+                unsafe {
+                    SetStdHandle(self.kind, self.previous);
+                }
+            }
+        }
+    }
+
+    pub(super) fn install_once(
+        config: &StreamRedirectConfig,
+    ) -> Result<InstalledStreamRedirect, StreamRedirectError> {
+        let mut targets = Vec::new();
+        for (kind, stream, path) in [
+            (
+                STD_OUTPUT_HANDLE,
+                RedirectedStream::Stdout,
+                &config.stdout_file,
+            ),
+            (
+                STD_ERROR_HANDLE,
+                RedirectedStream::Stderr,
+                &config.stderr_file,
+            ),
+        ] {
+            let Some(path) = path else {
+                continue;
+            };
+            let file =
+                open_append(path).map_err(|error| StreamRedirectError::File { stream, error })?;
+            // SAFETY: kind is one of the two standard output selectors.
+            let previous = unsafe { GetStdHandle(kind) };
+            if previous == -1 {
+                return Err(io::Error::last_os_error().into());
+            }
+            targets.push(Target {
+                kind,
+                previous,
+                file,
+                installed: false,
+            });
+        }
+        let _ = io::stdout().flush();
+        for target in &mut targets {
+            // SAFETY: the target owns this open file for the guard lifetime.
+            if unsafe { SetStdHandle(target.kind, target.file.as_raw_handle() as isize) } == 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            target.installed = true;
+        }
+        Ok(InstalledStreamRedirect {
+            stdout_file: config.stdout_file.clone(),
+            stderr_file: config.stderr_file.clone(),
+            targets,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InstalledStreamRedirect {
+    fn drop(&mut self) {
+        let _ = io::stdout().flush();
+        self.targets.clear();
+        mark_uninstalled();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods)]
@@ -360,15 +455,16 @@ mod tests {
 
     use super::*;
     #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    #[cfg(any(unix, windows))]
     use std::{
         env, fs,
-        os::unix::fs::{PermissionsExt, symlink},
         process::Command,
         time::{SystemTime, UNIX_EPOCH},
     };
 
     /// Test helper: install a redirection to explicit paths.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn install_paths(
         stdout_file: Option<PathBuf>,
         stderr_file: Option<PathBuf>,
@@ -379,7 +475,7 @@ mod tests {
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     #[test]
     fn install_reports_unsupported_on_non_unix() {
         let config = StreamRedirectConfig {
@@ -391,7 +487,7 @@ mod tests {
         assert!(err.to_string().contains("only supported on Unix"));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn install_redirects_stdout_and_stderr_in_child_process() {
         let unique = SystemTime::now()
@@ -426,6 +522,7 @@ mod tests {
             fs::read_to_string(&stderr_file).expect("read stderr file"),
             "stderr bytes\n"
         );
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&stderr_file)
                 .expect("stderr metadata")
@@ -472,7 +569,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn install_drop_flushes_and_restores_stdout_in_child_process() {
         let unique = SystemTime::now()
@@ -513,7 +610,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn install_reports_existing_redirect_and_recovers_after_drop_in_child_process() {
         let unique = SystemTime::now()
@@ -555,7 +652,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn stream_redirect_child_writes_to_files() {
         if env::var_os("AFDATA_STREAM_REDIRECT_CHILD").is_none() {
@@ -575,7 +672,7 @@ mod tests {
             .expect("write stderr bytes");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn stream_redirect_child_restores_stdout_after_drop() {
         if env::var_os("AFDATA_STREAM_REDIRECT_RESTORE_CHILD").is_none() {
@@ -594,7 +691,7 @@ mod tests {
         io::stdout().flush().expect("flush restored stdout");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn stream_redirect_child_reinstalls_after_drop() {
         if env::var_os("AFDATA_STREAM_REDIRECT_REINSTALL_CHILD").is_none() {

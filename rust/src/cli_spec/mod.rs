@@ -49,7 +49,7 @@ pub use resolve::{
 pub use sources::{SourceBinding, SourceChannel, SourcedArg, ValueSource};
 pub use spec::{
     ArgGroup, ArgSpec, ArgSyntax, ArgValueType, CLI_SPEC_SCHEMA, CliSpec, CliSpecError, CliValue,
-    Combination, CommandSpec, ExitCodeSpec, FixedValue, OutputSpec,
+    Combination, CommandSpec, FixedValue, OutputSpec,
 };
 
 /// What a host's naming convention requires of an argument's value.

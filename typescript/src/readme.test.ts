@@ -33,7 +33,7 @@ test("the command example reports every outcome", () => {
   const done = run(1, guide);
   assert.deepEqual([done.status, done.stderr], [0, ""]);
   assert.equal(JSON.parse(done.stdout).result.line_count, text.split("\n").length - 1);
-  for (const [args, code, status] of [[[], "cli_error", 2], [["absent"], "file_unreadable", 1]] as const) {
+  for (const [args, code, status] of [[[], "cli_error", 1], [["absent"], "file_unreadable", 1]] as const) {
     const failed = run(1, ...args);
     assert.deepEqual([failed.status, failed.stdout], [status, ""]);
     assert.equal(JSON.parse(failed.stderr).error.code, code);

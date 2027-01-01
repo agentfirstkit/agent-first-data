@@ -36,7 +36,26 @@ pub(super) fn action_handlers() -> Vec<(&'static str, CliHandler<Command>)> {
         }),
         ("cli_resolve", crate::resolve::bind),
         ("shell_bash", |_| Ok(Command::ShellBash)),
+        ("shell_zsh", |_| Ok(Command::ShellBash)),
+        ("shell_powershell", |_| {
+            Ok(Command::Raw(
+                include_bytes!("../../shell/afdata.ps1").to_vec(),
+            ))
+        }),
+        ("run", crate::process::bind),
+        #[cfg(feature = "file")]
+        ("query", crate::batch::bind),
+        #[cfg(feature = "file")]
+        ("summarize", crate::batch::bind),
+        #[cfg(feature = "file")]
+        ("plan_check", crate::batch::bind),
+        #[cfg(feature = "file")]
+        ("plan_apply", crate::batch::bind),
+        #[cfg(feature = "file")]
+        ("file_copy_many", crate::batch::bind),
+        ("shell_step", crate::step::bind),
         ("shell_check", crate::shell::bind),
+        ("shell_run", crate::shell::bind),
         ("path", |invocation| {
             document::construct::bind_path(invocation).map(Command::Raw)
         }),
@@ -44,8 +63,6 @@ pub(super) fn action_handlers() -> Vec<(&'static str, CliHandler<Command>)> {
         ("array", bind_construct),
         ("get", bind_read),
         ("read", bind_read),
-        ("value", bind_read),
-        ("values", bind_read),
         ("type", bind_read),
         ("count", bind_read),
         ("paths", bind_read),
@@ -56,6 +73,8 @@ pub(super) fn action_handlers() -> Vec<(&'static str, CliHandler<Command>)> {
         ("edit", bind_edit),
     ];
     handlers.extend(crate::text::handlers());
+    #[cfg(feature = "file")]
+    handlers.extend(["merge"].map(|s| (s, crate::document::merge::bind as CliHandler<Command>)));
     handlers.extend(crate::predicate::handlers());
     #[cfg(feature = "file")]
     handlers.extend(crate::file::handlers());
@@ -90,6 +109,7 @@ pub(super) fn action_handlers() -> Vec<(&'static str, CliHandler<Command>)> {
 pub(super) enum Command {
     #[cfg(feature = "slug")]
     SlugGenerate {
+        output: crate::output::Publication,
         input: String,
         config: agent_first_data::slug::SlugConfig,
     },
@@ -119,6 +139,10 @@ pub(super) enum Command {
     Emit(emit::Emit),
     /// `cli resolve`: argv judged against a serialized registry.
     Resolve(crate::resolve::Resolve),
+    Run(crate::process::Run),
+    #[cfg(feature = "file")]
+    Batch(Box<crate::batch::Batch>),
+    Step(crate::step::Step),
     ShellBash,
     ShellCheck(crate::shell::ShellCheck),
     #[cfg(feature = "skill")]
@@ -131,8 +155,15 @@ pub(super) enum Command {
     /// `path`/`object`/`array`: bytes computed from argv alone.
     Raw(Vec<u8>),
     #[cfg(feature = "file")]
+    ListFiles(crate::file::list::Listing),
+    #[cfg(feature = "file")]
+    HashFile(crate::file::hash::HashCommand),
+    #[cfg(feature = "file")]
     File(crate::file::FileCommand),
+    Lines(crate::text::lines::Lines),
     Text(crate::text::TextCommand),
+    #[cfg(feature = "file")]
+    Transform(Box<crate::document::merge::Transform>),
     Predicate(crate::predicate::PredicateCommand),
     Construct(document::construct::Construct),
     Read(document::read::ReadCommand),
@@ -146,7 +177,11 @@ pub(super) fn execute(
 ) -> Result<u8, CliStop> {
     Ok(match command {
         #[cfg(feature = "slug")]
-        Command::SlugGenerate { input, config } => crate::slug::generate(&input, &config, emitter),
+        Command::SlugGenerate {
+            input,
+            config,
+            output,
+        } => crate::slug::generate(&input, &config, output, emitter),
         #[cfg(feature = "slug")]
         Command::SlugValidate { value, policy } => crate::slug::validate(&value, policy, emitter),
         Command::Lint {
@@ -170,10 +205,14 @@ pub(super) fn execute(
         Command::Emit(command) => command.run(emitter),
         Command::Construct(command) => command.run(emitter),
         Command::Resolve(resolve) => return resolve.run(emitter),
+        Command::Step(step) => step.run(emitter),
         Command::ShellBash => {
-            const BASH_SOURCE: &str = include_str!("../../bash/afdata.sh");
+            const BASH_SOURCE: &str = include_str!("../../shell/afdata.sh");
             write_raw(emitter, BASH_SOURCE.as_bytes())
         }
+        Command::Run(command) => command.run(emitter),
+        #[cfg(feature = "file")]
+        Command::Batch(command) => command.run(emitter),
         Command::ShellCheck(check) => check.run(emitter),
         #[cfg(feature = "skill")]
         Command::SkillValidate { input, max_bytes } => {
@@ -181,10 +220,22 @@ pub(super) fn execute(
         }
         #[cfg(feature = "skill-admin")]
         Command::SkillAdmin(request) => request.run(&skill::BUNDLED_SKILL, emitter),
+        Command::Raw(bytes)
+            if _invocation.action_id() == "path" && !_invocation.declares("raw") =>
+        {
+            emitter.finish_result(serde_json::json!({"value":String::from_utf8_lossy(&bytes)}))
+        }
         Command::Raw(bytes) => write_raw(emitter, &bytes),
         #[cfg(feature = "file")]
+        Command::ListFiles(command) => command.run(emitter),
+        #[cfg(feature = "file")]
+        Command::HashFile(command) => command.run(emitter),
+        #[cfg(feature = "file")]
         Command::File(command) => command.run(emitter),
+        Command::Lines(command) => command.run(emitter),
         Command::Text(command) => command.run(emitter),
+        #[cfg(feature = "file")]
+        Command::Transform(command) => command.run(emitter),
         Command::Predicate(command) => command.run(emitter),
         Command::Read(command) => command.run(emitter),
         Command::Edit(command) => command.run(emitter),

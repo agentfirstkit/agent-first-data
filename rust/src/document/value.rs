@@ -503,6 +503,19 @@ mod json_convert {
 }
 
 impl Value {
+    /// Exact decimal components of a finite number as (negative, digits, exponent).
+    /// Its value is the signed coefficient times ten to the exponent. Nonzero
+    /// coefficients have no leading or trailing zeros. Floats use the shortest
+    /// round-trip decimal, as in numeric equality.
+    #[must_use]
+    pub fn decimal_parts(&self) -> Option<(bool, String, i128)> {
+        match self {
+            Self::Float(n) => decimal_value(&format!("{n:e}")),
+            n if n.is_integer() || n.is_float() => decimal_value(&n.to_string()),
+            _ => None,
+        }
+    }
+
     /// Whether two trees hold the same logical values.
     ///
     /// `==` compares representations, so a number read from JSON as its literal
@@ -524,14 +537,8 @@ impl Value {
             (Value::Number(a), Value::Number(b)) if a == b => true,
             // Compare round-trip decimal representations exactly, including exponents.
             (a, b) if (a.is_integer() || a.is_float()) && (b.is_integer() || b.is_float()) => {
-                let decimal = |value: &Value| match value {
-                    // Shortest round-trip form: the decimal a reader gets back for
-                    // this f64, not its exact binary expansion.
-                    Value::Float(n) => decimal_value(&format!("{n:e}")),
-                    _ => decimal_value(&value.to_string()),
-                };
-                let left = decimal(a);
-                left.is_some() && left == decimal(b)
+                let left = a.decimal_parts();
+                left.is_some() && left == b.decimal_parts()
             }
             _ => self == other,
         }
@@ -540,7 +547,7 @@ impl Value {
 
 fn decimal_value(text: &str) -> Option<(bool, String, i128)> {
     let negative = text.starts_with('-');
-    let text = text.trim_prefix(['-', '+']);
+    let text = text.strip_prefix(['-', '+']).unwrap_or(text);
     let (mantissa, exponent) = match text.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i128>().ok()?),
         None => (text, 0),
@@ -552,7 +559,7 @@ fn decimal_value(text: &str) -> Option<(bool, String, i128)> {
     }
     let digits = digits.trim_start_matches('0');
     if digits.is_empty() {
-        return Some((false, String::new(), 0));
+        return Some((false, "0".to_owned(), 0));
     }
     let significant = digits.trim_end_matches('0');
     let scale = exponent

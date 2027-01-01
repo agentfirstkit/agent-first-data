@@ -1,7 +1,7 @@
 {
   "name": "agent-first-data",
-  "version": "0.46.0",
-  "description": "Self-describing data and structured CLI contracts for AI agents — field-name suffixes for units and secrets, the afdata CLI for rendering, validation, path guards, and reading or editing structured documents (JSON, TOML, YAML, dotenv, INI, Markdown), plus libraries for Rust, Go, Python, TypeScript, and Bash.",
+  "version": "1.0.0",
+  "description": "Unix coreutils were built for humans. afdata is the cross-platform data and file toolset built for AI agents — one static binary for Linux, macOS, and Windows that replaces brittle shell glue with typed, atomic, comment-preserving primitives, cutting agent LLM cost by 39% and generated code by 70% with zero silent corruption.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -38,7 +38,7 @@
   "devDependencies": {
     "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
-    "tsx": "^4.23.16",
+    "tsx": "^4.23.18",
     "typescript": "^7.1.2"
   },
   "dependencies": {

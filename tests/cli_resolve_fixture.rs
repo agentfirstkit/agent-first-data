@@ -51,9 +51,12 @@ fn every_case_has_its_answer() {
             continue;
         }
         assert!(output.status.success(), "{name}: {output:?}");
-        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let event: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(event["kind"], "result", "{name}: {event}");
+        let answer = &event["result"];
         let plan = &answer["output"];
         if let Some(run) = case.get("run") {
+            assert_eq!(answer["code"], "cli_resolved", "{name}");
             assert_eq!(answer["outcome"], "run", "{name}");
             let given = json!({
                 "command_path": answer["command_path"],
@@ -67,6 +70,7 @@ fn every_case_has_its_answer() {
             assert_eq!(&given, run, "{name}");
         } else {
             let text = &case["text"];
+            assert_eq!(answer["code"], "cli_text", "{name}");
             assert_eq!(answer["outcome"], "text", "{name}");
             assert_eq!(plan["format"], text["output_format"], "{name}");
             assert_eq!(plan["destination"], text["output_to"], "{name}");

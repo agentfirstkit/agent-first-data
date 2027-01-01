@@ -63,7 +63,7 @@ exception: use `_url` so embedded credentials can be scrubbed.
   Normalize looser input such as `+8` before storing it.
 - `_id` is an opaque identifier with no prescribed contents. `_slug` is a
   portable path segment with a frozen Unicode character set. Generate it with
-  `afdata slug generate` or check a stored value with `afdata slug validate`.
+  `afdata slug generate --raw` or check a stored value with `afdata slug validate`.
 - `_bcp47` uses hyphen-separated language subtags such as `zh-CN`, not
   `zh_CN`.
 - `_bytes` is never negative. Do not write unit-bearing strings such as

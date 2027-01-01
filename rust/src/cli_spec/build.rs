@@ -21,33 +21,6 @@ pub(super) fn validate_spec(spec: &CliSpec) -> Result<(), CliSpecError> {
     }
     validate_texts(spec)?;
     validate_output(&spec.lifecycle_output)?;
-    let mut declared_exit_codes = BTreeSet::new();
-    for exit in &spec.exit_codes {
-        // 0/1/2/4 are AFDATA's own and already in the rendered table. Letting a
-        // CLI redeclare one would either duplicate the row or quietly restate a
-        // meaning the protocol fixes.
-        if exit.code <= 2 || exit.code == 4 {
-            return Err(CliSpecError::new(
-                "reserved_exit_code",
-                format!(
-                    "exit code {} is defined by AFDATA and cannot be redeclared",
-                    exit.code
-                ),
-            ));
-        }
-        if !declared_exit_codes.insert(exit.code) {
-            return Err(CliSpecError::new(
-                "duplicate_exit_code",
-                format!("exit code {} is declared more than once", exit.code),
-            ));
-        }
-        if exit.meaning.trim().is_empty() {
-            return Err(CliSpecError::new(
-                "empty_exit_code_meaning",
-                format!("exit code {} must say what it means", exit.code),
-            ));
-        }
-    }
     // Checked here rather than inside the per-command loop: there it could only
     // run while iterating a non-empty list, so it never fired.
     if spec.commands.is_empty() {
@@ -323,7 +296,7 @@ fn validate_command(
             if combination
                 .about
                 .as_deref()
-                .map_or_default(str::trim)
+                .map_or("", str::trim)
                 .is_empty()
             {
                 return Err(CliSpecError::new(
@@ -546,7 +519,24 @@ fn validate_groups(
         if group.members.is_empty() {
             return refuse("a group needs a member".into());
         }
-        for id in group.members.iter().chain(&group.keys) {
+        for (member, companion) in &group.companions {
+            if !group.members.contains(member) {
+                return refuse(format!("companion for unknown group member {member}"));
+            }
+            if args.get(companion.as_str()).is_some_and(|a| {
+                !matches!(a.syntax, ArgSyntax::Long { .. }) || a.value_type == ArgValueType::Flag
+            }) {
+                return refuse(format!(
+                    "companion {companion} must be an option taking a value"
+                ));
+            }
+            if !group.repeatable && args.get(member.as_str()).is_some_and(|a| a.repeatable) {
+                return refuse(format!(
+                    "repeatable paired member {member} needs a repeatable group"
+                ));
+            }
+        }
+        for id in group.arguments() {
             if !optional.contains(id.as_str()) {
                 return refuse(format!("grouped argument `{id}` must be optional"));
             }

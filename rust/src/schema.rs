@@ -197,7 +197,7 @@ impl Schema {
         {
             violations = check(instance);
         }
-        violations.is_empty().ok_or(violations)
+        violations.is_empty().then_some(()).ok_or(violations)
     }
 }
 

@@ -21,17 +21,18 @@ pub(crate) fn with_naming(command: CommandSpec) -> CommandSpec {
         .arg(
             ArgSpec::option("--secret-name", "FIELD")
                 .repeatable()
-                .about("Extra exact field name to protect"),
+                .about("Mask field"),
         )
         .arg(
             ArgSpec::option("--url-name", "FIELD")
                 .repeatable()
-                .about("Extra exact field name whose strings are URLs that may carry credentials"),
+                .about("Scrub URL credentials"),
         )
-        .arg(ArgSpec::option("--foreign-at", "PATH").repeatable().about(
-            "Where data with names of its own begins, such as query rows or schema properties: \
-             no name below declares anything here; - stands for every element of an array",
-        ))
+        .arg(
+            ArgSpec::option("--foreign-at", "PATH")
+                .repeatable()
+                .about("Skip name checks and redaction inside (- for elements)"),
+        )
 }
 
 #[derive(Default)]

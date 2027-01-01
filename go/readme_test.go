@@ -81,7 +81,7 @@ func TestGuideExamples(t *testing.T) {
 		args []string
 		code string
 		exit int
-	}{{[]string{"README.md"}, "", 0}, {nil, "cli_error", 2}, {[]string{"absent"}, "file_unreadable", 1}} {
+	}{{[]string{"README.md"}, "", 0}, {nil, "cli_error", 1}, {[]string{"absent"}, "file_unreadable", 1}} {
 		stdout, stderr, exit := run(programs[1], want.args...)
 		line, other := stdout, stderr
 		if want.exit != 0 {

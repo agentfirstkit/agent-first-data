@@ -4,6 +4,8 @@ The [specification](../spec/agent-first-data.md) says what AFDATA requires.
 This page records why the rules have the shape they do, for whoever is about to
 change one.
 
+For command selection see the [CLI reference](cli.md).
+
 ## Naming
 
 **No guessing.** Contract checks act on names that declare something and stay
@@ -64,7 +66,7 @@ from its contents would let the contents switch redaction off.
 `--url-name` and `--foreign-at` describe the names in a document, so every
 command that redacts takes all of them and means the same by each. `lint` does
 not redact, but it reads names for the type they declare, so it takes them too.
-What `get` masks, `read` refuses. Disclosure is a separate question, answered by
+What `get` masks, `read --raw` refuses. Disclosure is a separate question, answered by
 selecting a path and passing `--reveal-secret`; a list of names to reveal would
 be a second answer to it.
 
@@ -143,11 +145,9 @@ execution ends with one terminal event. Diagnostics are asked for, with `--log`
 or a shorthand for it, and never depend on whether a stream is a terminal, a
 file or a pipe.
 
-**`kind` is not the exit status.** `result` says the command did what it was
-asked, even when a condition the tool defines, such as a search without a match,
-exits non-zero. Usage errors exit 2, and a tool documents any other status
-itself: a global table from codes to statuses would hold for no tool in
-particular.
+A terminal `result` means success (0), including a false predicate. A terminal
+`error` means failure (1). Inspect `error.code` for the rule that failed.
+A closed reader is a successful early shutdown.
 
 **`error` is flat and closed only where readers depend on it.** `code`,
 `message`, `hint` and `retryable` mean the same in every tool. What else a tool
@@ -202,7 +202,7 @@ descriptor carry settings and credentials alike, and the name a value lands
 under decides which it is. The prompt is the exception: it hides what is typed,
 which promises secrecy. Under a name that does not keep the promise the next
 read would print the answer, so the command refuses before it asks. An array
-built by `array` has no names, so it takes no prompt.
+built by `array --raw` has no names, so it takes no prompt.
 
 **A document refuses a secret from argv; an event masks it.** By the time a
 command reads its arguments, `ps` and the shell history already have them, and a
@@ -218,27 +218,10 @@ what the document held before is not this write's doing, and refusing it would
 stop the edits that repair it. An event is not held to its names, for the reason
 it masks a secret: refusing one would lose a failure report.
 
-## Questions
-
-**An answer of no is not a failure, and neither is a failure an answer.** A shell
-has one branch for everything that is not 0, so a program that exits 1 for both
-"it is not there" and "the file could not be read" makes every script that asks
-it guess. `test` keeps them apart as 1 and 2. `--not` is an option because only
-the program can negate the one and leave the other.
-
-**`test` and `assert` are two commands.** To a question, no is a complete answer,
-and an error event for it would say that something went wrong. To a requirement
-it is the failure to report. A switch on one command would leave each caller to
-remember which of the two it had asked for.
-
-**A question that no input could answer is refused.** Text that is empty is found
-everywhere, and a line that holds a line break is found nowhere. Both come from
-a variable that was never set or a file read with its final newline, and both
-would pass for a real answer.
-
-**Comparing is reading.** Whoever may ask whether a secret equals a guess can go
-on guessing, so `equals` asks for the same `--reveal-secret` that printing the
-value does. That a secret is set stays public, as in every listing of names.
+A predicate can return false after a successful evaluation. Branching on
+process status would conflate false with an unreadable input. The [editing
+guide](document-cli.md#guard-a-change) explains how guards keep the check
+and its mutation on the same staged document.
 
 ## Command lines
 
@@ -255,11 +238,11 @@ misspelled constraint that constrains nothing is found only by the call it shoul
 have refused.
 
 **A library never needs the command.** Go, Python and TypeScript could hand argv to
-`afdata cli resolve`, as the Bash kit does. A program built that way would fail
+`afdata cli resolve`, as the Bash, Zsh, and PowerShell helpers do. A program built that way would fail
 on a machine without `afdata`, and an upgrade of `afdata` to the next contract
 would break it although nobody had touched it. Those languages have parsers of
-their own, so their libraries leave argv to them. The Bash kit is no exception:
-it comes out of the command, so a script that has the one has the other.
+their own, so their libraries leave argv to them. The shell helpers are no exception:
+they come out of the command, so a script that has the one has the other.
 
 **One level of help.** The only thing a shorter first level could leave out is
 the optional arguments, and a caller who stopped there would not know they
@@ -270,59 +253,16 @@ typed, which only a credential justifies.
 
 ## Errors
 
-**One fact, one code.** A caller who meets a missing file can do the same about it
-whichever command was reading, so the code names what happened and not who found
-out. What differs from case to case is in fields: the `file`, the `reason`, the
-`line`. A message is for a person, and nothing branches on it.
-
-**The remedy has its own field.** What happened is in `message` and what to do
-about it in `hint`. A remedy names options of one program, and a caller that has
-options of its own drops or replaces the hint without cutting a sentence in two.
-
-**An error is safe to print.** A parser quotes the line it stopped at, and that
-line may hold a secret. Printing an error is what everybody does first, so what it
-prints by default quotes nothing, and the parser's own text has to be asked for by
-name.
+A successful command exits 0. A failure exits 1. Inspect `error.code` and
+the optional `retryable` flag. Missing retry information leaves the decision
+open. Even a transient error can occur after a commit, especially when a
+receipt could not be written. Verify state before retrying.
 
 ## Files and text
 
-**Only what other tools leave ambiguous.** A command belongs here when the usual
-one changes meaning with what is on disk, or succeeds without having done
-anything, and when the unambiguous version holds for everybody. `cp`, `mv`, `rm`
-and literal `sed` pass. `mkdir` does not need replacing. Searching a tree has no
-answer that holds for everybody: which files to ignore is policy.
+`text lines` accepts inclusive one-based bounds, literal or regex matching
+and merged before/after context. `text replace --all` requires a match.
 
-**Groups say what is changed.** `afdata set` changes a value in a document,
-`afdata text` a piece of text, and `afdata file` the file itself. A bare `afdata
-remove` would leave the reader to guess which.
-
-**One command changes one thing.** With several files, a total count can be
-right while each file is wrong: none in the one that should match, one in the
-one that should not. `&&` composes commands and names the file that failed.
-
-**No patterns.** A pattern matches what its author did not think of, which is
-what the count is there to catch. Literal text needs no escaping, and no dialect
-to remember. Patterns stay with `sed`.
-
-**A count is an assertion.** `text replace` expects one occurrence unless told
-otherwise. A second one means the text does not identify the place, and none
-means the file is not what the caller believes.
-
-**Outcomes can be repeated, actions cannot.** `remove` and `trash` state how
-things should be afterwards, so doing them again succeeds with
-`changed: false`. A second `copy` or `rename` finds a target, or no source, and
-fails, because it cannot know that the first one was its own.
-
-**`rename` stays on one volume.** Across volumes it would have to copy and then
-delete, and an interruption between the two leaves both or half. It refuses, and
-the caller writes `copy && remove`, where each step says what it did.
-
-**The check and the change are one command.** A guard whose answer is
-substituted into another command loses its exit status there. `file guard`
-remains for the commands this program does not have. In Rust the same rule is a
-type: what changes a file takes a `CheckedPath`.
-
-**The final name is claimed by the system.** Looking whether a target exists and
-then writing it leaves a gap for somebody else. The exclusive rename of the
-platform closes it, and also allows changing only the case of a name, which a
-look beforehand would refuse.
+A finite consumer can validate the whole input before it publishes.
+Separate files still require a single writer and recovery after a partial
+commit. See [composition](composition.md) for the guarantees at each boundary.

@@ -26,7 +26,7 @@
 //!   [`slug::SlugValidationPolicy`]
 //! - [`cli`] (feature `cli`): [`cli::CliSpec`], [`cli::CommandSpec`], [`cli::ArgSpec`],
 //!   [`cli::Combination`], and [`cli::OutputSpec`] generate parsing, typed
-//!   [`cli::ResolvedInvocation`] values, output plans, and help-v3 from one registry;
+//!   [`cli::ResolvedInvocation`] values, output plans, and help-v4 from one registry;
 //!   [`cli::CliMain`] runs a registry CLI's whole lifecycle from `main`, and
 //!   [`cli::CliEmitter`] writes events, raw bytes and the exit code.
 //! - [`schema`] (feature `schema-validate`): offline JSON Schema validation.
@@ -83,7 +83,7 @@ pub mod secret;
 mod value_source;
 
 // The closed-world CLI compiler: spec types, build gates, argv resolution, and
-// the help-v3 model. Nothing else in this crate may reference it — only the
+// the help-v4 model. Nothing else in this crate may reference it — only the
 // adapter below does — which `cargo build --no-default-features` proves.
 #[cfg(feature = "cli")]
 mod cli_spec;
@@ -123,8 +123,8 @@ pub use output::OutputFormat;
 pub use protocol::{
     DecodedData, DecodedError, DecodedEvent, DecodedLog, DecodedProgress, DecodedResult,
     ErrorBuilder, Event, EventBuilder, EventDecodeError, LogLevel, build_cli_error,
-    decode_protocol_event, json_data, json_error, json_log, json_progress, json_result,
-    validate_protocol_event, validate_protocol_stream,
+    decode_protocol_envelope, decode_protocol_event, json_data, json_error, json_log,
+    json_progress, json_result, validate_protocol_event, validate_protocol_stream,
 };
 pub use redaction::{
     Redactor, redact_argv, redact_url_secrets, redact_urls_in_text, redacted_value,

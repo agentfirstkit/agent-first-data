@@ -10,7 +10,7 @@ pub use crate::cli_afdata::{
 pub use crate::cli_spec::{
     ArgGroup, ArgSpec, ArgSyntax, ArgValueType, BoundCliSpec, BoundInvocation, BoundOutcome,
     BuiltCliSpec, CLI_HELP_SCHEMA, CLI_SPEC_SCHEMA, CliError, CliErrorRule, CliHelp, CliOutcome,
-    CliShape, CliSpec, CliSpecError, CliValue, Combination, CommandSpec, ExitCodeSpec, FixedValue,
+    CliShape, CliSpec, CliSpecError, CliValue, Combination, CommandSpec, FixedValue,
     InvocationReadError, InvocationReadProblem, Occurrence, OutputPlan, OutputSpec, ResolvedDocs,
     ResolvedHelp, ResolvedInvocation, ResolvedVersion, SourceBinding, SourceChannel, SourcedArg,
     SyntheticInvocation, ValueSource,
@@ -177,7 +177,7 @@ impl From<Violation> for CliEmitterError {
 /// the outcome. Every other failed write is returned *and* remembered, so
 /// whoever owns the process exit can settle it once with
 /// [`exit_code`](Self::exit_code): a closed reader of the output is success, any
-/// other failure is exit 4 with `output_write_failed` on the diagnostic stream.
+/// other failure is exit 1 with `output_write_failed` on the diagnostic stream.
 /// A failed output write ends all writing; a failed diagnostic write ends only
 /// the diagnostics.
 pub struct CliEmitter<W: std::io::Write> {
@@ -187,6 +187,7 @@ pub struct CliEmitter<W: std::io::Write> {
     format: OutputFormat,
     redactor: Redactor,
     terminal_emitted: bool,
+    error_emitted: bool,
     output_failure: Option<std::io::ErrorKind>,
     diagnostic_failure: Option<std::io::ErrorKind>,
     failure_reported: bool,
@@ -202,6 +203,7 @@ impl<W: std::io::Write> CliEmitter<W> {
             format,
             redactor: Redactor::new(),
             terminal_emitted: false,
+            error_emitted: false,
             output_failure: None,
             diagnostic_failure: None,
             failure_reported: false,
@@ -341,7 +343,7 @@ impl<W: std::io::Write> CliEmitter<W> {
     /// No failed write: `intended`. A closed reader (`tool | head`): `0`,
     /// silently — reading part of the output is not a failure. A closed reader
     /// of the diagnostics counts as no failed write: it says nothing about the
-    /// output or the outcome. Any other failed write: `4`, after reporting
+    /// output or the outcome. Any other failed write: `1`, after reporting
     /// `output_write_failed` once as an `error` event — on the diagnostic
     /// writer of a split emitter, or on the process's stderr when
     /// `from_output_to` merged onto stdout. A merged emitter over a writer of
@@ -351,14 +353,14 @@ impl<W: std::io::Write> CliEmitter<W> {
     /// `main` (`std::process::ExitCode::from(code)`).
     pub fn exit_code(&mut self, intended: u8) -> u8 {
         match self.write_failure() {
-            None => intended,
+            None => u8::from(intended != 0 || self.error_emitted),
             Some(std::io::ErrorKind::BrokenPipe) => 0,
             Some(_) => {
                 if !self.failure_reported {
                     self.failure_reported = true;
                     self.report_output_write_failed();
                 }
-                4
+                1
             }
         }
     }
@@ -445,6 +447,7 @@ impl<W: std::io::Write> CliEmitter<W> {
         // A terminal event that failed to write still ends the command: the
         // caller's outcome is now an output failure, not a second attempt.
         if terminal {
+            self.error_emitted = kind == Some("error");
             self.terminal_emitted = true;
         }
         match written {

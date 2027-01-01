@@ -1,7 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://agentfirstkit.com/spec/agent-first-data/cli-spec-v2.schema.json",
-  "title": "AFDATA closed-world CLI spec v2",
+  "$id": "https://agentfirstkit.com/spec/agent-first-data/cli-spec-v3.schema.json",
+  "title": "AFDATA closed-world CLI spec v3",
+  "version": "3.0",
   "type": "object",
   "required": [
     "$schema",
@@ -12,7 +13,7 @@
   "additionalProperties": false,
   "properties": {
     "$schema": {
-      "const": "https://agentfirstkit.com/spec/agent-first-data/cli-spec-v2.schema.json"
+      "const": "https://agentfirstkit.com/spec/agent-first-data/cli-spec-v3.schema.json"
     },
     "name": {
       "$ref": "#/$defs/nonEmpty"
@@ -41,31 +42,6 @@
     },
     "lifecycle_output": {
       "$ref": "#/$defs/output"
-    },
-    "exit_codes": {
-      "type": "array",
-      "description": "Exit codes this CLI returns beyond AFDATA's 0/1/2/4, rendered into the reference's exit-code table. AFDATA's codes may not be redeclared.",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "code",
-          "meaning"
-        ],
-        "properties": {
-          "code": {
-            "type": "integer",
-            "minimum": 3,
-            "maximum": 255,
-            "not": {
-              "const": 4
-            }
-          },
-          "meaning": {
-            "$ref": "#/$defs/nonEmpty"
-          }
-        }
-      }
     },
     "commands": {
       "type": "array",
@@ -400,6 +376,12 @@
               },
               "repeatable": {
                 "type": "boolean"
+              },
+              "companions": {
+                "description": "Map a member ID to the required option ID that completes each occurrence before the next group item. Unrelated options may intervene.",
+                "type": "object",
+                "propertyNames": { "$ref": "#/$defs/argumentId" },
+                "additionalProperties": { "$ref": "#/$defs/argumentId" }
               },
               "keys": {
                 "description": "Arguments that introduce an item: each item follows one of them immediately.",

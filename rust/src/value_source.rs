@@ -754,7 +754,7 @@ fn read_prompt_line<R: std::io::BufRead>(reader: R) -> Result<String> {
     }
     // Truncated in place rather than copied, so the answer has one buffer.
     let ending = match value.strip_suffix('\n') {
-        Some(line) => value.len() - line.trim_suffix('\r').len(),
+        Some(line) => value.len() - line.strip_suffix('\r').unwrap_or(line).len(),
         None => 0,
     };
     value.truncate(value.len() - ending);

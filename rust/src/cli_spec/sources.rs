@@ -159,6 +159,15 @@ impl SourcedArg {
                     ),
                 };
                 argument.about = match (&self.about, how) {
+                    // When the direct spelling names the operand, its other
+                    // channels need only say how to supply the same value.
+                    (_, Some(_)) if self.channels.contains(&SourceChannel::Argv) => match channel {
+                        SourceChannel::Env => Some("Environment variable".into()),
+                        SourceChannel::File => Some("- for stdin".into()),
+                        SourceChannel::Fd => Some("FD >= 3".into()),
+                        SourceChannel::Prompt => Some("Hidden prompt".into()),
+                        SourceChannel::Argv => None,
+                    },
                     (Some(about), Some(how)) => Some(format!("{about}, {how}")),
                     (Some(about), None) => Some(about.clone()),
                     (None, Some(how)) => Some(how.to_string()),

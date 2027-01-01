@@ -1,6 +1,7 @@
 //! TOML format backend (format-preserving via toml_edit).
 
 use super::edit_below_header;
+use crate::document::source::SourceTypes;
 use crate::document::{DocumentError, DocumentResult, ParseError, Value};
 
 /// Edit an existing TOML item without reserializing the surrounding document.
@@ -273,16 +274,29 @@ fn unset_body(content: &str, path: &str) -> DocumentResult<String> {
     Ok(document.to_string())
 }
 
-fn preserve_line_endings(content: &str, rendered: String) -> String {
+fn preserve_line_endings(content: &str, mut rendered: String) -> String {
     if content.contains("\r\n")
         && content.as_bytes().iter().enumerate().all(|(index, byte)| {
             *byte != b'\n' || (index > 0 && content.as_bytes()[index - 1] == b'\r')
         })
     {
-        rendered.replace("\r\n", "\n").replace('\n', "\r\n")
-    } else {
-        rendered
+        rendered = rendered.replace("\r\n", "\n").replace('\n', "\r\n");
     }
+    // toml_edit terminates the last assignment even when the input didn't.
+    // An empty or comment-only document has no assignment style to retain.
+    // Removing a final entry can instead leave an exact prefix of the source,
+    // in which case the preceding line's terminator belongs to that prefix.
+    if !content.ends_with('\n')
+        && rendered.ends_with('\n')
+        && !super::split_header(content).1.is_empty()
+        && !content.starts_with(&rendered)
+    {
+        rendered.pop();
+        if rendered.ends_with('\r') {
+            rendered.pop();
+        }
+    }
+    rendered
 }
 
 fn toml_item(value: &Value) -> DocumentResult<toml_edit::Item> {
@@ -556,8 +570,7 @@ fn array_value_with_prefix(
     existing: Option<&toml_edit::Array>,
     unchanged: usize,
 ) -> DocumentResult<toml_edit::Value> {
-    let existing_values =
-        existing.map_or_default(|array| array.iter().cloned().collect::<Vec<_>>());
+    let existing_values = existing.map_or_else(Vec::new, |array| array.iter().cloned().collect());
     let mut array = existing.cloned().unwrap_or_default();
     if array.len() > values.len() {
         // The comment written after element N-1's comma is stored in element
@@ -617,7 +630,7 @@ fn array_value_with_prefix(
                 .last()
                 .and_then(|item| item.decor().prefix())
                 .and_then(toml_edit::RawString::as_str)
-                .map_or_default(layout_without_comments);
+                .map_or_else(String::new, layout_without_comments);
             // The first element of `[1]` has no prefix to copy, but a second
             // one still needs the space after its comma.
             let layout = if layout.is_empty() && index > 0 {
@@ -819,8 +832,12 @@ fn collection_refusal(operation: &str, detail: &str) -> DocumentError {
 }
 
 pub fn load(content: &str) -> DocumentResult<Value> {
+    decode(content, &mut SourceTypes::default())
+}
+
+pub(super) fn decode(content: &str, types: &mut SourceTypes) -> DocumentResult<Value> {
     toml::from_str::<toml::Value>(content)
-        .map(value_to_our_value)
+        .map(|v| value_to_our_value(v, types))
         .map_err(|error| ParseError::from_parser("TOML", &error).into())
 }
 
@@ -829,21 +846,32 @@ pub fn save(value: &Value) -> DocumentResult<String> {
     toml::to_string_pretty(&toml_val).map_err(|_| super::unrepresentable("TOML", "save"))
 }
 
-fn value_to_our_value(v: toml::Value) -> Value {
+fn value_to_our_value(v: toml::Value, types: &mut SourceTypes) -> Value {
     match v {
         toml::Value::Boolean(b) => Value::Bool(b),
         toml::Value::Integer(i) => Value::Integer(i),
         toml::Value::Float(f) => Value::Float(f),
         toml::Value::String(s) => Value::String(s),
-        toml::Value::Array(a) => Value::Array(a.into_iter().map(value_to_our_value).collect()),
+        toml::Value::Array(a) => Value::Array(
+            a.into_iter()
+                .enumerate()
+                .map(|(i, v)| types.child(i, |t| value_to_our_value(v, t)))
+                .collect(),
+        ),
         toml::Value::Table(t) => {
             let map = t
                 .into_iter()
-                .map(|(k, v)| (k, value_to_our_value(v)))
+                .map(|(k, v)| {
+                    let value = types.child(&k, |t| value_to_our_value(v, t));
+                    (k, value)
+                })
                 .collect();
             Value::Object(map)
         }
-        toml::Value::Datetime(dt) => Value::String(dt.to_string()),
+        toml::Value::Datetime(dt) => {
+            types.kind = Some("datetime");
+            Value::String(dt.to_string())
+        }
     }
 }
 

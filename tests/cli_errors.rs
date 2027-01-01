@@ -40,7 +40,11 @@ fn check(dir: &Path, facts: &[Fact]) {
         for args in fact.calls {
             let output = run(dir, args, fact.stdin);
             let context = format!("{}: {args:?}: {output:?}", fact.name);
-            assert_eq!(output.status.code(), Some(fact.exit), "{context}");
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(fact.exit != 0)),
+                "{context}"
+            );
             assert!(output.stdout.is_empty(), "{context}");
             let event: Value = serde_json::from_slice(&output.stderr).expect(&context);
             assert_eq!(event["error"]["code"], fact.code, "{context}");
@@ -85,16 +89,16 @@ fn reading_fails_with_one_code_per_fact() {
                 stdin: b"",
                 calls: &[
                     &["get", "absent.json"],
-                    &["value", "absent.json", "/a"],
-                    &["keys", "absent.json"],
+                    &["read", "--raw", "--to", "text", "absent.json", "/a"],
+                    &["keys", "--raw", "--to", "lines", "absent.json"],
                     &["set", "absent.json", "/a", "--json", "1"],
                     &["edit", "absent.json", "--unset", "/a"],
                     &["lint", "absent.json"],
                     &["render", "absent.json"],
                     &["validate", "absent.json", "--contract", "event"],
                     &["validate", "d.json", "--schema", "absent.json"],
-                    &["array", "--text-file", "absent.json"],
-                    &["array", "--json-file", "absent.json"],
+                    &["array", "--raw", "--text-file", "absent.json"],
+                    &["array", "--raw", "--json-file", "absent.json"],
                     &["set", "d.json", "/b", "--text-file", "absent.json"],
                     &["emit", "result", "--json-file", "absent.json"],
                     &["text", "find", "absent.json", "--text", "x"],
@@ -117,7 +121,7 @@ fn reading_fails_with_one_code_per_fact() {
                     &["set", "dir.json", "/a", "--json", "1"],
                     &["lint", "dir.json"],
                     &["validate", "d.json", "--schema", "dir.json"],
-                    &["array", "--text-file", "dir.json"],
+                    &["array", "--raw", "--text-file", "dir.json"],
                     &["text", "find", "dir.json", "--text", "x"],
                     &["text", "replace", "dir.json", "--old", "a", "--new", "b"],
                     &["cli", "resolve", "--spec-file", "dir.json"],
@@ -132,7 +136,7 @@ fn reading_fails_with_one_code_per_fact() {
                 stdin: b"",
                 calls: &[
                     &["get", "absent"],
-                    &["count", "absent"],
+                    &["count", "--raw", "absent"],
                     &["set", "absent", "/a", "b"],
                     &["lint", "absent"],
                     &["render", "absent"],
@@ -147,7 +151,7 @@ fn reading_fails_with_one_code_per_fact() {
                 stdin: b"",
                 calls: &[
                     &["get", "folder"],
-                    &["count", "folder"],
+                    &["count", "--raw", "folder"],
                     &["set", "folder", "/a", "b"],
                     &["lint", "folder"],
                     &["render", "folder"],
@@ -184,7 +188,14 @@ fn reading_fails_with_one_code_per_fact() {
                         "--max-input-bytes",
                         "4",
                     ],
-                    &["array", "--text-file", "d.json", "--max-input-bytes", "4"],
+                    &[
+                        "array",
+                        "--raw",
+                        "--text-file",
+                        "d.json",
+                        "--max-input-bytes",
+                        "4",
+                    ],
                     &[
                         "text",
                         "find",
@@ -206,7 +217,14 @@ fn reading_fails_with_one_code_per_fact() {
                 calls: &[
                     &["get", "-", "--max-input-bytes", "4"],
                     &["lint", "-", "--max-input-bytes", "4"],
-                    &["array", "--json-file", "-", "--max-input-bytes", "4"],
+                    &[
+                        "array",
+                        "--raw",
+                        "--json-file",
+                        "-",
+                        "--max-input-bytes",
+                        "4",
+                    ],
                     &["text", "find", "-", "--text", "x", "--max-input-bytes", "4"],
                 ],
             },
@@ -220,8 +238,8 @@ fn reading_fails_with_one_code_per_fact() {
                     &["get", "latin.json"],
                     &["set", "latin.json", "/a", "--json", "1"],
                     &["lint", "latin.json"],
-                    &["array", "--text-file", "latin.json"],
-                    &["array", "--json-file", "latin.json"],
+                    &["array", "--raw", "--text-file", "latin.json"],
+                    &["array", "--raw", "--json-file", "latin.json"],
                     &["text", "find", "latin.json", "--text", "x"],
                     &["text", "replace", "latin.json", "--old", "a", "--new", "b"],
                     &["cli", "resolve", "--spec-file", "latin.json"],
@@ -254,7 +272,7 @@ fn a_permission_that_is_missing_is_told_apart_from_a_file_that_is() {
                 &["set", "denied.json", "/a", "--json", "1"],
                 &["lint", "denied.json"],
                 &["validate", "d.json", "--schema", "denied.json"],
-                &["array", "--text-file", "denied.json"],
+                &["array", "--raw", "--text-file", "denied.json"],
                 &["text", "find", "denied.json", "--text", "x"],
                 &["file", "copy", "denied.json", "new.json"],
             ],
@@ -281,7 +299,7 @@ fn a_document_that_does_not_parse_is_one_fact() {
                     &["render", "bad.json"],
                     &["validate", "bad.json", "--contract", "event"],
                     &["validate", "d.json", "--schema", "bad.json"],
-                    &["array", "--json-file", "bad.json"],
+                    &["array", "--raw", "--json-file", "bad.json"],
                     &["set", "d.json", "/b", "--json-file", "bad.json"],
                     &["cli", "resolve", "--spec-file", "bad.json"],
                 ],
@@ -296,7 +314,7 @@ fn a_document_that_does_not_parse_is_one_fact() {
                     &["get", "-"],
                     &["lint", "-"],
                     &["validate", "-", "--contract", "event"],
-                    &["array", "--json-file", "-"],
+                    &["array", "--raw", "--json-file", "-"],
                     &["cli", "resolve", "--spec-file", "-"],
                 ],
             },
@@ -332,7 +350,7 @@ fn a_document_that_does_not_parse_is_one_fact() {
                     &["lint", "empty.json"],
                     &["validate", "empty.json", "--contract", "event"],
                     &["validate", "d.json", "--schema", "empty.json"],
-                    &["array", "--json-file", "empty.json"],
+                    &["array", "--raw", "--json-file", "empty.json"],
                     &["cli", "resolve", "--spec-file", "empty.json"],
                 ],
             },
@@ -401,21 +419,21 @@ fn an_empty_path_is_a_usage_error_everywhere() {
             stdin: b"",
             calls: &[
                 &["get", ""],
-                &["read", ""],
-                &["value", "", "/a"],
-                &["values", "", "--path", "/a"],
-                &["test", "has", "", "/a"],
+                &["read", "--raw", ""],
+                &["read", "--raw", "--to", "text", "", "/a"],
+                &["query", "", "--select", "/a"],
+                &["assert", "has", "", "/a"],
                 &["assert", "contains", "", "--text", "x"],
-                &["type", "", "/a"],
-                &["count", ""],
-                &["keys", ""],
-                &["paths", ""],
+                &["type", "--raw", "", "/a"],
+                &["count", "--raw", ""],
+                &["keys", "--raw", "--to", "lines", ""],
+                &["paths", "--raw", "--to", "lines", ""],
                 &["set", "", "/a", "--json", "1"],
                 &["add", "", "/a", "--json", "1"],
                 &["unset", "", "/a"],
                 &["edit", "", "--unset", "/a"],
                 &["set", "d.json", "/a", "--text-file", ""],
-                &["array", "--json-file", ""],
+                &["array", "--raw", "--json-file", ""],
                 &["emit", "result", "--json-file", ""],
                 &["lint", ""],
                 &["render", ""],
@@ -431,7 +449,7 @@ fn an_empty_path_is_a_usage_error_everywhere() {
                 &["file", "remove", ""],
                 &["file", "remove", "d.json", "--under", ""],
                 &["file", "trash", ""],
-                &["file", "guard", ""],
+                &["file", "guard", "--raw", ""],
                 &["skill", "validate", ""],
                 &["cli", "resolve", "--spec-file", ""],
             ],
@@ -452,7 +470,7 @@ fn an_empty_path_is_a_usage_error_everywhere() {
 /// channel, and is repeated by none.
 #[test]
 fn a_name_holds_its_value_whatever_the_channel() {
-    const REGISTRY: &str = r#"{"$schema":"https://agentfirstkit.com/spec/agent-first-data/cli-spec-v2.schema.json","name":"console",
+    const REGISTRY: &str = r#"{"$schema":"https://agentfirstkit.com/spec/agent-first-data/cli-spec-v3.schema.json","name":"console",
 "lifecycle_output":{"kind":"raw"},"commands":[{"command_path":[],"arguments":[
  {"argument_id":"timeout_ms","syntax":{"kind":"long","name":"--timeout-ms"},"value_type":{"kind":"string"},"value_name":"MS","source":{"operand":"timeout_ms","channel":"argv"}},
  {"argument_id":"timeout_ms_env","syntax":{"kind":"long","name":"--timeout-ms-env"},"value_type":{"kind":"string"},"value_name":"VAR","source":{"operand":"timeout_ms","channel":"env"}},
@@ -494,7 +512,11 @@ fn a_name_holds_its_value_whatever_the_channel() {
         let output = resolve(value, option);
         assert!(output.status.success(), "{option:?}: {output:?}");
         let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(answer["values"]["timeout_ms"], value, "{option:?}");
+        assert_eq!(answer["kind"], "result", "{option:?}");
+        assert_eq!(
+            answer["result"]["values"]["timeout_ms"], value,
+            "{option:?}"
+        );
     }
     for (option, source) in [
         (["--timeout-ms", unfit], ""),
@@ -504,7 +526,7 @@ fn a_name_holds_its_value_whatever_the_channel() {
         (["--timeout-ms-fd", "3"], "fd 3"),
     ] {
         let output = resolve(unfit, &option);
-        assert_eq!(output.status.code(), Some(2), "{option:?}: {output:?}");
+        assert_eq!(output.status.code(), Some(1), "{option:?}: {output:?}");
         let text = String::from_utf8(output.stderr).unwrap();
         assert!(!text.contains("CANARY"), "{text}");
         let event: Value = serde_json::from_str(&text).unwrap();
@@ -633,14 +655,20 @@ fn an_address_that_fails_is_in_fields_and_not_only_in_the_message() {
                 1,
                 "document_path_not_found",
                 json!({"path": "/s2", "file": "t.json"}),
-                &[&["get", "t.json", "/s2"], &["value", "t.json", "/s2"]],
+                &[
+                    &["get", "t.json", "/s2"],
+                    &["read", "--raw", "--to", "text", "t.json", "/s2"],
+                ],
             ),
             fact(
                 "no such dotenv key",
                 1,
                 "document_path_not_found",
                 json!({"path": "/B", "file": "t.env"}),
-                &[&["get", "t.env", "/B"], &["value", "t.env", "/B"]],
+                &[
+                    &["get", "t.env", "/B"],
+                    &["read", "--raw", "--to", "text", "t.env", "/B"],
+                ],
             ),
             fact(
                 "no member on the way",
@@ -698,14 +726,20 @@ fn an_address_that_fails_is_in_fields_and_not_only_in_the_message() {
                 1,
                 "document_type_mismatch",
                 json!({"path": "/s", "actual_kind": "string"}),
-                &[&["get", "t.json", "/s/x"], &["value", "t.json", "/s/x"]],
+                &[
+                    &["get", "t.json", "/s/x"],
+                    &["read", "--raw", "--to", "text", "t.json", "/s/x"],
+                ],
             ),
             fact(
                 "a scalar has no children",
                 1,
                 "document_not_container",
                 json!({"path": "/s", "actual_kind": "string"}),
-                &[&["keys", "t.json", "/s"], &["count", "t.json", "/s"]],
+                &[
+                    &["keys", "--raw", "--to", "lines", "t.json", "/s"],
+                    &["count", "--raw", "t.json", "/s"],
+                ],
             ),
             fact(
                 "only an array takes another element",
@@ -739,14 +773,17 @@ fn an_address_that_fails_is_in_fields_and_not_only_in_the_message() {
                 1,
                 "document_null_value",
                 json!({"path": "/n"}),
-                &[&["keys", "t.json", "/n"], &["value", "t.json", "/n"]],
+                &[
+                    &["keys", "--raw", "--to", "lines", "t.json", "/n"],
+                    &["read", "--raw", "--to", "text", "t.json", "/n"],
+                ],
             ),
             fact(
                 "a collection is no scalar",
                 1,
                 "document_not_scalar",
                 json!({"path": "/items", "actual_kind": "array"}),
-                &[&["value", "t.json", "/items"]],
+                &[&["read", "--raw", "--to", "text", "t.json", "/items"]],
             ),
             fact(
                 "a write that changes the kind",
@@ -794,7 +831,7 @@ fn an_address_that_fails_is_in_fields_and_not_only_in_the_message() {
                 1,
                 "document_secret_redacted",
                 json!({"path": "/k_secret"}),
-                &[&["read", "t.json", "/k_secret"]],
+                &[&["read", "--raw", "t.json", "/k_secret"]],
             ),
         ],
     );
@@ -806,8 +843,8 @@ fn an_address_that_fails_is_in_fields_and_not_only_in_the_message() {
 fn a_malformed_path_is_a_usage_error_that_names_its_argument() {
     let dir = workspace();
     for (argument, args) in [
-        ("PATH", &["values", "d.json", "/a", "canary"][..]),
-        ("--each", &["values", "d.json", "--each", "canary", "/a"]),
+        ("PATH", &["read", "d.json", "canary"][..]),
+        ("--within", &["query", "d.json", "--within", "canary"]),
         ("--foreign-at", &["get", "d.json", "--foreign-at", "canary"]),
         (
             "--id-at",
@@ -821,7 +858,7 @@ fn a_malformed_path_is_a_usage_error_that_names_its_argument() {
         ("--set", &["edit", "d.json", "--set", "", "--json", "{}"]),
     ] {
         let output = run(dir.path(), args, b"");
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
         let event: Value = serde_json::from_slice(&output.stderr).unwrap();
         let error = &event["error"];
@@ -898,7 +935,7 @@ fn a_refused_location_is_in_fields_and_not_only_in_the_message() {
             fact(
                 "guard_trailing_newline",
                 json!({"argument_id": "path"}),
-                &[&["file", "guard", "out\n"]],
+                &[&["file", "guard", "--raw", "out\n"]],
             ),
             fact(
                 "guard_invalid_root",
@@ -910,7 +947,7 @@ fn a_refused_location_is_in_fields_and_not_only_in_the_message() {
                 json!({"argument_id": "path", "file": "in/../out"}),
                 &[
                     &["file", "remove", "in/../out"],
-                    &["file", "guard", "in/../out"],
+                    &["file", "guard", "--raw", "in/../out"],
                 ],
             ),
             fact(
@@ -926,7 +963,7 @@ fn a_refused_location_is_in_fields_and_not_only_in_the_message() {
             fact(
                 "guard_symlink_escapes_containment",
                 json!({"file": "in/link", "root": root, "link_target": link_target}),
-                &[&["file", "guard", "in/link", "--under", "in"]],
+                &[&["file", "guard", "--raw", "in/link", "--under", "in"]],
             ),
         ],
     );
@@ -945,8 +982,8 @@ fn a_kind_has_one_name_in_every_format() {
     ] {
         std::fs::write(dir.path().join(file), text).unwrap();
         for path in ["/whole", "/part", "/flag"] {
-            let kind = run(dir.path(), &["type", file, path], b"");
-            let error = run(dir.path(), &["count", file, path], b"");
+            let kind = run(dir.path(), &["type", "--raw", file, path], b"");
+            let error = run(dir.path(), &["count", "--raw", file, path], b"");
             let event: Value = serde_json::from_slice(&error.stderr).unwrap();
             assert_eq!(
                 event["error"]["actual_kind"].as_str().unwrap().as_bytes(),
@@ -1065,13 +1102,13 @@ fn a_file_hint_leads_somewhere() {
     std::fs::write(dir.path().join("one"), "1").unwrap();
     std::fs::write(dir.path().join("two"), "2").unwrap();
     for (args, hint) in [
-        (&["file", "copy", "one", "two"][..], "--replace"),
+        (&["file", "copy", "one", "two"][..], "Inspect DST"),
         // A directory replaces nothing, so --replace is no answer.
-        (&["file", "copy", "tree", "two"], "remove DST first"),
-        (&["file", "rename", "tree", "two"], "remove DST first"),
+        (&["file", "copy", "tree", "two"], "Inspect DST"),
+        (&["file", "rename", "tree", "two"], "Inspect DST"),
         (
             &["file", "rename", "tree", "two", "--replace"],
-            "remove DST first",
+            "Inspect DST",
         ),
         (&["file", "copy", "one", "taken"], "DIRECTORY/NAME"),
         (
@@ -1124,18 +1161,21 @@ fn a_missing_choice_lists_every_way_to_complete_it() {
     for (args, message) in [
         (
             &["edit", "d.json"][..],
-            "one of --set, --add, --unset is required",
+            "one of --set, --replace-at, --add, --unset is required",
         ),
         (
             &["edit", "d.json", "--replace"],
-            "one of --set, --add is required",
+            "one of --set, --replace-at, --add is required",
         ),
-        (&["object", "--field", "a"], "each --field must be followed"),
+        (
+            &["object", "--raw", "--field", "a"],
+            "each --field must be followed",
+        ),
         (&["text", "replace", "t.txt"], "one of --old,"),
         (&["set", "d.json"], "missing required PATH"),
     ] {
         let output = run(dir.path(), args, b"");
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
         let event: Value = serde_json::from_slice(&output.stderr).unwrap();
         let given = event["error"]["message"].as_str().unwrap();
         assert!(given.starts_with(message), "{args:?}: {event}");
@@ -1149,7 +1189,7 @@ fn a_registry_that_is_not_json_is_a_usage_error_only_on_argv() {
     let dir = workspace();
     std::fs::write(dir.path().join("spec.json"), "{").unwrap();
     for (option, value, code, exit_code) in [
-        ("--spec", "{", "cli_invalid_argument_value", 2),
+        ("--spec", "{", "cli_invalid_argument_value", 1),
         ("--spec-file", "spec.json", "document_parse_failed", 1),
     ] {
         let output = run(dir.path(), &["cli", "resolve", option, value, "--"], b"");

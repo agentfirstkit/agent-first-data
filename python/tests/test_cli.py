@@ -468,13 +468,13 @@ def test_finish_result_writes_result_and_returns_zero():
 def test_finish_routes_a_built_error_to_the_diagnostic_sink():
     # The error "type" is the builder: build via json_error(...).hint(...)
     # and hand the event to finish with the desired exit code. A split emitter's
-    # error is a diagnostic → stderr, and finish returns the caller's exit code.
+    # error is a diagnostic → stderr, and finish normalizes nonzero status to 1.
     out = StringIO()
     err = StringIO()
     emitter = CliEmitter.split(out, err, OutputFormat.JSON)
     event = json_error("bad_flag", "bad flag").hint("try --help").build()
     code = emitter.finish(event, 2)
-    assert code == 2
+    assert code == 1
     assert out.getvalue() == ""
     parsed = json.loads(err.getvalue().splitlines()[0])
     assert parsed["error"]["code"] == "bad_flag"
@@ -508,7 +508,7 @@ def test_finish_returns_4_on_other_write_failure(monkeypatch):
     monkeypatch.setattr("sys.stdout", _FailingWriter())
     monkeypatch.setattr("sys.stderr", err)
     emitter = CliEmitter.from_output_to(OutputTo.STDOUT, OutputFormat.JSON)
-    assert emitter.finish(json_result({"rows": 1}).build(), 0) == 4
+    assert emitter.finish(json_result({"rows": 1}).build(), 0) == 1
     _assert_output_write_failed(err.getvalue())
 
 
@@ -516,14 +516,14 @@ def test_merged_over_a_given_writer_leaves_the_process_streams_alone(monkeypatch
     err = StringIO()
     monkeypatch.setattr("sys.stderr", err)
     emitter = CliEmitter.merged(_FailingWriter(), OutputFormat.JSON)
-    assert emitter.finish(json_result({"rows": 1}).build(), 0) == 4
+    assert emitter.finish(json_result({"rows": 1}).build(), 0) == 1
     assert err.getvalue() == ""
 
 
 def test_finish_reports_an_unwritable_result_on_the_diagnostic_sink():
     diagnostic = StringIO()
     emitter = CliEmitter.split(_FailingWriter(), diagnostic, OutputFormat.JSON)
-    assert emitter.finish_result({"rows": 2}) == 4
+    assert emitter.finish_result({"rows": 2}) == 1
     _assert_output_write_failed(diagnostic.getvalue())
 
     # A closed reader stays silent success.
@@ -644,8 +644,8 @@ def test_write_raw_is_unchanged_and_records_failure():
     failed = CliEmitter.split(_FailingWriter(), diagnostic, OutputFormat.JSON)
     with pytest.raises(OSError):
         failed.write_raw("x")
-    assert failed.exit_code(0) == 4
-    assert failed.exit_code(0) == 4
+    assert failed.exit_code(0) == 1
+    assert failed.exit_code(0) == 1
     reports = [json.loads(line) for line in diagnostic.getvalue().splitlines()]
     assert [r["error"]["code"] for r in reports] == ["output_write_failed"]
 
@@ -655,8 +655,8 @@ def test_exit_code_reports_merged_failure_once_on_stderr(capsys, monkeypatch):
     emitter = CliEmitter.from_output_to(OutputTo.STDOUT, OutputFormat.JSON)
     with pytest.raises(OSError):
         emitter.emit_result({"ok": True})
-    assert emitter.exit_code(0) == 4
-    assert emitter.exit_code(0) == 4
+    assert emitter.exit_code(0) == 1
+    assert emitter.exit_code(0) == 1
     lines = capsys.readouterr().err.splitlines()
     assert (
         len(lines) == 1
@@ -690,9 +690,9 @@ def test_a_closed_diagnostic_reader_costs_neither_the_output_nor_the_outcome():
 
     error = json_error("failed", "Failed").build()
     emitter = CliEmitter.split(StringIO(), _BrokenPipeWriter(), OutputFormat.JSON)
-    assert emitter.finish(error, 3) == 3
+    assert emitter.finish(error, 1) == 1
     assert (
-        CliEmitter.merged(_BrokenPipeWriter(), OutputFormat.JSON).finish(error, 3) == 3
+        CliEmitter.merged(_BrokenPipeWriter(), OutputFormat.JSON).finish(error, 1) == 1
     )
 
     # Any other failure is reported by the exit code, after the output.
@@ -700,7 +700,7 @@ def test_a_closed_diagnostic_reader_costs_neither_the_output_nor_the_outcome():
     emitter = CliEmitter.split(out, _FailingWriter(), OutputFormat.JSON)
     with pytest.raises(OSError):
         emitter.emit_progress("one")
-    assert emitter.finish_result({"rows": 2}) == 4
+    assert emitter.finish_result({"rows": 2}) == 1
     assert json.loads(out.getvalue())["result"] == {"rows": 2}
 
 
@@ -733,7 +733,7 @@ def test_raw_output_rejects_zero_progress():
         def write(self, value):
             return 0
 
-    assert CliEmitter.merged(StalledWriter(), OutputFormat.JSON).finish_raw(b"abc") == 4
+    assert CliEmitter.merged(StalledWriter(), OutputFormat.JSON).finish_raw(b"abc") == 1
 
 
 def test_cli_emitter_writes_native_surrogates_as_replacement_characters():

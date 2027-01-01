@@ -14,6 +14,8 @@ pub mod ini;
 // backend always compiles — unlike toml/yaml/dotenv/ini below.
 pub mod json;
 pub mod jsonl;
+mod table;
+pub use table::TableFormat;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 #[cfg(feature = "plist")]
@@ -48,6 +50,9 @@ pub enum Format {
     /// a log is appended to by its writer, never edited in the middle. Detected
     /// from the `.jsonl` and `.ndjson` extensions.
     JsonLines,
+    /// A header and string-valued rows. Cell edits and complete row changes
+    /// preserve the header and all untouched source bytes.
+    Table(TableFormat),
     #[cfg(feature = "toml")]
     Toml,
     #[cfg(feature = "yaml")]
@@ -83,6 +88,7 @@ impl Format {
         match self {
             Self::Json => "JSON",
             Self::JsonLines => "JSON Lines",
+            Self::Table(format) => format.name(),
             #[cfg(feature = "toml")]
             Self::Toml => "TOML",
             #[cfg(feature = "yaml")]
@@ -102,7 +108,7 @@ impl Format {
         }
     }
 
-    /// Whether this format can be written at all.
+    /// Whether the document editor must refuse changes to this format.
     ///
     /// JSON Lines, Markdown and plist are reader-only. A JSON Lines file is a
     /// record of what happened, written by appending; Markdown's parsed value
@@ -160,6 +166,8 @@ impl Format {
             #[cfg(feature = "yaml")]
             Self::YamlFrontmatter,
             Self::JsonLines,
+            Self::Table(TableFormat::Csv),
+            Self::Table(TableFormat::Tsv),
             #[cfg(feature = "markdown")]
             Self::Markdown,
             #[cfg(feature = "plist")]
@@ -202,6 +210,7 @@ impl Format {
     #[must_use]
     pub const fn is_untyped_text(self) -> bool {
         match self {
+            Self::Table(_) => true,
             #[cfg(feature = "dotenv")]
             Self::Dotenv => true,
             #[cfg(feature = "ini")]
@@ -245,6 +254,8 @@ impl Format {
         match self {
             Self::Json => "json",
             Self::JsonLines => "jsonl",
+            Self::Table(TableFormat::Csv) => "csv",
+            Self::Table(TableFormat::Tsv) => "tsv",
             #[cfg(feature = "toml")]
             Self::Toml => "toml",
             #[cfg(feature = "yaml")]
@@ -276,6 +287,8 @@ impl Format {
         match name.to_ascii_lowercase().as_str() {
             "json" => Some(Self::Json),
             "jsonl" | "ndjson" => Some(Self::JsonLines),
+            "csv" => Some(Self::Table(TableFormat::Csv)),
+            "tsv" => Some(Self::Table(TableFormat::Tsv)),
             #[cfg(feature = "toml")]
             "toml" => Some(Self::Toml),
             #[cfg(feature = "yaml")]
@@ -303,6 +316,8 @@ impl Format {
             "dotenv" => Some(Format::Dotenv),
             "json" => Some(Format::Json),
             "jsonl" => Some(Format::JsonLines),
+            "csv" => Some(Format::Table(TableFormat::Csv)),
+            "tsv" => Some(Format::Table(TableFormat::Tsv)),
             #[cfg(feature = "toml")]
             "toml" => Some(Format::Toml),
             #[cfg(feature = "yaml")]
@@ -383,6 +398,8 @@ impl Format {
         {
             "json" => Some("json"),
             "jsonl" | "ndjson" => Some("jsonl"),
+            "csv" => Some("csv"),
+            "tsv" => Some("tsv"),
             "toml" => Some("toml"),
             "yaml" | "yml" => Some("yaml"),
             "ini" => Some("ini"),
@@ -392,14 +409,28 @@ impl Format {
     }
 
     /// Load a config file in the detected format.
-    pub fn load(&self, content: &str) -> DocumentResult<Value> {
-        let content = without_bom(content);
-        match self {
+    pub fn load(&self, source: &str) -> DocumentResult<Value> {
+        self.load_with_columns(source, &mut Default::default())
+            .map(|(value, _)| value)
+    }
+
+    pub(super) fn load_with_columns(
+        &self,
+        source: &str,
+        #[cfg_attr(not(any(feature = "toml", feature = "plist")), allow(unused_variables))]
+        types: &mut super::source::SourceTypes,
+    ) -> DocumentResult<(Value, Option<Vec<String>>)> {
+        let content = without_bom(source);
+        let value = match self {
             Format::Json => json::load(content),
             Format::JsonLines => jsonl::load(content),
+            Format::Table(format) => {
+                let (columns, rows) = format.read(source)?;
+                return Ok((Value::Array(rows), Some(columns)));
+            }
 
             #[cfg(feature = "toml")]
-            Format::Toml => toml::load(content),
+            Format::Toml => toml::decode(content, types),
 
             #[cfg(feature = "yaml")]
             Format::Yaml => yaml::load(content),
@@ -412,7 +443,9 @@ impl Format {
 
             #[cfg(feature = "toml")]
             Format::TomlFrontmatter => {
-                frontmatter::load(content, frontmatter::Delimiter::Plus, toml::load)
+                frontmatter::load(content, frontmatter::Delimiter::Plus, |body| {
+                    toml::decode(body, types)
+                })
             }
 
             #[cfg(feature = "yaml")]
@@ -424,14 +457,16 @@ impl Format {
             Format::Markdown => markdown::load(content),
 
             #[cfg(feature = "plist")]
-            Format::Plist => plist::load(content),
-        }
+            Format::Plist => plist::decode(content, types),
+        }?;
+        Ok((value, None))
     }
 
     /// Save a config in the target format.
     pub fn save(&self, value: &Value) -> DocumentResult<String> {
         match self {
             Format::Json => json::save(value),
+            Format::Table(format) => format.save(value, None),
 
             #[cfg(feature = "toml")]
             Format::Toml => toml::save(value),
@@ -454,8 +489,7 @@ impl Format {
             #[cfg(feature = "yaml")]
             Format::YamlFrontmatter => Err(self.frontmatter_save_error()),
 
-            // A read-only format has no writer at all — not even a
-            // non-preserving one. See `Format::is_read_only`.
+            // These formats have no whole-document writer.
             Format::JsonLines => Err(self.read_only_error("save")),
             #[cfg(feature = "markdown")]
             Format::Markdown => Err(self.read_only_error("save")),
@@ -477,7 +511,7 @@ impl Format {
     feature = "markdown"
 ))]
 mod tests {
-    use super::Format;
+    use super::{Format, TableFormat};
     use std::path::Path;
 
     #[test]
@@ -485,6 +519,8 @@ mod tests {
         let cases = [
             (Format::Json, "JSON"),
             (Format::JsonLines, "JSON Lines"),
+            (Format::Table(TableFormat::Csv), "CSV"),
+            (Format::Table(TableFormat::Tsv), "TSV"),
             (Format::Toml, "TOML"),
             (Format::Yaml, "YAML"),
             (Format::Dotenv, "dotenv"),
@@ -501,6 +537,8 @@ mod tests {
         let cli_names = [
             (Format::Json, "json"),
             (Format::JsonLines, "jsonl"),
+            (Format::Table(TableFormat::Csv), "csv"),
+            (Format::Table(TableFormat::Tsv), "tsv"),
             (Format::Toml, "toml"),
             (Format::Yaml, "yaml"),
             (Format::Dotenv, "dotenv"),
@@ -515,9 +553,11 @@ mod tests {
     }
 
     #[test]
-    fn records_and_prose_are_read_only() {
+    fn tables_are_editable_but_logs_and_prose_are_read_only() {
         for format in [
             Format::Json,
+            Format::Table(TableFormat::Csv),
+            Format::Table(TableFormat::Tsv),
             Format::Toml,
             Format::Yaml,
             Format::Dotenv,
@@ -554,9 +594,9 @@ mod tests {
 const BOM: char = '\u{feff}';
 
 /// `source` without a leading byte-order mark. The mark says how the file is
-/// encoded and is no part of what any format describes, so no backend sees it.
+/// encoded and is no part of the first value.
 pub(super) fn without_bom(source: &str) -> &str {
-    source.trim_prefix(BOM)
+    source.strip_prefix(BOM).unwrap_or(source)
 }
 
 /// Split `source`, without its byte-order mark, at its YAML front matter.
@@ -567,9 +607,15 @@ pub(crate) fn yaml_frontmatter(source: &str) -> DocumentResult<frontmatter::Part
 
 /// Edit `source`, keeping the byte-order mark it begins with.
 pub(super) fn edit_text(
+    format: Format,
     source: &str,
     edit: impl FnOnce(&str) -> DocumentResult<String>,
 ) -> DocumentResult<String> {
+    // csv handles one BOM itself and reports absolute source offsets. A
+    // second U+FEFF is part of the first column name and must survive.
+    if matches!(format, Format::Table(_)) {
+        return edit(source);
+    }
     let text = without_bom(source);
     let mut output = edit(text)?;
     if text.len() < source.len() {

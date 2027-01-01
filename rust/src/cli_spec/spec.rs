@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 
 /// The contract a serialized registry names in `$schema`: its schema's `$id`.
 pub const CLI_SPEC_SCHEMA: &str =
-    "https://agentfirstkit.com/spec/agent-first-data/cli-spec-v2.schema.json";
+    "https://agentfirstkit.com/spec/agent-first-data/cli-spec-v3.schema.json";
 
-/// A closed-world CLI registry, serialized as `cli-spec-v2`.
+/// A closed-world CLI registry, serialized as `cli-spec-v3`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CliSpec {
     /// Always [`CLI_SPEC_SCHEMA`].
@@ -36,26 +36,11 @@ pub struct CliSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_arguments: Vec<ArgSpec>,
     pub lifecycle_output: OutputSpec,
-    /// Exit codes this CLI returns beyond the 0/1/2/4 AFDATA defines, rendered
-    /// into the reference's exit-code table. Without this the published
-    /// reference documents only AFDATA's standard codes, so a tool that also returns,
-    /// say, a partial-success code ships a document that contradicts its own
-    /// binary — on exactly the code a caller needs to branch on.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub exit_codes: Vec<ExitCodeSpec>,
     pub commands: Vec<CommandSpec>,
 }
 
-/// One exit code a CLI defines for itself, beyond AFDATA's 0/1/2/4.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ExitCodeSpec {
-    pub code: u8,
-    /// What the code means to a caller, as one table cell.
-    pub meaning: String,
-}
-
 impl CliSpec {
-    /// Start a `cli-spec-v2` registry.
+    /// Start a `cli-spec-v3` registry.
     pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
         Self {
             version: Some(version.into()),
@@ -79,7 +64,6 @@ impl CliSpec {
                 "json",
                 "split",
             ),
-            exit_codes: Vec::new(),
             commands: Vec::new(),
         }
     }
@@ -103,16 +87,6 @@ impl CliSpec {
 
     pub fn lifecycle_output(mut self, output: OutputSpec) -> Self {
         self.lifecycle_output = output;
-        self
-    }
-
-    /// Declare an exit code this CLI returns beyond AFDATA's 0/1/2/4, so the
-    /// rendered reference documents what the binary actually does.
-    pub fn exit_code(mut self, code: u8, meaning: impl Into<String>) -> Self {
-        self.exit_codes.push(ExitCodeSpec {
-            code,
-            meaning: meaning.into(),
-        });
         self
     }
 
@@ -300,7 +274,7 @@ pub enum ArgSyntax {
 
 /// The type of an argument's value, with whatever constrains it.
 ///
-/// Declarative on purpose: the registry serializes to `cli-spec-v2`, so a type
+/// Declarative on purpose: the registry serializes to `cli-spec-v3`, so a type
 /// has to be something another language can implement from the spec alone.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -642,7 +616,7 @@ impl ArgSpec {
 
     fn long(long: impl Into<String>, value_type: ArgValueType, value_name: Option<String>) -> Self {
         let long = long.into();
-        let argument_id = long.trim_prefix("--").replace('-', "_");
+        let argument_id = long.strip_prefix("--").unwrap_or(&long).replace('-', "_");
         Self {
             argument_id,
             syntax: ArgSyntax::Long { name: long },
@@ -747,6 +721,10 @@ pub struct ArgGroup {
     /// argument between them. Several keys say what each item is for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<String>,
+    /// A member may require a second option to complete its value. Each entry
+    /// maps the member ID to its companion ID. Unrelated options may intervene.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub companions: BTreeMap<String, String>,
 }
 
 impl ArgGroup {
@@ -774,6 +752,19 @@ impl ArgGroup {
     pub fn repeatable(mut self) -> Self {
         self.repeatable = true;
         self
+    }
+
+    /// Require one companion after each occurrence of this member, before
+    /// the next group item. Several members may use the same companion.
+    #[must_use]
+    pub fn paired(mut self, member: impl Into<String>, companion: impl Into<String>) -> Self {
+        self.companions.insert(member.into(), companion.into());
+        self
+    }
+
+    pub(super) fn arguments(&self) -> impl Iterator<Item = &String> {
+        let companions: std::collections::BTreeSet<_> = self.companions.values().collect();
+        self.members.iter().chain(&self.keys).chain(companions)
     }
 
     /// Introduce every item with `argument_id`. Each call adds one key, and an
@@ -857,7 +848,7 @@ impl Combination {
     /// Constrain a group of this combination's arguments. Members and keys are
     /// added to the optional set.
     pub fn group(mut self, group: ArgGroup) -> Self {
-        for id in group.members.iter().chain(&group.keys) {
+        for id in group.arguments() {
             if !self.optional.contains(id) {
                 self.optional.push(id.clone());
             }

@@ -45,7 +45,7 @@ import (
 func run(args []string) int {
     emitter := afdata.NewCliEmitterFromOutputTo(afdata.OutputToSplit, afdata.OutputFormatJSON)
     if len(args) != 1 {
-        return emitter.Finish(afdata.BuildCliError("expected one FILE", "pass the file to count"), 2)
+        return emitter.Finish(afdata.BuildCliError("expected one FILE", "pass the file to count"), 1)
     }
     text, err := os.ReadFile(args[0])
     if err != nil {
@@ -102,7 +102,7 @@ fmt.Println(r.URLsInText("see https://api.example.com/?authorization=abc"))
 - `BuildCliError(message, hint)` returns a CLI usage error with `error.retryable:false`; an empty `hint` omits it.
 - Builders take `trace` as a `map[string]any` and write it only when it has content. `TimestampNow()` and `TimestampEpochMs(ms)` record the time of the event as `trace.timestamp_epoch_ms`.
 - The error builder is `Retryable(bool)` (written only when called), `Hint(string)` (empty leaves it unset), `Field`, `Fields` (a map or struct), `Trace`, and `Build`, which returns the first problem as a `*Violation`.
-- Parse the command line with any parser the language offers. Report a usage error with `BuildCliError` and exit 2, and answer `--version` with `BuildCliVersion`. This library parses no arguments and starts no other program, so it needs no `afdata` command.
+- Parse the command line with any parser the language offers. Report a usage error with `BuildCliError` and exit 1, and answer `--version` with `BuildCliVersion`. This library parses no arguments and starts no other program, so it needs no `afdata` command.
 
 ## Reference
 

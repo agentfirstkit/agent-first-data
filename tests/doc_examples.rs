@@ -18,14 +18,14 @@
 use std::path::Path;
 use std::process::Command;
 
-fn shell(script: &str, dir: &Path) -> std::process::Output {
+fn shell(interpreter: &str, script: &str, dir: &Path) -> std::process::Output {
     let binaries = Path::new(env!("CARGO_BIN_EXE_afdata")).parent().unwrap();
     let path = format!(
         "{}:{}",
         binaries.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    Command::new("/bin/sh")
+    Command::new(interpreter)
         .arg("-c")
         .arg(script)
         .current_dir(dir)
@@ -59,12 +59,12 @@ fn transcript(block: &str, dir: &Path, document: &str) -> usize {
         }
     }
     for (command, expected) in &steps {
-        let output = shell(&format!("exec 2>&1\n{command}"), dir);
+        let output = shell("/bin/sh", &format!("exec 2>&1\n{command}"), dir);
         let printed = String::from_utf8(output.stdout).unwrap();
         // A transcript cannot show whether the last line was terminated.
         assert_eq!(
-            printed.trim_suffix('\n'),
-            expected.trim_suffix('\n'),
+            printed.strip_suffix('\n').unwrap_or(&printed),
+            expected.strip_suffix('\n').unwrap_or(expected),
             "{document}: {command}"
         );
         assert_eq!(
@@ -78,11 +78,10 @@ fn transcript(block: &str, dir: &Path, document: &str) -> usize {
 }
 
 /// Run a document's examples, returning how many commands or scripts ran.
-fn run_examples(document: &str) -> usize {
+fn run_examples(document: &str, dir: &Path) -> usize {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let text = std::fs::read_to_string(root.join(document)).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("README.md"), &text).unwrap();
+    std::fs::write(dir.join("README.md"), &text).unwrap();
     let mut lines = text.lines();
     let mut fixture: Option<String> = None;
     let mut runs = false;
@@ -94,17 +93,17 @@ fn run_examples(document: &str) -> usize {
             if let Some(name) = rest.strip_suffix(" -->") {
                 fixture = Some(name.to_owned());
             } else {
-                std::fs::write(dir.path().join(rest), until(&mut lines, "-->")).unwrap();
+                std::fs::write(dir.join(rest), until(&mut lines, "-->")).unwrap();
                 runs = true;
             }
         } else if let Some(language) = line.strip_prefix("```") {
             let block = until(&mut lines, "```");
             if let Some(name) = fixture.take() {
-                std::fs::write(dir.path().join(name), block).unwrap();
+                std::fs::write(dir.join(name), block).unwrap();
             } else if language == "console" {
-                count += transcript(&block, dir.path(), document);
+                count += transcript(&block, dir, document);
             } else if language == "bash" && runs {
-                let output = shell(&format!("set -eu\n{block}"), dir.path());
+                let output = shell("/bin/bash", &format!("set -eu\n{block}"), dir);
                 assert!(output.status.success(), "{document}: {block}{output:?}");
                 count += 1;
             }
@@ -120,10 +119,20 @@ fn run_examples(document: &str) -> usize {
 
 #[test]
 fn guide_examples_print_what_they_show() {
-    assert!(run_examples("docs/document-cli.md") >= 15);
+    let dir = tempfile::tempdir().unwrap();
+    assert!(run_examples("docs/document-cli.md", dir.path()) >= 15);
 }
 
 #[test]
 fn readme_document_examples_run() {
-    assert_eq!(run_examples("README.md"), 2);
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(run_examples("README.md", dir.path()), 4);
+    let release = std::fs::read_to_string(dir.path().join("release.yaml")).unwrap();
+    assert!(
+        release.starts_with("# Rollout config — comments and key order survive\n"),
+        "expected YAML comment to survive: {release}"
+    );
+    assert!(release.contains("api_key_secret: \"sk-live-9f2a\"\n"));
+    assert!(release.contains("state: \"live\"\n"));
+    assert!(release.contains("max_latency_ms: 120\n"));
 }

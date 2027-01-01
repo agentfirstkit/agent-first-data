@@ -1,6 +1,9 @@
 //! `afdata file`: act on files themselves. Every operand is a path, and every
 //! constraint on it is an option.
 
+pub(super) mod hash;
+pub(super) mod list;
+
 use crate::arguments::optional_string;
 use crate::command::Command;
 use crate::output::{build_error_event, write_raw};
@@ -20,13 +23,12 @@ const CONTAINMENT: [&str; 2] = ["under", "under_tmp"];
 
 fn with_containment(command: CommandSpec) -> CommandSpec {
     command
-        .arg(ArgSpec::option("--under", "ROOT").nonempty().about(
-            "Require every location this changes to be strictly inside ROOT, such as . for the \
-             current directory",
-        ))
-        .arg(ArgSpec::flag("--under-tmp").about(
-            "Require every location this changes to be strictly inside the system temporary area",
-        ))
+        .arg(
+            ArgSpec::option("--under", "ROOT")
+                .nonempty()
+                .about("Constrain changes to ROOT. Both bounds apply if given"),
+        )
+        .arg(ArgSpec::flag("--under-tmp").about("All changes strictly inside system temp"))
 }
 
 /// `file guard`, `remove` and `trash`: one path, which need not exist.
@@ -36,7 +38,7 @@ fn one_path(name: &str, about: &str, output: &OutputSpec) -> CommandSpec {
         CommandSpec::new(["file", name]).about(about).arg(
             ArgSpec::positional("path", 0, "PATH")
                 .nonempty()
-                .about("The entry itself, never followed"),
+                .about("Entry itself, without following links"),
         ),
     )
     .combination(
@@ -67,21 +69,29 @@ fn two_paths(
                     .about(source),
             )
             .arg(
-                ArgSpec::positional("target", 1, "DST").nonempty().about(
-                    "The final path, never a directory to put SRC into; its parent must exist",
-                ),
+                ArgSpec::positional("target", 1, "DST")
+                    .nonempty()
+                    .about("Final path. Parent must exist"),
             )
             .arg(
-                ArgSpec::flag("--replace")
-                    .about("Allow replacing a regular file, which passes its permissions on"),
+                ArgSpec::flag("--replace").about("Replace a regular file and keep its permissions"),
             ),
     )
     .combination(
         Combination::new(format!("file-{name}"))
             .action(action)
+            .about("Place one source at exactly DST")
             .required(["source", "target"])
             .optional(CONTAINMENT)
-            .optional(["replace"])
+            .optional(
+                if name == "copy" {
+                    &["replace", "verify_content", "preserve"][..]
+                } else {
+                    &["replace"][..]
+                }
+                .iter()
+                .copied(),
+            )
             .output(output.clone()),
     )
 }
@@ -89,25 +99,29 @@ fn two_paths(
 pub(super) fn commands(raw: &OutputSpec, protocol: &OutputSpec) -> Vec<CommandSpec> {
     vec![
         CommandSpec::new(["file"])
-            .about("Copy, rename, remove, trash, or guard files themselves")
+            .about("Copy, rename, remove or trash. See file list and file guard")
             .reference_note(
                 "Every location a command changes is refused when it is empty, has a `..` \
                  segment, or is the filesystem root, the home or current directory, or an \
                  ancestor of one of those. `--under` and `--under-tmp` add to that, and both \
                  hold when both are given.",
             ),
-        two_paths(
-            "copy",
-            "Copy a file or directory to exactly DST, which must not exist",
-            "The copy appears complete or not at all, with SRC's permissions but not its times, \
-             ownership, or access lists. Links inside a directory are copied as links. SRC is \
-             only read, so no containment applies to it.",
-            "File or directory to copy",
-            protocol,
-        ),
+        list::spec(raw),
+        hash::spec(raw),
+            two_paths(
+                "copy",
+                "Copy to exact DST [refuse existing].",
+                "New files take source permissions. Repeat --preserve for access and modification times, \
+             owner and group, or native access ACL (Windows DACL). A requested metadata failure stops publication. \
+             --replace keeps destination permissions and excludes owner and ACL transfer. Tree copies preserve \
+             metadata on regular files and directories. Links are copied as links without following them.",
+                "File or directory to copy",
+                protocol,
+            ).arg(crate::batch::preserve_arg()).arg(ArgSpec::flag("--verify-content").about("Compare staged bytes before installation")),
+        crate::batch::stage_spec(with_containment(CommandSpec::new(["file","stage"]).about("Preflight and copy a set of regular files into an existing directory")),protocol),
         two_paths(
             "rename",
-            "Rename a file or directory to exactly DST, which must not exist",
+            "Rename on one volume [refuse existing DST]",
             "It happens in one step or not at all, within one volume. For another volume, write \
              `afdata file copy SRC DST && afdata file remove SRC`.",
             "File or directory to rename",
@@ -115,27 +129,22 @@ pub(super) fn commands(raw: &OutputSpec, protocol: &OutputSpec) -> Vec<CommandSp
         ),
         one_path(
             "remove",
-            "Remove a file, a directory with its contents, or a link itself; succeeds when \
-             nothing is there",
+            "Delete a file, tree or link. Missing is OK",
             protocol,
         ),
-        one_path(
-            "trash",
-            "Move an entry to the system trash, or fail without deleting it; succeeds when \
-             nothing is there",
-            protocol,
-        ),
+        one_path("trash", "Use system trash only. Missing is OK", protocol),
         one_path(
             "guard",
-            "Check a path that another command will change, and print it absolute with no \
-             trailing newline",
+            "Check the absolute target path. --raw omits the final newline",
             raw,
         ),
     ]
 }
 
-pub(super) fn handlers() -> [(&'static str, CliHandler<Command>); 5] {
+pub(super) fn handlers() -> [(&'static str, CliHandler<Command>); 7] {
     [
+        ("file_list", list::bind),
+        ("file_hash", hash::bind),
         ("file_copy", bind),
         ("file_rename", bind),
         ("file_remove", bind),
@@ -145,6 +154,7 @@ pub(super) fn handlers() -> [(&'static str, CliHandler<Command>); 5] {
 }
 
 pub(crate) struct FileCommand {
+    raw: bool,
     verb: Verb,
     under: Option<String>,
     under_tmp: bool,
@@ -161,6 +171,7 @@ enum Verb {
 struct Placement {
     source: String,
     target: String,
+    options: file::CopyOptions,
     existing_target: ExistingTarget,
 }
 
@@ -174,16 +185,47 @@ fn bind(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
         _ => Verb::Guard(path()?),
     };
     Ok(Command::File(FileCommand {
+        raw: invocation.declares("raw"),
         verb,
         under: optional_string(invocation, "under")?,
         under_tmp: invocation.flag("under_tmp")?,
     }))
 }
 
+pub(crate) fn copy_options(a: &ResolvedInvocation) -> Result<file::CopyOptions, CliStop> {
+    let mut options = file::CopyOptions::default();
+    if a.declares("preserve") {
+        for key in a.texts("preserve")? {
+            match key {
+                "times" => options.preserve_times = true,
+                "owner" => options.preserve_owner = true,
+                "acl" => options.preserve_acl = true,
+                _ => {
+                    return Err(CliStop::invalid_argument(
+                        "Unknown file metadata",
+                        "Use times, owner or acl",
+                    ));
+                }
+            }
+        }
+        if (options.preserve_owner || options.preserve_acl)
+            && a.declares("replace")
+            && a.flag("replace")?
+        {
+            return Err(CliStop::invalid_argument(
+                "Replacement keeps destination permissions",
+                "Use a new destination without --replace for --preserve owner or acl",
+            ));
+        }
+    }
+    options.verify_content = a.declares("verify_content") && a.flag("verify_content")?;
+    Ok(options)
+}
+
 fn placement(invocation: &ResolvedInvocation) -> Result<Placement, CliStop> {
     let target = invocation.text("target")?;
     // Elsewhere this spelling means "put it inside", which is not on offer.
-    let bare = target.trim_suffix('.');
+    let bare = target.strip_suffix('.').unwrap_or(target);
     if target.ends_with(std::path::is_separator)
         || (bare.len() > 1 && bare.ends_with(std::path::is_separator))
     {
@@ -193,6 +235,7 @@ fn placement(invocation: &ResolvedInvocation) -> Result<Placement, CliStop> {
         ));
     }
     Ok(Placement {
+        options: copy_options(invocation)?,
         source: invocation.text("source")?.to_owned(),
         target: target.to_owned(),
         existing_target: if invocation.flag("replace")? {
@@ -227,6 +270,10 @@ impl FileCommand {
                 // the name of another file.
                 Ok(checked) if ends_with_newline(&checked) => Err(Failure::TrailingNewline),
                 Ok(checked) => {
+                    if !self.raw {
+                        return emitter
+                            .finish_result(serde_json::json!({"path":checked.as_path()}));
+                    }
                     return write_raw(emitter, checked.as_path().as_os_str().as_encoded_bytes());
                 }
                 Err(failure) => Err(failure),
@@ -235,7 +282,7 @@ impl FileCommand {
                 let source = Path::new(&place.source);
                 Ok(placed(
                     "file_copied",
-                    &file::copy(source, &target, place.existing_target)?,
+                    &place.options.copy(source, &target, place.existing_target)?,
                 ))
             }),
             Verb::Rename(place) => self.check("source", &place.source).and_then(|source| {
@@ -330,7 +377,7 @@ impl Failure {
     }
 }
 
-const REMOVE_FIRST: &str = "remove DST first with `afdata file remove`";
+const CHECK_TARGET: &str = "Inspect DST and choose an unused destination";
 
 /// The option or command of this program that answers a failure.
 fn hint(error: &FileError, places_directory: bool) -> Option<&'static str> {
@@ -343,22 +390,19 @@ fn hint(error: &FileError, places_directory: bool) -> Option<&'static str> {
             reason: Unsupported::Directory,
             ..
         } => {
-            "DST is the final path: write DIRECTORY/NAME to place SRC inside it, or remove it \
-             first with `afdata file remove`"
+            "DST is the final path: write DIRECTORY/NAME to place SRC inside it, choosing an unused name"
         }
         FileError::TargetExists {
             kind: EntryKind::File,
             ..
-        } if !places_directory => "pass --replace to replace it",
-        FileError::TargetExists { .. } => REMOVE_FIRST,
+        } if !places_directory => "Inspect DST and choose an unused destination",
+        FileError::TargetExists { .. } => CHECK_TARGET,
         FileError::Unsupported { reason, .. } => match reason {
             Unsupported::CrossVolume => {
                 "write `afdata file copy SRC DST && afdata file remove SRC`"
             }
-            Unsupported::NoExclusiveRename => {
-                "for a single file, pass --replace to allow replacing one that appears meanwhile"
-            }
-            Unsupported::ReplaceWithDirectory => REMOVE_FIRST,
+            Unsupported::NoExclusiveRename => "Choose a volume with exclusive rename support",
+            Unsupported::ReplaceWithDirectory => CHECK_TARGET,
             _ => return None,
         },
         FileError::TrashUnavailable { .. } => {

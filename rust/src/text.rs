@@ -124,6 +124,11 @@ impl TextFile {
         self.content
     }
 
+    /// Stage transformed UTF-8. Only `save` touches the original file.
+    pub fn set_content(&mut self, content: String) {
+        self.content = content;
+    }
+
     /// Find every occurrence of `text`.
     pub fn find(&self, text: &str) -> Result<Matches, TextError> {
         find(&self.content, text)

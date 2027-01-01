@@ -41,7 +41,7 @@ mod trash;
 pub use crate::atomic_file::{AtomicWrite, ExistingTarget, write_atomic};
 pub use crate::open_file::{SymlinkPolicy, read_capped_file};
 #[cfg(feature = "file")]
-pub use copy::copy;
+pub use copy::{CopyOptions, copy, copy_verified};
 pub(crate) use error::INPUT_NOT_UTF8;
 pub use error::{EntryKind, FileError, Unsupported};
 #[cfg(feature = "cli")]

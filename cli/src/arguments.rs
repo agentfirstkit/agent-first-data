@@ -17,3 +17,19 @@ pub(super) fn repeated_strings(
         .map(str::to_owned)
         .collect())
 }
+
+#[cfg(feature = "file")]
+pub(crate) fn expected(
+    args: &ResolvedInvocation,
+    id: &str,
+) -> Result<Option<agent_first_data::document::Value>, CliStop> {
+    args.optional_json_text(id)?
+        .map(|text| {
+            agent_first_data::document::value_from_type(
+                agent_first_data::document::ValueType::Json,
+                Some(text),
+            )
+            .map_err(|_| CliStop::invalid_argument("Invalid JSON", "Supply one JSON value"))
+        })
+        .transpose()
+}

@@ -66,7 +66,7 @@ The general-purpose features below are on by default; `--no-default-features`
 opts out. Tracing integration is behind `tracing`:
 `tracing::AfdataLayer` is composable and accepts an injected writer,
 while `try_init` is the global-subscriber convenience entry point. The whole
-CLI surface — `CliSpec`, help-v3, emitters, and the AFDATA adapter — is behind
+CLI surface — `CliSpec`, help-v4, emitters, and the AFDATA adapter — is behind
 `cli`; offline JSON Schema validation is behind `schema-validate`, and with both
 the shared `validate` command exists too; skill administration is behind
 `skill-admin`; stdout/stderr file
@@ -91,11 +91,16 @@ rendering events, and redaction. Each further capability is a module, and its
 items have that one path: `cli`, `lint`, `slug`, `schema`, `document`, `secret`,
 `skill`, `stream_redirect` and `tracing`.
 
+All CLIs using this registry share help-v4. When upgrading from v3,
+combine one `shapes[].usage` with `options` and the two `defaults` maps.
+An optional numeric argument may appear only in defaults and notes.
+The registry and parser accept the same argv as before.
+
 For a closed-world CLI, `cli::CliMain` is the whole lifecycle from `main`: it binds
 one handler per action, resolves argv, runs an optional `check`, installs
 `--stdout-file`/`--stderr-file`, answers help, version and docs, and settles
 write failures (a closed reader of the output is exit 0, any other failed write
-exit 4 with `output_write_failed`). A handler is the pure step from a `ResolvedInvocation`
+exit 1 with `output_write_failed`). A handler is the pure step from a `ResolvedInvocation`
 to the program's own command value, `fn(&ResolvedInvocation) -> Result<C,
 CliStop>`; it runs before any sink opens, so a refusal never leaves a redirect
 file behind. The command then runs with an emitter built from the resolved
@@ -113,7 +118,7 @@ the wrong type, or as an integer type the declared `range` does not fit is an
 `InvocationReadError` — a defect in the program, reported as
 `cli_invocation_invalid` at exit 1. Put every fixed bound in the argument's
 type, `ArgSpec::integer_in(1..=64)` or `number_in(0.0..=1.0)`, so the caller
-gets a usage error at exit 2 instead. A range beyond ±(2^53−1) makes the value a
+gets a usage error at exit 1 instead. A range beyond ±(2^53−1) makes the value a
 decimal string in help, defaults and `cli resolve`; the accessor still returns
 an integer.
 
@@ -125,7 +130,7 @@ channel (`--x`, `--x-env`, `--x-file`, `--x-fd`, `--x-prompt`), and
 `ValueSource::read(id)` for an ordinary value or `read_secret()` for a credential
 when it is needed. `read` holds the text to the suffix of that name, so
 `--wait-ms-env` refuses what `--wait-ms` would: `SourceError::Unfit`, a usage
-error at exit 2. `read_secret` returns a `SecretString` (below). Files must be
+error at exit 1. `read_secret` returns a `SecretString` (below). Files must be
 regular files. Ordinary reads are capped at 16 MiB and keep trailing
 whitespace; `read_secret()` and terminal prompts are capped at 1 MiB. Contents
 that are no operand's value, such as a document to parse, come as bytes from
@@ -178,6 +183,7 @@ wipe a string: the runtime may copy it and decides when its memory is reused.
 - YAML and Plain keep original keys and values and sort by UTF-16 code unit order. Plain is one line of `path=value` pairs whose values are compact JSON, so strings are always quoted.
 - Logging records use `kind:"log"` with a nested `log` payload and a separate `level` field, so error-level logs are not terminal protocol errors.
 - `timestamp_now()` on any event builder records the current time as `trace.timestamp_epoch_ms`, and `timestamp_epoch_ms(ms)` a given one; the payload is untouched.
+- `file::copy_verified(source, target, existing_target)` compares a staged regular file to its source before installation. The destination remains untouched on a mismatch.
 - `file::AtomicWrite::new(bytes).unix_mode(0o600).existing_target(ExistingTarget::Refuse).write(path)` is `write_atomic` with explicit permission bits (Unix) and a refuse-existing option.
 - Use `AfdataLayer::new(...).with_writer(...)` when composing tracing or
   retaining a `StructuredLogHandle`; use `try_init` when a global subscriber is
@@ -187,7 +193,7 @@ wipe a string: the runtime may copy it and decides when its memory is reused.
 - Build new CLIs from one `CliSpec`. Register each command-local argument and
   every legal `Combination`, call `build()`, bind exact `action_id` handlers,
   and resolve to `BoundOutcome<R>`. Parsing, typed values, output planning, and
-  help-v3 come from the registry; the application retains its command lifetime,
+  help-v4 come from the registry; the application retains its command lifetime,
   redaction options, emission strategy, and exit policy.
 - The bound run branch owns its handler. `BoundCliSpec::call_every_combination()`
   checks handler argument ids with synthetic invocations and runs every handler.
@@ -211,7 +217,7 @@ wipe a string: the runtime may copy it and decides when its memory is reused.
   whole dependency graph, including builds with default features disabled:
   convert at another serializer's typed boundary, or it may render
   `serde_json`'s private number marker.
-- `stream-redirect` provides Unix fd-level redirection where supported. It is stream destination control, not a second AFDATA protocol stream, and it does not implement rotation.
+- `stream-redirect` redirects Unix file descriptors or Windows process standard handles. Keep the guard alive until output is complete. Handles already cached by other Windows runtimes are unaffected.
 
 
 ## Document API
@@ -226,7 +232,7 @@ or an integer spelled in decimal. Echo one value
 with `Document::locate(path)` (or `document::locate`), which returns it with its
 structural route: `Redactor::value_at(&located.steps, &value)` renders it as the
 whole redacted document shows it, and `Redactor::is_secret_path(&located.steps)`
-gates a raw read. `document::children` lists the elements of a container.
+gates a read --raw. `document::children` lists the elements of a container.
 
 `DocumentFile::open(path, OpenOptions::new())` opens once, checks regular-file
 metadata on that handle, and limits the actual read to one byte beyond the cap,

@@ -181,6 +181,7 @@ export function parseOutputTo(value: string): OutputTo {
  * all writing; a failed diagnostic write ends only the diagnostics.
  */
 export class CliEmitter {
+  private errorEmitted = false;
   private terminalEmitted = false;
   private redactor: Redactor = {};
   private outputFailure?: { error: unknown };
@@ -339,7 +340,10 @@ export class CliEmitter {
     this.ensureOpen(terminal);
     // A terminal event that failed to write still ends the command: the
     // caller's outcome is now an output failure, not a second attempt.
-    if (terminal) this.terminalEmitted = true;
+    if (terminal) {
+      this.errorEmitted = kind === "error";
+      this.terminalEmitted = true;
+    }
     const aboutRun = kind !== "data" && kind !== "result";
     this.write(`${render(jsonValue, this.format, this.redactor)}\n`, aboutRun);
   }
@@ -365,7 +369,7 @@ export class CliEmitter {
    *
    * No failed write: `intended`. A closed reader (`EPIPE`, `tool | head`): `0`,
    * silently. A closed reader of the diagnostics counts as no failed write: it
-   * says nothing about the output or the outcome. Any other failed write: `4`,
+   * says nothing about the output or the outcome. Any other failed write: `1`,
    * after reporting `output_write_failed`
    * once as an `error` event, on the diagnostic writer of a split emitter, or on
    * the process's stderr when `fromOutputTo` merged onto stdout. A merged
@@ -375,13 +379,13 @@ export class CliEmitter {
    */
   exitCode(intended: number): number {
     const failure = this.outputFailure ?? this.diagnosticFailure;
-    if (!failure) return intended;
+    if (!failure) return intended === 0 && !this.errorEmitted ? 0 : 1;
     if (CliEmitter.isBrokenPipe(failure.error)) return 0;
     if (!this.failureReported) {
       this.failureReported = true;
       this.reportOutputWriteFailed();
     }
-    return 4;
+    return 1;
   }
 
   private static isBrokenPipe(err: unknown): boolean {
@@ -439,7 +443,7 @@ export function buildCliVersion(
 /**
  * Build a standard CLI parse error value. This function cannot fail.
  * Use when flag parsing fails or a flag value is invalid.
- * Print with render and exit with code 2.
+ * Print with render and exit with code 1.
  *
  * Always returns a valid `kind:"error"` event with code `"cli_error"` and
  * `retryable: false`. An empty `message` is replaced with a generic placeholder
@@ -448,7 +452,7 @@ export function buildCliVersion(
  * @example
  * const err = buildCliError("--output: invalid value 'xml'");
  * console.log(render(err, "json"));
- * process.exit(2);
+ * process.exit(1);
  */
 export function buildCliError(message: string, hint?: string): Event {
   const msg = message && message !== "" ? message : "unspecified error";

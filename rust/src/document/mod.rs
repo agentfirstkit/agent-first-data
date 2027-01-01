@@ -1,12 +1,12 @@
 //! Format-independent document values: JSON Pointer locate/set/append/unset,
 //! type-directed CLI-string coercion, declared array identities, and typed serde
-//! adapters, backed by pluggable JSON/TOML/YAML/dotenv/INI format readers
+//! adapters, backed by pluggable JSON/CSV/TSV/TOML/YAML/dotenv/INI format readers
 //! and writers, plus a read-only CommonMark block reader.
 //!
 //! # Features
 //!
-//! JSON support is always compiled in — `agent_first_data` already depends on
-//! `serde_json` as a core dependency.
+//! JSON, JSON Lines, CSV and TSV are always available. Both table formats
+//! use the `csv` crate to read and write string records.
 //!
 //! - **toml**: Enable TOML format support (format-preserving with toml_edit)
 //! - **yaml**: Enable YAML format support with CST-backed source-preserving mutation
@@ -49,6 +49,6 @@ pub use traverse::{
 pub use typed::{from_value, to_value};
 pub use value::Value;
 
-pub use format::Format;
 #[cfg(feature = "skill")]
 pub(crate) use format::yaml_frontmatter;
+pub use format::{Format, TableFormat};

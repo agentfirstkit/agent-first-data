@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The contract a help payload names in `$schema`: the definition of the
 /// payload within the schema of the whole help event.
 pub const CLI_HELP_SCHEMA: &str =
-    "https://agentfirstkit.com/spec/agent-first-data/cli-help-v3.schema.json#/$defs/help";
+    "https://agentfirstkit.com/spec/agent-first-data/cli-help-v4.schema.json#/$defs/help";
 
-/// Agent-first help-v3 payload.
+/// Agent-first help-v4 payload.
 ///
 /// `defaults` carries [`CliValue`], which admits finite `f64`, so this model is
 /// `PartialEq` but not `Eq`.
@@ -19,14 +19,12 @@ pub struct CliHelp {
     pub command_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
-    /// Every legal shape of this command, each complete.
-    ///
-    /// Help is answered in one round trip rather than two. A second level would
-    /// only pay off by omitting something, and what it omitted — the optional
-    /// arguments — would be undiscoverable to a caller that stopped at the
-    /// first level.
+    /// One usage per legal shape. Combine one with `options` and `defaults`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shapes: Vec<CliShape>,
+    /// Optional switches and whole optional groups shared by every shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subcommands: Vec<String>,
     /// Argument meanings. Arguments belong to the command, not to one shape,
@@ -73,6 +71,9 @@ impl ResolvedHelp {
             output.push_str(about);
             output.push_str("\n\n");
         }
+        // An argument has one numeric default in the registry. The shapes
+        // determine where it applies. Name that scope once alongside its note.
+        let mut scoped = BTreeMap::<&str, (&CliValue, Vec<&str>)>::new();
         for shape in &self.model.shapes {
             if self.model.shapes.len() > 1 {
                 let about = shape.about.as_deref().unwrap_or_default();
@@ -80,35 +81,51 @@ impl ResolvedHelp {
             }
             output.push_str(&shape.usage);
             output.push('\n');
-            if !shape.defaults.is_empty() {
-                output.push_str(&format!(
-                    "  defaults: {}\n",
-                    describe_defaults(&shape.defaults)
-                ));
+            let mut local = BTreeMap::new();
+            for (name, value) in &shape.defaults {
+                if name.starts_with("--")
+                    && matches!(value, CliValue::Integer(_) | CliValue::Number(_))
+                {
+                    let (_, shapes) = scoped.entry(name).or_insert_with(|| (value, Vec::new()));
+                    shapes.push(&shape.id);
+                } else {
+                    local.insert(name.clone(), value.clone());
+                }
+            }
+            if !local.is_empty() {
+                output.push_str(&format!("  defaults: {}\n", describe_defaults(&local)));
             }
         }
-        // The same facts the structured form carries. Without these the plain
-        // rendering was strictly weaker than the JSON it claims to be a human
-        // catalog of — no argument meanings, no defaults — so a reader who
-        // asked for the readable form got told less.
-        if !self.model.notes.is_empty() {
+        if !self.model.options.is_empty() {
+            output.push_str("\nOptions for every usage:\n");
+            output.push_str(&self.model.options.join(" "));
             output.push('\n');
-            let width = self
-                .model
-                .notes
-                .keys()
-                .map(String::len)
-                .max()
-                .unwrap_or_default();
-            for (name, note) in &self.model.notes {
-                output.push_str(&format!("  {name:<width$}  {note}\n"));
+        }
+        let mut defaults = self.model.defaults.clone();
+        let mut notes = self.model.notes.clone();
+        for (name, (value, shapes)) in scoped {
+            defaults.insert(name.to_owned(), value.clone());
+            let note = notes.entry(name.to_owned()).or_default();
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str(&format!("(default in {})", shapes.join(", ")));
+        }
+        if !notes.is_empty() {
+            output.push('\n');
+            for (name, note) in &notes {
+                if let Some(value) = defaults.remove(name) {
+                    output.push_str(&format!("[{name}={}]", display_help_default(&value)));
+                } else {
+                    output.push_str(name);
+                }
+                output.push_str("  ");
+                output.push_str(note);
+                output.push('\n');
             }
         }
-        if !self.model.defaults.is_empty() {
-            output.push_str(&format!(
-                "\ndefaults: {}\n",
-                describe_defaults(&self.model.defaults)
-            ));
+        if !defaults.is_empty() {
+            output.push_str(&format!("\ndefaults: {}\n", describe_defaults(&defaults)));
         }
         for (index, subcommand) in self.model.subcommands.iter().enumerate() {
             output.push_str(if index == 0 {
@@ -175,31 +192,74 @@ impl ResolvedDocs {
     }
 }
 
+/// Retain the boundaries of groups and quoted literals. Never parse a
+/// rendered usage line to decide which options can be moved.
+#[derive(Default)]
+pub(super) struct Usage {
+    parts: Vec<(String, bool)>,
+}
+
+impl Usage {
+    fn option(&mut self, syntax: String) {
+        self.parts.push((syntax, true));
+    }
+
+    pub(super) fn shared(usages: &[Self]) -> Vec<String> {
+        let [first, rest @ ..] = usages else {
+            return Vec::new();
+        };
+        if rest.is_empty() {
+            return Vec::new();
+        }
+        first
+            .parts
+            .iter()
+            .filter(|part| part.1 && rest.iter().all(|usage| usage.parts.contains(part)))
+            .map(|part| part.0.clone())
+            .collect()
+    }
+
+    pub(super) fn render(self, options: &[String]) -> String {
+        self.parts
+            .into_iter()
+            .filter(|(text, movable)| !movable || !options.contains(text))
+            .map(|(text, _)| text)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 pub(super) fn combination_usage(
     command: &CommandSpec,
     combination: &Combination,
     command_path: &str,
     hidden_defaults: Option<&BTreeSet<String>>,
-    include_output_usage: bool,
-) -> (String, BTreeMap<String, String>, BTreeMap<String, CliValue>) {
-    let mut parts = vec![command_path.to_string()];
-    let mut notes = BTreeMap::new();
+    for_cli_help: bool,
+    notes: &mut BTreeMap<String, String>,
+) -> (Usage, BTreeMap<String, CliValue>) {
+    let mut usage = Usage::default();
+    usage.parts.push((command_path.to_string(), false));
     let mut defaults = BTreeMap::new();
     let mut rendered_groups = BTreeSet::new();
     for argument in &command.arguments {
         let id = argument.argument_id.as_str();
-        if let Some((index, group)) = combination.groups.iter().enumerate().find(|(_, group)| {
-            group
-                .members
-                .iter()
-                .chain(&group.keys)
-                .any(|grouped| grouped == id)
-        }) {
+        if let Some((index, group)) = combination
+            .groups
+            .iter()
+            .enumerate()
+            .find(|(_, group)| group.arguments().any(|grouped| grouped == id))
+        {
             if let Some(about) = argument.about.clone() {
                 notes.insert(argument_key(argument), about);
             }
             if rendered_groups.insert(index) {
-                parts.push(render_group(command, group));
+                let movable = !group.required
+                    && command.arguments.iter().all(|arg| {
+                        matches!(arg.syntax, ArgSyntax::Long { .. })
+                            || !(group.members.contains(&arg.argument_id)
+                                || group.keys.contains(&arg.argument_id))
+                    });
+                usage.parts.push((render_group(command, group), movable));
             }
             continue;
         }
@@ -222,8 +282,26 @@ pub(super) fn combination_usage(
         });
         let omittable = optional || default_satisfies_fixed;
         let visible = !argument.sensitive && !hidden_defaults.is_some_and(|ids| ids.contains(id));
-        let token = render_argument(argument, fixed, omittable, visible);
-        parts.push(token);
+        // A numeric default already names the option and shows its operand.
+        // The command or shape defaults map states its exact scope. Keep
+        // positional, fixed, grouped, sourced and redacted syntax intact.
+        let movable =
+            optional && fixed.is_none() && matches!(argument.syntax, ArgSyntax::Long { .. });
+        let stated_by_default = for_cli_help
+            && movable
+            && visible
+            && !argument.repeatable
+            && !argument.value_type.is_wide_integer()
+            && matches!(
+                argument.default,
+                Some(CliValue::Integer(_) | CliValue::Number(_))
+            );
+        if !stated_by_default {
+            usage.parts.push((
+                render_argument(argument, fixed, omittable, visible),
+                movable,
+            ));
+        }
         let key = argument_key(argument);
         if let Some(about) = argument.about.clone() {
             notes.insert(key.clone(), about);
@@ -238,46 +316,56 @@ pub(super) fn combination_usage(
             defaults.insert(key, argument.value_type.written(default.clone()));
         }
     }
-    match &combination.output {
-        OutputSpec::Raw { file_sinks } => {
-            if include_output_usage {
-                render_file_sinks(&mut parts, file_sinks);
-            }
+    if let OutputSpec::Protocol {
+        formats,
+        destinations,
+        default_format,
+        default_destination,
+        file_sinks,
+        ..
+    } = &combination.output
+    {
+        if for_cli_help {
+            usage.option(format!("[--output <{}>]", formats.join("|")));
+            usage.option(format!("[--output-to <{}>]", destinations.join("|")));
         }
-        OutputSpec::Protocol {
-            formats,
-            destinations,
-            default_format,
-            default_destination,
-            file_sinks,
-            ..
-        } => {
-            if include_output_usage {
-                parts.push(format!("[--output <{}>]", formats.join("|")));
-                parts.push(format!("[--output-to <{}>]", destinations.join("|")));
-                render_file_sinks(&mut parts, file_sinks);
-            }
-            if file_sinks.iter().any(|sink| sink == "stdout")
-                && let Some(destination) = destinations
-                    .iter()
-                    .find(|destination| !stdout_file_allowed(destination))
+        if file_sinks.iter().any(|sink| sink == "stdout")
+            && let Some(destination) = destinations
+                .iter()
+                .find(|destination| !stdout_file_allowed(destination))
+        {
+            notes.insert(
+                "--stdout-file".into(),
+                format!("Append stdout. Incompatible with --output-to {destination}."),
+            );
+        }
+        defaults.insert(
+            "--output".to_string(),
+            CliValue::String(default_format.clone()),
+        );
+        defaults.insert(
+            "--output-to".to_string(),
+            CliValue::String(default_destination.clone()),
+        );
+    }
+    if for_cli_help {
+        for sink in ["stdout", "stderr"] {
+            if combination
+                .output
+                .file_sinks_ref()
+                .iter()
+                .any(|name| name == sink)
             {
-                notes.insert(
-                    "--stdout-file".into(),
-                    format!("Cannot be combined with --output-to {destination}."),
-                );
+                usage.option(format!("[--{sink}-file <APPEND_PATH>]"));
             }
-            defaults.insert(
-                "--output".to_string(),
-                CliValue::String(default_format.clone()),
-            );
-            defaults.insert(
-                "--output-to".to_string(),
-                CliValue::String(default_destination.clone()),
-            );
         }
     }
-    (parts.join(" "), notes, defaults)
+    // Keep operands and required groups together. Moving only independent
+    // named options preserves the relative order of positional arguments.
+    if for_cli_help {
+        usage.parts.sort_by_key(|(_, movable)| *movable);
+    }
+    (usage, defaults)
 }
 
 fn describe_defaults(defaults: &BTreeMap<String, CliValue>) -> String {
@@ -307,7 +395,7 @@ pub(crate) fn display_help_default(value: &CliValue) -> String {
 fn display_help_string(value: &str) -> String {
     if value.is_empty()
         || value.contains(|ch: char| {
-            ch.is_whitespace() || ch.is_control() || matches!(ch, ',' | '"' | '\\')
+            ch.is_whitespace() || ch.is_control() || matches!(ch, ',' | '"' | '\\' | '[' | ']')
         })
     {
         format!("{value:?}")
@@ -398,8 +486,14 @@ fn render_group(command: &CommandSpec, group: &ArgGroup) -> String {
     };
     let alternatives = |ids: &[String]| {
         ids.iter()
-            .filter_map(|id| find(id))
-            .map(single)
+            .filter_map(|id| {
+                let mut syntax = single(find(id)?);
+                if let Some(extra) = group.companions.get(id).and_then(|id| find(id)) {
+                    syntax.push(' ');
+                    syntax.push_str(&single(extra));
+                }
+                Some(syntax)
+            })
             .collect::<Vec<_>>()
             .join("|")
     };
@@ -435,14 +529,5 @@ fn display_usage_choice(value: &str) -> String {
         format!("{value:?}")
     } else {
         display_help_string(value)
-    }
-}
-
-fn render_file_sinks(parts: &mut Vec<String>, file_sinks: &[String]) {
-    if file_sinks.iter().any(|sink| sink == "stdout") {
-        parts.push("[--stdout-file <PATH>]".to_string());
-    }
-    if file_sinks.iter().any(|sink| sink == "stderr") {
-        parts.push("[--stderr-file <PATH>]".to_string());
     }
 }

@@ -20,6 +20,7 @@
 //! parsed by [`load_binary`], and carries no source text because the format is
 //! read-only.
 
+use crate::document::source::SourceTypes;
 use std::collections::BTreeMap;
 
 use crate::document::{DocumentError, DocumentResult, ParseError, Value};
@@ -33,7 +34,7 @@ const BINARY_MAGIC: &[u8] = b"bplist";
 /// the opening bytes are looked at; this is a hint for a parse that already
 /// failed on another format, not format sniffing.
 pub(crate) fn looks_like_xml(bytes: &[u8]) -> bool {
-    let bytes = bytes.trim_prefix(b"\xEF\xBB\xBF");
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let start = bytes
         .iter()
         .position(|byte| !byte.is_ascii_whitespace())
@@ -57,15 +58,20 @@ pub(crate) fn wrong_format(format: &'static str) -> DocumentError {
 }
 
 /// Parse a binary property list into a [`Value`].
-pub(crate) fn load_binary(bytes: &[u8]) -> DocumentResult<Value> {
+pub(crate) fn load_binary(bytes: &[u8], types: &mut SourceTypes) -> DocumentResult<Value> {
     let parsed = ::plist::Value::from_reader(std::io::Cursor::new(bytes))
         .map_err(|_| ParseError::stated("plist", "it is not a well-formed binary property list"))?;
-    convert(bounded(parsed)?)
+    convert(bounded(parsed)?, types)
 }
 
 /// Parse an XML property list into a [`Value`].
-pub fn load(content: &str) -> DocumentResult<Value> {
-    xml::load(content).map_err(Into::into)
+#[cfg(test)]
+fn load(content: &str) -> DocumentResult<Value> {
+    decode(content, &mut SourceTypes::default())
+}
+
+pub(super) fn decode(content: &str, types: &mut SourceTypes) -> DocumentResult<Value> {
+    xml::load(content, types).map_err(Into::into)
 }
 
 /// The deepest nesting read, the same as the JSON reader's.
@@ -113,22 +119,32 @@ fn too_deep_error() -> ParseError {
     ParseError::stated("plist", format!("it nests deeper than {MAX_DEPTH} levels"))
 }
 
-fn convert(value: ::plist::Value) -> DocumentResult<Value> {
+fn convert(value: ::plist::Value, types: &mut SourceTypes) -> DocumentResult<Value> {
     Ok(match value {
         ::plist::Value::Array(items) => Value::Array(
             items
                 .into_iter()
-                .map(convert)
+                .enumerate()
+                .map(|(i, value)| types.child(i, |child| convert(value, child)))
                 .collect::<DocumentResult<_>>()?,
         ),
         ::plist::Value::Dictionary(map) => Value::Object(
             map.into_iter()
-                .map(|(key, value)| Ok((key, convert(value)?)))
+                .map(|(key, value)| {
+                    let value = types.child(&key, |child| convert(value, child))?;
+                    Ok((key, value))
+                })
                 .collect::<DocumentResult<BTreeMap<_, _>>>()?,
         ),
         ::plist::Value::Boolean(value) => Value::Bool(value),
-        ::plist::Value::Data(bytes) => Value::String(base64(&bytes)),
-        ::plist::Value::Date(date) => Value::String(date.to_xml_format()),
+        ::plist::Value::Data(bytes) => {
+            types.kind = Some("data");
+            Value::String(base64(&bytes))
+        }
+        ::plist::Value::Date(date) => {
+            types.kind = Some("date");
+            Value::String(date.to_xml_format())
+        }
         ::plist::Value::Real(value) => Value::Float(value),
         ::plist::Value::Integer(value) => match (value.as_signed(), value.as_unsigned()) {
             (Some(signed), _) => Value::Integer(signed),
@@ -136,7 +152,10 @@ fn convert(value: ::plist::Value) -> DocumentResult<Value> {
             (None, None) => return Err(unmapped("integer")),
         },
         ::plist::Value::String(value) => Value::String(value),
-        ::plist::Value::Uid(uid) => Value::Unsigned(uid.get()),
+        ::plist::Value::Uid(uid) => {
+            types.kind = Some("uid");
+            Value::Unsigned(uid.get())
+        }
         // `plist::Value` is non-exhaustive; a type added later has no mapping,
         // and reading it as null would hide that.
         _ => return Err(unmapped("value")),

@@ -214,7 +214,7 @@ fn set_in_blank_document(
         nested = Value::Object([(segment.clone(), nested)].into_iter().collect());
     }
     let rendered = save(&nested)?;
-    let body = rendered.trim_prefix("---\n");
+    let body = rendered.strip_prefix("---\n").unwrap_or(&rendered);
     let newline = newline_of(content);
     let mut output = content.to_string();
     if !output.is_empty() && !output.ends_with('\n') {
@@ -1435,7 +1435,7 @@ fn yaml_needs_legacy_quotes(text: &str) -> bool {
     ) {
         return true;
     }
-    let unsigned = lower.trim_prefix(['+', '-']);
+    let unsigned = lower.strip_prefix(['+', '-']).unwrap_or(&lower);
     if matches!(unsigned, ".inf" | ".nan") {
         return true;
     }

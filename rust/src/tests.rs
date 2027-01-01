@@ -103,7 +103,7 @@ fn redactor_from_case(case: &Value) -> Redactor {
     let secret_names = options
         .and_then(|obj| obj.get("secret_names"))
         .and_then(Value::as_array)
-        .map_or_default(|names| {
+        .map_or_else(Vec::new, |names| {
             names
                 .iter()
                 .map(|name| {
@@ -116,7 +116,7 @@ fn redactor_from_case(case: &Value) -> Redactor {
     let url_names = options
         .and_then(|obj| obj.get("url_names"))
         .and_then(Value::as_array)
-        .map_or_default(|names| {
+        .map_or_else(Vec::new, |names| {
             names
                 .iter()
                 .map(|name| {
@@ -1550,7 +1550,7 @@ mod cli_emitter_tests {
             .hint("try again")
             .build()
             .expect("valid error");
-        assert_eq!(err.finish(event, 2), 2);
+        assert_eq!(err.finish(event, 2), 1);
         let out = String::from_utf8(err.into_inner()).expect("utf8");
         assert!(out.contains("\"code\":\"bad_thing\""), "{out}");
         assert!(out.contains("\"hint\":\"try again\""), "{out}");
@@ -1564,11 +1564,11 @@ mod cli_emitter_tests {
         let event = crate::protocol::json_error("x", "y")
             .build()
             .expect("valid error");
-        assert_eq!(broken.finish(event, 2), 2);
+        assert_eq!(broken.finish(event, 2), 1);
 
-        // Any other write failure maps to 4.
+        // Any other write failure maps to 1.
         let mut other = CliEmitter::merged(OtherFailWriter, OutputFormat::Json);
-        assert_eq!(other.finish_result(json!({})), 4);
+        assert_eq!(other.finish_result(json!({})), 1);
 
         // An event the emitter refuses is the command's failure, not output's.
         let mut twice = CliEmitter::merged(Vec::new(), OutputFormat::Json);
@@ -1594,7 +1594,7 @@ mod cli_emitter_tests {
         let diagnostic = SharedSink::default();
         let mut emitter =
             CliEmitter::split(OtherFailWriter, diagnostic.clone(), OutputFormat::Json);
-        assert_eq!(emitter.finish_result(json!({"rows": 2})), 4);
+        assert_eq!(emitter.finish_result(json!({"rows": 2})), 1);
         let reported: Value =
             serde_json::from_slice(&diagnostic.0.borrow()).expect("diagnostic is one JSON event");
         assert_eq!(reported["kind"], "error");
@@ -1745,7 +1745,7 @@ mod cli_emitter_tests {
         let event = crate::protocol::json_error("x", "y")
             .build()
             .expect("valid error");
-        assert_eq!(emitter.finish(event, 3), 3);
+        assert_eq!(emitter.finish(event, 1), 1);
         assert_eq!(
             emitter.finish_result(json!({})),
             1,
@@ -1760,12 +1760,12 @@ mod cli_emitter_tests {
         emitter
             .emit_progress("two")
             .expect_err("the stream has failed");
-        assert_eq!(emitter.finish_result(json!({"rows": 2})), 4);
+        assert_eq!(emitter.finish_result(json!({"rows": 2})), 1);
         assert_eq!(lines_of(&output).len(), 1);
     }
 
     #[test]
-    fn any_other_write_failure_is_exit_four_with_one_report_however_often_asked() {
+    fn any_other_write_failure_is_exit_one_with_one_report_however_often_asked() {
         let diagnostic = SharedSink::default();
         let mut emitter = CliEmitter::split(
             KindWriter(std::io::ErrorKind::PermissionDenied),
@@ -1775,8 +1775,8 @@ mod cli_emitter_tests {
         emitter
             .emit_result(json!({"rows": 2}))
             .expect_err("the write fails");
-        assert_eq!(emitter.exit_code(0), 4);
-        assert_eq!(emitter.exit_code(0), 4);
+        assert_eq!(emitter.exit_code(0), 1);
+        assert_eq!(emitter.exit_code(0), 1);
         let reported = lines_of(&diagnostic);
         assert_eq!(reported.len(), 1, "{reported:?}");
         assert_eq!(reported[0]["kind"], "error");
@@ -1788,7 +1788,7 @@ mod cli_emitter_tests {
         let mut emitter = CliEmitter::merged(Vec::new(), OutputFormat::Json);
         emitter.emit_progress("fine").expect("progress");
         assert_eq!(emitter.write_failure(), None);
-        assert_eq!(emitter.exit_code(3), 3);
+        assert_eq!(emitter.exit_code(3), 1);
     }
 
     #[test]
@@ -1820,7 +1820,7 @@ mod cli_emitter_tests {
             OutputFormat::Json,
         );
         emitter.write_raw(b"x").expect_err("raw write fails");
-        assert_eq!(emitter.exit_code(0), 4);
+        assert_eq!(emitter.exit_code(0), 1);
         assert_eq!(lines_of(&diagnostic).len(), 1);
     }
 

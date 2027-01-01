@@ -254,6 +254,7 @@ fn the_cli_returns_the_published_slugs() {
         let mut args = vec![
             "slug",
             "generate",
+            "--raw",
             "--normalization",
             "none",
             "--no-byte-limit",
@@ -283,6 +284,7 @@ fn the_cli_returns_the_published_slugs() {
         .args([
             "slug",
             "generate",
+            "--raw",
             "--policy",
             "url-path",
             "--no-byte-limit",

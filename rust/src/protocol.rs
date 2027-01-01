@@ -32,6 +32,15 @@ impl Event {
     }
 }
 
+impl TryFrom<Value> for Event {
+    type Error = Violation;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        validate_protocol_event(&value)?;
+        Ok(Self(value))
+    }
+}
+
 impl From<Event> for Value {
     fn from(event: Event) -> Self {
         event.0
@@ -513,7 +522,7 @@ pub fn validate_protocol_stream(events: &[Value]) -> Result<(), Vec<Violation>> 
             "event stream must contain exactly one terminal result or error",
         ));
     }
-    violations.is_empty().ok_or(violations)
+    violations.is_empty().then_some(()).ok_or(violations)
 }
 
 // ═══════════════════════════════════════════
@@ -621,15 +630,7 @@ impl std::error::Error for EventDecodeError {
 /// refuses it: that is the producer's contract. An unknown `kind` is an error
 /// here too, because a reader cannot tell whether it ends the stream.
 pub fn decode_protocol_event(text: &str) -> Result<DecodedEvent, EventDecodeError> {
-    let mut value: Value =
-        serde_json::from_str(text).map_err(|err| EventDecodeError::InvalidJson(err.to_string()))?;
-    if let Some(event) = value.as_object_mut()
-        && let Some(kind) = event.get("kind").and_then(Value::as_str).map(str::to_owned)
-    {
-        event.retain(|key, _| key == "kind" || *key == kind || key == "trace");
-    }
-    validate_protocol_event(&value).map_err(EventDecodeError::InvalidEvent)?;
-
+    let value = decode_protocol_envelope(text)?;
     // Validation above guarantees the envelope is an object with a
     // recognized `kind`; the `ok_or_else` fallbacks below are defensive only.
     let malformed = || {
@@ -687,4 +688,19 @@ pub fn decode_protocol_event(text: &str) -> Result<DecodedEvent, EventDecodeErro
         })),
         _ => Err(malformed()),
     }
+}
+
+/// Decode a protocol event as a JSON object, retaining kind, payload and trace.
+/// Applies the same reader rules as [`decode_protocol_event`].
+pub fn decode_protocol_envelope(text: &str) -> Result<Value, EventDecodeError> {
+    let mut value: Value =
+        serde_json::from_str(text).map_err(|err| EventDecodeError::InvalidJson(err.to_string()))?;
+    if let Some(event) = value.as_object_mut()
+        && let Some(kind) = event.get("kind").and_then(Value::as_str).map(str::to_owned)
+    {
+        event.retain(|key, _| key == "kind" || *key == kind || key == "trace");
+    }
+    validate_protocol_event(&value).map_err(EventDecodeError::InvalidEvent)?;
+
+    Ok(value)
 }

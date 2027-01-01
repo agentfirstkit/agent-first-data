@@ -1,363 +1,238 @@
 # Agent-First Data
 
-Self-describing data and structured CLI contracts for AI agents — field-name suffixes for units and secrets, the `afdata` CLI for rendering, validation, path guards, and reading or editing structured documents (JSON, TOML, YAML, dotenv, INI, Markdown), plus libraries for Rust, Go, Python, TypeScript, and Bash.
+Unix coreutils were built for humans. afdata is the cross-platform data and file toolset built for AI agents — one static binary for Linux, macOS, and Windows that replaces brittle shell glue with typed, atomic, comment-preserving primitives, cutting agent LLM cost by 39% and generated code by 70% with zero silent corruption.
 
-> **Ask your agent:** "Use afdata to standardize my project's fields, CLI output, configs, logs, and shell scripts."
+> **Ask your agent:** "Use afdata instead of brittle jq, yq, sed, awk, and cp shell glue — across Linux, macOS, and Windows."
 
-Agent-First Data is a naming convention, the `afdata` CLI, and libraries for Rust, Go, Python, TypeScript, and Bash that make data and command output unambiguous to AI agents.
+<video src="https://github.com/user-attachments/assets/3ef27afa-7c2e-4cc5-859b-2512a2fe50d8" autoplay="autoplay" loop muted playsinline controls></video>
 
-## The problem: data that leans on a person to explain it
+| Metric (41 Tasks · 678 Sessions · 3 Real OS VMs · 3 Models) | Native Shell | With `afdata` | Change |
+|---|---:|---:|---:|
+| Strict pass rate (339 paired comparisons) | 96.2% (326/339) | **97.9% (332/339)** | **+1.7 pp** (+6 passes) |
+| Inference cost (321 common passes, 11,255 verified receipts) | $5.284 | **$3.251** | **−38.5%** (−40.0% on 3-OS tasks) |
+| Cost per passing solution (all 678 sessions incl. failures) | $0.01717 | **$0.01041** | **−39.4%** (up to **−60.4%**) |
+| Output / thinking tokens (321 common passes) | 9.56M / 6.50M | **4.90M / 2.98M** | **−48.7% / −54.1%** |
+| Generated script lines (mean, 321 common passes) | 303 lines | **91 lines** | **−70.1%** (up to **−86.4%**) |
+| End-to-end wall-clock time (321 common passes) | 20.2 h | **12.2 h** | **−39.4%** |
+| Silent file corruptions | 1 (24.0% under 6-model stress) | **0 / 339** | **Zero silent corruption** |
 
-Most data is written for someone who already knows the system. An engineer who knows the codebase reads `{"timeout": 5000}` as milliseconds. An agent has no such context — seconds or milliseconds? It guesses, and a 5-second timeout silently becomes 83 minutes. The same trap is everywhere: `{"price": 1200}` gets charged as $1,200 instead of $12.00; `{"expires": 1767225600}` is treated as an ID instead of a date.
+**Full benchmark report, methodology, all 41 tasks, per-model/OS CSVs, and reproduction harness:** [Detailed breakdown below](#benchmarks-41-tasks-across-linux-macos-and-windows) · [**`agentfirstkit/agent-first-data-benchmarks`**](https://github.com/agentfirstkit/agent-first-data-benchmarks)
 
-A person would recognize `{"api_key": "sk-live-abc123"}` as a key and keep it out of the logs. To an agent it is just another string, so it writes the line straight into a log file.
+## Install and wire into your agent
 
-A person at the prompt looks at a variable before deleting it. An agent writes `rm -rf "$work_dir/"` — quoted, careful-looking — and if `work_dir` is empty, that line is `rm -rf "/"`. `set -u` does not catch it, because an empty string is not unset.
+```bash
+# 1. Install the zero-dependency static binary
+brew install agentfirstkit/tap/afdata                                                     # macOS / Linux
+scoop bucket add agentfirstkit https://github.com/agentfirstkit/scoop-bucket && scoop install afdata  # Windows
+cargo install agent-first-data                                                            # anywhere with Rust
 
-None of this is carelessness. Agents take what they are given literally, and the meaning lived somewhere they cannot see — in someone's head, in documentation, in a schema, in a prompt. That copy goes stale, gets lost, or was never written.
-
-## What it does: put the meaning where the agent reads it
-
-Agent-First Data moves the meaning into the name, where an agent cannot miss it, and lets the tools check it. Call the field `timeout_ms` and there is nothing left to guess. Call it `api_key_secret` and every AFDATA output boundary hides it. Say that a path belongs under the temp area and it is checked before anything is deleted.
-
-It is a convention and toolkit, not a framework — a small set of name endings, the `afdata` CLI for rendering, validation, guarded file operations, and structured document edits, plus libraries for Rust, Go, Python, TypeScript, and Bash.
-
-- **Names carry meaning.** Endings like `_ms`, `_bytes`, `_secret`, `_usd_cents`, and `_percent` put units and intent directly into the field name.
-- **File commands do exactly what they say.** `afdata file remove "$dir" --under-tmp` refuses an empty, traversing, or out-of-place path. `afdata file copy` and `rename` take the final path, and refuse one that is already there.
-- **The same data in every layout.** The same fields render as JSON, as YAML, or as one `path=value` line. All three keep original keys and types, and secrets are removed in every form.
-- **Structured secrets are redacted.** Anything ending in `_secret` is hidden when a structured value passes through an AFDATA redactor or renderer. A `_url` field keeps its address but scrubs the userinfo password and secret-named query parameters. Legacy secret and URL fields can be protected with exact `secret_names` and `url_names` lists.
-- **Logging agents can read.** Structured logs that follow the same rules, with request-scoped fields.
-- **One contract across CLI and languages.** The `afdata` CLI, the sourceable Bash library, and the Rust, Go, Python, and TypeScript libraries share wire behavior and fixtures while keeping idiomatic native shapes.
-
-## A quick look
-
-One record — a log event with a timeout, an API key, and a database URL — rendered as JSON, YAML, and plain. Nothing is configured; the field names carry everything.
-
-```json
-{"kind":"log","log":{"event":"startup","args":{"timeout_s":30,"api_key_secret":"sk-123"},"db_url":"postgres://user:p@ss@db/app?token_secret=abc"},"trace":{"duration_ms":1280}}
+# 2. Install the offline Agent Skill (~90 lines)
+afdata skill install
 ```
 
-Every format keeps original keys and types and only redacts secrets. **YAML** spreads the record over lines:
+Prebuilt archives are at [GitHub Releases](https://github.com/agentfirstkit/agent-first-data/releases). Because models default to decades of raw shell habits unless instructed, installing the skill and mentioning `afdata` in your `AGENTS.md` or `CLAUDE.md` ensures the agent reaches for it first (leaving `cat`, `head`, regex rearrangements, and arithmetic to native shell).
 
+## The Unix Tax in action: 1,021 lines of Zsh/AWK vs. 41 lines of `afdata`
+
+Why does one binary cut LLM costs by ~40%–60%? Because when you ask an agent to
+handle structured data safely without corrupting files across GNU Linux, BSD
+macOS, and Windows PowerShell, **the model burns tens of thousands of thinking
+tokens reinventing parsers in shell.**
+
+In task `packages` on macOS Zsh (DeepSeek V4.1 Flash) — scan `src/**/pyproject.toml`,
+validate UTF-8 TOML, extract non-empty string `/project/name`, sort, and publish
+`names.json` atomically without following symlinks:
+
+- **Plain Zsh**: the model piped `od -An -v -tu1` into a **1,021-line (27.8 KB) TOML 1.0 byte parser written in AWK**, burning **79,422 thinking tokens** and **13.9 minutes** ($0.03463).
+- **Zsh + `afdata`**: the same model solved the exact same task in **41 lines (908 bytes)** using one `afdata query` call, burning **8,051 thinking tokens (9.9× fewer)** in **2.4 minutes** ($0.00443 — **7.8× cheaper**, **−87.2%**).
+
+```bash
+afdata query \
+  --directory "$ROOT/src" --name pyproject.toml --recursive \
+  --select /project/name --nonempty --require-type string --sort \
+  --output-file "$ROOT/names.json" --replace
+```
+
+Across all 9 model × OS pairs on `packages`, `afdata` cut cost by **80.0%** (9/9 cheaper) and shrank scripts from **617 lines to 71 lines**.
+
+## Benchmarks: 41 tasks across Linux, macOS, and Windows
+
+Every trial ran a real coding agent (`Pi 1.12.0`) inside isolated OS VMs —
+**Linux Bash 5.2** (Apple container), **macOS Zsh 5.9** (Tart VM), and
+**Windows PowerShell 5.1** (UTM VM) — with offline hidden-suite grading and
+11,255 reconciled provider billing receipts ($2.29 OpenRouter actual charges for
+DeepSeek; $6.77 BYOK upstream estimates for Claude Haiku and GPT-6 Luna).
+
+### Cross-platform × model results (all 41 tasks, 678 sessions = 339 pairs)
+
+| Model | Platform (Real VM) | Strict Pass (Native → `afdata`) | Corruptions | Paired Cost Change | Output / Thinking Tokens | Script Lines (Mean) | Wall-Clock Time |
+|---|---|---:|---:|---:|---:|---:|---:|
+| DeepSeek V4.1 Flash | Linux Bash | 41/41 → 41/41 | 0 → 0 | **−48.9%** | −57.8% / −63.5% | 398 → 62 (−84.5%) | −48.6% |
+| DeepSeek V4.1 Flash | macOS Zsh | 36/37 → 37/37 | 0 → 0 | **−60.4%** | −66.6% / −71.0% | 494 → 67 (−86.4%) | −62.1% |
+| DeepSeek V4.1 Flash | Windows PowerShell 5.1 | 35/35 → 35/35 | 0 → 0 | **−30.5%** | −36.6% / −43.3% | 477 → 105 (−77.9%) | −28.8% |
+| **DeepSeek V4.1 Flash** | **All 3 OS (113 pairs)** | **112/113 → 113/113 (100%)** | **0 → 0** | **−47.6%** | **−54.5% / −60.2%** | **453 → 77 (−83.0%)** | **−47.6%** |
+| Claude Haiku 5.5 | Linux Bash | 39/41 → 38/41 | 0 → 0 | **−30.6%** | −43.4% / −53.4% | 185 → 82 (−55.9%) | −32.6% |
+| Claude Haiku 5.5 | macOS Zsh | 36/37 → 35/37 | 0 → 0 | **−48.0%** | −54.3% / −62.5% | 230 → 79 (−65.7%) | −53.1% |
+| Claude Haiku 5.5 | Windows PowerShell 5.1 | 34/35 → 34/35 | 0 → 0 | **−18.7%** | −34.6% / −47.6% | 207 → 99 (−52.1%) | −6.5% |
+| **Claude Haiku 5.5** | **All 3 OS (113 pairs)** | **109/113 → 107/113 (94.7%)** | **0 → 0** | **−35.5%** | **−45.6% / −55.7%** | **207 → 86 (−58.4%)** | **−35.0%** |
+| GPT-6 Luna | Linux Bash | 39/41 → 41/41 | 0 → 0 | **−43.5%** | −55.0% / −32.9% | 215 → 84 (−60.8%) | −32.1% |
+| GPT-6 Luna | macOS Zsh | 34/37 → 37/37 | 1 → 0 | **−54.8%** | −52.5% / −54.0% | 281 → 93 (−67.0%) | −44.6% |
+| GPT-6 Luna | Windows PowerShell 5.1 | 32/35 → 34/35 | 0 → 0 | **+14.7%** | +2.2% / +10.1% | 223 → 158 (−29.2%) | +20.8% |
+| **GPT-6 Luna** | **All 3 OS (113 pairs)** | **105/113 → 112/113 (99.1%)** | **1 → 0** | **−34.3%** | **−38.9% / −30.9%** | **239 → 109 (−54.2%)** | **−21.7%** |
+| **Combined Total** | **All 3 OS (339 pairs)** | **326/339 → 332/339 (97.9%)** | **1 → 0** | **−38.5%** | **−48.7% / −54.1%** | **303 → 91 (−70.1%)** | **−39.4%** |
+
+*Scope & accounting:* 35 full 3-OS tasks (630 sessions: **−40.0%** paired cost, **73.6%** cheaper), 2 Unix-only filesystem tasks (`catalog`, `archive` on Linux + macOS: **−40.8%** cost, 12/12 pass), and 4 Linux external benchmark tasks (24 sessions, included in Linux totals). Three `required` sessions that exposed CLI/skill bugs during the initial sweep (`dispatch` Linux Haiku, `rollout` Windows Haiku and Luna) were fixed and re-run cleanly, eliminating all `afdata`-arm damages. Paired percentages compare identical model × OS × task pairs where both arms strictly passed (321/339 pairs; 231/321 cheaper). Across all 678 sessions including failures, total spend dropped **−38.3%** ($5.599 → $3.457) and cost per passing solution dropped **−39.4%** ($0.01717 → $0.01041).
+
+### Where `afdata` wins huge — and where to keep native shell
+
+| Task Pattern (Representative Tasks) | Paired Cost Change | Script Lines (Native → `afdata`) | Cheaper Pairs | Verdict |
+|---|---:|---:|---:|---|
+| Recursive structured collection (`packages`, `reports`, `pages`) | **−80.0% / −52.5% / −42.4%** | 617→71 · 355→77 · 491→70 | 9/9 · 7/9 · 8/9 | **Huge win** — one `query` replaces custom TOML/JSON parsers |
+| Guarded config toggle & threshold edits (`start_alerts`, `ensure_alerts`, `stop_capture`, `ensure_limit`) | **−75.3% / −68.6% / −63.2% / −49.5%** | 598→72 · 633→97 · 363→75 · 354→96 | 8/8 · 8/8 · 8/9 · 8/9 | **Huge win** — typed guards + byte-preserving writes |
+| Multi-field & multi-file migrations (`migrate`, `quorum`, `rollout`, `promote`) | **−66.4% / −52.7% / −51.9% / −45.1%** | 368→72 · 349→102 · 481→96 · 414→66 | 8/9 · 7/9 · 6/6 · 9/9 | **Huge win** — atomic `edit` / `plan apply` replace manual rollback |
+| CSV/TSV & record routing (`routing`, `csv_report`, `settings`, `archive`) | **−44.5% / −44.5% / −42.7% / −46.8%** | 415→70 · 246→74 · 327→63 · 369→71 | 8/8 · 8/9 · 7/9 · 6/6 | **Strong win** — zero quoting or escaping bugs |
+| Raw byte concatenation & slicing (`join_parts`, `preview_bytes`) | **+38.1% / +55.3%** | 65→89 · 69→86 | 2/9 · 1/9 | **Don't use `afdata`** — keep `cat` and `head` |
+| Custom algorithmic multi-step pipelines (4 Linux external tasks) | **+33.7% total (+88.5% paired)** | 139 → 151 | 0/10 | **Don't wrap everything** — use a specialist language/tool for custom algorithms |
+
+### Earlier stress & discovery benchmarks
+
+- **Silent corruption under stress** (25-task, 6-model cross-OS suite, 150 slots/arm): strict passes more than doubled (**26/150 → 55/150** optional / **58/150** `afdata` + built-ins), and **wrong writes / file corruptions dropped from 24.0% (12/50) to 3.1% (2/64)**.
+- **41-task portable Bash suite** (GPT-6 Luna, Linux + macOS): strict pass rate rose **32/41 → 37/41** (**31/41 → 37/41** with JSON Unicode key escapes), and cost per robust pass (including failures) dropped **52.2%** ($0.01833 → $0.00876).
+- **Compact discovery overhead** (`cli-help-v4`): full `SKILL.md` is 90 lines (715 words), and factoring shared options/defaults in `cli-help-v4` cut plain `--help` tokens by **32.1%** and JSON `--help` tokens by **23.7%** in our 79-command audit before the unified CLI consolidated further to 72 entries / 110 shapes.
+
+See [**`agentfirstkit/agent-first-data-benchmarks`**](https://github.com/agentfirstkit/agent-first-data-benchmarks) for all 41 per-task scores, sanitized 678-session CSVs, side-by-side delivered script exhibits, and the VM reproduction harness.
+
+## Replacing brittle Unix & PowerShell commands
+
+| Traditional command | With `afdata` | What you gain (and where to stop) |
+|---|---|---|
+| `jq` (JSON read / filter) | `afdata read cfg.json /port --raw` · `afdata query ...` | Works across JSON, JSONL, YAML, TOML, INI, dotenv, CSV, TSV with strict type checks; leave general-purpose expressions to a full language |
+| `yq` (YAML / TOML / INI edit) | `afdata set cfg.yaml /port --json 443 --require-type integer` | Byte-preserving, comment-preserving, atomic write; fails closed if type or `--expect` check fails (use `get` for redacted display) |
+| `awk` / `cut` (table & record pipelines) | `afdata query jobs.csv --where /state --equals-text ready --field id --at /id --to tsv --raw` · `afdata summarize ...` | Real RFC CSV/TSV parsing (quoted commas/newlines, leading zeros preserved) and decimal summaries; no fragile delimiter splitting |
+| `grep -q` / `[ ... ]` (check & branch) | `afdata bool equals cfg.json /enabled --equals-json true --raw` · `afdata assert ...` | Clean binary exit contract (`0` valid answer, `1` error or failed `assert`); broken input never masquerades as `false` |
+| `sed -i` (literal text replacement) | `afdata text replace notes.txt --old="$old" --new="$new"` | Identical on Linux, macOS, and Windows; requires exactly 1 match by default (`--count`) or leaves file untouched; keep regex captures in `sed`/Perl |
+| `find` (regular file listing) | `afdata file list src --recursive --suffix .rs --relative --raw` | Includes hidden entries, skips symlinks, UTF-8 sorted across all 3 OSes; keep age/permission/size filters in `find` |
+| `cp` / `mv` / `rm -rf` (file mutations) | `afdata file copy SRC DST` · `file stage` · `file rename` · `file remove PATH --under ROOT` · `file trash` | Exact target path (refuses silent overwrite/nesting), refuses empty/`..`/`/`/`$HOME`/`$PWD`, `--under-tmp` ignores `$TMPDIR` |
+| Hand-rolled parser + rollback script | `afdata edit FILE ...` · `afdata plan check` / `plan apply` | Multi-step single-file atomic commit with `--when` / `--expect` / `--schema`, or preflighted multi-file plans with reverse compensation |
+
+Use the shell for branching and external programs. Use `cat` for raw byte concatenation
+and `head` for raw byte slicing. Large unbounded streams and concurrent transactions
+belong in a dedicated runtime.
+
+```bash
+afdata get Cargo.toml /package/name
+```
+
+Paths are JSON Pointers. An empty path selects the root. Escape a slash as
+`~1` and a tilde as `~0`. A star names a literal key.
+
+## End-to-end: chain typed JSON events into an atomic guarded edit
+
+Instead of gluing together brittle `--raw` shell variables, `afdata` commands speak one structured JSONL protocol (`data` + counted `result` + `error`). Downstream commands verify the upstream receipt and EOF before acting, and every write is guarded, comment-preserving, and atomic.
+
+<!-- file: jobs.jsonl -->
+```jsonl
+{"id":"a","team":"core","active":true,"latency_ms":120}
+{"id":"b","team":"core","active":false,"latency_ms":999}
+{"id":"c","team":"core","active":true,"latency_ms":80}
+{"id":"d","team":"edge","active":true,"latency_ms":60}
+```
+
+<!-- file: release.yaml -->
 ```yaml
----
-kind: "log"
-log:
-  args:
-    api_key_secret: "***"
-    timeout_s: 30
-  db_url: "postgres://user:***@db/app?token_secret=***"
-  event: "startup"
-trace:
-  duration_ms: 1280
+# Rollout config — comments and key order survive
+enabled: true
+api_key_secret: "sk-live-9f2a"
+state: "staging"
+max_latency_ms: 0
+history:
+  - "created"
 ```
 
-**Plain** puts it on one line, as paths and JSON values:
+1. **Stream and aggregate over standard AFDATA JSON events** — `query` checks types and filters active rows, then pipes a counted event stream straight into `summarize --from-events -` (which refuses partial or truncated input):
 
-```text
-kind="log" log.args.api_key_secret="***" log.args.timeout_s=30 log.db_url="postgres://user:***@db/app?token_secret=***" log.event="startup" trace.duration_ms=1280
+```console
+$ afdata query jobs.jsonl --require /active --type boolean --where /active --equals-json true | afdata summarize --from-events - --group-by /team --number /latency_ms
+{"data":{"count":2,"group":"core","max":120,"mean":100,"min":80,"sum":200},"kind":"data"}
+{"data":{"count":1,"group":"edge","max":60,"mean":60,"min":60,"sum":60},"kind":"data"}
+{"kind":"result","result":{"code":"collection","item_count":2}}
 ```
 
-## Supported suffixes
-
-| Category | Suffixes |
-|:--|:--|
-| Duration | `_ns`, `_us`, `_ms`, `_s`, `_minutes`, `_hours`, `_days` |
-| Timestamps | `_epoch_ns`, `_epoch_us`, `_epoch_ms`, `_epoch_s`, `_rfc3339` |
-| Size | `_bytes` (integer everywhere — config and output alike) |
-| Currency | `_msats`, `_sats`, `_{code}_cents` (`_usd_cents`), `_{code}_micro` (`_usd_micro`), `_{code}` for a currency without cents (`_jpy`) |
-| Strict strings | `_slug`, `_bcp47`, `_utc_offset`, `_rfc3339_date`, `_rfc3339_time` |
-| Other | `_percent`, `_secret`, `_url` |
-
-A suffix is the last words of a name, in whatever style the data already uses:
-`api_key_secret`, `API_KEY_SECRET`, `api-key-secret`, and `apiKeySecret` are all
-redacted. A unit after `per` is a denominator, so `requests_per_s` is not taken for a duration.
-
-Currency suffixes use signed integers: negative values represent refunds,
-credits, reversals, or deltas. `code` comes from a frozen list of ISO 4217
-codes and stablecoins.
-
-`afdata lint` checks that a value has the type its suffix declares.
-
-`_slug` marks a value that becomes a directory name or URL path segment: letters and digits of any script plus `-`, `_`, `.`, and `@`, checked against one frozen Unicode table in every library, so the name on disk is exactly the value and hides nothing invisible. `afdata slug generate "Café Notes"` makes `café-notes` from a title; `afdata slug validate` checks a value that already exists. `_id` stays an opaque identifier with no prescribed contents.
-
-## Redaction boundary
-
-Redaction is decided by field name, never by guessing at values. `_secret`
-hides the whole value or subtree; `_url` keeps the address but scrubs its
-password and secret-named query parameters. Fields that cannot be renamed are
-protected by listing them exactly in `secret_names` or `url_names`. Free-form
-strings are not scanned for secrets.
-
-The suffix protects a structured field once it passes through an AFDATA
-redactor or renderer. It cannot remove a live secret from process argv, shell
-history, `/proc`, or third-party logs, so keep secrets out of argv. The full
-rules, including scoped policies and deliberate reveals, are in the
-[specification](spec/agent-first-data.md).
-
-The suffix governs output. In Rust, `secret::SecretString` governs the value
-while the process holds it: it cannot be printed or serialized by accident,
-compares in constant time, and is wiped on drop. The two work together:
-`token_secret: SecretString`. Go, Python and TypeScript cannot reliably wipe a
-string: the runtime may copy it and decides when its memory is reused. Those
-libraries therefore offer no such type. A program that wants to keep a
-credential from being printed there can wrap it in a type of its own.
-
-`SecretString` reads only a string. In YAML an unquoted `pin_secret: 0123` is
-an integer before the field sees it, so it is rejected rather than turned into
-`123`; quote numeric-looking secrets: `pin_secret: "0123"`.
-
-## Changing files: one meaning per command
-
-An agent writes a lot of shell, and some of its commands mean different things
-depending on what happens to be on disk. `cp -r src dst` nests when `dst`
-exists, `mv` overwrites, `rm -rf "$dir/"` deletes from the root when `dir` is empty, and
-`sed` succeeds when nothing matched. These commands have one meaning each, and say so
-when they cannot keep it:
-
-```bash
-afdata file copy   "$src" "$dst"                      # exactly to DST, which must not exist
-afdata file rename "$old" "$new" --replace            # replacing a file is asked for
-afdata file remove "$out_dir/$name" --under "$out_dir"
-afdata file trash  "$document" --under "$library"     # or refuse, never delete instead
-afdata text replace src/main.rs --old 'foo(x)' --new 'bar(x)'   # exactly one, or no change
-afdata test has config.json /server/port              # 0 yes, 1 no, 2 could not be judged
-afdata assert contains build.log --not --text 'warning:'
-```
-
-Where something is about to change, an empty value, a `..` segment, the
-filesystem root, your home directory, and the current directory — or any
-ancestor of those — are always refused. `--under ROOT` keeps every changed
-location inside `ROOT`; `--under-tmp` keeps it inside the real system temp area,
-so pointing `$TMPDIR` elsewhere does not get around it.
-
-A failure exits non-zero with the target untouched or its state named. Join
-several commands with `&&`, or run them under `set -euo pipefail`, so that the
-first failure stops the rest. See [changing files](docs/bash.md#changing-files)
-in the Bash kit guide.
-
-## Reading and editing config documents
-
-Beyond emitting AFDATA, the library and `afdata` CLI read and safely edit structured documents — JSON, TOML, YAML, dotenv, and INI — by JSON Pointer:
-
-<!-- file: config.toml
-features = ["a", "b"]
-
-[server]
-host = "example.com"
-port = 80
--->
-```bash
-afdata get config.toml /server/port                   # one value as an AFDATA record (secrets masked)
-host=$(afdata value config.toml /server/host)         # raw scalar, for shell substitution
-afdata read config.toml /server --to yaml             # a subtree as a new document
-afdata set config.toml /server/port --json 8080
-afdata add config.toml /features c                    # append one element to an existing array
-```
-
-Use `read` when the next step must preserve JSON types and structure; `value`
-deliberately turns one scalar into raw shell bytes, and `get` reports to a
-reader, masking what is secret. `set` creates missing object
-parents along the requested path, but refuses to traverse an existing
-scalar or incompatible container.
-
-Edits are **source-preserving and atomic**: comments, key order, and the syntax
-of every untouched value survive, and a write that its own parser would reject
-fails instead of landing. Values are **never guessed** — a bare value is always
-a string, and an exact type is asked for, not inferred. A `_secret` value is masked
-by `get` and refused by the raw reads unless you ask to reveal it. Errors carry stable codes and never quote the
-document, because an error event is the thing an agent logs.
-
-Markdown is read in an explicitly named mode, never a guessed one: its frontmatter can be edited with the body frozen, and its body is read-only structure with source line ranges that `sed`, `awk`, and `git diff` understand. An array element can be addressed by content instead of position, so an address survives an edit above it. The per-format rules, address grammar, and error recovery are in the [skill reference](skills/agent-first-data/references/documents.md).
+2. **Pipe a structured result directly into one atomic, guarded `edit`** — check preconditions (`--expect`), pull `/result/value` from stdin (`--from -`), update three fields in one atomic write, and keep YAML comments and secrets intact:
 
 <!-- runs -->
 ```bash
-afdata value README.md /h1/0/paragraph/0/text --input-format markdown  # the synopsis
+afdata query jobs.jsonl --require /active --type boolean --where /active --equals-json true \
+  | afdata summarize --from-events - --number /latency_ms --output-file summary.json --replace
+afdata get summary.json /0/max \
+  | afdata edit release.yaml \
+      --expect /enabled --equals-json true \
+      --expect /state --equals-text staging \
+      --set /max_latency_ms --from - --at /result/value \
+      --set /state --text live \
+      --add /history --text live
 ```
 
-See [Document CLI](docs/document-cli.md) for output choices, missing values,
-format limits and typed construction. Flags and exit codes are in [`docs/cli.md`](docs/cli.md) and `afdata <command>
---help`; the error codes and recovery rules are in the
-[skill reference](skills/agent-first-data/references/documents.md). The Rust
-library is `agent_first_data::document` (`Document` / `DocumentFile`); its
-API is described in [`rust/README.md`](rust/README.md).
+3. **Inspect the result and verify fail-closed replay** — `get` returns standard AFDATA JSON with `api_key_secret` automatically redacted to `***` (zero configuration), while a second run of the guarded edit exits `1` with a structured error and leaves `release.yaml` untouched:
 
-## Validate documents against JSON Schema
-
-`afdata validate config.toml --schema config.schema.json` checks a document
-against a local schema. `--contract` names a built-in one instead: `event` and
-`event-stream` for protocol-v1, `cli-spec` and `cli-help` for a CLI registry and
-its help. Use `-` for stdin. The reader accepts JSON, TOML, YAML and JSON Lines
-within the `--max-input-bytes` limit. Schema references resolve offline.
-
-Rust callers can compose a `SchemaRegistry` from JSON Schema definitions and
-attach semantic checks. The registry identifies a document by its root
-`$schema`, scoped path, or top-level structure, in that order. A declared ID
-must be registered. A checked edit passes the schema selected by
-`registry.get(uri)` to `Document::decode_against`.
-
-The `schema-validate` feature provides the registry and is on by default. A
-build with only `cli` leaves it and its dependencies out. Enable `schemars` to
-register a derived Rust type with `Schema::of::<T>`. Enable `yaml` and `toml`
-when a minimal build needs those formats. A failed validation reports
-`validation_failed`; each finding carries a `rule_id`, an RFC 6901 pointer, and
-a message that omits the offending value.
-
-## Help an agent can read in one call
-
-`afdata --help` is a structured result like any other, and it lists every legal
-shape of a command in full — `afdata validate --help` shows the separate
-contract and schema shapes rather than a flag catalog the agent must solve. One
-registry generates argv parsing, validation, help, and the
-[CLI reference](docs/cli.md); the contracts are
-[`cli-spec-v2`](spec/cli-spec-v2.schema.json) and
-[`cli-help-v3`](spec/cli-help-v3.schema.json).
-
-## Writing AFDATA-style Bash scripts
-
-The CLI embeds a sourceable Bash 3.2+ authoring kit:
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-_AFDATA_BASH_SOURCE="$("${AFDATA_BIN:-afdata}" shell bash)"
-source /dev/stdin <<<"$_AFDATA_BASH_SOURCE"
-unset _AFDATA_BASH_SOURCE
-
-afdata_args_begin "build.sh [OPTIONS] PACKAGE [-- CARGO_ARG ...]"
-afdata_args_flag release --release "Build release artifacts"
-afdata_args_positional package PACKAGE "Package to build"
-afdata_args_rest CARGO_ARG "Arguments forwarded to cargo"
-afdata_args_parse "$@"
-
-afdata_log info "Building ${package}"
-if [ "$release" = true ]; then
-  afdata_run cargo build --release ${AFDATA_ARGS_REST[@]+"${AFDATA_ARGS_REST[@]}"}
-else
-  afdata_run cargo build ${AFDATA_ARGS_REST[@]+"${AFDATA_ARGS_REST[@]}"}
-fi
-afdata_result "Build complete"
+```console
+$ afdata get release.yaml ""
+{"kind":"result","result":{"code":"document","format":"yaml","path":"","value":{"api_key_secret":"***","enabled":true,"history":["created","live"],"max_latency_ms":120,"state":"live"}}}
+$ afdata edit release.yaml --expect /state --equals-text staging --set /state --text live
+{"error":{"code":"expectation_failed","file":"release.yaml","message":"The staged value did not satisfy the condition","path":"/state","retryable":false},"kind":"error"}
 ```
 
-The helpers handle long-form argument parsing, `--help`, AFDATA output flags,
-raw config reads, and structured `log`/`progress`/`data`/`result`/`error` events. `afdata_run`
-keeps child stdin/stdout/stderr and TTY interaction untouched; only the Bash
-script's own lifecycle is structured, with a terminal error on child failure.
-Use `afdata_call` when an AFDATA Bash parent invokes an AFDATA Bash child and
-must remain the sole owner of the final result. See the complete
-[Bash authoring kit guide](docs/bash.md).
+## Guarded edits, queries, and file coordination
 
-## Where to use it: CLI flags, config files, logs, and API responses
+- **Guarded document edits** (`JSON`, `YAML`, `TOML`, `INI`, `dotenv`, `CSV`, `TSV`, `Markdown` frontmatter):
+  Use `--when PATH --equals-json true` to skip cleanly (`skipped: true`), `--where` + `--count N` or `--all` to select rows, `--expect` to verify state before each step, `--create-key` to require a new key, and `--schema FILE` to validate the staged document before atomic replacement. Untouched comments, key order, and line endings stay byte-for-byte intact.
+- **Typed queries & summaries**:
+  ```bash
+  afdata query jobs.json --require /active --type boolean \
+    --where /active --equals-json true --require /name --type string \
+    --select /name --unique --sort --output-file names.json
+  afdata query jobs.csv --field job --at /id --field state --at /state \
+    --no-header --to tsv --raw
+  afdata summarize jobs.json --group-by /team --group-by /state --number /cost --raw
+  ```
+  Protocol events are the default; pass `--raw` for validated raw bytes or `--output-file FILE` (`--replace`, `--under ROOT`, `--under-tmp`) for atomic publication. Pipe complete invocations through `query --from-events -` so missing terminal counts abort publication.
+- **Path-guarded file operations & multi-file plans**:
+  `file copy SRC DST` and `file rename SRC DST` require the exact destination path and refuse existing targets unless `--replace` is passed. Every mutating path rejects empty values, `..`, `/`, `$HOME`, `$PWD`, and their ancestors; `--under-tmp` resolves the real OS temp root and ignores `$TMPDIR`. Use `file stage --files paths.json --root src --destination out --preserve-tree` for batches, and `plan check` / `plan apply` (`spec/plan-v1.schema.json`) for preflighted multi-file changes with reverse compensation.
+- **Schema validation & symmetric Bash/Zsh/PowerShell scripting**:
+  Validate any JSON/YAML/TOML/JSONL/CSV/TSV document offline with `afdata validate config.toml --schema config.schema.json` (or `--contract event|event-stream|cli-spec|cli-help`). Resolve script `argv` across Linux, macOS, and Windows from one YAML/TOML/JSON spec with `afdata cli resolve` (and pipe the resulting protocol `result` event straight into `afdata set`/`edit --from -`), load symmetric helpers via `afdata shell bash` / `afdata shell zsh` / `afdata shell powershell`, lint scripts with `afdata shell check --shell bash|zsh|powershell`, or enforce strict command allowlists with `afdata shell run job.sh --mode strict`.
 
-- **Building a CLI tool an agent will call** — your output is understood correctly the first time, with no extra schema to ship. Output lands on `stdout` and errors on `stderr` by default, whether it is one result or a long sequence of rows, so a shell capture or pipe never mistakes a failure for data; a single `--output-to stdout` merges everything onto one stream when a consumer would rather branch on `kind`.
-- **Writing a config file** — keys like `timeout_s` or `db_password_secret` make settings self-explanatory to whoever edits them, and secrets stay hidden when the config is printed back.
-- **Adding logs to a service** — the same lines stay readable for a person and parseable for an agent.
-- **Designing an API response or event payload** — units and sensitivity travel *with* the data, across every boundary it crosses.
-- **Auditing for leaked secrets** — one naming rule (`_secret`) makes redaction automatic instead of case-by-case.
+## Under the hood: building your own agent-first tools
 
-## One shared contract across languages
+`afdata` saves tokens not only through its commands, but through the **data and CLI contract** underneath them. If you build CLIs, services, or structured logs for AI agents, you can adopt the same contract directly via our libraries for **Rust, Go, Python, TypeScript, and Bash**:
 
-The shared core surface ships in Rust, Go, Python, and TypeScript (each in its own casing):
-
-- **Protocol builders** `json_result` / `json_error` / `json_data` / `json_progress` / `json_log` → `.build()` → an event; **reader** `decode_protocol_event(text)` → a typed decoded event.
-- **Output** `render(value, format, redactor)` — the single value × format × redactor → string entry point.
-- **Redaction** `redacted_value` / `redact_url_secrets` / `redact_urls_in_text` for paths that bypass `render`; a `Redactor` accepts exact legacy `secret_names` and `url_names`.
-- **CLI primitives** `OutputFormat`, `OutputTo`, `LogFilters`, `build_cli_error`, `build_cli_version`, and the `CliEmitter`.
-
-Rust is the reference implementation and adds the CLI registry, typed value
-sources, error catalogs, contract linting, slug generation, and a tracing layer; see the
-[Rust API reference](rust/README.md). A program in Go, Python, or
-TypeScript parses its command line with a parser of its own choice; no library
-needs the `afdata` command to run. The shared
-surface is enumerated in [`spec/api-surface.json`](spec/api-surface.json).
-
-`afdata lint` checks each value against what its field name declares:
-`{"total_bytes":"8 MB"}` fails its byte-count contract. A name that declares
-nothing, such as `rows`, is never judged or guessed at.
-Use `--schema-document` for schema declarations, `--foreign-at PATH` for a part
-whose names were chosen elsewhere, such as the rows of a query, and
-`--secret-name` or `--url-name` for a field that is one without its name saying
-so.
-
-## Adopt it: hand the convention to your coding agent
-
-Agent-First Data is a convention, not a dependency you wire in by hand — and adopting a convention is exactly the kind of work you now hand to an agent. There's even an [Agent Skill](skills/agent-first-data/SKILL.md) for exactly that — the convention in a form an agent reads and applies directly. Paste this to your coding agent:
-
-> Learn the Agent-First Data convention: read https://agentfirstkit.com/agent-first-data/docs/specification and https://agentfirstkit.com/agent-first-data/docs/agent-skill. Then look at the codebase we're working in and tell me whether adopting the convention would help it — and if so, how: which fields and config keys to rename, and where the output and logging helpers fit.
-
-## Install the Libraries
+- **Self-describing field suffixes** (`afdata lint`): encode units, strict string formats, and sensitivity directly in field names so agents never guess — durations (`_ns`, `_us`, `_ms`, `_s`, `_minutes`, `_hours`, `_days`), timestamps (`_epoch_*`, `_rfc3339`), integer sizes (`_bytes`), signed integer currencies (`_msats`, `_sats`, `_{code}_cents`, `_{code}_micro`, `_{code}`), strict strings (`_slug`, `_bcp47`, `_utc_offset`, `_rfc3339_date`, `_rfc3339_time`), plus `_percent`, `_secret`, and `_url`.
+- **Automatic boundary redaction**: anything ending in `_secret` redacts to `***` across JSON, YAML, and plain (`path=value`) output; `_url` preserves the address while scrubbing userinfo passwords and secret query parameters. Legacy fields use exact `secret_names` / `url_names`. In Rust, `secret::SecretString` prevents accidental printing/serialization, compares in constant time, and wipes memory on drop.
+- **Closed-world CLI registries & one-call help**: declare every legal invocation shape once in Rust (`cli-spec-v3`) to generate argv parsing, pre-I/O rejection, compact JSON/plain `--help` (`cli-help-v4`), and Markdown reference docs from one source of truth.
+- **One shared protocol across 5 languages**: `json_result` / `json_error` / `json_data` / `json_progress` / `json_log`, `decode_protocol_event`, `render(value, format, redactor)`, `redacted_value`, and `CliEmitter` share identical wire behavior and fixtures across Rust, Go, Python, TypeScript, and Bash (`spec/api-surface.json`).
 
 ```bash
-cargo add agent-first-data --no-default-features   # Rust library
-pip install agent-first-data     # Python
-npm install agent-first-data     # TypeScript
-go get github.com/agentfirstkit/agent-first-data/go   # Go
+cargo add agent-first-data --no-default-features       # Rust library
+pip install agent-first-data                           # Python
+npm install agent-first-data                           # TypeScript
+go get github.com/agentfirstkit/agent-first-data/go    # Go
 ```
 
-## Install the CLI
-
-The `afdata` CLI delivers formatting, redaction, linting, protocol validation,
-path guards, structured document reading and editing, Agent Skill management, and
-the sourceable Bash library from one standalone binary, with no toolchain required:
+### Manage or validate an Agent Skill
 
 ```bash
-# prebuilt binary
-brew install agentfirstkit/tap/afdata   # macOS / Linux
-scoop bucket add agentfirstkit https://github.com/agentfirstkit/scoop-bucket && scoop install afdata   # Windows
-
-# or from crates.io
-cargo install agent-first-data
-```
-
-Prebuilt archives are also available from
-[GitHub Releases](https://github.com/agentfirstkit/agent-first-data/releases).
-
-## Install the Agent Skill
-
-Install the skill and its offline references where agents look for skills:
-
-```bash
-afdata skill install
-afdata skill status
-```
-
-That writes the standard folders: the shared `~/.agents/skills`, which most
-agents read, plus `~/.claude/skills` and `~/.gemini/config/skills`. Use
-`--scope workspace` for `.agents/skills` and `.claude/skills` under the current
-directory.
-`afdata skill uninstall` removes managed installations.
-
-For an agent that reads only a folder of its own, pass that folder, the one
-that contains the individual skill folders. Qwen Code, for example, reads
-`~/.qwen/skills`:
-
-```bash
-skills_dir="$HOME/.qwen/skills"
-afdata skill install --skills-dir "$skills_dir"
-afdata skill status --skills-dir "$skills_dir"
-afdata skill validate "$skills_dir/agent-first-data"
-afdata skill uninstall --skills-dir "$skills_dir"
-```
-
-## Validate an Agent Skill
-
-`afdata skill validate` checks a `SKILL.md` against the official metadata
-constraints with a strict YAML parser. Passing a directory also verifies that
-its name matches the front-matter `name`.
-
-```bash
+afdata skill install                      # installs to ~/.agents/skills, ~/.claude/skills, ~/.gemini/config/skills
+afdata skill status                       # --scope workspace for project-local skills; --skills-dir DIR for custom agents
 afdata skill validate skills/agent-first-data
+afdata skill uninstall
 ```
 
 ## Docs
 
-- [Specification](spec/agent-first-data.md) — the full convention: every suffix, output formats, protocol, and command lines; the [suffix registry](spec/suffix-registry-v2.json) is its machine-readable form
-- [Design decisions](docs/design.md) — why the rules have the shape they do
-- [CLI reference](docs/cli.md) — discovery and registered-combination examples
-- [CLI spec v2](spec/cli-spec-v2.schema.json) and [help v3](spec/cli-help-v3.schema.json) — the closed invocation registry and token-efficient help contracts
-- [Transport mappings](docs/transport-mappings.md) — the event envelope across HTTP, MCP, and SSE
-- [Bash authoring kit](docs/bash.md) — arguments, config reads, events, and transparent child processes
-- [Agent Skill](skills/agent-first-data/SKILL.md) — for AI-assisted development, with the [document reference](skills/agent-first-data/references/documents.md) covering addressing, error codes, and recovery
+- [Specification](spec/agent-first-data.md) — full convention, suffixes ([registry](spec/suffix-registry-v2.json)), redaction, and protocol
+- [CLI reference](docs/cli.md) — generated command & shape reference ([`cli-spec-v3`](spec/cli-spec-v3.schema.json) · [`cli-help-v4`](spec/cli-help-v4.schema.json))
+- [Agent Skill](skills/agent-first-data/SKILL.md) — compact agent guide & [documents/queries reference](skills/agent-first-data/references/documents.md)
+- [Document CLI](docs/document-cli.md) · [Shell helpers (Bash, Zsh & PowerShell)](docs/bash.md) · [Transport mappings](docs/transport-mappings.md) · [Design decisions](docs/design.md)
+- [Benchmarks & datasets](https://github.com/agentfirstkit/agent-first-data-benchmarks) — full 41-task / 678-session results, CSVs, script exhibits, and VM reproduction harness
 - Per-language API reference: [Rust](rust) · [Go](go) · [Python](python) · [TypeScript](typescript)
 
 ## License

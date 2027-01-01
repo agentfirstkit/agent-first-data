@@ -1,20 +1,23 @@
-//! `afdata text`: find exact text, and replace it if it occurs as often as
-//! stated.
+//! Text searches and count-guarded replacements.
+pub(crate) mod lines;
+mod search;
+pub(crate) use search::compile;
+pub(crate) use search::{Search, regex_arg};
 
 use crate::command::Command;
 use crate::document::file_argument;
 use crate::input::{named_input, read_max_bytes};
 use crate::item::Budget;
-use crate::output::{about, build_error_event, file_error, source_error};
+use crate::output::{about, build_error_event, file_error, source_error, write_raw};
 use agent_first_data::ErrorBuilder;
 use agent_first_data::cli::{
     ArgSpec, CliHandler, CliStop, Combination, CommandSpec, OutputSpec, ProcessEmitter,
     ResolvedInvocation, SourceChannel, SourceError, SourcedArg, ValueSource,
 };
 use agent_first_data::file::FileError;
-use agent_first_data::text::{self, TextError, TextFile};
+use agent_first_data::text::{TextError, TextFile};
 use serde_json::{Value, json};
-use std::num::NonZeroUsize;
+
 use std::path::{Path, PathBuf};
 
 /// The largest count every supported target's `usize` holds.
@@ -40,43 +43,104 @@ pub(crate) fn sought(about: &str) -> SourcedArg {
 }
 
 fn old() -> SourcedArg {
-    operand("--old", "Exact text to replace")
+    operand("--old", "Use --old=TEXT for leading dashes")
 }
 
 fn new() -> SourcedArg {
-    operand("--new", "Text to put there, or '' to delete")
+    operand(
+        "--new",
+        "Replacement or '' to delete. Use --new=TEXT for leading dashes",
+    )
 }
 
 pub(super) fn commands(max_input_bytes: ArgSpec, protocol: &OutputSpec) -> Vec<CommandSpec> {
-    let (sought, old, new) = (sought("Exact text to find"), old(), new());
+    let (sought, old, new) = (sought("Text or pattern to find"), old(), new());
+    let ranged = |cmd: CommandSpec| {
+        cmd.arg(regex_arg())
+            .arg(
+                ArgSpec::option("--from-line", "N")
+                    .integer_in(1..=MAX_COUNT)
+                    .about("Start line [1]"),
+            )
+            .arg(
+                ArgSpec::option("--through-line", "N")
+                    .integer_in(1..=MAX_COUNT)
+                    .about("Last line, inclusive [EOF]"),
+            )
+    };
+    let find_cmd = ranged(CommandSpec::new(["text", "find"]))
+        .about("Count matches and list their starting lines [literal]")
+        .arg(
+            ArgSpec::positional("file", 0, "FILE")
+                .nonempty()
+                .about("UTF-8 file, or - for stdin"),
+        )
+        .sourced(&sought)
+        .arg(max_input_bytes.clone())
+        .arg(
+            ArgSpec::option("--count", "N")
+                .integer_in(0..=MAX_COUNT)
+                .about("Require exactly N matches"),
+        )
+        .arg(
+            ArgSpec::option("--capture", "GROUP")
+                .nonempty()
+                .about("Extract capture group index (0, 1, ...) or name; requires --regex"),
+        )
+        .combination(
+            Combination::new("text-find")
+                .action("text_find")
+                .about("Search one UTF-8 file or stdin")
+                .required(["file"])
+                .optional([
+                    "count",
+                    "capture",
+                    "max_input_bytes",
+                    "regex",
+                    "from_line",
+                    "through_line",
+                ])
+                .group(sought.group().required())
+                .output(protocol.clone()),
+        );
+    #[cfg(feature = "file")]
+    let find_cmd = crate::file::list::with_filters(find_cmd)
+        .arg(
+            ArgSpec::option("--directory", "DIR")
+                .nonempty()
+                .about("Directory of UTF-8 files to search"),
+        )
+        .arg(ArgSpec::flag("--relative").about("Report paths relative to DIR, / separators"))
+        .combination(
+            Combination::new("text-find-directory")
+                .action("text_find")
+                .about("Search UTF-8 files in a directory")
+                .required(["directory"])
+                .optional(crate::file::list::FILTERS)
+                .optional([
+                    "relative",
+                    "count",
+                    "max_input_bytes",
+                    "regex",
+                    "from_line",
+                    "through_line",
+                ])
+                .group(sought.group().required())
+                .output(protocol.clone()),
+        );
     vec![
         CommandSpec::new(["text"])
-            .about("Find or replace exact text in any UTF-8 file")
+            .about("Find or replace UTF-8 text [literal]. Use --regex for patterns")
             .reference_note(
-                "Text matches byte for byte, left to right, without overlap: no patterns, and no \
-                 folding of case, whitespace, or line endings. Text from a file or descriptor \
+                "Matches are non-overlapping within the selected lines including their terminators. \
+                 --regex uses Rust regular expressions and $1 or ${name} in replacements. $$ gives a dollar. Text from a file or descriptor \
                  keeps its final newline. These commands know nothing of fields, secrets, or \
                  syntax; change a value that has a path with `set` or `edit`.",
             ),
-        CommandSpec::new(["text", "find"])
-            .about("Count exact text in a file and list the line each occurrence starts on")
-            .arg(
-                ArgSpec::positional("file", 0, "FILE")
-                    .nonempty()
-                    .about("UTF-8 file, or - for stdin"),
-            )
-            .sourced(&sought)
-            .arg(max_input_bytes.clone())
-            .combination(
-                Combination::new("text-find")
-                    .action("text_find")
-                    .required(["file"])
-                    .optional(["max_input_bytes"])
-                    .group(sought.group().required())
-                    .output(protocol.clone()),
-            ),
-        CommandSpec::new(["text", "replace"])
-            .about("Replace every occurrence of exact text, if there are as many as stated")
+        lines::spec(protocol),
+        find_cmd,
+        ranged(CommandSpec::new(["text", "replace"]))
+            .about("Replace non-overlapping matches [literal]. --regex expands $1 and ${name}. For fields use set")
             .arg(
                 ArgSpec::positional("file", 0, "FILE")
                     .nonempty()
@@ -87,15 +151,22 @@ pub(super) fn commands(max_input_bytes: ArgSpec, protocol: &OutputSpec) -> Vec<C
             .arg(
                 ArgSpec::option("--count", "N")
                     .integer_in(1..=MAX_COUNT)
-                    .default_integer(1)
-                    .about("How many times the text must occur; otherwise nothing changes"),
+
+                    .about("Exact matches, positive. Mismatch leaves file intact"),
             )
+            .arg(ArgSpec::flag("--all").about("Replace every match, requiring at least one"))
             .arg(max_input_bytes)
+            .arg(
+                ArgSpec::option("--max-output-bytes", "BYTES")
+                    .integer_in(0..=ArgSpec::MAX_INTEGER)
+                    .default_integer(agent_first_data::document::DEFAULT_MAX_BYTES as i64)
+                    .about("Final file size limit"),
+            )
             .combination(
                 Combination::new("text-replace")
                     .action("text_replace")
                     .required(["file"])
-                    .optional(["count", "max_input_bytes"])
+                    .group(agent_first_data::cli::ArgGroup::new(["count","all"])).optional(["max_input_bytes","max_output_bytes","regex","from_line","through_line"])
                     .group(old.group().required())
                     .group(new.group().required())
                     .output(protocol.clone()),
@@ -103,30 +174,83 @@ pub(super) fn commands(max_input_bytes: ArgSpec, protocol: &OutputSpec) -> Vec<C
     ]
 }
 
-pub(super) fn handlers() -> [(&'static str, CliHandler<Command>); 2] {
-    [("text_find", bind_find), ("text_replace", bind_replace)]
+pub(super) fn handlers() -> [(&'static str, CliHandler<Command>); 3] {
+    [
+        ("text_lines", lines::bind),
+        ("text_find", bind_find),
+        ("text_replace", bind_replace),
+    ]
 }
 
 pub(crate) struct TextCommand {
     file: PathBuf,
     max_bytes: u64,
     verb: Verb,
+    lines: search::Lines,
 }
 
 enum Verb {
     Find {
-        text: ValueSource,
+        count: Option<usize>,
+        capture: Option<String>,
+        raw: bool,
+        text: Search,
+    },
+    #[cfg(feature = "file")]
+    FindDirectory {
+        directory: crate::file::list::Directory,
+        relative: bool,
+        count: Option<usize>,
+        text: Search,
     },
     Replace {
-        old: ValueSource,
+        old: Search,
         new: ValueSource,
-        count: NonZeroUsize,
+        count: Option<usize>,
+        max_output: u64,
     },
 }
 
 fn bind_find(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
-    let file = file_argument(invocation)?;
     let text = source(invocation, "text")?;
+    let raw = invocation.declares("raw");
+    #[cfg(feature = "file")]
+    if invocation.declares("directory") {
+        if raw {
+            return Err(CliStop::invalid_argument(
+                "--raw is only supported with --capture on a single file",
+                "Remove --raw or search one file with --capture",
+            ));
+        }
+        let directory = crate::file::list::Directory::bind(invocation, "directory")?;
+        let file = directory.root.clone();
+        return Ok(Command::Text(TextCommand {
+            file,
+            max_bytes: read_max_bytes(invocation)?,
+            lines: search::Lines::bind(invocation)?,
+            verb: Verb::FindDirectory {
+                directory,
+                relative: invocation.flag("relative")?,
+                count: invocation.optional_integer("count")?,
+                text: Search::bind(invocation, text)?,
+            },
+        }));
+    }
+    let capture = crate::arguments::optional_string(invocation, "capture")?;
+    let is_regex = invocation.declares("regex") && invocation.flag("regex")?;
+    if capture.is_some() && !is_regex {
+        return Err(CliStop::invalid_argument(
+            "--capture requires --regex",
+            "Add --regex to extract a capture group",
+        ));
+    }
+    if raw && capture.is_none() {
+        return Err(CliStop::invalid_argument(
+            "--raw requires --capture",
+            "Pass --capture GROUP with --regex and --raw",
+        ));
+    }
+    let file = file_argument(invocation)?;
     if is_stdin(&file) && text == ValueSource::Stdin {
         return Err(CliStop::invalid_argument(
             "stdin may only be named once",
@@ -136,7 +260,13 @@ fn bind_find(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
     Ok(Command::Text(TextCommand {
         file,
         max_bytes: read_max_bytes(invocation)?,
-        verb: Verb::Find { text },
+        lines: search::Lines::bind(invocation)?,
+        verb: Verb::Find {
+            count: invocation.optional_integer("count")?,
+            capture,
+            raw,
+            text: Search::bind(invocation, text)?,
+        },
     }))
 }
 
@@ -151,11 +281,17 @@ fn bind_replace(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
     Ok(Command::Text(TextCommand {
         file,
         max_bytes: read_max_bytes(invocation)?,
+        lines: search::Lines::bind(invocation)?,
         verb: Verb::Replace {
-            old: source(invocation, "old")?,
+            old: Search::bind(invocation, source(invocation, "old")?)?,
             new: source(invocation, "new")?,
+            max_output: invocation.integer("max_output_bytes")?,
             // The registry starts the range at 1.
-            count: NonZeroUsize::new(invocation.integer("count")?).unwrap_or(NonZeroUsize::MIN),
+            count: if invocation.flag("all")? {
+                None
+            } else {
+                Some(invocation.optional_integer("count")?.unwrap_or(1))
+            },
         },
     }))
 }
@@ -184,6 +320,8 @@ pub(crate) enum Failure {
     Text(TextError),
     /// What to read could not be obtained: an operand, or the file searched.
     Source(SourceError),
+    Pattern(&'static str, &'static str),
+    TooLarge,
 }
 
 impl From<TextError> for Failure {
@@ -209,6 +347,14 @@ impl Failure {
         let error = match self {
             Self::Text(TextError::File(error)) => return file_error(error),
             Self::Source(error) => return source_error(error),
+            Self::Pattern(code, message) => return agent_first_data::json_error(code, message),
+            Self::TooLarge => {
+                return agent_first_data::json_error(
+                    "replacement_too_large",
+                    "Replacement would exceed the final file size limit",
+                )
+                .hint("Check the replacement or raise --max-output-bytes");
+            }
             Self::Text(error) => error,
         };
         about(error.into(), Some(file)).hint(hint(error))
@@ -249,40 +395,150 @@ impl TextCommand {
     pub(super) fn run(self, emitter: &mut ProcessEmitter) -> u8 {
         let file = named_input(&self.file);
         match self.apply(&file) {
-            Ok(payload) => emitter.finish_result(payload),
+            Ok(Outcome::Json(payload)) => emitter.finish_result(payload),
+            Ok(Outcome::Raw(bytes)) => write_raw(emitter, &bytes),
             Err(failure) => emitter.finish(build_error_event(failure.describe(&file)), 1),
         }
     }
 
-    fn apply(self, file: &ValueSource) -> Result<Value, Failure> {
+    fn apply(self, file: &ValueSource) -> Result<Outcome, Failure> {
         let name = self.file.display().to_string();
         let mut budget = Budget::new(self.max_bytes);
         match self.verb {
-            Verb::Find { text } => {
+            Verb::Find {
+                text,
+                count,
+                capture,
+                raw,
+            } => {
                 let content = read("file", file, &mut budget)?;
-                let found = text::find(&content, &read("text", &text, &mut budget)?)?;
-                Ok(json!({
+                let needle = text.resolve("text", &mut budget)?;
+                let region = self.lines.select(&content);
+                let (mut found, captures) = if let Some(group) = capture.as_deref() {
+                    let (m, vals) = needle.find_captures(&region, group)?;
+                    (m, Some(vals))
+                } else {
+                    (needle.find(&region)?, None)
+                };
+                if let Some(expected) = count
+                    && expected != found.count()
+                {
+                    return Err(TextError::CountMismatch {
+                        expected,
+                        actual: found.count(),
+                    }
+                    .into());
+                }
+                for line in &mut found.start_lines {
+                    *line += self.lines.skip;
+                }
+                if raw {
+                    let joined = captures.unwrap_or_default().join("\n");
+                    return Ok(Outcome::Raw(joined.into_bytes()));
+                }
+                let mut payload = json!({
                     "code": "text_found",
                     "file": name,
                     "match_count": found.count(),
                     "start_lines": found.start_lines,
-                }))
+                });
+                if let Some(vals) = captures
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("captures".into(), json!(vals));
+                }
+                Ok(Outcome::Json(payload))
             }
-            Verb::Replace { old, new, count } => {
+            #[cfg(feature = "file")]
+            Verb::FindDirectory {
+                directory,
+                relative,
+                count,
+                text,
+            } => {
+                let paths = directory.scan()?;
+                let needle = text.resolve("text", &mut budget)?;
+                let file_count = paths.len();
+                let mut total_matches = 0usize;
+                let mut matches = Vec::new();
+                for path in paths {
+                    let input = named_input(&path);
+                    let content = read("file", &input, &mut budget)?;
+                    let mut found = needle.find(&self.lines.select(&content))?;
+                    if found.count() == 0 {
+                        continue;
+                    }
+                    total_matches = total_matches.saturating_add(found.count());
+                    for line in &mut found.start_lines {
+                        *line += self.lines.skip;
+                    }
+                    let display = if relative {
+                        path.strip_prefix(&directory.root)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .replace(std::path::MAIN_SEPARATOR, "/")
+                    } else {
+                        path.to_string_lossy().into_owned()
+                    };
+                    matches.push(json!({
+                        "file": display,
+                        "match_count": found.count(),
+                        "start_lines": found.start_lines,
+                    }));
+                }
+                if let Some(expected) = count
+                    && expected != total_matches
+                {
+                    return Err(TextError::CountMismatch {
+                        expected,
+                        actual: total_matches,
+                    }
+                    .into());
+                }
+                Ok(Outcome::Json(json!({
+                    "code": "text_found",
+                    "directory": name,
+                    "file_count": file_count,
+                    "matched_file_count": matches.len(),
+                    "match_count": total_matches,
+                    "matches": matches,
+                })))
+            }
+            Verb::Replace {
+                old,
+                new,
+                count,
+                max_output,
+            } => {
                 let mut file = TextFile::open(&self.file, budget.remaining())?;
                 budget.charge(file.content().len());
                 // Judged before a stream is consumed.
                 file.ensure_replaceable()?;
-                let old = read("old", &old, &mut budget)?;
+                let old = old.resolve("old", &mut budget)?;
                 let new = read("new", &new, &mut budget)?;
-                file.replace(&old, &new, count)?;
-                Ok(json!({
+                let content = file.content();
+                let region = self.lines.select(content);
+                let limit = usize::try_from(max_output)
+                    .unwrap_or(usize::MAX)
+                    .checked_sub(content.len() - region.range.len())
+                    .ok_or(Failure::TooLarge)?;
+                let count = count.unwrap_or_else(|| old.count(&region).max(1));
+                let replaced = old.replace(&region, &new, count, limit)?;
+                let mut updated = content.to_owned();
+                updated.replace_range(region.range, &replaced);
+                file.set_content(updated);
+                Ok(Outcome::Json(json!({
                     "code": "text_replaced",
                     "file": name,
-                    "replaced_count": count.get(),
+                    "replaced_count": count,
                     "changed": file.save()?,
-                }))
+                })))
             }
         }
     }
+}
+
+enum Outcome {
+    Json(Value),
+    Raw(Vec<u8>),
 }

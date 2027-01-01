@@ -15,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from markdown_blocks import code_blocks
+from markdown_blocks import AFDATA, code_blocks
 
 ROOT = Path(__file__).resolve().parent.parent
 # Everything an agent or a reader is handed. The skill files are the first thing
@@ -46,7 +46,8 @@ MUST_HAVE_EXAMPLES = {
     ROOT / "skills/agent-first-data/references/documents.md",
 }
 # Read verbs only: a doc example must never mutate the tree it is checked in.
-READ_VERBS = {"get", "value", "values", "keys", "paths", "lint", "render", "validate"}
+READ_VERBS = {"get", "lint", "render", "validate"}
+READ_VERBS.update({"read", "keys", "paths", "count", "type"})
 
 
 def examples(path: Path) -> list[str]:
@@ -89,7 +90,7 @@ def main() -> int:
                 argv = shlex.split(line, comments=True)
             except ValueError:
                 continue
-            if len(argv) < 2 or argv[1] not in READ_VERBS:
+            if len(argv) < 2 or argv[1] not in READ_VERBS or any(a.split("=")[0] in {"--output-file", "--stdout-file", "--stderr-file"} for a in argv):
                 continue
             # The example must name a file that exists here, or it is generic.
             targets = [
@@ -102,7 +103,7 @@ def main() -> int:
             checked += 1
             source_checked += 1
             run = subprocess.run(
-                [str(ROOT / "target/debug/afdata")] + argv[1:],
+                [str(AFDATA)] + argv[1:],
                 check=False,
                 cwd=ROOT,
                 capture_output=True,

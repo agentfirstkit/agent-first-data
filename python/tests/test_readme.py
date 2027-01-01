@@ -37,7 +37,7 @@ def test_the_command_example_reports_every_outcome():
         b"\n"
     )
     for args, code, exit_code in [
-        ([], "cli_error", 2),
+        ([], "cli_error", 1),
         (["absent"], "file_unreadable", 1),
     ]:
         failed = run(EXAMPLES[1], *args)

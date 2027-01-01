@@ -882,8 +882,14 @@ fn read_verbatim(events: &[SpannedEvent<'_>], cursor: &mut usize) -> (String, us
             _ => {}
         }
     }
-    let unterminated = text.trim_suffix('\n');
-    (unterminated.trim_suffix('\r').to_string(), content_end)
+    let unterminated = text.strip_suffix('\n').unwrap_or(&text);
+    (
+        unterminated
+            .strip_suffix('\r')
+            .unwrap_or(unterminated)
+            .to_string(),
+        content_end,
+    )
 }
 
 /// Consume an unhandled container's whole subtree, including its own `End`.

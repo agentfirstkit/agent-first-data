@@ -1,6 +1,6 @@
 #![cfg(all(feature = "cli", feature = "file"))]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
-//! CLI integration tests for `afdata file guard PATH`.
+//! CLI integration tests for `afdata raw file guard PATH`.
 //!
 //! These are black-box, subprocess-based (unlike `rust/src/file/guard.rs`'s own
 //! `#[cfg(test)]` unit tests, which inject a fabricated cwd/home/temp-roots
@@ -90,9 +90,12 @@ fn assert_guard_failed(output: &std::process::Output, expected_code: &str) {
 #[test]
 fn rooted_paths_without_a_drive_are_ambiguous_as_operands_and_roots() {
     for path in ["/c/Users/example", r"\Users\example"] {
-        assert_guard_failed(&run(&["file", "guard", path]), "guard_unnamed_drive");
         assert_guard_failed(
-            &run(&["file", "guard", "child", "--under", path]),
+            &run(&["file", "guard", "--raw", path]),
+            "guard_unnamed_drive",
+        );
+        assert_guard_failed(
+            &run(&["file", "guard", "--raw", "child", "--under", path]),
             "guard_unnamed_drive",
         );
     }
@@ -103,15 +106,15 @@ fn path_type_accepts_a_real_directory_outside_the_reject_set() {
     let dir = tempfile::tempdir().unwrap();
     let elsewhere = dir.path().join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
-    let output = run(&["file", "guard", elsewhere.to_str().unwrap()]);
+    let output = run(&["file", "guard", "--raw", elsewhere.to_str().unwrap()]);
     let expected = std::fs::canonicalize(&elsewhere).unwrap();
     assert_guard_ok(&output, &expected);
 }
 
 #[test]
 fn empty_value_is_rejected_without_touching_the_filesystem() {
-    let output = run(&["file", "guard", ""]);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let output = run(&["file", "guard", "--raw", ""]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(error_code(&output), "cli_invalid_argument_value");
 }
 
@@ -120,18 +123,23 @@ fn empty_value_is_rejected_without_touching_the_filesystem() {
 fn only_a_newline_that_command_substitution_drops_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let inner = dir.path().join("line-one\nline-two");
-    let output = run(&["file", "guard", inner.to_str().unwrap()]);
+    let output = run(&["file", "guard", "--raw", inner.to_str().unwrap()]);
     let expected = std::fs::canonicalize(dir.path()).unwrap();
     assert_guard_ok(&output, &expected.join("line-one\nline-two"));
     for name in ["end\n", "end\r\n"] {
-        let output = run(&["file", "guard", dir.path().join(name).to_str().unwrap()]);
+        let output = run(&[
+            "file",
+            "guard",
+            "--raw",
+            dir.path().join(name).to_str().unwrap(),
+        ]);
         assert_guard_failed(&output, "guard_trailing_newline");
     }
 }
 
 #[test]
 fn an_all_whitespace_value_is_rejected_as_empty() {
-    let output = run(&["file", "guard", "   "]);
+    let output = run(&["file", "guard", "--raw", "   "]);
     assert_guard_failed(&output, "guard_empty_value");
 }
 
@@ -145,10 +153,10 @@ fn a_value_starting_with_a_dash_survives_the_argv_boundary_as_an_absolute_path()
     // parser reads it as an unknown short flag and fails closed.
     let bare = afdata()
         .current_dir(dir.path())
-        .args(["file", "guard", "-rf"])
+        .args(["file", "guard", "--raw", "-rf"])
         .output()
         .unwrap();
-    assert_eq!(bare.status.code(), Some(2), "{bare:?}");
+    assert_eq!(bare.status.code(), Some(1), "{bare:?}");
     assert!(bare.stdout.is_empty(), "{bare:?}");
 
     // Passed as a value, it comes back absolute — which is the whole point:
@@ -156,7 +164,7 @@ fn a_value_starting_with_a_dash_survives_the_argv_boundary_as_an_absolute_path()
     // downstream of it.
     let separated = afdata()
         .current_dir(dir.path())
-        .args(["file", "guard", "--", "-rf"])
+        .args(["file", "guard", "--raw", "--", "-rf"])
         .output()
         .unwrap();
     assert_guard_ok(&separated, &std::fs::canonicalize(&dashed).unwrap());
@@ -167,7 +175,7 @@ fn a_value_with_spaces_and_a_quote_passes_through_intact() {
     let dir = tempfile::tempdir().unwrap();
     let awkward = dir.path().join("a b'c d");
     std::fs::create_dir(&awkward).unwrap();
-    let output = run(&["file", "guard", awkward.to_str().unwrap()]);
+    let output = run(&["file", "guard", "--raw", awkward.to_str().unwrap()]);
     assert_guard_ok(&output, &std::fs::canonicalize(&awkward).unwrap());
 }
 
@@ -190,7 +198,7 @@ fn a_home_reached_through_a_symlink_is_still_in_the_reject_set() {
             if cfg!(windows) { "USERPROFILE" } else { "HOME" },
             &home_link,
         )
-        .args(["file", "guard", real_home.to_str().unwrap()])
+        .args(["file", "guard", "--raw", real_home.to_str().unwrap()])
         .output()
         .unwrap();
     assert_guard_failed(&output, "guard_rejected_target");
@@ -202,7 +210,7 @@ fn filesystem_root_is_rejected() {
     let root = "/";
     #[cfg(windows)]
     let root = "C:\\";
-    let output = run(&["file", "guard", root]);
+    let output = run(&["file", "guard", "--raw", root]);
     assert_guard_failed(&output, "guard_rejected_target");
 }
 
@@ -217,11 +225,11 @@ fn home_directory_and_its_parent_are_rejected() {
         // other invocation in this file inheriting the test runner's real one.
         return;
     };
-    let output = run(&["file", "guard", home.to_str().unwrap()]);
+    let output = run(&["file", "guard", "--raw", home.to_str().unwrap()]);
     assert_guard_failed(&output, "guard_rejected_target");
 
     if let Some(parent) = home.parent() {
-        let output = run(&["file", "guard", parent.to_str().unwrap()]);
+        let output = run(&["file", "guard", "--raw", parent.to_str().unwrap()]);
         assert_guard_failed(&output, "guard_rejected_target");
     }
 }
@@ -234,21 +242,21 @@ fn cwd_itself_and_its_parent_are_rejected() {
 
     let output = afdata()
         .current_dir(&nested)
-        .args(["file", "guard", "."])
+        .args(["file", "guard", "--raw", "."])
         .output()
         .unwrap();
     assert_guard_failed(&output, "guard_rejected_target");
 
     let output = afdata()
         .current_dir(&nested)
-        .args(["file", "guard", nested.to_str().unwrap()])
+        .args(["file", "guard", "--raw", nested.to_str().unwrap()])
         .output()
         .unwrap();
     assert_guard_failed(&output, "guard_rejected_target");
 
     let output = afdata()
         .current_dir(&nested)
-        .args(["file", "guard", dir.path().to_str().unwrap()])
+        .args(["file", "guard", "--raw", dir.path().to_str().unwrap()])
         .output()
         .unwrap();
     assert_guard_failed(&output, "guard_rejected_target");
@@ -266,7 +274,7 @@ fn under_dot_accepts_children_and_rejects_outsiders() {
 
     let inside = afdata()
         .current_dir(cwd_dir.path())
-        .args(["file", "guard", "child", "--under", "."])
+        .args(["file", "guard", "--raw", "child", "--under", "."])
         .output()
         .unwrap();
     let expected = std::fs::canonicalize(&child).unwrap();
@@ -275,7 +283,12 @@ fn under_dot_accepts_children_and_rejects_outsiders() {
     let outside_dir = tempfile::tempdir().unwrap();
     let outside = afdata()
         .current_dir(cwd_dir.path())
-        .args(["file", "guard", outside_dir.path().to_str().unwrap()])
+        .args([
+            "file",
+            "guard",
+            "--raw",
+            outside_dir.path().to_str().unwrap(),
+        ])
         .args(["--under", "."])
         .output()
         .unwrap();
@@ -297,7 +310,7 @@ fn under_dot_follows_a_mid_script_cd() {
     // directory, not whichever one the script started in.
     let output = afdata()
         .current_dir(&second)
-        .args(["file", "guard", first_child.to_str().unwrap()])
+        .args(["file", "guard", "--raw", first_child.to_str().unwrap()])
         .args(["--under", "."])
         .output()
         .unwrap();
@@ -367,7 +380,13 @@ fn tmp_path_recognizes_the_real_temp_area_regardless_of_spoofed_tmpdir_env() {
             .env("TMPDIR", &tmpdir_override)
             .env("TMP", &tmpdir_override)
             .env("TEMP", &tmpdir_override)
-            .args(["file", "guard", "--under-tmp", child.to_str().unwrap()])
+            .args([
+                "file",
+                "guard",
+                "--raw",
+                "--under-tmp",
+                child.to_str().unwrap(),
+            ])
             .output()
             .unwrap();
         assert_guard_ok(&output, &expected);
@@ -377,7 +396,13 @@ fn tmp_path_recognizes_the_real_temp_area_regardless_of_spoofed_tmpdir_env() {
         .env_remove("TMPDIR")
         .env_remove("TMP")
         .env_remove("TEMP")
-        .args(["file", "guard", "--under-tmp", child.to_str().unwrap()])
+        .args([
+            "file",
+            "guard",
+            "--raw",
+            "--under-tmp",
+            child.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert_guard_ok(&output, &expected);
@@ -400,6 +425,7 @@ fn tmp_path_rejects_a_mktemp_result_from_a_tmpdir_pointed_at_the_checkout() {
         .args([
             "file",
             "guard",
+            "--raw",
             "--under-tmp",
             fake_mktemp_result.to_str().unwrap(),
         ])
@@ -416,7 +442,13 @@ fn tmp_path_rejects_a_real_directory_outside_every_root() {
     // process's inherited cwd) not in the shared reject set either, so this
     // isolates the `--under-tmp` containment check specifically.
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("cli");
-    let output = run(&["file", "guard", "--under-tmp", target.to_str().unwrap()]);
+    let output = run(&[
+        "file",
+        "guard",
+        "--raw",
+        "--under-tmp",
+        target.to_str().unwrap(),
+    ]);
     assert_guard_failed(&output, "guard_outside_containment");
 }
 
@@ -429,6 +461,7 @@ fn tmp_path_recognizes_var_tmp_through_its_symlink_to_private_var_tmp() {
     let output = run(&[
         "file",
         "guard",
+        "--raw",
         "--under-tmp",
         "/var/tmp/afdata-guard-e2e-nonexistent-probe",
     ]);
@@ -449,7 +482,7 @@ fn final_symlink_segment_is_guarded_not_its_target() {
     let link = dir.path().join("link_name");
     std::os::unix::fs::symlink(&target_dir, &link).unwrap();
 
-    let output = run(&["file", "guard", link.to_str().unwrap()]);
+    let output = run(&["file", "guard", "--raw", link.to_str().unwrap()]);
     let canonical_dir = std::fs::canonicalize(dir.path()).unwrap();
     assert_guard_ok(&output, &canonical_dir.join("link_name"));
 }
@@ -482,7 +515,12 @@ fn a_symlink_addressed_in_another_unicode_normalization_is_guarded() {
         canonical_dir.join(typed)
     };
 
-    let output = run(&["file", "guard", canonical_dir.join(typed).to_str().unwrap()]);
+    let output = run(&[
+        "file",
+        "guard",
+        "--raw",
+        canonical_dir.join(typed).to_str().unwrap(),
+    ]);
     assert_guard_ok(&output, &expected);
 }
 
@@ -504,8 +542,8 @@ fn a_symlink_in_an_execute_only_directory_is_guarded() {
     std::os::unix::fs::symlink(&real, &link).unwrap();
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o311)).unwrap();
 
-    let real_output = run(&["file", "guard", real.to_str().unwrap()]);
-    let link_output = run(&["file", "guard", link.to_str().unwrap()]);
+    let real_output = run(&["file", "guard", "--raw", real.to_str().unwrap()]);
+    let link_output = run(&["file", "guard", "--raw", link.to_str().unwrap()]);
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     assert_guard_ok(&real_output, &real);
@@ -526,7 +564,13 @@ fn a_symlink_inside_the_temp_area_pointing_out_of_it_is_rejected() {
     // The link itself is inside the temp area, so containment holds for `rm`.
     // But `>`/`chmod`/`cp` follow it, and would then act on a directory the
     // `--under-tmp` option promised was out of reach.
-    let output = run(&["file", "guard", "--under-tmp", link.to_str().unwrap()]);
+    let output = run(&[
+        "file",
+        "guard",
+        "--raw",
+        "--under-tmp",
+        link.to_str().unwrap(),
+    ]);
     assert_guard_failed(&output, "guard_symlink_escapes_containment");
     assert!(escape_target.exists());
 }
@@ -544,6 +588,7 @@ fn under_root_accepts_a_child_and_rejects_an_outsider() {
     let inside = run(&[
         "file",
         "guard",
+        "--raw",
         child.to_str().unwrap(),
         "--under",
         anchor.path().to_str().unwrap(),
@@ -554,6 +599,7 @@ fn under_root_accepts_a_child_and_rejects_an_outsider() {
     let rejected = run(&[
         "file",
         "guard",
+        "--raw",
         outside.path().to_str().unwrap(),
         "--under",
         anchor.path().to_str().unwrap(),
@@ -571,12 +617,19 @@ fn a_blank_under_root_is_rejected_rather_than_silently_meaning_cwd() {
     let under = |blank: &str| {
         afdata()
             .current_dir(anchor.path())
-            .args(["file", "guard", child.to_str().unwrap(), "--under", blank])
+            .args([
+                "file",
+                "guard",
+                "--raw",
+                child.to_str().unwrap(),
+                "--under",
+                blank,
+            ])
             .output()
             .unwrap()
     };
     let output = under("");
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(error_code(&output), "cli_invalid_argument_value");
     assert_guard_failed(&under("   "), "guard_invalid_root");
 }
@@ -597,6 +650,7 @@ fn a_traversal_segment_is_refused_before_normalization_can_launder_it() {
     let output = run(&[
         "file",
         "guard",
+        "--raw",
         escaped.to_str().unwrap(),
         "--under",
         anchor.path().to_str().unwrap(),
@@ -609,6 +663,7 @@ fn a_traversal_segment_is_refused_before_normalization_can_launder_it() {
     let root_itself = run(&[
         "file",
         "guard",
+        "--raw",
         anchor.path().to_str().unwrap(),
         "--under",
         anchor.path().to_str().unwrap(),
@@ -630,7 +685,7 @@ fn a_traversal_segment_is_refused_under_every_containment_and_position() {
         for containment in [&[][..], &["--under-tmp"]] {
             let output = afdata()
                 .current_dir(anchor.path())
-                .args(["file", "guard", &value])
+                .args(["file", "guard", "--raw", &value])
                 .args(containment)
                 .output()
                 .unwrap();
@@ -654,6 +709,7 @@ fn a_traversal_segment_inside_the_under_root_is_accepted() {
     let output = run(&[
         "file",
         "guard",
+        "--raw",
         child.to_str().unwrap(),
         "--under",
         root_via_traversal.to_str().unwrap(),
@@ -667,8 +723,8 @@ fn a_traversal_segment_inside_the_under_root_is_accepted() {
 
 #[test]
 fn extra_positional_arguments_are_a_usage_error() {
-    let output = run(&["file", "guard", "one", "two"]);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let output = run(&["file", "guard", "--raw", "one", "two"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     assert_eq!(
         error_code(&output),
@@ -679,15 +735,15 @@ fn extra_positional_arguments_are_a_usage_error() {
 
 #[test]
 fn missing_value_argument_is_a_usage_error() {
-    let output = run(&["file", "guard"]);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let output = run(&["file", "guard", "--raw"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
 }
 
 #[test]
 fn guard_rejects_a_non_default_output_argument() {
-    let output = run(&["file", "guard", "/tmp", "--output", "json"]);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let output = run(&["file", "guard", "--raw", "/tmp", "--output", "json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(
         error_code(&output),
         "cli_unregistered_combination",
@@ -697,8 +753,8 @@ fn guard_rejects_a_non_default_output_argument() {
 
 #[test]
 fn guard_rejects_a_non_default_output_to_argument() {
-    let output = run(&["file", "guard", "/tmp", "--output-to", "stdout"]);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let output = run(&["file", "guard", "--raw", "/tmp", "--output-to", "stdout"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(
         error_code(&output),
         "cli_unregistered_combination",
@@ -722,7 +778,7 @@ fn a_rejected_target_is_not_named_in_stdout_for_a_downstream_verb_to_consume() {
     // cwd itself is always in the reject set.
     let output = afdata()
         .current_dir(dir.path())
-        .args(["file", "guard", "."])
+        .args(["file", "guard", "--raw", "."])
         .output()
         .unwrap();
     assert_guard_failed(&output, "guard_rejected_target");

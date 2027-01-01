@@ -618,8 +618,8 @@ func TestCliEmitterFinishBrokenPipeReturnsZero(t *testing.T) {
 	}
 	// An error nobody reads is still an error.
 	errEvent, _ := NewJSONError("boom", "it failed").Build()
-	if code := NewCliEmitterMerged(epipeWriter{}, OutputFormatJSON).Finish(errEvent, 7); code != 7 {
-		t.Fatalf("broken pipe Finish code = %d, want 7", code)
+	if code := NewCliEmitterMerged(epipeWriter{}, OutputFormatJSON).Finish(errEvent, 7); code != 1 {
+		t.Fatalf("broken pipe Finish code = %d, want 1", code)
 	}
 }
 
@@ -635,8 +635,8 @@ func TestCliEmitterClosedDiagnosticReaderCostsNeitherOutputNorOutcome(t *testing
 
 	errEvent, _ := NewJSONError("boom", "it failed").Build()
 	emitter = NewCliEmitterSplit(&bytes.Buffer{}, epipeWriter{}, OutputFormatJSON)
-	if code := emitter.Finish(errEvent, 3); code != 3 {
-		t.Fatalf("code = %d, want 3", code)
+	if code := emitter.Finish(errEvent, 1); code != 1 {
+		t.Fatalf("code = %d, want 1", code)
 	}
 
 	// Any other failure is reported by the exit code, after the output.
@@ -645,8 +645,8 @@ func TestCliEmitterClosedDiagnosticReaderCostsNeitherOutputNorOutcome(t *testing
 	if err := emitter.EmitProgress("one"); err == nil {
 		t.Fatal("a failed diagnostic write must be returned")
 	}
-	if code := emitter.FinishResult(map[string]any{"rows": 2}); code != 4 || out.Len() == 0 {
-		t.Fatalf("code = %d, output %q; want 4 and the result", code, out.String())
+	if code := emitter.FinishResult(map[string]any{"rows": 2}); code != 1 || out.Len() == 0 {
+		t.Fatalf("code = %d, output %q; want 1 and the result", code, out.String())
 	}
 }
 
@@ -668,8 +668,8 @@ func TestCliEmitterFinishOtherWriteFailureReturnsFour(t *testing.T) {
 	var stderr bytes.Buffer
 	emitter := NewCliEmitterMerged(failingWriter{}, OutputFormatJSON)
 	emitter.processStderr = &stderr
-	if code := emitter.FinishResult(map[string]any{"ok": true}); code != 4 {
-		t.Fatalf("other write failure code = %d, want 4", code)
+	if code := emitter.FinishResult(map[string]any{"ok": true}); code != 1 {
+		t.Fatalf("other write failure code = %d, want 1", code)
 	}
 	assertOutputWriteFailedReport(t, &stderr)
 }
@@ -677,8 +677,8 @@ func TestCliEmitterFinishOtherWriteFailureReturnsFour(t *testing.T) {
 func TestCliEmitterFinishReportsAnUnwritableResultOnTheDiagnosticSink(t *testing.T) {
 	var diag bytes.Buffer
 	emitter := NewCliEmitterSplit(failingWriter{}, &diag, OutputFormatJSON)
-	if code := emitter.FinishResult(map[string]any{"rows": 2}); code != 4 {
-		t.Fatalf("code = %d, want 4", code)
+	if code := emitter.FinishResult(map[string]any{"rows": 2}); code != 1 {
+		t.Fatalf("code = %d, want 1", code)
 	}
 	assertOutputWriteFailedReport(t, &diag)
 
@@ -822,11 +822,11 @@ func TestCliEmitterWriteRawIsUnchangedAndRecordsFailure(t *testing.T) {
 
 	failed := NewCliEmitterSplit(failingWriter{}, &diag, OutputFormatJSON)
 	_ = failed.WriteRaw([]byte("x"))
-	if code := failed.ExitCode(0); code != 4 {
-		t.Fatalf("other raw write failure code = %d, want 4", code)
+	if code := failed.ExitCode(0); code != 1 {
+		t.Fatalf("other raw write failure code = %d, want 1", code)
 	}
-	if code := failed.ExitCode(0); code != 4 {
-		t.Fatalf("second ExitCode = %d, want 4", code)
+	if code := failed.ExitCode(0); code != 1 {
+		t.Fatalf("second ExitCode = %d, want 1", code)
 	}
 	assertOutputWriteFailedReport(t, &diag)
 }

@@ -413,8 +413,13 @@ const MAX_NAME_BYTES: usize = 255;
 fn temp_file_name(file_name: &str, pid: u32, attempt: u32) -> String {
     let suffix = format!(".afdata.{pid}.{attempt}.tmp");
     // One byte for the leading dot that hides the temporary file.
-    let budget = MAX_NAME_BYTES.saturating_sub(suffix.len() + 1);
-    let stem = &file_name[..file_name.floor_char_boundary(budget)];
+    let mut budget = MAX_NAME_BYTES
+        .saturating_sub(suffix.len() + 1)
+        .min(file_name.len());
+    while budget > 0 && !file_name.is_char_boundary(budget) {
+        budget -= 1;
+    }
+    let stem = &file_name[..budget];
     format!(".{stem}{suffix}")
 }
 
@@ -425,7 +430,7 @@ fn temp_file_name(file_name: &str, pid: u32, attempt: u32) -> String {
 pub(crate) fn parent_and_name(path: &Path) -> Result<(&Path, String), FileError> {
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => {
-            let parent = if parent.is_empty() {
+            let parent = if parent.as_os_str().is_empty() {
                 Path::new(".")
             } else {
                 parent
@@ -465,7 +470,7 @@ pub(crate) fn allocate_beside<T>(
 
 fn create_private_file(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    options.read(true).write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;

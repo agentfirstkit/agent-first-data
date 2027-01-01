@@ -95,7 +95,7 @@ const VERBS: [Verb; 3] = [
 #[must_use]
 pub fn skill_cli_commands(spec: &SkillSpec, output: &OutputSpec) -> Vec<CommandSpec> {
     let mut commands = vec![CommandSpec::new(["skill"]).about(format!(
-        "Manage the {} skill. By default it uses the standard folders agents read skills from: the shared .agents/skills, .claude/skills, and, for personal scope, .gemini/config/skills. For an agent that reads only a folder of its own, pass that folder as --skills-dir",
+        "Manage the {} skill in standard folders or one --skills-dir",
         spec.title
     ))];
     commands.extend(VERBS.iter().map(|verb| verb_command(spec, *verb, output)));

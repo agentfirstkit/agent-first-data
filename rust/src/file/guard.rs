@@ -744,7 +744,7 @@ fn home_dir() -> Option<PathBuf> {
 fn non_empty_env(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .map(PathBuf::from)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.as_os_str().is_empty())
 }
 
 /// The temporary area's containment roots, in the platform's own fixed structure or

@@ -28,7 +28,7 @@ function main(args: string[]): number {
   const emitter = CliEmitter.fromOutputTo("split", "json");
   const [file, ...rest] = args;
   if (file === undefined || rest.length > 0) {
-    return emitter.finish(buildCliError("expected one FILE", "pass the file to count"), 2);
+    return emitter.finish(buildCliError("expected one FILE", "pass the file to count"), 1);
   }
   let text: string;
   try {
@@ -65,7 +65,7 @@ Useful names use TypeScript casing: `render`, `redactedValue`, `redactUrlSecrets
 - `buildCliError(message, hint?)` returns a CLI usage error with `error.retryable:false`.
 - The error builder has `retryable(flag)` (`null` and `undefined` leave it unset), `hint(text)` (`null`, `undefined` and `""` leave it unset), `field(name, value)`, `fields(object)`, `trace(object)` and `build()`. A value with no JSON form does not stop `build()`; it is rendered by the same rules as in a result.
 - `trace` accepts only an object. `jsonResult`, `jsonData`, `jsonProgress` and `jsonLog` return an `EventBuilder`, whose `build()` cannot fail and whose `trace()` throws a `Violation`; the error builder throws its first one from `build()`. Builders write `trace` only when it has content. `timestampNow()` and `timestampEpochMs(ms)` record the time of the event as `trace.timestamp_epoch_ms`.
-- Parse the command line with any parser the language offers. Report a usage error with `buildCliError` and exit 2, and answer `--version` with `buildCliVersion`. This library parses no arguments and starts no other program, so it needs no `afdata` command.
+- Parse the command line with any parser the language offers. Report a usage error with `buildCliError` and exit 1, and answer `--version` with `buildCliVersion`. This library parses no arguments and starts no other program, so it needs no `afdata` command.
 
 ## Reference
 

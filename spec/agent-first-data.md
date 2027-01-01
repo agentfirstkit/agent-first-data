@@ -172,7 +172,7 @@ limits are application concerns. Use exclusive creation and let the filesystem
 decide collisions. An application using a slug as an identity key can impose
 additional restrictions in its schema.
 
-Generation (`afdata slug generate`) defaults to the portable configuration. It
+Generation (`afdata slug generate --raw`) defaults to the portable configuration. It
 normalizes to NFC, lowercases, replaces dots and runs
 of filtered characters (including `@`) with one delimiter, trims delimiters
 at the edges, truncates at the byte cap without splitting a base from its
@@ -187,10 +187,10 @@ bytes, and generating again from a result preserves those bytes. Generation
 does not transliterate: a caller that wants other letters replaces them in the
 text first.
 
-On success, `afdata slug generate` writes the segment alone to stdout as raw
+On success, `afdata slug generate --raw` writes the segment alone to stdout as raw
 bytes with no trailing newline. `afdata slug validate` checks a stored value
 against the chosen policy and reports `policy` in a result event. Success exits
-0, a rejected value exits 1, and invalid command arguments exit 2.
+0, a rejected value exits 1, and invalid command arguments exit 1.
 
 #### Language tags and other string formats
 
@@ -281,7 +281,7 @@ Same suffixes, kebab-case:
 A flag maps to a JSON field name by replacing hyphens with underscores: `--cache-ttl-s 3600` is `cache_ttl_s: 3600` in a startup log event's `args`.
 
 - `--output` is the only format selector AFDATA recognizes. `--json` belongs to the application.
-- Flags are spelled in full, as `--kebab-case`. An application MAY declare a single-letter flag only where it imitates an established interface. A CLI compiled from `cli-spec-v2` (Part 4) has none.
+- Flags are spelled in full, as `--kebab-case`. An application MAY declare a single-letter flag only where it imitates an established interface. A CLI compiled from `cli-spec-v3` (Part 4) has none.
 - The help and version handlers claim no short flags: `-h` and `-V` belong to the application.
 - A secret-named flag carries the same signal as a field, but argv is outside automatic redaction. A tool that records its invocation MUST redact argv by flag name first (the *redact argv* operation of every library): the value of a secret-named flag becomes `***`, and the value of a URL-named flag is scrubbed as a [URL field](#redaction) is. `secret_names` and `url_names` apply to flags as they do to fields. That does not protect shell history, `/proc`, a parent process, or logs written past the redactor; prefer a source other than argv.
 
@@ -576,9 +576,10 @@ Channel policy — an event's `kind` alone decides its stream, following Unix
 conventions:
 - `kind:"result"` and `kind:"data"` → `stdout`: what the caller asked for
 - `kind:"error"`, `kind:"progress"` and `kind:"log"` → `stderr`: how it went
-- routing does not follow the exit code: a `kind:"result"` payload always
-  goes to `stdout` even when the command exits non-zero (e.g. a search that
-  completed but matched nothing), and `kind:"error"` always goes to `stderr`
+- A completed result exits 0, including false or an empty selection. Errors
+  exit 1. A child process status belongs in the event as `exit_code`.
+  For `file_commit_uncertain` or a lost receipt, verify the target before
+  replaying any mutation, even when `retryable` is true.
 
 So `stdout` alone is the whole output of any command, however many events it
 takes, and nothing on it is a diagnostic. A command that fails part way leaves a
@@ -600,13 +601,12 @@ whole connection is not one CLI invocation.
 
 **Failed writes.** An emitter records a failed write, raw bytes included. A
 reader that stopped reading the output is success. Any other write failure is
-exit **4**, with `output_write_failed` as the error code. The error goes to the
+exit **1**, with `output_write_failed` as the error code. The error goes to the
 diagnostic stream. An emitter that merges every event onto one writer supplied by
 its caller has no such stream and leaves only the exit code; it never writes to a
 process stream it was not given. This holds when the
 write is the last thing the process does: it fails inside the emitter's own
-call, not later and elsewhere. Codes 0, 1, 2, and 4 are reserved and appear in
-generated CLI references.
+call, not later and elsewhere. Exit: 0 success, 1 failure. See error.code for details.
 
 An `error`, `progress` or `log` event whose reader has gone is dropped, on
 whichever stream it was going to. It is no failed write: the output is still
@@ -800,6 +800,70 @@ These rules are pinned by [`protocol_decode.json`](fixtures/protocol_decode.json
 4. `kind:"result"` or `kind:"error"` completes the operation. After an `error`, or an end without either, the data received is incomplete.
 5. `kind:"log"` and `kind:"progress"` are diagnostics before that terminal event and can be ignored.
 
+### Finite CLI composition
+
+For protocol actions, `--output json` frames events as UTF-8 JSON Lines.
+A raw JSON Lines export contains one bare value per line and has no terminal
+event. Consumers must distinguish these formats explicitly even when both
+files have the same extension.
+
+These rules apply to a finite stage that consumes or produces protocol v1.
+They use the existing envelope and channel rules. A raw action keeps its
+documented byte format and requires an explicit adapter.
+
+1. Connect one invocation to one input. Use UTF-8 JSON Lines, one complete
+   event per line. Keep diagnostics on stderr unless consuming an explicitly
+   merged stream. Do not concatenate invocations.
+2. Read each event using the protocol reader rules. Keep `data` in order.
+   Ignore `progress` and `log` for data processing. A producer defines the
+   shape of its payload. Consumers must state whether they consume the data
+   sequence or a single terminal payload. Never guess from a field name.
+3. A stage may compute speculatively. It MUST withhold irreversible publication
+   until it has accepted the input through EOF, including exactly one terminal
+   `result`, and satisfied its own constraints. Reject missing completion,
+   `error`, malformed input and records after a terminal event. A valid error
+   stream passes structural validation but cannot authorize publication.
+4. A transforming stage emits its own events. A failed stage MUST NOT emit a
+   successful terminal result. In split mode its downstream reader therefore
+   sees incomplete stdout. Each stage checks its own input. A diagnostic
+   redirection or a shell pipeline exit code cannot substitute for completion.
+5. Completion says what the producer promises. A result with zero data records
+   is an empty data sequence. A single-result consumer must explicitly select
+   the terminal payload and reject unexpected data. Check any application
+   condition separately. A consumer cannot infer the producer's process exit
+   status, undo external effects or serialize competing writers.
+
+When consuming a complete invocation ending in an error, the afdata CLI
+forwards the decoded error event with its trace through the local output
+policy, including redaction. A trailing record is a framing error. Split
+stderr is not carried by an ordinary pipe. A single-result item source
+`--from FILE --at PATH` requires the complete invocation and accepts `-`
+for stdin. A script step consumes child data and successful completion
+privately. Only the script publishes its successful terminal event.
+
+The CLI MUST resolve pointers against the selected payload in
+`query --from-events FILE`. The `--result` option on `query`, `bool` and
+`assert` selects the value of `result`, including when that value is null.
+An empty pointer selects the payload itself. A consumer using `--items`
+resolves subsequent row pointers relative to each expanded item.
+The separate item source `--from FILE --at PATH` addresses the complete
+terminal event, so its payload is at `/result`.
+
+By default, `--from-events` MUST require a result object with `code` equal
+to `collection` and a nonnegative integer `item_count` equal to the number of
+input data events before expansion or filtering. An ordinary receipt MUST NOT
+establish an empty collection. `--uncounted-events` explicitly accepts an
+external producer's own receipt without checking the count. It MUST still
+require a single successful terminal and EOF. A terminal error MUST be
+forwarded with its trace through local redaction when framing is valid.
+Other protocol-v1 producers retain their own result semantics.
+
+A false boolean is a successful judgment (exit 0). A failure exits 1.
+A child status belongs in `error.exit_code`. An absent `retryable` means
+unknown. Verify an uncertain commit before replay even when retryable.
+
+See the [CLI composition guide](../docs/composition.md) for examples.
+
 ## Other transports
 
 HTTP bodies, MCP results and SSE streams can carry the same envelope;
@@ -817,28 +881,32 @@ events in Part 3 need no registry.
 
 ## Closed-world registry
 
-A CLI claiming help-v3 or closed-world compatibility MUST be compiled from one
-serializable `cli-spec-v2` registry, whose exact contract is
-[`cli-spec-v2.schema.json`](cli-spec-v2.schema.json). A registry names that
+A CLI claiming help-v4 or closed-world compatibility MUST be compiled from one
+serializable `cli-spec-v3` registry, whose exact contract is
+[`cli-spec-v3.schema.json`](cli-spec-v3.schema.json). A registry names that
 contract in `$schema`, as the schema's `$id`. Each command declares
 local `ArgSpec`s and one or more named `Combination`s. A combination consists
 only of fixed finite enum values, explicitly required arguments, optional
 arguments whose arbitrary subsets are legal, and an output contract. Every
 other application argument is forbidden. An invocation is legal only when it
 matches exactly one combination. Zero matches return
-`code:"cli_unregistered_combination"`, `retryable:false`, and exit 2. Its
+`code:"cli_unregistered_combination"`, `retryable:false`, and exit 1. Its
 message names what kept the closest shape from matching — the missing
 arguments, or the ones that cannot be used together — by registered spelling.
 Multiple matches are a spec build error, not a runtime priority decision.
 
-The registry is data, so a program that already needs the `afdata` command, as a
-script built on the Bash kit does, can hold one and leave the rules to it:
-`afdata cli resolve` judges a command line against a serialized registry and
-returns the resolved values, the text to print, or the usage error. A program
-that must run without the command parses argv with its own language. [`cli_resolve.json`](fixtures/cli_resolve.json) fixes these answers
-for one registry. A registry is written by the program's own author, so it is
-held to its schema strictly wherever it is compiled: an unknown or repeated
-member is an error. Ignored, a misspelled `required` would require nothing.
+The registry is data, so a script or program that already needs the `afdata`
+command — including Bash, Zsh, and PowerShell scripts using `afdata shell bash`,
+`afdata shell zsh`, or `afdata shell powershell` — can declare its contract in JSON, YAML, or TOML
+(either a full `cli-spec-v3` registry or a compact single-command script spec)
+and leave the rules to it: `afdata cli resolve` judges a command line against
+the spec and emits a standard protocol `result` event with the resolved values,
+the text to print, or a usage error. A program that must run without the command
+parses argv with its own language. [`cli_resolve.json`](fixtures/cli_resolve.json)
+fixes these answers for one registry. A spec is written by the program's own
+author, so it is held to its schema strictly wherever it is compiled: an unknown
+or repeated member is an error. Ignored, a misspelled `required` would require
+nothing.
 
 The registry is the only truth source for tokenization, type validation,
 combination matching, resolved typed values, output planning, and help.
@@ -932,36 +1000,52 @@ keys also say what each item is for, as `--set PATH` and `--add PATH` do. Under
 keys each occurrence is an item as well. A handler that needs the interleaving
 reads it as a list of occurrences in command-line order.
 
+An optional `companions` map pairs a member ID with the ID of a long
+option taking a value. Each occurrence of that member needs its companion
+before the next key or member of this group. Other arguments can intervene.
+Members may share a companion. No companion can stand alone, have a
+default or belong to a second group. For repeated pairs use a repeatable
+group and repeatable options. For example, `--from FILE --at PATH` can
+alternate with `--text TEXT` without making the pointer optional for files.
+This addition to cli-spec v2.1 leaves groups without companions unchanged.
+
 ## Help
 
-Help is generated directly from the same registry and answers in **one** round
-trip: `myapp [command] --help` returns every registered shape of that command,
-each complete, plus the next-level `... --help` commands. It does not make the
-agent solve a requires/conflicts graph, and there is no second help level. `--docs` renders the whole registry as Markdown;
-there is no recursive help mode in v3.
+The same registry generates help in **one** round trip.
+`myapp [command] --help` returns all legal shapes, their shared options and
+defaults, and the next-level `... --help` commands. There is no second help
+level or recursive mode. `--docs` renders the whole registry as Markdown.
 
-JSON/YAML help is a protocol-v1 terminal result with `result.code:"help"` and a
-`cli-help-v3` model under `result.help`; the exact contract is
-[`cli-help-v3.schema.json`](cli-help-v3.schema.json), and the model's `$schema`
-points at its definition there. Bare help defaults to
-JSON. Humans request the equivalent plain catalog with `--output plain`, which
-carries the same shapes, argument meanings, and defaults — a different
-rendering, never a smaller one. Each shape's `usage` is generated rather than
-handwritten and shows fixed, required, optional, and output arguments, naming
-a closed value set inline (`--output <json|yaml|plain>`) and redacting secret
-values as placeholders. A fixed argument whose own default already satisfies
-it is shown bracketed, because the parser accepts the call without it.
-`notes` and `defaults` are keyed by the spelling `usage` uses. Defaults
-are public values for arguments the caller may omit. The command's `defaults`
-holds those that are the same in every shape, and a shape's own `defaults` the
-rest, so a reader adds the two maps and never finds a spelling in both.
-A default under a `_url` name may hold a credential and is never published. Subcommands sort
-deterministically; shapes keep their registration order.
+JSON and YAML help carry a protocol-v1 terminal result with `result.code`
+equal to `help`. The `$schema` in `result.help` identifies the model in
+[`cli-help-v4.schema.json`](cli-help-v4.schema.json). JSON is the default.
+`--output plain` carries the same information.
 
-Help-v3 is an invocation contract, not a catalog of every domain outcome.
-Command-specific idempotency, runtime error codes, side effects, and recovery
-semantics stay in the owning tool's focused documentation and tests; they do
-not expand `CliSpec` or the generic help schema.
+To read help-v4, choose one `shapes[].usage`, add the command's `options`
+and read both `defaults` maps. Missing arrays and maps are empty.
+
+- Each generated usage keeps positional arguments, required arguments,
+  fixed values and options specific to that shape. Brackets mark optional
+  arguments, including fixed arguments satisfied by a default. Closed sets
+  list their values inline, as in `--output <json|yaml|plain>`.
+- `options` lists optional switches and complete optional groups accepted
+  by every shape. Preserve each group and any ordering constraints. A shared
+  switch can occur anywhere its grammar allows.
+- `defaults` gives public values used on omission. A standalone numeric
+  option may appear only in `defaults` and `notes`. Its public default
+  must be a single JSON number. The option must be optional, ungrouped
+  and have no fixed value. Plain help shows the value beside its note,
+  e.g. `[--limit=12]  Total bytes`, and names the applicable shapes
+  when the default is local.
+- Command defaults apply to every shape. A shape adds only its own defaults.
+  The keys never overlap. Both maps and `notes` use argument spellings.
+  Secret values use placeholders. URL defaults stay private.
+- Subcommands sort deterministically. Shapes keep registration order.
+
+Readers migrating from help-v3 must include `options` and `defaults` when
+listing accepted arguments. `afdata validate --contract cli-help` accepts
+both versions by their declared schema. Command-specific idempotency, runtime
+errors, side effects and recovery belong in the owning tool's documentation.
 
 ## Output arguments and usage errors
 
@@ -974,7 +1058,7 @@ in overlap checks. The compiler first selects exactly one application shape,
 then validates output only against that combination's closed `raw` or
 `protocol` contract. Parse and match failures do not trust unresolved output
 arguments: stdout remains empty, stderr receives one JSON error event,
-and the process exits 2. The error is `retryable:false`, and its `code` names
+and the process exits 1. The error is `retryable:false`, and its `code` names
 the failure:
 
 | `error.code` | The invocation |
@@ -993,8 +1077,8 @@ next command to run. Neither ever carries a raw value. `argument_position` is th
 word at fault, counted from 1 after the program name, and is absent when no
 single word is, as for a combination no shape allows. A CLI without a registry
 can report the generic `cli_error`, with the same `retryable` and exit code. A
-program that has its argv judged by `afdata cli resolve`, as the Bash argument
-kit does, gets the named codes. See
+program that has its argv judged by `afdata cli resolve` (directly or through
+the Bash, Zsh, and PowerShell shell helpers) gets the named codes. See
 [`protocol-v1-event.schema.json`](protocol-v1-event.schema.json).
 
 ## Version

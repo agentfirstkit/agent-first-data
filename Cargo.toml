@@ -1,9 +1,9 @@
 [package]
 name = "agent-first-data"
-version = "0.46.0"
+version = "1.0.0"
 edition = "2024"
-rust-version = "1.100"
-description = "Self-describing data and structured CLI contracts for AI agents — field-name suffixes for units and secrets, the afdata CLI for rendering, validation, path guards, and reading or editing structured documents (JSON, TOML, YAML, dotenv, INI, Markdown), plus libraries for Rust, Go, Python, TypeScript, and Bash."
+rust-version = "1.89"
+description = "Unix coreutils were built for humans. afdata is the cross-platform data and file toolset built for AI agents — one static binary for Linux, macOS, and Windows that replaces brittle shell glue with typed, atomic, comment-preserving primitives, cutting agent LLM cost by 39% and generated code by 70% with zero silent corruption."
 license = "MIT"
 repository = "https://github.com/agentfirstkit/agent-first-data"
 readme = "README.md"
@@ -32,7 +32,7 @@ path = "rust/examples/afdata_bench.rs"
 
 [features]
 # Batteries included by default, for both the binary and the library:
-# `cargo install agent-first-data` gets the full CLI (closed-world help-v3,
+# `cargo install agent-first-data` gets the full CLI (closed-world help-v4,
 # skill management, stream redirection) and `cargo add agent-first-data` gets
 # the general-purpose helpers including tracing. Consumers that want only the
 # core formatting/redaction/protocol/document surface opt out with
@@ -59,17 +59,17 @@ default = [
 # data surface stands alone. `OutputFormat` is the deliberate exception:
 # `render` takes it, so it lives in the feature-neutral `output` module.
 #
-# It adds no dependency of its own. JSON Schema validation is a separate
+# The run command uses tempfile for staged child stdin. JSON Schema is a separate
 # capability; a program gets the shared `validate` verb by enabling both.
-cli = []
-# Path guards, copy, rename, remove and trash. It adds no dependency.
-file = []
+cli = ["dep:tempfile", "dep:regex", "dep:regex-automata", "dep:num-bigint"]
+# Path guards, copy, rename, remove and trash. Windows also uses native security descriptors.
+file = ["dep:windows-sys"]
 slug = ["dep:unicode-normalization"]
 tracing = ["dep:tracing", "dep:tracing-subscriber"]
 # `SKILL.md` metadata is YAML front matter, read by the document reader.
 skill = ["yaml"]
 skill-admin = ["skill"]
-# File-descriptor redirection, on Unix.
+# Process stream redirection on Unix and Windows.
 stream-redirect = []
 yaml = ["dep:noyalib"]
 toml = ["dep:toml", "dep:toml_edit"]
@@ -88,6 +88,11 @@ schema-validate = ["dep:jsonschema"]
 schemars = ["schema-validate", "dep:schemars"]
 
 [dependencies]
+csv = "1.4"
+regex = { version = "1", optional = true }
+regex-automata = { version = "0.4", default-features = false, features = ["alloc"], optional = true }
+num-bigint = { version = "0.5", optional = true }
+tempfile = { version = "3", optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 # Protocol readers/renderers and document edits both preserve numeric digits.
 # `serde_json::Value` is the public protocol payload, so removing this feature
@@ -95,7 +100,7 @@ unicode-normalization = { version = "0.1", optional = true }
 # Cargo unifies dependency features; callers serializing Number through other
 # serializers should convert at that boundary. See spec/fixtures/number_fidelity.json.
 # Earlier scanners lose the sign of a bare -0 even with arbitrary precision.
-serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
+serde_json = { version = "1.0.158", features = ["arbitrary_precision"] }
 serde = { version = "1", features = ["derive"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
 url = "2"
@@ -114,7 +119,7 @@ pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 plist = { version = "1", default-features = false, optional = true }
 quick-xml = { version = "0.43", default-features = false, optional = true }
 
-jsonschema = { version = "0.67", default-features = false, optional = true }
+jsonschema = { version = "0.68", default-features = false, optional = true }
 schemars = { version = "1.2", default-features = false, optional = true }
 # `SecretString` wipes its buffer on drop and compares in constant time. Both
 # are part of the type's contract, so neither is optional.
@@ -126,6 +131,9 @@ subtle = { version = "2", default-features = false }
 # Not a feature, because a build without it would differ in what it guarantees.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", optional = true, features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile = "3"

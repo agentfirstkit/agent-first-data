@@ -48,7 +48,9 @@ pub(crate) enum Channels {
     Assigned,
 }
 
-const OPEN: [&str; 9] = [
+const OPEN: [&str; 11] = [
+    "from",
+    "from_document",
     "item",
     "text",
     "json",
@@ -85,44 +87,36 @@ impl Channels {
 /// The argument ids of an item, for a combination's group.
 pub(crate) fn group(channels: Channels) -> ArgGroup {
     ArgGroup::new(ids(channels))
+        .paired("from", "at")
+        .paired("from_document", "at")
 }
 
 /// The arguments that spell one item; the bare TEXT is positional `position`.
 pub(crate) fn args(position: usize, channels: Channels, repeatable: bool) -> Vec<ArgSpec> {
     let mut args = Vec::new();
     if channels.bare() {
-        args.push(
-            ArgSpec::positional("item", position, "TEXT").about("A string, taken as written"),
-        );
+        args.push(ArgSpec::positional("item", position, "TEXT").about("Literal string"));
     }
     args.extend([
-        ArgSpec::option("--text", "TEXT").about("A string, stating the type"),
-        ArgSpec::option("--json", "JSON")
-            .json()
-            .about("One JSON value"),
-        ArgSpec::option("--text-file", "FILE")
+        ArgSpec::option("--from", "FILE")
             .nonempty()
-            .about("A string from a file, or - for stdin"),
-        ArgSpec::option("--json-file", "FILE")
+            .about("Result event or -"),
+        ArgSpec::option("--from-document", "FILE")
             .nonempty()
-            .about("One JSON value from a file, or - for stdin"),
-        ArgSpec::option("--text-fd", "N")
-            .integer_in(3..=i64::from(i32::MAX))
-            .about("A string from an inherited descriptor"),
-        ArgSpec::option("--json-fd", "N")
-            .integer_in(3..=i64::from(i32::MAX))
-            .about("One JSON value from an inherited descriptor"),
-        ArgSpec::option("--text-env", "VAR")
-            .nonempty()
-            .about("A string from an environment variable"),
-        ArgSpec::option("--json-env", "VAR")
-            .nonempty()
-            .about("One JSON value from an environment variable"),
+            .about("Named document"),
+        ArgSpec::option("--at", "PATH").about("Source pointer"),
+        ArgSpec::option("--text", "TEXT")
+            .about("String. File - reads stdin, FD >= 3, env names a variable"),
+        ArgSpec::option("--json", "JSON").json().about("Typed JSON"),
+        ArgSpec::option("--text-file", "FILE").nonempty(),
+        ArgSpec::option("--json-file", "FILE").nonempty(),
+        ArgSpec::option("--text-fd", "N").integer_in(3..=i64::from(i32::MAX)),
+        ArgSpec::option("--json-fd", "N").integer_in(3..=i64::from(i32::MAX)),
+        ArgSpec::option("--text-env", "VAR").nonempty(),
+        ArgSpec::option("--json-env", "VAR").nonempty(),
     ]);
     if channels.prompt() {
-        args.push(
-            ArgSpec::flag("--text-prompt").about("A secret string asked for on the terminal"),
-        );
+        args.push(ArgSpec::flag("--text-prompt").about("Secret prompt"));
     }
     if repeatable {
         args = args
@@ -138,11 +132,21 @@ pub(crate) fn args(position: usize, channels: Channels, repeatable: bool) -> Vec
 }
 
 /// One item as argv names it, before anything is read.
+#[derive(Clone)]
 pub(crate) enum Input {
     /// Positional TEXT: a string that never changes what type is there.
     Bare(String),
+    Resolved(DocumentValue, bool),
+    Document {
+        result: bool,
+        file: std::path::PathBuf,
+        redactor: Box<agent_first_data::Redactor>,
+        path: String,
+    },
     Text(String),
     Json(DocumentValue),
+    #[cfg(feature = "file")]
+    Local(DocumentValue),
     Source {
         source: ValueSource,
         json: bool,
@@ -150,9 +154,26 @@ pub(crate) enum Input {
 }
 
 impl Input {
+    pub(crate) fn stream(&self) -> Option<&ValueSource> {
+        match self {
+            Self::Source { source, .. } => Some(source),
+            Self::Document { file, .. } if file == std::path::Path::new("-") => {
+                Some(&ValueSource::Stdin)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the value is on argv.
     pub(crate) fn is_literal(&self) -> bool {
-        !matches!(self, Self::Source { .. })
+        #[cfg(feature = "file")]
+        if matches!(self, Self::Local(_)) {
+            return false;
+        }
+        !matches!(
+            self,
+            Self::Resolved(..) | Self::Source { .. } | Self::Document { .. }
+        )
     }
 
     /// Whether the value is asked for without echo, which only a secret
@@ -171,13 +192,48 @@ impl Input {
     pub(crate) fn is_text(&self) -> bool {
         matches!(
             self,
-            Self::Bare(_) | Self::Text(_) | Self::Source { json: false, .. }
+            Self::Resolved(_, true)
+                | Self::Bare(_)
+                | Self::Text(_)
+                | Self::Source { json: false, .. }
         )
     }
 
     pub(crate) fn read(self, budget: &mut Budget) -> Result<DocumentValue, CommandError> {
         let (source, json) = match self {
+            Self::Resolved(value, _) => return Ok(value),
+            Self::Document {
+                result,
+                file,
+                path,
+                redactor,
+            } => {
+                let input = crate::input::named_input(&file);
+                if result {
+                    let text = input.read_capped("events", budget.remaining())?;
+                    budget.charge(text.len());
+                    let mut selected = None;
+                    crate::events::consume(
+                        &text,
+                        crate::events::Selection::ResultEvent,
+                        |event| {
+                            selected = Some(
+                                crate::document::read::selected(event, &path, &redactor)?.clone(),
+                            );
+                            Ok(())
+                        },
+                    )?;
+                    return selected.ok_or_else(|| {
+                        CommandError::runtime("stream_missing_terminal", "Missing result")
+                    });
+                }
+                let document = crate::input::read_document(&input, None, budget)?;
+                return crate::document::read::selected(document.value(), &path, &redactor)
+                    .cloned();
+            }
             Self::Bare(text) | Self::Text(text) => return Ok(DocumentValue::String(text)),
+            #[cfg(feature = "file")]
+            Self::Local(value) => return Ok(value),
             Self::Json(value) => return Ok(value),
             Self::Source { source, json } => (source, json),
         };
@@ -225,6 +281,8 @@ pub(crate) fn bind(
     channels: Channels,
 ) -> Result<Vec<(Option<String>, Input)>, CliStop> {
     let mut wanted = ids(channels);
+    wanted.push("at");
+    let mut pending = None;
     if invocation.declares("field") {
         wanted.push("field");
     }
@@ -240,7 +298,31 @@ pub(crate) fn bind(
                 .map_err(refused)?;
             Ok(Input::Source { source, json })
         };
+        if pending.is_some() && occurrence.argument_id != "at" {
+            return Err(refused("Follow --from or --from-document with --at PATH"));
+        }
         let input = match occurrence.argument_id {
+            "from_document" | "from" => {
+                let result = occurrence.argument_id == "from";
+                if !result && text == "-" {
+                    return Err(refused("Use a named document file"));
+                }
+                pending = Some((std::path::PathBuf::from(text), result));
+                continue;
+            }
+            "at" => {
+                let (file, result) = pending
+                    .take()
+                    .ok_or_else(|| refused("--at needs --from or --from-document"))?;
+                Input::Document {
+                    file,
+                    result,
+                    redactor: Box::new(
+                        crate::names::Names::from_invocation(invocation)?.redactor(),
+                    ),
+                    path: crate::document::checked_path("--at", text)?,
+                }
+            }
             "field" => {
                 if !fields.insert(text.to_string()) {
                     return Err(CliStop::invalid_argument(
@@ -265,7 +347,7 @@ pub(crate) fn bind(
             "json_env" => source(SourceChannel::Env, true)?,
             _ => source(SourceChannel::Prompt, false)?,
         };
-        if let Input::Source { source, .. } = &input
+        if let Some(source) = input.stream()
             && matches!(source, ValueSource::Stdin | ValueSource::Fd(_))
             && !streams.insert(source.describe())
         {
@@ -275,6 +357,9 @@ pub(crate) fn bind(
             ));
         }
         items.push((field.take(), input));
+    }
+    if pending.is_some() {
+        return Err(refused("Follow --from or --from-document with --at PATH"));
     }
     Ok(items)
 }

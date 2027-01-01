@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://agentfirstkit.com/spec/agent-first-data/cli-help-v3.schema.json",
-  "title": "AFDATA CLI help v3 event",
+  "$id": "https://agentfirstkit.com/spec/agent-first-data/cli-help-v4.schema.json",
+  "title": "AFDATA CLI help v4 event",
   "description": "One command's complete invocation help, carried by an AFDATA result event. Domain outcomes, side effects, and runtime error catalogs remain in the owning tool's documentation.",
   "type": "object",
   "required": [
@@ -61,7 +61,7 @@
       "additionalProperties": false,
       "properties": {
         "$schema": {
-          "const": "https://agentfirstkit.com/spec/agent-first-data/cli-help-v3.schema.json#/$defs/help"
+          "const": "https://agentfirstkit.com/spec/agent-first-data/cli-help-v4.schema.json#/$defs/help"
         },
         "command_path": {
           "$ref": "#/$defs/oneLine"
@@ -75,7 +75,14 @@
           "items": {
             "$ref": "#/$defs/shape"
           },
-          "description": "Every legal shape of this command, each complete. Help answers in one round trip; a second level could only pay off by omitting the optional arguments, which would then be undiscoverable."
+          "description": "Pick one usage and include the command's options and defaults."
+        },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/oneLine"},
+          "description": "Bracketed options accepted by every shape. Combine with one usage, keeping each group intact."
         },
         "subcommands": {
           "type": "array",
@@ -90,7 +97,7 @@
         },
         "defaults": {
           "$ref": "#/$defs/defaults",
-          "description": "What an omitted argument is, where that holds in every shape."
+          "description": "Public defaults shared by every shape. A standalone optional numeric switch can appear here without a placeholder in usage or options."
         }
       }
     },
@@ -114,7 +121,7 @@
         },
         "defaults": {
           "$ref": "#/$defs/defaults",
-          "description": "What an omitted argument is in this shape, where another shape does not say the same."
+          "description": "Defaults specific to this shape. A standalone optional numeric switch can appear here without a placeholder in usage."
         }
       }
     }

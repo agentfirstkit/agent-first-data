@@ -75,7 +75,7 @@ def sourced_documented_events() -> list[tuple[str, dict]]:
     return events
 
 
-HELP_SCHEMA = ROOT / "spec" / "cli-help-v3.schema.json"
+HELP_SCHEMA = ROOT / "spec" / "cli-help-v4.schema.json"
 
 
 # Every keyword this checker understands, assertions and annotations alike.
@@ -158,7 +158,7 @@ def check_against_schema(value, schema, root: dict, where: str) -> list[str]:
     Implements `$ref`, boolean schemas, `type`, `const`, `enum`, `required`,
     `properties`, `additionalProperties`, `minProperties`, `items`, `minItems`,
     `uniqueItems`, `minLength`, `pattern`, `minimum`, and the `oneOf` / `allOf`
-    / `if`-`then`-`else` combinators — everything `cli-help-v3` and
+    / `if`-`then`-`else` combinators — everything `cli-help-v4` and
     `protocol-v1` use, and nothing else (see `KNOWN_KEYWORDS`).
 
     Not a full JSON Schema implementation. It exists to catch a documented
@@ -370,11 +370,11 @@ def main() -> int:
         return result.returncode
     helps, problems = check_help_events(events)
     if problems:
-        print("documented help events do not match cli-help-v3:", file=sys.stderr)
+        print("documented help events do not match cli-help-v4:", file=sys.stderr)
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         return 1
-    print(f"protocol docs ok: {len(events)} events, {helps} against cli-help-v3")
+    print(f"protocol docs ok: {len(events)} events, {helps} against cli-help-v4")
     return 0
 
 

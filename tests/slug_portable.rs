@@ -53,13 +53,13 @@ fn default_generation_passes_shared_validation_and_is_stable() {
         validate_generated_slug(expected, &config).unwrap();
         assert!(is_valid_slug(expected));
 
-        let first = afdata(&["slug", "generate", "--", input]);
-        let second = afdata(&["slug", "generate", "--", input]);
+        let first = afdata(&["slug", "generate", "--raw", "--", input]);
+        let second = afdata(&["slug", "generate", "--raw", "--", input]);
         assert!(first.status.success(), "{:?}", first.stderr);
         assert_eq!(first.stdout, second.stdout);
         assert_eq!(first.stdout, expected.as_bytes());
 
-        let repeat = afdata(&["slug", "generate", "--", expected]);
+        let repeat = afdata(&["slug", "generate", "--raw", "--", expected]);
         assert!(repeat.status.success(), "{:?}", repeat.stderr);
         assert_eq!(repeat.stdout, expected.as_bytes());
         assert!(
@@ -72,7 +72,7 @@ fn default_generation_passes_shared_validation_and_is_stable() {
     let long = "猫".repeat(86);
     let truncated = slugify(&long, &config).unwrap();
     assert_eq!(truncated.slug.as_str(), "猫".repeat(85));
-    let output = afdata(&["slug", "generate", "--max-bytes", "4", "--", "aก้"]);
+    let output = afdata(&["slug", "generate", "--raw", "--max-bytes", "4", "--", "aก้"]);
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(output.stdout, b"a");
 }
@@ -82,6 +82,7 @@ fn portable_validation_and_dots_are_explicit() {
     let output = afdata(&[
         "slug",
         "generate",
+        "--raw",
         "--no-lowercase",
         "--dots",
         "preserve",
@@ -138,12 +139,13 @@ fn portable_validation_and_dots_are_explicit() {
     let output = afdata(&[
         "slug",
         "generate",
+        "--raw",
         "--max-bytes",
         "8",
         "--no-byte-limit",
         "x",
     ]);
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         event(&output.stderr)["error"]["code"],
         "cli_unregistered_combination"
@@ -161,7 +163,7 @@ fn portable_validation_and_dots_are_explicit() {
         .success()
     );
     // Nothing to keep is its own code, and only generation offers the fallback.
-    let output = afdata(&["slug", "generate", "--", "!!!"]);
+    let output = afdata(&["slug", "generate", "--raw", "--", "!!!"]);
     assert_eq!(output.status.code(), Some(1));
     let error = &event(&output.stderr)["error"];
     assert_eq!(error["code"], "empty_path_segment");
@@ -172,7 +174,7 @@ fn portable_validation_and_dots_are_explicit() {
     );
     // A policy that accepts every value is not a check, so validate has none.
     let output = afdata(&["slug", "validate", "--policy", "none", "--", "x"]);
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         event(&output.stderr)["error"]["code"],
         "cli_invalid_argument_value"
@@ -197,8 +199,8 @@ fn portable_validation_and_dots_are_explicit() {
             "kept_by_character_set",
         ),
     ] {
-        let output = afdata(&["slug", "generate", option, value, "--", "Good"]);
-        assert_eq!(output.status.code(), Some(2));
+        let output = afdata(&["slug", "generate", "--raw", option, value, "--", "Good"]);
+        assert_eq!(output.status.code(), Some(1));
         let error = &event(&output.stderr)["error"];
         assert_eq!(error["code"], code);
         assert_eq!(error["rule_id"], rule);

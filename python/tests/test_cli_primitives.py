@@ -92,3 +92,30 @@ def test_emit_takes_events_only():
     with pytest.raises(AttributeError):
         emitter.emit({"kind": "result", "result": {}, "trace": {}})
     assert out.getvalue() == ""
+
+
+def test_emitter_thread_safe():
+    import threading
+
+    out = StringIO()
+    emitter = CliEmitter.merged(out, OutputFormat.JSON)
+    errors = []
+
+    def worker(idx):
+        try:
+            for step in range(25):
+                emitter.emit_log("info", f"w{idx}-{step}")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    lines = out.getvalue().splitlines()
+    assert len(lines) == 100
+    for line in lines:
+        parsed = json.loads(line)
+        assert parsed["kind"] == "log"

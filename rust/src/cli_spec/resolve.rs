@@ -155,6 +155,12 @@ impl BuiltCliSpec {
                         .first()
                         .into_iter()
                         .chain(group.members.first())
+                        .chain(
+                            group
+                                .members
+                                .first()
+                                .and_then(|id| group.companions.get(id)),
+                        )
                         .filter_map(|id| {
                             command.arguments.iter().find(|arg| arg.argument_id == *id)
                         })
@@ -328,18 +334,19 @@ impl BuiltCliSpec {
         let matching: Vec<&Combination> = command
             .combinations
             .iter()
-            .filter(|combination| combination_matches(command, combination, &parsed))
+            .filter(|combination| combination_matches(command, combination, &parsed, &command_path))
             .collect();
         let Some(combination) = matching.first().copied() else {
             // Arguments that fit a shape but break one of its groups deserve to
             // be told which rule, not only that no shape matched.
             let broken = command.combinations.iter().find_map(|combination| {
                 arguments_match(command, combination, &parsed)
-                    .then(|| group_violation(command, combination, &parsed))
+                    .then(|| group_violation(command, combination, &parsed, &command_path))
                     .flatten()
             });
-            let reason = broken.unwrap_or_else(|| mismatch(command, &parsed));
-            return Err(CliError::unregistered(command_path, reason));
+            return Err(broken.unwrap_or_else(|| {
+                CliError::unregistered(command_path, mismatch(command, &parsed))
+            }));
         };
         if matching.len() != 1 {
             return Err(CliError::new(
@@ -427,19 +434,22 @@ impl BuiltCliSpec {
             .collect()
     }
 
-    pub(crate) fn help_model(&self, command: &CommandSpec, include_output_usage: bool) -> CliHelp {
+    pub(crate) fn help_model(&self, command: &CommandSpec, for_cli_help: bool) -> CliHelp {
         let command_path = self.display_command_path(command);
+        let mut usages = Vec::new();
         let mut shapes = Vec::new();
         let mut notes = BTreeMap::new();
         let hidden_defaults = self.hidden_help_defaults.get(&command.command_path);
         for combination in &command.combinations {
-            let (usage, shape_notes, defaults) = combination_usage(
+            let (usage, defaults) = combination_usage(
                 command,
                 combination,
                 &command_path,
                 hidden_defaults,
-                include_output_usage,
+                for_cli_help,
+                &mut notes,
             );
+            usages.push(usage);
             shapes.push(CliShape {
                 id: combination.combination_id.clone(),
                 // With one shape there is nothing to tell apart, so the
@@ -449,11 +459,11 @@ impl BuiltCliSpec {
                 } else {
                     combination.about.clone()
                 },
-                usage,
+                usage: String::new(),
                 defaults,
             });
-            notes.extend(shape_notes);
         }
+        let options = super::help::Usage::shared(&usages);
         // What every shape says is said once, for the command.
         let mut defaults = shapes
             .first()
@@ -464,7 +474,8 @@ impl BuiltCliSpec {
                 .iter()
                 .all(|shape| shape.defaults.get(name) == Some(&*value))
         });
-        for shape in &mut shapes {
+        for (shape, usage) in shapes.iter_mut().zip(usages) {
+            shape.usage = usage.render(&options);
             shape
                 .defaults
                 .retain(|name, _| !defaults.contains_key(name));
@@ -483,6 +494,7 @@ impl BuiltCliSpec {
                     .flatten()
             }),
             shapes,
+            options,
             subcommands: self.child_help_commands(command),
             notes,
             defaults,
@@ -980,7 +992,7 @@ impl ResolvedInvocation {
     ///
     /// A value that does not fit `T` is a read error: the registry's
     /// [`ArgSpec::integer_in`] is where the bound belongs, so the caller gets a
-    /// usage error at exit 2 instead of a handler-side check.
+    /// usage error at exit 1 instead of a handler-side check.
     pub fn integer<T: TryFrom<i64>>(&self, argument_id: &str) -> Result<T, InvocationReadError> {
         let expected = integer_read("integer", std::any::type_name::<T>());
         let value = self.single(argument_id, INTEGER, &expected)?;
@@ -1779,13 +1791,14 @@ fn combination_matches(
     command: &CommandSpec,
     combination: &Combination,
     parsed: &ParsedArgs,
+    command_path: &str,
 ) -> bool {
     arguments_match(command, combination, parsed)
         && !combination
             .groups
             .iter()
             .any(|group| group.required && !group_given(group, parsed))
-        && group_violation(command, combination, parsed).is_none()
+        && group_violation(command, combination, parsed, command_path).is_none()
 }
 
 fn group_given(group: &ArgGroup, parsed: &ParsedArgs) -> bool {
@@ -1802,7 +1815,9 @@ fn group_violation(
     command: &CommandSpec,
     combination: &Combination,
     parsed: &ParsedArgs,
-) -> Option<String> {
+    command_path: &str,
+) -> Option<CliError> {
+    let conflict = |why| Some(CliError::unregistered(command_path.to_owned(), why));
     let spell = |id: &str| {
         command
             .arguments
@@ -1825,6 +1840,34 @@ fn group_violation(
                 .join(", ")
         };
         let alternatives = || list(&group.members);
+        if !group.companions.is_empty() {
+            let companion = |id: &str| group.companions.values().any(|name| name == id);
+            let mut tokens = order
+                .iter()
+                .copied()
+                .filter(|id| member(id) || key(id) || companion(id));
+            while let Some(id) = tokens.next() {
+                let hint = if let Some(next) = group.companions.get(id) {
+                    if tokens.next() == Some(next.as_str()) {
+                        continue;
+                    }
+                    format!("follow each {} with {}", spell(id), spell(next))
+                } else if companion(id) {
+                    let sources = group
+                        .companions
+                        .iter()
+                        .filter(|(_, value)| *value == id)
+                        .map(|(source, _)| spell(source))
+                        .collect::<Vec<_>>();
+                    format!("place {} after {}", spell(id), sources.join(" or "))
+                } else {
+                    continue;
+                };
+                let mut error = invalid_value(command_path, spell(id), "incomplete argument pair");
+                error.hint = hint;
+                return Some(error);
+            }
+        }
         let items = order.iter().filter(|id| member(id)).count();
         if !group.keys.is_empty() {
             let mut introduced = false;
@@ -1834,7 +1877,7 @@ fn group_violation(
                 }
                 if member(id) && !introduced {
                     let one_of = if group.keys.len() > 1 { "one of " } else { "" };
-                    return Some(format!(
+                    return conflict(format!(
                         "each {} must follow {one_of}{} immediately",
                         spell(id),
                         list(&group.keys)
@@ -1846,7 +1889,7 @@ fn group_violation(
                 key(id) && !order.get(position + 1).is_some_and(|next| member(next))
             });
             if let Some((_, id)) = dangling {
-                return Some(format!(
+                return conflict(format!(
                     "each {} must be followed immediately by one of {}",
                     spell(id),
                     alternatives()
@@ -1862,7 +1905,7 @@ fn group_violation(
             spellings.len()
         };
         if !group.repeatable && given > 1 {
-            return Some(format!("give only one of {}", alternatives()));
+            return conflict(format!("give only one of {}", alternatives()));
         }
     }
     None

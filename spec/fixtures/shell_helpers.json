@@ -1,0 +1,259 @@
+{
+  "description": "Shared behavioral conformance cases for afdata shell helpers across Bash, Bash 3.2, Zsh, and PowerShell.",
+  "cases": [
+    {
+      "name": "silent_load_and_api_version",
+      "unix": "printf 'api=%s\\n' \"$AFDATA_SHELL_API_VERSION\"",
+      "powershell": "Write-Output (\"api=\" + $AFDATA_SHELL_API_VERSION)",
+      "expect": {
+        "exit_code": 0,
+        "stdout_contains": ["api=1"],
+        "stderr_empty": true
+      }
+    },
+    {
+      "name": "events_split_and_redaction",
+      "unix": "afdata_log info \"Starting\" --field token_secret --text=canary-secret-1\nafdata_progress \"Working\" --field done_count --json=1\nafdata_data --json '{\"id\":1,\"token_secret\":\"canary-secret-2\"}'\nafdata_result --json '{\"ok\":true,\"token_secret\":\"canary-secret-3\"}'",
+      "powershell": "Write-AfdataLog info \"Starting\" --field token_secret --text=canary-secret-1\nWrite-AfdataProgress \"Working\" --field done_count --json=1\nWrite-AfdataData --json '{\"id\":1,\"token_secret\":\"canary-secret-2\"}'\nWrite-AfdataResult --json '{\"ok\":true,\"token_secret\":\"canary-secret-3\"}'",
+      "expect": {
+        "exit_code": 0,
+        "stdout_event_kinds": ["data", "result"],
+        "stderr_event_kinds": ["log", "progress"],
+        "stdout_valid_stream": true,
+        "no_leak": ["canary-secret-1", "canary-secret-2", "canary-secret-3"]
+      }
+    },
+    {
+      "name": "events_stdout_single_stream",
+      "env": {
+        "AFDATA_OUTPUT_TO": "stdout"
+      },
+      "unix": "afdata_log info \"One\"\nafdata_progress \"Two\"\nafdata_data \"Three\"\nafdata_result \"Four\"",
+      "powershell": "Write-AfdataLog info \"One\"\nWrite-AfdataProgress \"Two\"\nWrite-AfdataData \"Three\"\nWrite-AfdataResult \"Four\"",
+      "expect": {
+        "exit_code": 0,
+        "stdout_event_kinds": ["log", "progress", "data", "result"],
+        "stdout_valid_stream": true,
+        "stderr_empty": true
+      }
+    },
+    {
+      "name": "error_is_terminal_even_without_errexit",
+      "unix": "set +e\nafdata_error sample_failed \"Something broke\" --hint \"Retry later\" --retryable true --field token_secret --text=canary-err\nprintf 'ran' > marker",
+      "powershell": "Write-AfdataError sample_failed \"Something broke\" --hint \"Retry later\" --retryable true --field token_secret --text=canary-err\nSet-Content -Path marker -Value 'ran'",
+      "expect": {
+        "exit_code": 1,
+        "stdout_empty": true,
+        "error_code": "sample_failed",
+        "no_leak": ["canary-err"],
+        "files_absent": ["marker"]
+      }
+    },
+    {
+      "name": "error_routes_to_stdout",
+      "env": {
+        "AFDATA_OUTPUT_TO": "stdout"
+      },
+      "unix": "afdata_error routed_err \"Single stream failure\"\nprintf 'ran' > marker",
+      "powershell": "Write-AfdataError routed_err \"Single stream failure\"\nSet-Content -Path marker -Value 'ran'",
+      "expect": {
+        "exit_code": 1,
+        "stderr_empty": true,
+        "error_code": "routed_err",
+        "files_absent": ["marker"]
+      }
+    },
+    {
+      "name": "step_hides_child_success_and_forwards_diagnostics",
+      "env": {
+        "AFDATA_OUTPUT_TO": "stdout"
+      },
+      "files": {
+        "app.json": "{\"count\":1}\n"
+      },
+      "unix": "afdata_step emit data private\nafdata_step get app.json\nafdata_step emit log info ready\nafdata_step emit progress half\nafdata_step set app.json /count --json 2\nafdata_result done",
+      "powershell": "Invoke-AfdataStep emit data private\nInvoke-AfdataStep get app.json\nInvoke-AfdataStep emit log info ready\nInvoke-AfdataStep emit progress half\nInvoke-AfdataStep set app.json /count --json 2\nWrite-AfdataResult done",
+      "expect": {
+        "exit_code": 0,
+        "stdout_event_kinds": ["log", "progress", "result"],
+        "stdout_valid_stream": true,
+        "stderr_empty": true,
+        "files_after": {
+          "app.json": "{\"count\":2}\n"
+        }
+      }
+    },
+    {
+      "name": "step_aborts_on_failure_split",
+      "unix": "set +e\nafdata_step get absent.json\nprintf 'ran' > marker",
+      "powershell": "Invoke-AfdataStep get absent.json\nSet-Content -Path marker -Value 'ran'",
+      "expect": {
+        "exit_code": 1,
+        "stdout_empty": true,
+        "error_code": "file_io_failed",
+        "files_absent": ["marker"]
+      }
+    },
+    {
+      "name": "step_aborts_on_failure_stdout",
+      "env": {
+        "AFDATA_OUTPUT_TO": "stdout"
+      },
+      "unix": "set +e\nafdata_step get absent.json\nprintf 'ran' > marker",
+      "powershell": "Invoke-AfdataStep get absent.json\nSet-Content -Path marker -Value 'ran'",
+      "expect": {
+        "exit_code": 1,
+        "stderr_empty": true,
+        "error_code": "file_io_failed",
+        "files_absent": ["marker"]
+      }
+    },
+    {
+      "name": "test_answers_true_false_and_piped_stdin",
+      "files": {
+        "doc.json": "{\"port\":8080,\"enabled\":true}\n"
+      },
+      "unix": "if afdata_test has doc.json /port; then printf 'h1=yes\\n'; else printf 'h1=no\\n'; fi\nif afdata_test has doc.json /gone; then printf 'h2=yes\\n'; else printf 'h2=no\\n'; fi\nif afdata_test equals - /enabled --equals-json true <<<'{\"enabled\":true}'; then printf 'p1=yes\\n'; else printf 'p1=no\\n'; fi",
+      "powershell": "if (Test-Afdata has doc.json /port) { Write-Output 'h1=yes' } else { Write-Output 'h1=no' }\nif (Test-Afdata has doc.json /gone) { Write-Output 'h2=yes' } else { Write-Output 'h2=no' }\nif ('{\"enabled\":true}' | Test-Afdata equals - /enabled --equals-json true) { Write-Output 'p1=yes' } else { Write-Output 'p1=no' }",
+      "expect": {
+        "exit_code": 0,
+        "stdout_contains": ["h1=yes", "h2=no", "p1=yes"],
+        "stderr_empty": true
+      }
+    },
+    {
+      "name": "test_aborts_on_error_split",
+      "unix": "if afdata_test has absent.json /port; then printf 'then' > marker; else printf 'else' > marker; fi",
+      "powershell": "if (Test-Afdata has absent.json /port) { Set-Content -Path marker -Value 'then' } else { Set-Content -Path marker -Value 'else' }",
+      "expect": {
+        "exit_code": 1,
+        "stdout_empty": true,
+        "error_code": "file_io_failed",
+        "files_absent": ["marker"]
+      }
+    },
+    {
+      "name": "test_aborts_on_error_stdout",
+      "env": {
+        "AFDATA_OUTPUT_TO": "stdout"
+      },
+      "unix": "if afdata_test has absent.json /port; then printf 'then' > marker; else printf 'else' > marker; fi",
+      "powershell": "if (Test-Afdata has absent.json /port) { Set-Content -Path marker -Value 'then' } else { Set-Content -Path marker -Value 'else' }",
+      "expect": {
+        "exit_code": 1,
+        "stderr_empty": true,
+        "error_code": "file_io_failed",
+        "files_absent": ["marker"]
+      }
+    },
+    {
+      "name": "test_zero_args_reports_missing_subcommand",
+      "unix": "if afdata_test; then printf 'then' > marker; else printf 'else' > marker; fi",
+      "powershell": "if (Test-Afdata) { Set-Content -Path marker -Value 'then' } else { Set-Content -Path marker -Value 'else' }",
+      "expect": {
+        "exit_code": 1,
+        "stdout_empty": true,
+        "error_code": "cli_unregistered_combination",
+        "files_absent": ["marker"]
+      }
+    },
+    {
+      "name": "resolve_yaml_read_sources_and_pipe_to_set",
+      "env": {
+        "DEPLOY_TOK": "canary-resolve-secret"
+      },
+      "files": {
+        "deploy.cli.yaml": "name: deploy\nabout: Deploy a service\nversion: \"1.0.0\"\nargs:\n  - id: project\n    positional: true\n    required: true\n    nonempty: true\n  - id: workers\n    option: --workers\n    type: integer\n    default: 4\n    range: [1, 64]\n  - id: dry_run\n    option: --dry-run\n    type: flag\n  - id: token_secret\n    option: --token-secret\n    sources: [env, file]\n",
+        "release.yaml": "# keep comment\nworkers: 2\n"
+      },
+      "argv": ["hello world", "--workers", "16", "--dry-run", "--token-secret-env", "DEPLOY_TOK", "--output", "plain"],
+      "unix": "args=\"\"\nafdata_resolve args --spec-file deploy.cli.yaml --read-sources -- \"$@\"\nprintf '%s\\n' \"$args\" | afdata_step set release.yaml /workers --from - --at /result/values/workers\nproject=\"$(afdata_cli read - /result/values/project --raw --to text <<<\"$args\")\"\ndry_run=\"$(afdata_cli read - /result/values/dry_run --raw --to text <<<\"$args\")\"\ntoken=\"$(afdata_cli read - /result/values/token_secret --raw --to text --reveal-secret <<<\"$args\")\"\nafdata_result --json \"{\\\"project\\\":\\\"$project\\\",\\\"dry_run\\\":$dry_run,\\\"token_len\\\":${#token}}\"",
+      "powershell": "$r = Resolve-AfdataArgs -SpecFile deploy.cli.yaml -ReadSources -Argv $args\n$r.Json | Invoke-AfdataStep set release.yaml /workers --from - --at /result/values/workers\n$payload = @{ project = $r.Values.project; dry_run = $r.Values.dry_run; token_len = $r.Values.token_secret.Length } | ConvertTo-Json -Compress\nWrite-AfdataResult --json $payload",
+      "expect": {
+        "exit_code": 0,
+        "stdout_contains": ["result.project=\"hello world\"", "result.dry_run=true", "result.token_len=21"],
+        "stderr_empty": true,
+        "no_leak": ["canary-resolve-secret"],
+        "files_after": {
+          "release.yaml": "# keep comment\nworkers: 16\n"
+        }
+      }
+    },
+    {
+      "name": "resolve_toml_raw_output",
+      "files": {
+        "tool.cli.toml": "name = \"tool\"\noutput = \"raw\"\n\n[[args]]\nid = \"workers\"\noption = \"--workers\"\ntype = \"integer\"\ndefault = 8\n"
+      },
+      "argv": [],
+      "unix": "args=\"\"\nafdata_resolve args --spec-file tool.cli.toml -- \"$@\"\nworkers=\"$(afdata_cli read - /result/values/workers --raw --to text <<<\"$args\")\"\nprintf 'workers=%s\\n' \"$workers\"",
+      "powershell": "$r = Resolve-AfdataArgs -SpecFile tool.cli.toml -Argv $args\nWrite-Output (\"workers=\" + $r.Values.workers)",
+      "expect": {
+        "exit_code": 0,
+        "stdout_contains": ["workers=8"],
+        "stderr_empty": true
+      }
+    },
+    {
+      "name": "resolve_help_exits_zero_without_running_body",
+      "files": {
+        "deploy.cli.yaml": "name: deploy\nabout: Deploy a service\nargs:\n  - id: workers\n    option: --workers\n    type: integer\n    default: 4\n"
+      },
+      "argv": ["--help", "--output", "plain"],
+      "unix": "args=\"\"\nafdata_resolve args --spec-file deploy.cli.yaml -- \"$@\"\nprintf 'ran' > marker",
+      "powershell": "$r = Resolve-AfdataArgs -SpecFile deploy.cli.yaml -Argv $args\nSet-Content -Path marker -Value 'ran'",
+      "expect": {
+        "exit_code": 0,
+        "stdout_contains": ["Deploy a service", "--workers"],
+        "stderr_empty": true,
+        "files_absent": ["marker"]
+      }
+    },
+    {
+      "name": "resolve_version_exits_zero_without_running_body",
+      "files": {
+        "deploy.cli.yaml": "name: deploy\nversion: \"1.0.0\"\nargs: []\n"
+      },
+      "argv": ["--version"],
+      "unix": "args=\"\"\nafdata_resolve args --spec-file deploy.cli.yaml -- \"$@\"\nprintf 'ran' > marker",
+      "powershell": "$r = Resolve-AfdataArgs -SpecFile deploy.cli.yaml -Argv $args\nSet-Content -Path marker -Value 'ran'",
+      "expect": {
+        "exit_code": 0,
+        "stdout_contains": ["\"code\":\"version\"", "\"version\":\"1.0.0\""],
+        "stderr_empty": true,
+        "files_absent": ["marker"]
+      }
+    },
+    {
+      "name": "resolve_invalid_range_aborts_before_mutation",
+      "files": {
+        "deploy.cli.yaml": "name: deploy\nargs:\n  - id: workers\n    option: --workers\n    type: integer\n    range: [1, 64]\n",
+        "release.yaml": "workers: 2\n"
+      },
+      "argv": ["--workers", "999"],
+      "unix": "args=\"\"\nafdata_resolve args --spec-file deploy.cli.yaml -- \"$@\"\nprintf '%s\\n' \"$args\" | afdata_step set release.yaml /workers --from - --at /result/values/workers",
+      "powershell": "$r = Resolve-AfdataArgs -SpecFile deploy.cli.yaml -Argv $args\n$r.Json | Invoke-AfdataStep set release.yaml /workers --from - --at /result/values/workers",
+      "expect": {
+        "exit_code": 1,
+        "stdout_empty": true,
+        "error_code": "cli_invalid_argument_value",
+        "files_after": {
+          "release.yaml": "workers: 2\n"
+        }
+      }
+    },
+    {
+      "name": "resolve_both_spec_and_spec_file_refused",
+      "files": {
+        "deploy.cli.yaml": "name: deploy\nargs: []\n"
+      },
+      "unix": "args=\"\"\nafdata_resolve args --spec-file deploy.cli.yaml --spec '{\"name\":\"x\"}' --\nprintf 'ran' > marker",
+      "powershell": "$r = Resolve-AfdataArgs -SpecFile deploy.cli.yaml -Spec '{\"name\":\"x\"}' -Argv @()\nSet-Content -Path marker -Value 'ran'",
+      "expect": {
+        "exit_code": 1,
+        "stdout_empty": true,
+        "error_code": "cli_unregistered_combination",
+        "files_absent": ["marker"]
+      }
+    }
+  ]
+}

@@ -379,6 +379,31 @@ fn test_toml_scalar_edit_preserves_comments_and_datetime() {
 
 #[cfg(feature = "toml")]
 #[test]
+fn test_toml_edits_preserve_unterminated_last_line() {
+    use preserving::toml::{set, unset};
+    for eol in ["\n", "\r\n"] {
+        let source = format!("a = 1{eol}b = false # keep");
+        for (path, value, expected) in [
+            (
+                "/a",
+                Value::Integer(2),
+                format!("a = 2{eol}b = false # keep"),
+            ),
+            (
+                "/b",
+                Value::Bool(true),
+                format!("a = 1{eol}b = true # keep"),
+            ),
+        ] {
+            assert_eq!(set(&source, path, &value).unwrap(), expected);
+        }
+        assert_eq!(unset(&source, "/a").unwrap(), "b = false # keep");
+        assert_eq!(unset(&source, "/b").unwrap(), format!("a = 1{eol}"));
+    }
+}
+
+#[cfg(feature = "toml")]
+#[test]
 fn test_toml_unset_preserves_comments() {
     let source = "# keep\n[database]\nremove = 1 # remove\nkeep = 2024-01-01T00:00:00Z\n";
     let edited = preserving::toml::unset(source, "/database/remove").unwrap();

@@ -65,7 +65,7 @@ pub(super) fn read_document(
     Ok(Document::from_bytes(bytes, format, &input.describe())?)
 }
 
-/// Read every record of JSON Lines, or one document.
+/// Read each logical record of JSON Lines or a table, or one document.
 pub(super) fn read_records(
     input: &Path,
     explicit: Option<DocumentFormat>,

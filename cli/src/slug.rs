@@ -1,6 +1,6 @@
 use crate::arguments::optional_string;
 use crate::command::Command;
-use crate::output::{build_error_event, write_raw};
+use crate::output::{Publication, build_error_event};
 use agent_first_data::ErrorBuilder;
 use agent_first_data::cli::{
     ArgGroup, ArgSpec, CliStop, Combination, CommandSpec, OutputSpec, ProcessEmitter,
@@ -13,36 +13,36 @@ use agent_first_data::slug::{
 use serde_json::json;
 
 pub(super) fn generate_command(output: OutputSpec) -> CommandSpec {
+    let byte_limit = SlugConfig::portable()
+        .max_slug_bytes
+        .map_or_else(|| "none".to_owned(), |limit| limit.to_string());
     CommandSpec::new(["slug", "generate"])
-        .about(
-            "Generate a slug from text with portable defaults, and print it with no trailing \
-             newline",
-        )
+        .about("Generate a slug. --raw omits the final newline")
         .arg(ArgSpec::positional("input", 0, "TEXT").about("Text to slugify"))
         .arg(
             ArgSpec::option("--delimiter", "CHAR")
                 .default("-")
-                .about("Delimiter inserted for each run of filtered characters"),
+                .about("One character per filtered run"),
         )
-        .arg(
-            ArgSpec::flag("--no-lowercase")
-                .about("Keep the original case instead of lowercasing the slug"),
-        )
+        .arg(ArgSpec::flag("--no-lowercase").about("Keep case [lowercase]"))
         .arg(
             ArgSpec::option("--max-chars", "N")
                 // The largest count every supported target's `usize` holds.
                 .integer_in(1..=i64::from(u32::MAX))
-                .about("Cap the slug to at most N Unicode characters"),
+                .about("Unicode character limit [none]"),
         )
-        .arg(ArgSpec::option("--max-bytes", "BYTES")
-            .integer_in(1..=i64::from(u32::MAX))
-            .about("Cap the slug to this UTF-8 byte length instead of 255"))
-        .arg(ArgSpec::flag("--no-byte-limit")
-            .about("Remove the generation byte limit; the policy still applies"))
-        .arg(ArgSpec::option("--normalization", "VALUE")
-            .one_of(["nfc", "none"])
-            .default("nfc")
-            .about("Unicode normalization policy"))
+        .arg(
+            ArgSpec::option("--max-bytes", "BYTES")
+                .integer_in(1..=i64::from(u32::MAX))
+                .about(format!("UTF-8 byte limit [{byte_limit}]")),
+        )
+        .arg(ArgSpec::flag("--no-byte-limit").about("Skip byte cap. Policy still applies"))
+        .arg(
+            ArgSpec::option("--normalization", "VALUE")
+                .one_of(["nfc", "none"])
+                .default("nfc")
+                .about("Unicode normalization"),
+        )
         .arg(
             ArgSpec::option("--charset", "CHARSET")
                 .one_of([
@@ -52,29 +52,27 @@ pub(super) fn generate_command(output: OutputSpec) -> CommandSpec {
                     "unicode-letters-marks-digits",
                 ])
                 .default("portable")
-                .about("Character set kept from the input after filtering"),
+                .about("Characters to keep"),
         )
         .arg(
             ArgSpec::option("--dots", "DOTS")
                 .one_of(["replace", "preserve", "preserve-between-digits"])
                 .default("replace")
-                .about("How input dots are handled before other characters become delimiters"),
+                .about("Dot handling before filtering"),
         )
         .arg(
             ArgSpec::option("--policy", "POLICY")
                 .one_of(["portable", "local-path", "url-path", "none"])
                 .default("portable")
-                .about("Path-segment kind to validate the generated slug against"),
+                .about("Validate final path segment"),
         )
         .arg(
-            ArgSpec::option("--fallback", "SLUG").about(
-                "Slug substituted when the generated slug would otherwise be empty; must satisfy the same character set, delimiter, dot, case and length rules",
-            ),
+            ArgSpec::option("--fallback", "SLUG")
+                .about("Use on empty output [error]. Must fit generation rules"),
         )
         .arg(
-            ArgSpec::option("--fallback-verbatim", "SLUG").about(
-                "Same, inserted exactly as written for a value that must match something already stored; the portable policy also requires the fallback to satisfy the generation grammar",
-            ),
+            ArgSpec::option("--fallback-verbatim", "SLUG")
+                .about("Use as written on empty output. Portable still requires generation rules"),
         )
         .combination(
             Combination::new("slug-generate")
@@ -97,13 +95,13 @@ pub(super) fn generate_command(output: OutputSpec) -> CommandSpec {
 
 pub(super) fn validate_command(output: OutputSpec) -> CommandSpec {
     CommandSpec::new(["slug", "validate"])
-        .about("Validate an existing value as a path segment")
-        .arg(ArgSpec::positional("value", 0, "VALUE").about("Value to validate as a path segment"))
+        .about("Validate a path segment")
+        .arg(ArgSpec::positional("value", 0, "VALUE").about("One path segment"))
         .arg(
             ArgSpec::option("--policy", "POLICY")
                 .one_of(["portable", "local-path", "url-path"])
                 .default("portable")
-                .about("Path-segment kind to validate against"),
+                .about("Validation rules"),
         )
         .combination(
             Combination::new("slug-validate")
@@ -164,6 +162,7 @@ pub(super) fn bind_generate(invocation: &ResolvedInvocation) -> Result<Command, 
         empty_output_policy,
     };
     Ok(Command::SlugGenerate {
+        output: Publication::bind(invocation)?,
         input: invocation.text("input")?.to_string(),
         config,
     })
@@ -185,9 +184,14 @@ fn policy_name(policy: SlugValidationPolicy) -> &'static str {
     }
 }
 
-pub(super) fn generate(input: &str, config: &SlugConfig, emitter: &mut ProcessEmitter) -> u8 {
+pub(super) fn generate(
+    input: &str,
+    config: &SlugConfig,
+    output: Publication,
+    emitter: &mut ProcessEmitter,
+) -> u8 {
     match slugify(input, config) {
-        Ok(result) => write_raw(emitter, result.slug.as_str().as_bytes()),
+        Ok(result) => output.publish_text(emitter, result.slug.as_str().as_bytes()),
         // Only generation can answer an empty segment with a fallback, so the
         // remedy is named here and not for a value handed to `slug validate`.
         Err(SlugError::EmptyPathSegment) => finish_slug_error(
@@ -223,7 +227,7 @@ fn policy_of(name: &str) -> SlugValidationPolicy {
 }
 
 /// Report a slug failure. A configuration that contradicts itself is a usage
-/// error (exit 2), answered by the option that set it.
+/// error (exit 1), answered by the option that set it.
 fn finish_slug_error(
     emitter: &mut ProcessEmitter,
     error: &SlugError,
@@ -241,7 +245,6 @@ fn finish_slug_error(
         }
         _ => None,
     };
-    let exit_code = if usage_hint.is_some() { 2 } else { 1 };
     let builder = ErrorBuilder::from(error).hint(usage_hint.or(action_hint));
-    emitter.finish(build_error_event(builder), exit_code)
+    emitter.finish(build_error_event(builder), 1)
 }

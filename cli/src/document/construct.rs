@@ -1,7 +1,7 @@
 //! Values built from arguments alone: a path, an object, an array.
 
 use super::{
-    CommandError, DocumentOptions, REVEAL, encode, finish_raw, holds_protected, output_format,
+    CommandError, DocumentOptions, PUBLIC_FIELDS_HINT, encode, holds_protected, output_format,
     refuse_misfit, refuse_open_prompt, refuse_secret_on_argv, unrepresentable,
 };
 use crate::arguments::repeated_strings;
@@ -14,6 +14,7 @@ pub(crate) fn bind_path(invocation: &ResolvedInvocation) -> Result<Vec<u8>, CliS
 }
 
 pub(crate) struct Construct {
+    output: crate::output::Publication,
     items: Vec<(Option<String>, Input)>,
     object: bool,
     to: DocumentFormat,
@@ -23,6 +24,7 @@ pub(crate) struct Construct {
 pub(crate) fn bind_construct(invocation: &ResolvedInvocation) -> Result<Construct, CliStop> {
     let object = invocation.action_id() == "object";
     Ok(Construct {
+        output: crate::output::Publication::bind(invocation)?,
         items: item::bind(
             invocation,
             // An array's elements have no names, so none is a secret to ask for.
@@ -41,12 +43,16 @@ pub(crate) fn bind_construct(invocation: &ResolvedInvocation) -> Result<Construc
 impl Construct {
     pub(crate) fn run(self, emitter: &mut ProcessEmitter) -> u8 {
         let Construct {
+            output,
             items,
             object,
             to,
             options,
         } = self;
-        finish_raw(build(items, object, to, &options), None, emitter)
+        match build(items, object, to, &options) {
+            Ok(bytes) => output.publish(emitter, &bytes),
+            Err(e) => e.finish(None, emitter),
+        }
     }
 }
 
@@ -63,6 +69,12 @@ fn build(
     if !object && to.requires_object_root() {
         return Err(unrepresentable(to, "only an object can be at its root"));
     }
+    if object && matches!(to, DocumentFormat::Table(_)) {
+        return Err(unrepresentable(
+            to,
+            "tables require an array of string-valued objects",
+        ));
+    }
     let redactor = options.redactor();
     let lint = options.lint_options(to);
     let mut budget = options.budget();
@@ -78,7 +90,7 @@ fn build(
                 format!("`{place}` would hold protected data"),
             )
             .field("path", place.as_str())
-            .hint(REVEAL)
+            .hint(PUBLIC_FIELDS_HINT)
         };
         let literal = input.is_literal();
         let text = input.is_text();

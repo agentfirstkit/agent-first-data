@@ -12,12 +12,12 @@ use quick_xml::Reader;
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::{BytesStart, Event};
 
-use super::{MAX_DEPTH, too_deep_error};
+use super::{MAX_DEPTH, SourceTypes, too_deep_error};
 use crate::document::{ParseError, Value};
 
 type Result<T> = std::result::Result<T, ParseError>;
 
-pub(super) fn load(content: &str) -> Result<Value> {
+pub(super) fn load(content: &str, types: &mut SourceTypes) -> Result<Value> {
     // XML has one line ending, whatever the file is stored with.
     let source = content.replace("\r\n", "\n").replace('\r', "\n");
     let mut reader = Reader::from_str(&source);
@@ -27,7 +27,7 @@ pub(super) fn load(content: &str) -> Result<Value> {
         reader,
         start: 0,
     }
-    .document()
+    .document(types)
 }
 
 struct XmlPlist<'a> {
@@ -38,19 +38,19 @@ struct XmlPlist<'a> {
 }
 
 impl<'a> XmlPlist<'a> {
-    fn document(mut self) -> Result<Value> {
+    fn document(mut self, types: &mut SourceTypes) -> Result<Value> {
         let value = match self.child()? {
             Some(root) if root == "plist" => {
                 let Some(name) = self.child()? else {
                     return Err(self.error("`plist` holds no value"));
                 };
-                let value = self.value(&name, 0)?;
+                let value = self.value(&name, 0, types)?;
                 if self.child()?.is_some() {
                     return Err(self.error("`plist` holds more than one value"));
                 }
                 value
             }
-            Some(root) => self.value(&root, 0)?,
+            Some(root) => self.value(&root, 0, types)?,
             None => return Err(self.error("it holds no element")),
         };
         match self.next()? {
@@ -60,12 +60,17 @@ impl<'a> XmlPlist<'a> {
     }
 
     /// The value of the element `name`, whose start has been read.
-    fn value(&mut self, name: &str, depth: usize) -> Result<Value> {
+    fn value(&mut self, name: &str, depth: usize, types: &mut SourceTypes) -> Result<Value> {
         if depth > MAX_DEPTH {
             return Err(too_deep_error());
         }
         let line = self.line();
         let invalid = |what: &str| ParseError::stated("plist", what).at_line(line);
+        types.kind = match name {
+            "date" => Some("date"),
+            "data" => Some("data"),
+            _ => None,
+        };
         Ok(match name {
             "dict" => {
                 let mut entries = BTreeMap::new();
@@ -77,14 +82,17 @@ impl<'a> XmlPlist<'a> {
                     let Some(name) = self.child()? else {
                         return Err(self.error("a `key` has no value"));
                     };
-                    entries.insert(key, self.value(&name, depth + 1)?);
+                    let value = types.child(&key, |child| self.value(&name, depth + 1, child))?;
+                    entries.insert(key, value);
                 }
                 Value::Object(entries)
             }
             "array" => {
                 let mut items = Vec::new();
                 while let Some(name) = self.child()? {
-                    items.push(self.value(&name, depth + 1)?);
+                    items.push(
+                        types.child(items.len(), |child| self.value(&name, depth + 1, child))?,
+                    );
                 }
                 Value::Array(items)
             }
@@ -141,10 +149,11 @@ impl<'a> XmlPlist<'a> {
                 Event::CData(part) => text.push_str(&part),
                 Event::GeneralRef(name) => match name.resolve_char_ref() {
                     Ok(Some(character)) => text.push(character),
-                    Ok(None) if let Some(entity) = resolve_xml_entity(&name) => {
-                        text.push_str(entity);
-                    }
-                    _ => return Err(self.error("this entity is not defined")),
+                    Ok(None) => match resolve_xml_entity(&name) {
+                        Some(entity) => text.push_str(entity),
+                        None => return Err(self.error("this entity is not defined")),
+                    },
+                    Err(_) => return Err(self.error("this entity is not defined")),
                 },
                 Event::End(_) => return Ok(text),
                 Event::Comment(_) | Event::PI(_) => {}

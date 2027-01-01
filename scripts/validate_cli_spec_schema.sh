@@ -1,18 +1,5 @@
 #!/bin/bash
-# Keep `cli-spec-v2.schema.json` in step with the Rust types it describes.
-#
-# `cli-spec-v2` is published as a machine-readable contract, and every object in
-# it is `additionalProperties: false`. That makes the schema strict in one
-# direction only: adding a field to the Rust structs does not fail any build, it
-# just quietly produces documents that no longer validate against their own
-# published schema. That is precisely how `display_name` and `build` drifted out
-# of sync.
-#
-# So this gate compares, field by field, the serde field names of the four
-# serializable spec types against the schema locations that describe them, in
-# both directions. It is deliberately structural rather than a JSON Schema
-# validation run: it needs no serialized sample and no schema library, and it
-# fails the moment a field exists on one side and not the other.
+# Keep `cli-spec-v3.schema.json` in step with the Rust types it describes.
 #
 # Usage: validate_cli_spec_schema.sh
 set -euo pipefail
@@ -22,27 +9,24 @@ ROOTPATH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source-path=SCRIPTDIR source=in_tree_afdata.sh
 . "$ROOTPATH/scripts/in_tree_afdata.sh"
 
-afdata_args_begin "validate_cli_spec_schema.sh [OPTIONS]"
-afdata_args_parse "$@"
+afdata_resolve - --spec-file - --spec-format yaml -- "$@" >/dev/null <<'YAML'
+name: validate_cli_spec_schema.sh
+about: Check cli-spec-v3.schema.json fields against Rust CliSpec structs
+YAML
 
 SPEC_RS="$ROOTPATH/rust/src/cli_spec/spec.rs"
-SCHEMA="$ROOTPATH/spec/cli-spec-v2.schema.json"
+SCHEMA="$ROOTPATH/spec/cli-spec-v3.schema.json"
 
-# Rust struct, then the path of the schema object describing its fields.
-STRUCTS=(CliSpec CommandSpec ArgSpec Combination)
-# `$defs` is a literal JSON Schema key, not a shell expansion.
+STRUCTS=(CliSpec CommandSpec ArgSpec Combination ArgGroup)
 # shellcheck disable=SC2016
 SCHEMA_PATHS=(
   '/properties'
   '/$defs/command/properties'
   '/$defs/argument/properties'
   '/$defs/combination/properties'
+  '/$defs/combination/properties/groups/items/properties'
 )
 
-# The serialized names of one struct's `pub name:` fields, one per line: the
-# `#[serde(rename = "...")]` above a field when it has one, else the field's own
-# name. The body runs from the struct's opening line to the first line that
-# starts with `}`.
 rust_fields() {
   awk -v header="pub struct $1 {" '
     $0 == header { inside = 1; next }
@@ -60,7 +44,6 @@ rust_fields() {
   ' "$SPEC_RS"
 }
 
-# Whether $1 is one of the remaining arguments.
 in_array() {
   local needle="$1" item
   shift
@@ -70,7 +53,6 @@ in_array() {
   return 1
 }
 
-declared=() described=()
 FAILURES=""
 TOTAL=0
 index=0
@@ -82,29 +64,42 @@ while [ "$index" -lt "${#STRUCTS[@]}" ]; do
   if afdata_test has-line "$SPEC_RS" --not --text="pub struct $struct {"; then
     afdata_error cli_spec_struct_missing "$SPEC_RS: cannot find \`pub struct $struct\`" || exit 1
   fi
-  afdata_lines declared rust_fields "$struct"
+  declared=()
+  fields_out="$(rust_fields "$struct")"
+  if [ -n "$fields_out" ]; then
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      declared+=("$line")
+    done <<<"$fields_out"
+  fi
   TOTAL=$((TOTAL + ${#declared[@]}))
 
-  if ! afdata_into described keys "$SCHEMA" "$path" 2>/dev/null; then
+  described=()
+  keys_out=""
+  if ! keys_out="$(afdata_cli keys --raw --to lines "$SCHEMA" "$path" 2>/dev/null)"; then
     FAILURES="$FAILURES  - schema is missing $path for \`$struct\`"$'\n'
     continue
   fi
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    described+=("$line")
+  done <<<"$keys_out"
 
   where="${path#/}"
   for name in ${declared[@]+"${declared[@]}"}; do
     if ! in_array "$name" ${described[@]+"${described[@]}"}; then
-      FAILURES="$FAILURES  - \`$struct.$name\` has no \`$where/$name\` in cli-spec-v2: a spec carrying it fails its own schema (additionalProperties is false)"$'\n'
+      FAILURES="$FAILURES  - \`$struct.$name\` has no \`$where/$name\` in cli-spec-v3: a spec carrying it fails its own schema (additionalProperties is false)"$'\n'
     fi
   done
   for name in ${described[@]+"${described[@]}"}; do
     if ! in_array "$name" ${declared[@]+"${declared[@]}"}; then
-      FAILURES="$FAILURES  - cli-spec-v2 describes \`$where/$name\`, but \`$struct\` has no such field"$'\n'
+      FAILURES="$FAILURES  - cli-spec-v3 describes \`$where/$name\`, but \`$struct\` has no such field"$'\n'
     fi
   done
 done
 
 if [ -n "$FAILURES" ]; then
-  afdata_error cli_spec_schema_drift "cli-spec-v2 schema drift:"$'\n'"${FAILURES%$'\n'}" || exit 1
+  afdata_error cli_spec_schema_drift "cli-spec-v3 schema drift:"$'\n'"${FAILURES%$'\n'}" || exit 1
 fi
 
-afdata_result "cli-spec-v2 schema ok: $TOTAL fields across ${#STRUCTS[@]} types"
+afdata_result "cli-spec-v3 schema ok: $TOTAL fields across ${#STRUCTS[@]} types"

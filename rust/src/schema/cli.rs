@@ -15,8 +15,8 @@ use crate::{ErrorBuilder, Event, Violation, json_error};
 /// The `validate` command for a program with schemas of its own.
 ///
 /// It reads its input as every command that checks one does: any compiled
-/// format whose field names are the author's, with JSON Lines as one document
-/// per line.
+/// format whose field names are the author's, checking JSON Lines and
+/// tables one logical record at a time.
 pub fn validate_cli_command(output: &OutputSpec) -> CommandSpec {
     let formats = Format::compiled()
         .iter()

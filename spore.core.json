@@ -4,22 +4,19 @@
   "id": "agent-first-data",
   "domain": "agentfirstkit.com",
   "name": "Agent-First Data",
-  "version": "0.46.0",
-  "synopsis": "Self-describing data and structured CLI contracts for AI agents — field-name suffixes for units and secrets, the afdata CLI for rendering, validation, path guards, and reading or editing structured documents (JSON, TOML, YAML, dotenv, INI, Markdown), plus libraries for Rust, Go, Python, TypeScript, and Bash.",
+  "version": "1.0.0",
+  "synopsis": "Unix coreutils were built for humans. afdata is the cross-platform data and file toolset built for AI agents — one static binary for Linux, macOS, and Windows that replaces brittle shell glue with typed, atomic, comment-preserving primitives, cutting agent LLM cost by 39% and generated code by 70% with zero silent corruption.",
   "intent": [
-    "Encode all semantic information in the field name itself so agents parse structured data without external schemas, documentation, or type systems — _ms/_s/_epoch_ms for time, _msats/_sats/_usd_cents for currency, _bytes for size, _secret for auto-redaction",
-    "Define a JSONL output protocol where every line carries a kind discriminator (result, error, progress, or log), a payload field named after that kind, and a trace object for execution context (duration, token counts, cost, data source) — same structure whether the transport is CLI stdout, HTTP response body, MCP tool result, or SSE stream",
-    "Provide three output formats via --output json|yaml|plain: JSON is the canonical format, YAML writes the same data over lines with quoted strings and --- separators, plain writes it on one line as path=JSON value pairs; every format keeps original keys and values and turns _secret into ***"
+    "Replace brittle cross-platform shell glue (jq, yq, sed, awk, cut, find, cp, rm) across Linux Bash, macOS Zsh, and Windows PowerShell with one static binary offering typed, atomic, comment-preserving data and file operations",
+    "Let agents express preconditions, type checks, queries, summaries, and guarded writes in single fail-closed commands that leave files untouched on error and prevent silent corruption",
+    "Ship closed-world CLI specs (cli-spec-v3) and compact one-call help (cli-help-v4) alongside an offline Agent Skill so agents invoke exact shapes without multi-turn guesswork",
+    "Carry units, strict string formats, and redaction rules in field names (_ms, _bytes, _usd_cents, _slug, _secret, _url) and share one structured output protocol across Rust, Go, Python, TypeScript, and Bash"
   ],
   "license": "MIT",
   "mutations": [
-    "Added afdata test and afdata assert, which tell a no from a question that could not be judged",
-    "Added afdata shell check, which finds array expansions that fail on Bash 3.2 when empty",
-    "Removed afdata has and the --count option of afdata text find",
-    "Raised the Bash kit to API 6 with afdata_test, afdata_assert, afdata_ask and afdata_lines",
-    "Accepted typed positional arguments in the Bash kit",
-    "Kept a subshell from deleting the temporary files of its caller",
-    "Refused only a trailing newline in afdata file guard, as guard_trailing_newline",
-    "Converted the paths of afdata file in Git Bash whatever the caller excludes"
+    "Unified binary exit contract (0/1) with afdata bool, assert, guarded edit, query, summarize, and plan-v1",
+    "Added first-class Bash, Zsh, and PowerShell 5.1 shell helpers under AFDATA_SHELL_API_VERSION=1 and afdata shell check",
+    "Upgraded closed-world CLI contracts to cli-spec-v3 and cli-help-v4 with a compact offline Agent Skill",
+    "Added native RFC CSV/TSV support, pinned Rust MSRV 1.89, and verified across 41 cross-OS tasks (39% lower LLM cost, 70% less code, zero silent corruption)"
   ]
 }

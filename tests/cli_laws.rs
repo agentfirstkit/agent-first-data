@@ -108,7 +108,7 @@ fn scalar(random: &mut Random) -> Value {
     match random.below(5) {
         0 => Value::Null,
         1 => Value::Bool(random.below(2) == 0),
-        2 => Format::Json.load(random.pick(NUMBERS)).unwrap(),
+        2 => Format::Json.load(random.pick::<&str>(NUMBERS)).unwrap(),
         _ => Value::String((*random.pick(TEXTS)).to_owned()),
     }
 }
@@ -161,7 +161,7 @@ fn path_encoding_and_decoding_are_inverse() {
     for seed in 0..ROUNDS {
         let random = &mut Random::new(seed);
         let segments: Vec<String> = (0..1 + random.below(3)).map(|_| key(random)).collect();
-        let mut argv = vec!["path", "--"];
+        let mut argv = vec!["path", "--raw", "--"];
         argv.extend(segments.iter().map(String::as_str));
         let output = run(&argv, b"", dir.path());
         assert!(output.status.success(), "seed {seed}: {output:?}");
@@ -174,7 +174,7 @@ fn path_encoding_and_decoding_are_inverse() {
                 Value::Object(BTreeMap::from([(name.clone(), inner)]))
             });
         let output = run(
-            &["value", "-", &path],
+            &["read", "--raw", "--to", "text", "-", &path],
             json(&document).as_bytes(),
             dir.path(),
         );
@@ -207,7 +207,7 @@ fn listed_paths_and_keys_read_back() {
 
         let list = |command| {
             let output = run(
-                &[command, "-", &path, "--nul"],
+                &[command, "--raw", "-", &path, "--to", "nul"],
                 document.as_bytes(),
                 dir.path(),
             );
@@ -224,7 +224,11 @@ fn listed_paths_and_keys_read_back() {
             "seed {seed}"
         );
         for (child, name) in list("paths").iter().zip(&names) {
-            let output = run(&["read", "-", child], document.as_bytes(), dir.path());
+            let output = run(
+                &["read", "--raw", "-", child],
+                document.as_bytes(),
+                dir.path(),
+            );
             assert!(output.status.success(), "seed {seed}: {child:?} {output:?}");
             assert_eq!(
                 parsed(Format::Json, &output.stdout),
@@ -234,7 +238,11 @@ fn listed_paths_and_keys_read_back() {
         }
 
         // Line framing either carries every name whole or writes nothing.
-        let output = run(&["keys", "-", &path], document.as_bytes(), dir.path());
+        let output = run(
+            &["keys", "--raw", "--to", "lines", "-", &path],
+            document.as_bytes(),
+            dir.path(),
+        );
         if names.iter().any(|name| name.contains('\n')) {
             refused(&output, "a name with a newline");
         } else {
@@ -276,7 +284,7 @@ fn a_set_value_reads_back_and_setting_it_again_changes_nothing() {
             continue;
         }
         accepted += 1;
-        let read = run(&["read", file, path], b"", dir.path());
+        let read = run(&["read", "--raw", file, path], b"", dir.path());
         assert!(read.status.success(), "seed {seed}: {read:?} {after}");
         assert!(
             parsed(Format::Json, &read.stdout).equivalent(&value),
@@ -352,7 +360,7 @@ fn after_unset_the_path_is_absent() {
         std::fs::write(dir.path().join("d.json"), json(&Value::Object(map))).unwrap();
 
         let has = |dir| {
-            run(&["test", "has", "d.json", &path], b"", dir)
+            run(&["assert", "has", "d.json", &path], b"", dir)
                 .status
                 .code()
         };
@@ -385,7 +393,7 @@ fn a_new_encoding_is_faithful_or_refused() {
         let index = random.below(formats.len());
         let format = formats[index];
         let output = run(
-            &["read", "-", "--to", format.cli_name()],
+            &["read", "--raw", "-", "--to", format.cli_name()],
             json(&value).as_bytes(),
             dir.path(),
         );
@@ -400,7 +408,7 @@ fn a_new_encoding_is_faithful_or_refused() {
         }
         accepted[index] += 1;
         let back = run(
-            &["read", "-", "--input-format", format.cli_name()],
+            &["read", "--raw", "-", "--input-format", format.cli_name()],
             &output.stdout,
             dir.path(),
         );
@@ -458,9 +466,9 @@ fn raw_reads_and_diagnostics_never_leak_a_planted_secret() {
             "each",
         ]);
         let mut argv = match command {
-            "each" => vec!["values", "-", "", "--each", &path],
+            "each" => vec!["raw", "values", "-", "", "--each", &path],
             "has" => vec!["assert", "has", "-", &path, "--not"],
-            "equals" => vec!["assert", "equals", "-", &path, "--json", "null"],
+            "equals" => vec!["assert", "equals", "-", &path, "--equals-json", "null"],
             _ => vec![command, "-", &path],
         };
         argv.extend(["--secret-name", "pin"]);

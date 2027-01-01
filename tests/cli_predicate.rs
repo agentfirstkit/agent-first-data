@@ -36,33 +36,33 @@ impl Dir {
         output
     }
 
-    /// The answer of `question` from `test` and from `assert`, checked to be
+    /// The answer of `question` from `bool` and from `assert`, checked to be
     /// the same one, reported by each in its own way.
     fn ask(&self, question: &[&str], stdin: &[u8]) -> (i32, Value) {
-        let test = self.run(&[&["test"], question].concat(), stdin);
-        let assert = self.run(&[&["assert"], question].concat(), stdin);
-        let code = test.status.code().unwrap();
-        assert_eq!(assert.status.code(), Some(code), "{question:?}: {assert:?}");
-        assert!(test.stdout.is_empty() && assert.stdout.is_empty());
-        let error = |output: &Output| -> Value {
-            let event: Value = serde_json::from_slice(&output.stderr)
-                .unwrap_or_else(|_| panic!("{question:?}: {output:?}"));
-            assert_eq!(event["kind"], "error");
-            event["error"].clone()
+        let test = self.run(&[&["bool"], question].concat(), stdin);
+        let assertion = self.run(&[&["assert"], question].concat(), stdin);
+        let error = |o: &Output| -> Value {
+            assert_eq!(o.status.code(), Some(1));
+            assert!(o.stdout.is_empty());
+            serde_json::from_slice::<Value>(&o.stderr).unwrap()["error"].clone()
         };
-        match code {
-            0 => {
-                assert!(test.stderr.is_empty() && assert.stderr.is_empty());
-                (0, Value::Null)
-            }
-            1 => {
-                assert!(test.stderr.is_empty(), "{question:?}: {test:?}");
-                let error = error(&assert);
-                assert_eq!(error["code"], "assertion_failed", "{question:?}");
-                assert_eq!(error["retryable"], false);
-                (1, error)
-            }
-            _ => (code, error(&test)),
+        if !test.status.success() {
+            let e = error(&test);
+            assert_eq!(e["code"], error(&assertion)["code"]);
+            return (2, e);
+        }
+        let matched = serde_json::from_slice::<Value>(&test.stdout).unwrap()["result"]["matched"]
+            .as_bool()
+            .unwrap();
+        assert!(test.stderr.is_empty());
+        if matched {
+            assert!(assertion.status.success());
+            (0, Value::Null)
+        } else {
+            let e = error(&assertion);
+            assert_eq!(e["code"], "assertion_failed");
+            assert_eq!(e["retryable"], false);
+            (1, e)
         }
     }
 
@@ -117,13 +117,13 @@ fn nothing_that_could_not_be_judged_is_an_answer() {
             dir.unjudged(&["has-line", file, "--text", "x"], b"", code);
         }
         dir.unjudged(&["has", file, "/a"], b"", document);
-        dir.unjudged(&["equals", file, "/a", "--json", "1"], b"", document);
+        dir.unjudged(&["equals", file, "/a", "--equals-json", "1"], b"", document);
     }
     for question in [
         &["contains", "d.json", "--text", "x"][..],
         &["has-line", "d.json", "--text", "x"],
         &["has", "d.json", "/s"],
-        &["equals", "d.json", "/s", "--text", "v"],
+        &["equals", "d.json", "/s", "--equals-text", "v"],
     ] {
         let limited = [question, &["--max-input-bytes", "4"]].concat();
         dir.unjudged(&limited, b"", "input_too_large");
@@ -134,9 +134,9 @@ fn nothing_that_could_not_be_judged_is_an_answer() {
         "file_io_failed",
     );
     dir.unjudged(
-        &["equals", "d.json", "/s", "--json-file", "bad.json"],
+        &["equals", "d.json", "/s", "--equals-json", "{"],
         b"",
-        "document_parse_failed",
+        "cli_invalid_argument_value",
     );
 }
 
@@ -220,7 +220,7 @@ fn a_pipe_is_read_to_its_end_after_the_answer_is_known() {
     for verb in ["contains", "has-line"] {
         for text_after in [false, true] {
             let mut child = Command::new(env!("CARGO_BIN_EXE_afdata"))
-                .args(["test", verb, "-", "--text", "needle"])
+                .args(["bool", verb, "-", "--text", "needle"])
                 .stdin(Stdio::piped())
                 .spawn()
                 .unwrap();
@@ -268,24 +268,39 @@ fn equality_is_of_typed_values() {
     for (path, option, value, code) in [
         ("/n", "--json", "8080", 0),
         ("/n", "--json", "8080.0", 0),
-        ("/n", "--json", "\"8080\"", 1),
-        ("/n", "--text", "8080", 1),
+        ("/n", "--json", "\"8080\"", 2),
+        ("/n", "--text", "8080", 2),
         ("/t", "--json", "true", 0),
-        ("/t", "--text", "true", 1),
+        ("/t", "--text", "true", 2),
         ("/s", "--text", "v", 0),
         ("/z", "--json", "null", 0),
         ("/o", "--json", r#"{"j":[1,2],"k":1.0}"#, 0),
         ("/o", "--json", r#"{"j":[2,1],"k":1}"#, 1),
     ] {
-        dir.answers(&["equals", "-", path, option, value], DOC, code);
+        let q = [
+            "equals",
+            "-",
+            path,
+            if option == "--json" {
+                "--equals-json"
+            } else {
+                "--equals-text"
+            },
+            value,
+        ];
+        if code == 2 {
+            dir.unjudged(&q, DOC, "document_type_mismatch");
+        } else {
+            dir.answers(&q, DOC, code);
+        }
     }
-    let (_, error) = dir.ask(&["equals", "-", "/n", "--text", "8080"], DOC);
+    let (_, error) = dir.ask(&["equals", "-", "/n", "--equals-text", "8080"], DOC);
     assert_eq!(error["expected_kind"], "string");
     assert_eq!(error["actual_kind"], "number");
     assert_eq!(error["path"], "/n");
     // A misspelled path must not pass as "not equal".
     dir.unjudged(
-        &["equals", "-", "/sevrer", "--json", "1"],
+        &["equals", "-", "/sevrer", "--equals-json", "1"],
         DOC,
         "document_path_not_found",
     );
@@ -294,19 +309,26 @@ fn equality_is_of_typed_values() {
 #[test]
 fn each_asks_every_child() {
     let dir = Dir::new(&[]);
-    dir.answers(&["has", "-", "/port", "--each", "/rows"], DOC, 0);
-    dir.answers(&["has", "-", "/gone", "--each", "/rows"], DOC, 1);
+    dir.answers(&["has", "-", "/port", "--any", "/rows"], DOC, 0);
+    dir.answers(&["has", "-", "/gone", "--any", "/rows"], DOC, 1);
+    dir.unjudged(
+        &[
+            "equals",
+            "-",
+            "/port",
+            "--any",
+            "/rows",
+            "--equals-json",
+            "80",
+        ],
+        DOC,
+        "document_path_not_found",
+    );
     dir.answers(
-        &["equals", "-", "/port", "--each", "/rows", "--json", "80"],
+        &["equals", "-", "--any", "/o/j", "--equals-json", "2"],
         DOC,
         0,
     );
-    dir.answers(
-        &["equals", "-", "/port", "--each", "/rows", "--json", "81"],
-        DOC,
-        1,
-    );
-    dir.answers(&["equals", "-", "--each", "/o/j", "--json", "2"], DOC, 0);
     for (parent, code) in [
         ("/gone", "document_path_not_found"),
         ("/s", "document_not_container"),
@@ -314,9 +336,9 @@ fn each_asks_every_child() {
         // The first child answers yes, and the second is still at fault.
         ("/deep", "document_type_mismatch"),
     ] {
-        dir.unjudged(&["has", "-", "/x", "--each", parent], DOC, code);
+        dir.unjudged(&["has", "-", "/x", "--any", parent], DOC, code);
         dir.unjudged(
-            &["equals", "-", "/x", "--each", parent, "--json", "1"],
+            &["equals", "-", "/x", "--any", parent, "--equals-json", "1"],
             DOC,
             code,
         );
@@ -326,28 +348,27 @@ fn each_asks_every_child() {
             "equals",
             "-",
             "/api_secret",
-            "--each",
+            "--any",
             "/keys",
-            "--text",
+            "--equals-text",
             "x",
         ],
         DOC,
         "document_secret_redacted",
     );
 
-    // An event stream, whose kinds do not share their members.
-    const EVENTS: &[u8] =
-        b"{\"kind\":\"log\",\"log\":{}}\n{\"kind\":\"error\",\"error\":{\"code\":\"x\"}}\n";
+    // JSONL rows are ordinary documents.
+    const EVENTS: &[u8] = b"{\"kind\":\"error\",\"error\":{\"code\":\"x\"}}\n";
     let coded = |code| {
         [
             "equals",
             "-",
             "/error/code",
-            "--each",
+            "--any",
             "",
             "--input-format",
             "jsonl",
-            "--text",
+            "--equals-text",
             code,
         ]
     };
@@ -355,7 +376,7 @@ fn each_asks_every_child() {
     dir.answers(&coded("y"), EVENTS, 1);
     let (_, error) = dir.ask(&coded("y"), EVENTS);
     assert_eq!(
-        (&error["each"], &error["path"]),
+        (&error["any"], &error["path"]),
         (&json!(""), &json!("/error/code"))
     );
 }
@@ -365,27 +386,48 @@ fn a_secret_is_never_confirmed_by_guessing() {
     let dir = Dir::new(&[]);
     for path in ["/pin_secret", "/home_url", "/keys", ""] {
         dir.unjudged(
-            &["equals", "-", path, "--text-env", "WANTED"],
+            &["equals", "-", path, "--equals-text", "guess"],
             DOC,
             "document_secret_redacted",
         );
     }
-    let named = ["equals", "-", "/s", "--text", "v", "--secret-name", "s"];
+    let named = [
+        "equals",
+        "-",
+        "/s",
+        "--equals-text",
+        "v",
+        "--secret-name",
+        "s",
+    ];
     dir.unjudged(&named, DOC, "document_secret_redacted");
-    let revealed = ["equals", "-", "/pin_secret", "--reveal-secret"];
-    dir.answers(&[&revealed[..], &["--text-env", "WANTED"]].concat(), DOC, 0);
     dir.unjudged(
-        &[&revealed[..], &["--text", "hunter2-canary"]].concat(),
+        &[
+            "equals",
+            "-",
+            "/pin_secret",
+            "--equals-text",
+            "guess",
+            "--reveal-secret",
+        ],
         DOC,
-        "document_secret_argv",
+        "cli_unknown_argument",
     );
-    // Neither puts a secret on argv.
-    dir.answers(&[&revealed[..], &["--text", ""]].concat(), DOC, 1);
-    dir.answers(&[&revealed[..], &["--json", "null"]].concat(), DOC, 1);
     // Unset, there is nothing to protect.
-    dir.answers(&["equals", "-", "/off_secret", "--json", "null"], DOC, 0);
+    dir.answers(
+        &["equals", "-", "/off_secret", "--equals-json", "null"],
+        DOC,
+        0,
+    );
     let (_, error) = dir.ask(
-        &[&revealed[..], &["--text-env", "WANTED", "--not"]].concat(),
+        &[
+            "equals",
+            "-",
+            "/pin_secret",
+            "--equals-text",
+            "guess",
+            "--not",
+        ],
         DOC,
     );
     assert!(!error.to_string().contains("canary"), "{error}");

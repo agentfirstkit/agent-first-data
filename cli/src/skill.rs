@@ -18,6 +18,14 @@ pub(super) const BUNDLED_SKILL: agent_first_data::skill::SkillSpec =
         // — the package smoke installs to a temp dir and asserts the whole tree lands.
         assets: &[
             agent_first_data::skill::SkillAsset {
+                path: "references/workflows.md",
+                contents: include_str!("../../skills/agent-first-data/references/workflows.md"),
+            },
+            agent_first_data::skill::SkillAsset {
+                path: "references/guarded.md",
+                contents: include_str!("../../skills/agent-first-data/references/guarded.md"),
+            },
+            agent_first_data::skill::SkillAsset {
                 path: "references/bash.md",
                 contents: include_str!("../../skills/agent-first-data/references/bash.md"),
             },
@@ -52,15 +60,21 @@ pub(super) const BUNDLED_SKILL: agent_first_data::skill::SkillSpec =
                 ),
             },
             agent_first_data::skill::SkillAsset {
-                path: "references/cli-help-v3.schema.json",
+                path: "references/cli-help-v4.schema.json",
                 contents: include_str!(
-                    "../../skills/agent-first-data/references/cli-help-v3.schema.json"
+                    "../../skills/agent-first-data/references/cli-help-v4.schema.json"
                 ),
             },
             agent_first_data::skill::SkillAsset {
-                path: "references/cli-spec-v2.schema.json",
+                path: "references/plan-v1.schema.json",
                 contents: include_str!(
-                    "../../skills/agent-first-data/references/cli-spec-v2.schema.json"
+                    "../../skills/agent-first-data/references/plan-v1.schema.json"
+                ),
+            },
+            agent_first_data::skill::SkillAsset {
+                path: "references/cli-spec-v3.schema.json",
+                contents: include_str!(
+                    "../../skills/agent-first-data/references/cli-spec-v3.schema.json"
                 ),
             },
         ],
@@ -159,7 +173,7 @@ fn path_file_name(path: &Path) -> Result<String, FileError> {
     let path = if path.file_name().is_some() {
         path
     } else {
-        resolved = std::fs::canonicalize(if path.is_empty() {
+        resolved = std::fs::canonicalize(if path.as_os_str().is_empty() {
             Path::new(".")
         } else {
             path

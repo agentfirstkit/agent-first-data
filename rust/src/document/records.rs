@@ -23,14 +23,13 @@ impl Document {
 
 /// What a document gives a check that judges records.
 ///
-/// The format decides which, and how many records there are does not: one line
-/// of JSON Lines is a record, and an array in a JSON document is not a list of
-/// them.
+/// The source format determines the boundary. JSON Lines and tables provide
+/// one value per logical record. A JSON array is one document.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Records {
     /// One document.
     Document(Value),
-    /// The records of a JSON Lines stream, however many there are.
+    /// Logical records in source order. Quoted table cells can span lines.
     Lines(Vec<Value>),
 }
 
@@ -41,19 +40,25 @@ impl Records {
     ///
     /// As for [`Document::to_json`].
     pub fn of(document: &Document) -> DocumentResult<Self> {
-        if document.format() != Format::JsonLines {
-            return document.to_json().map(Self::Document);
+        match document.format() {
+            Format::JsonLines => without_bom(document.source())
+                .lines()
+                .filter(|line| !line.trim_ascii().is_empty())
+                .map(as_written)
+                .collect::<Result<_, _>>()
+                .map(Self::Lines),
+            Format::Table(_) => match document.to_json()? {
+                Value::Array(rows) => Ok(Self::Lines(rows)),
+                _ => Err(
+                    ParseError::stated(document.format().name(), "expected table records").into(),
+                ),
+            },
+            _ => document.to_json().map(Self::Document),
         }
-        without_bom(document.source())
-            .lines()
-            .filter(|line| !line.trim_ascii().is_empty())
-            .map(as_written)
-            .collect::<Result<_, _>>()
-            .map(Self::Lines)
     }
 
-    /// Hold every record to `check` on its own. In JSON Lines each pointer
-    /// starts with the zero-based index of its record.
+    /// Hold every record to `check` on its own. For record inputs each
+    /// pointer starts with the zero-based index of its logical record.
     ///
     /// # Errors
     ///
@@ -73,7 +78,7 @@ impl Records {
                 violations.push(violation);
             }
         }
-        violations.is_empty().ok_or(violations)
+        violations.is_empty().then_some(()).ok_or(violations)
     }
 }
 

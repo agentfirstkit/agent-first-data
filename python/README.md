@@ -38,7 +38,7 @@ def main(argv):
     emitter = CliEmitter.from_output_to(OutputTo.SPLIT, OutputFormat.JSON)
     if len(argv) != 1:
         usage = build_cli_error("expected one FILE", "pass the file to count")
-        return emitter.finish(usage, 2)
+        return emitter.finish(usage, 1)
     try:
         with open(argv[0], "rb") as file:
             line_count = sum(1 for _ in file)
@@ -71,7 +71,7 @@ Useful names use Python casing: `render` (the single value x format x redactor -
 - `build_cli_error(message, hint?)` returns a CLI usage error with `error.retryable:false`.
 - The error builder takes `retryable(flag)` (`None` leaves it unset, and anything but a bool is refused), `hint(text_or_none)` (`None` and `""` leave it unset), `field(name, value)`, `fields(mapping_or_dataclass)` and `trace(mapping)`; the first problem is raised by `build()` as a `Violation`. A value with no JSON form is not a problem: it is rendered by the same rules as in a result.
 - `trace` accepts only a mapping. `json_result`, `json_data`, `json_progress` and `json_log` return an `EventBuilder`, whose `build()` cannot fail and whose `.trace()` raises the `Violation` itself. Builders write `trace` only when it has content. `timestamp_now()` and `timestamp_epoch_ms(ms)` record the time of the event as `trace.timestamp_epoch_ms`.
-- Parse the command line with any parser the language offers. Report a usage error with `build_cli_error` and exit 2, and answer `--version` with `build_cli_version`. This library parses no arguments and starts no other program, so it needs no `afdata` command.
+- Parse the command line with any parser the language offers. Report a usage error with `build_cli_error` and exit 1, and answer `--version` with `build_cli_version`. This library parses no arguments and starts no other program, so it needs no `afdata` command.
 
 ## Reference
 

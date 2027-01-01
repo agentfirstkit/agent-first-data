@@ -1,8 +1,8 @@
 //! `validate`: records held to one named contract or one local schema.
 //!
 //! What a record is held to and how the input is read are separate choices. The
-//! input is read as `lint` and `render` read theirs, so JSON Lines holds one
-//! record per line here too. An event stream is the one contract about several
+//! input is read as `lint` and `render` read theirs, one logical record at
+//! a time for JSON Lines and tables. An event stream is the one contract about several
 //! records together: the lines are its events, or a document's array is.
 
 use crate::document::CommandError;
@@ -53,7 +53,7 @@ pub(super) fn run(
         Against::Event | Against::EventStream => None,
         Against::CliSpec => Some(registry_schema()),
         Against::CliHelp => Some(Schema::from_json(include_str!(
-            "../../spec/cli-help-v3.schema.json"
+            "../../spec/cli-help-v4.schema.json"
         ))),
         Against::Schema(path) => {
             let input = named_input(path);
@@ -73,6 +73,25 @@ pub(super) fn run(
     };
     let result = match (against, &schema) {
         (Against::EventStream, _) => check_stream(records),
+        (Against::CliHelp, Some(current)) => {
+            // A stream can include events from tools built against the previous contract.
+            let previous =
+                match Schema::from_json(include_str!("../../spec/cli-help-v3.schema.json")) {
+                    Ok(schema) => schema,
+                    Err(error) => {
+                        return emit_validation_result(Err(vec![error]), &source, emitter);
+                    }
+                };
+            records.check(|record| {
+                if record.pointer("/result/help/$schema").and_then(Value::as_str)
+                    == Some("https://agentfirstkit.com/spec/agent-first-data/cli-help-v3.schema.json#/$defs/help")
+                {
+                    previous.validate(record)
+                } else {
+                    current.validate(record)
+                }
+            })
+        }
         (Against::CliSpec, Some(schema)) => {
             records.check(|record| build_registry(read_registry(schema, record)?).map(|_| ()))
         }
@@ -85,7 +104,10 @@ pub(super) fn run(
 
 /// A schema of the caller's own. One that cannot be read or used is no verdict
 /// on INPUT, so it is an error and not a violation.
-fn read_schema(input: &ValueSource, budget: &mut Budget) -> Result<Schema, CommandError> {
+pub(crate) fn read_schema(
+    input: &ValueSource,
+    budget: &mut Budget,
+) -> Result<Schema, CommandError> {
     let document = read_document(input, Some(DocumentFormat::Json), budget)?;
     Schema::from_value(document.to_json()?)
         .and_then(|schema| schema.check_definition().map(|()| schema))
@@ -96,7 +118,7 @@ fn read_schema(input: &ValueSource, budget: &mut Budget) -> Result<Schema, Comma
 }
 
 pub(crate) fn registry_schema() -> Result<Schema, Violation> {
-    Schema::from_json(include_str!("../../spec/cli-spec-v2.schema.json"))
+    Schema::from_json(include_str!("../../spec/cli-spec-v3.schema.json"))
 }
 
 /// A registry is written by hand, so a member it does not know is a mistake

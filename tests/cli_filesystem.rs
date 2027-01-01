@@ -99,7 +99,14 @@ fn a_symlink_is_read_through_and_never_edited() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("real.json"), DOC).unwrap();
     symlink("real.json", dir.path().join("link.json")).unwrap();
-    assert_eq!(run(dir.path(), &["value", "link.json", "/a"]).stdout, b"1");
+    assert_eq!(
+        run(
+            dir.path(),
+            &["read", "--raw", "--to", "text", "link.json", "/a"]
+        )
+        .stdout,
+        b"1"
+    );
     for edit in EDITS {
         let output = run(dir.path(), &on(edit, "link.json"));
         refused(&output, "file_unsupported_operation", edit[0]);
@@ -121,9 +128,9 @@ fn special_files_are_refused_without_blocking() {
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
     for special in ["f.json", "/dev/zero", "/dev/null"] {
         for args in [
-            &["read", special, "--input-format", "json"][..],
-            &["array", "--text-file", special],
-            &["array", "--json-file", special],
+            &["read", "--raw", special, "--input-format", "json"][..],
+            &["array", "--raw", "--text-file", special],
+            &["array", "--raw", "--json-file", special],
             &["set", "d.json", "/a", "--json-file", special],
             &["validate", "d.json", "--schema", special],
             &["lint", special],
@@ -156,7 +163,7 @@ fn a_refused_encoding_touches_nothing() {
     std::fs::write(&path, "{\"a\":null}").unwrap();
     set_mode(&path, 0o640);
     let before = std::fs::metadata(&path).unwrap();
-    let output = run(dir.path(), &["read", "d.json", "--to", "toml"]);
+    let output = run(dir.path(), &["read", "--raw", "d.json", "--to", "toml"]);
     refused(&output, "document_unrepresentable", "read --to toml");
     let after = std::fs::metadata(&path).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":null}");
@@ -261,14 +268,14 @@ fn input_that_is_not_utf8_is_refused_on_every_channel() {
     std::fs::write(dir.path().join("bad"), [b'"', 0xff, b'"']).unwrap();
     std::fs::write(dir.path().join("d.json"), "{\"k_secret\":\"old\"}").unwrap();
     for args in [
-        &["array", "--text-file", "bad"][..],
-        &["array", "--json-file", "bad"],
-        &["read", "bad", "--input-format", "json"],
+        &["array", "--raw", "--text-file", "bad"][..],
+        &["array", "--raw", "--json-file", "bad"],
+        &["read", "--raw", "bad", "--input-format", "json"],
     ] {
         let output = run(dir.path(), args);
         refused(&output, "input_not_utf8", args[0]);
     }
-    let output = fed(dir.path(), &["array", "--text-file", "-"], &[0xff]);
+    let output = fed(dir.path(), &["array", "--raw", "--text-file", "-"], &[0xff]);
     refused(&output, "input_not_utf8", "stdin");
     let output = command(
         dir.path(),
@@ -289,7 +296,7 @@ fn a_yaml_alias_bomb_is_refused() {
     }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("bomb.yaml"), bomb).unwrap();
-    let output = run(dir.path(), &["count", "bomb.yaml"]);
+    let output = run(dir.path(), &["count", "--raw", "bomb.yaml"]);
     refused(&output, "document_parse_failed", "count");
 }
 
@@ -308,22 +315,25 @@ fn source_types_project_to_strings_in_every_encoding() {
     std::fs::write(dir.path().join("y.yaml"), "1: a\ntrue: b\n").unwrap();
     for (args, expected) in [
         (
-            &["read", "p.plist"][..],
+            &["read", "--raw", "p.plist"][..],
             "{\"at\":\"2026-01-02T03:04:05Z\",\"blob\":\"AAH/\"}\n",
         ),
         (
-            &["read", "p.plist", "--to", "yaml"],
+            &["read", "--raw", "p.plist", "--to", "yaml"],
             "at: \"2026-01-02T03:04:05Z\"\nblob: AAH/\n",
         ),
         (
-            &["read", "p.plist", "--to", "toml"],
+            &["read", "--raw", "p.plist", "--to", "toml"],
             "at = \"2026-01-02T03:04:05Z\"\nblob = \"AAH/\"\n",
         ),
         (
-            &["read", "t.toml", "--to", "toml"],
+            &["read", "--raw", "t.toml", "--to", "toml"],
             "at = \"2026-01-02T03:04:05Z\"\n",
         ),
-        (&["read", "y.yaml"], "{\"1\":\"a\",\"true\":\"b\"}\n"),
+        (
+            &["read", "--raw", "y.yaml"],
+            "{\"1\":\"a\",\"true\":\"b\"}\n",
+        ),
     ] {
         let output = run(dir.path(), args);
         assert_eq!(
@@ -393,7 +403,11 @@ fn a_stream_without_records_is_empty_and_only_a_contract_can_miss_one() {
         let rendered = fed(dir.path(), &[&["render"], &jsonl[..]].concat(), input);
         assert!(rendered.status.success(), "{rendered:?}");
         assert!(rendered.stdout.is_empty(), "{rendered:?}");
-        let counted = fed(dir.path(), &[&["count"], &jsonl[..]].concat(), input);
+        let counted = fed(
+            dir.path(),
+            &[&["count", "--raw"], &jsonl[..]].concat(),
+            input,
+        );
         assert_eq!(counted.stdout, b"0");
         for check in [&["lint"][..], &["validate", "--contract", "event"]] {
             let checked = fed(dir.path(), &[check, &jsonl[..]].concat(), input);

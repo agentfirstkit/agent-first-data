@@ -6,6 +6,7 @@ import contextlib
 import enum
 import os
 import sys
+import threading
 from collections.abc import Iterable, Iterator
 from typing import Any
 
@@ -236,10 +237,12 @@ class CliEmitter:
         self._format = format
         self._redactor = Redactor()
         self._terminal_emitted = False
+        self._error_emitted = False
         self._output_failure: BaseException | None = None
         self._diagnostic_failure: BaseException | None = None
         self._failure_reported = False
         self._write_raised = False
+        self._lock = threading.RLock()
 
     @classmethod
     def merged(cls, writer: Any, format: OutputFormat) -> CliEmitter:
@@ -285,7 +288,8 @@ class CliEmitter:
         """Redact every event with ``redactor``. It sees the whole event, so its
         routes start at the payload's name, such as ``"result"``.
         """
-        self._redactor = redactor
+        with self._lock:
+            self._redactor = redactor
         return self
 
     def _write(self, data: str | bytes, *, about_run: bool) -> None:
@@ -356,20 +360,22 @@ class CliEmitter:
         be wrong. They still go through the emitter, so routing and the exit
         policy for a failed write are the ones every event gets.
         """
-        self._ensure_open(terminal=False)
-        self._write(data, about_run=False)
+        with self._lock:
+            self._ensure_open(terminal=False)
+            self._write(data, about_run=False)
 
     def finish_raw(self, data: str | bytes) -> int:
         """Write final raw output and settle its exit code."""
-        if self._terminal_emitted:
-            return self.exit_code(1)
-        try:
-            self.write_raw(data)
-        except Exception:  # noqa: BLE001 - any failed write becomes an exit code
-            return self.exit_code(1)
-        finally:
-            self._terminal_emitted = True
-        return self.exit_code(0)
+        with self._lock:
+            if self._terminal_emitted:
+                return self.exit_code(1)
+            try:
+                self.write_raw(data)
+            except Exception:  # noqa: BLE001 - any failed write becomes an exit code
+                return self.exit_code(1)
+            finally:
+                self._terminal_emitted = True
+            return self.exit_code(0)
 
     def emit(self, event: Event) -> None:
         """Emit a typed Event. Dynamic JSON goes through
@@ -386,15 +392,17 @@ class CliEmitter:
         validate_protocol_event(value)
         kind = value["kind"]
         terminal = kind in ("result", "error")
-        self._ensure_open(terminal=terminal)
-        # A terminal event that failed to write still ends the command: the
-        # caller's outcome is now an output failure, not a second attempt.
-        if terminal:
-            self._terminal_emitted = True
-        self._write(
-            render(value, self._format, redactor=self._redactor) + "\n",
-            about_run=kind not in ("data", "result"),
-        )
+        with self._lock:
+            self._ensure_open(terminal=terminal)
+            # A terminal event that failed to write still ends the command: the
+            # caller's outcome is now an output failure, not a second attempt.
+            if terminal:
+                self._error_emitted = kind == "error"
+                self._terminal_emitted = True
+            self._write(
+                render(value, self._format, redactor=self._redactor) + "\n",
+                about_run=kind not in ("data", "result"),
+            )
 
     def _ensure_open(self, *, terminal: bool) -> None:
         """Refuse what the stream has no place for once its terminal event is
@@ -446,20 +454,23 @@ class CliEmitter:
         or only its write failed, of ``1`` when the emitter refused the event
         (a protocol violation or a second terminal event).
         """
-        try:
-            self.emit(event)
-        except Exception:  # noqa: BLE001 - any failed write becomes an exit code
-            return self.exit_code(success_code if self._write_raised else 1)
-        return self.exit_code(success_code)
+        with self._lock:
+            try:
+                self.emit(event)
+            except Exception:  # noqa: BLE001 - any failed write becomes an exit code
+                return self.exit_code(success_code if self._write_raised else 1)
+            return self.exit_code(success_code)
 
     def exit_code(self, intended: int) -> int:
-        """The exit code a command that meant to exit ``intended`` must use,
-        given everything this emitter has written.
+        """The binary process exit code (``0`` or ``1``) a command that meant
+        to exit ``intended`` must use, given everything this emitter has
+        written.
 
-        No failed write: ``intended``. A closed reader (``BrokenPipeError``,
+        No failed write: ``0`` when ``intended == 0`` and no ``error`` event
+        was emitted, otherwise ``1``. A closed reader (``BrokenPipeError``,
         ``tool | head``): ``0``, silently. A closed reader of the diagnostics
         counts as no failed write: it says nothing about the output or the
-        outcome. Any other failed write: ``4``, after reporting
+        outcome. Any other failed write: ``1``, after reporting
         ``output_write_failed`` once as an ``error`` event, on the
         diagnostic writer of a split emitter, or on ``sys.stderr`` when
         :meth:`from_output_to` merged onto stdout. A merged emitter over a writer
@@ -467,17 +478,18 @@ class CliEmitter:
         report is best effort. A library never calls :func:`sys.exit` itself — return this code
         from the program's entry point.
         """
-        failure = self._output_failure
-        if failure is None:
-            failure = self._diagnostic_failure
-        if failure is None:
-            return intended
-        if isinstance(failure, BrokenPipeError):
-            return 0
-        if not self._failure_reported:
-            self._failure_reported = True
-            self._report_output_write_failed()
-        return 4
+        with self._lock:
+            failure = self._output_failure
+            if failure is None:
+                failure = self._diagnostic_failure
+            if failure is None:
+                return int(intended != 0 or self._error_emitted)
+            if isinstance(failure, BrokenPipeError):
+                return 0
+            if not self._failure_reported:
+                self._failure_reported = True
+                self._report_output_write_failed()
+            return 1
 
     def _report_output_write_failed(self) -> None:
         event = json_error(
@@ -535,7 +547,7 @@ def build_cli_error(message: str, hint: str | None = None) -> Event:
     """Build a standard CLI parse error event.
 
     Use when argument parsing fails or a flag value is invalid.
-    Print with render(..., OutputFormat.JSON) and exit with code 2.
+    Print with render(..., OutputFormat.JSON) and exit with code 1.
 
     Always returns a valid ``kind: "error"`` event with code ``"cli_error"``
     and ``retryable: false``. Never raises: an empty ``message`` is replaced
