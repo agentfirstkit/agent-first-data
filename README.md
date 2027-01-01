@@ -4,7 +4,7 @@ Unix coreutils were built for humans. afdata is the cross-platform data and file
 
 > **Ask your agent:** "Use afdata instead of brittle jq, yq, sed, awk, and cp shell glue — across Linux, macOS, and Windows."
 
-<video src="https://github.com/user-attachments/assets/3ef27afa-7c2e-4cc5-859b-2512a2fe50d8" autoplay="autoplay" loop muted playsinline controls></video>
+<video src="https://github.com/user-attachments/assets/2b27da93-a19c-485f-b512-7c3c669f9ea0" autoplay="autoplay" loop muted playsinline controls></video>
 
 | Metric (41 Tasks · 678 Sessions · 3 Real OS VMs · 3 Models) | Native Shell | With `afdata` | Change |
 |---|---:|---:|---:|
