@@ -432,3 +432,37 @@ fn a_secret_is_never_confirmed_by_guessing() {
     );
     assert!(!error.to_string().contains("canary"), "{error}");
 }
+
+#[test]
+fn same_bytes_streams_large_files_and_honors_explicit_limit() {
+    let dir = Dir::new(&[]);
+    let mut payload = vec![b'a'; 10 * 1024 * 1024];
+    std::fs::write(dir.0.path().join("left.bin"), &payload).unwrap();
+    std::fs::write(dir.0.path().join("right.bin"), &payload).unwrap();
+    // Two 10 MiB files total 20 MiB (> 16 MiB) and must compare cleanly.
+    dir.answers(&["same-bytes", "left.bin", "right.bin"], b"", 0);
+
+    // Differ only at the final byte.
+    *payload.last_mut().unwrap() = b'b';
+    std::fs::write(dir.0.path().join("diff.bin"), &payload).unwrap();
+    dir.answers(&["same-bytes", "left.bin", "diff.bin"], b"", 1);
+
+    // Stdin streaming comparison.
+    let small = vec![b'q'; 128 * 1024];
+    std::fs::write(dir.0.path().join("small.bin"), &small).unwrap();
+    dir.answers(&["same-bytes", "-", "small.bin"], &small, 0);
+    dir.answers(&["same-bytes", "-", "small.bin"], b"different", 1);
+
+    // Explicit --max-input-bytes still caps total bytes read.
+    dir.unjudged(
+        &[
+            "same-bytes",
+            "small.bin",
+            "small.bin",
+            "--max-input-bytes",
+            "8",
+        ],
+        b"",
+        "input_too_large",
+    );
+}

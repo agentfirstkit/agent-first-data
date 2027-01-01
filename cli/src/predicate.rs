@@ -9,11 +9,14 @@ use crate::output::{about, build_error_event};
 use crate::text;
 use agent_first_data::cli::{
     ArgGroup, ArgSpec, CliHandler, CliStop, Combination, CommandSpec, ProcessEmitter,
-    ResolvedInvocation, ValueSource,
+    ResolvedInvocation, SourceError, ValueSource,
 };
+use agent_first_data::file::{FileError, Unsupported};
 
 use agent_first_data::{ErrorBuilder, Event, json_error};
 use serde_json::Value;
+use std::fs::File;
+use std::io::{self, Read as _};
 use std::path::PathBuf;
 
 const NOTE: &str = "Use --when to skip a write, --expect to reject a write, assert to require truth. Capture bool --raw and check for errors before comparing with true or false.";
@@ -110,7 +113,11 @@ pub(super) fn commands(
                         .about("Second input"),
                 )
                 .arg(not_arg("Require different bytes"))
-                .arg(max_input_bytes.clone())
+                .arg(
+                    ArgSpec::option("--max-input-bytes", "BYTES")
+                        .integer_in(1..=ArgSpec::MAX_INTEGER)
+                        .about("Total bytes"),
+                )
                 .combination(
                     Combination::new(format!("{role}-same-bytes"))
                         .action(format!("{role}_same_bytes"))
@@ -241,7 +248,7 @@ enum Role {
 enum Question {
     Bytes {
         other: ValueSource,
-        max_bytes: u64,
+        max_bytes: Option<u64>,
     },
     Text {
         whole_line: bool,
@@ -297,7 +304,7 @@ fn bind_bytes(role: Role, invocation: &ResolvedInvocation) -> Result<Command, Cl
         file,
         question: Question::Bytes {
             other,
-            max_bytes: read_max_bytes(invocation)?,
+            max_bytes: invocation.optional_integer::<u64>("max_input_bytes")?,
         },
     }))
 }
@@ -388,12 +395,9 @@ impl PredicateCommand {
             hint: None,
         };
         let judged = match self.question {
-            Question::Bytes { other, max_bytes } => (|| -> Result<Judged, CommandError> {
-                let left = file.read_bytes_capped(max_bytes)?;
-                let right = other.read_bytes_capped(max_bytes - left.len() as u64)?;
-                Ok(simple(left == right, "same_bytes"))
-            })()
-            .map_err(|error| error.event(Some(&file)).0),
+            Question::Bytes { other, max_bytes } => compare_bytes(&file, &other, max_bytes)
+                .map(|same| simple(same, "same_bytes"))
+                .map_err(|error| error.event(Some(&file)).0),
             Question::Text {
                 whole_line,
                 text,
@@ -584,5 +588,172 @@ fn place(path: &str) -> String {
         "the document root".to_owned()
     } else {
         format!("path `{path}`")
+    }
+}
+
+enum ByteStream<'a> {
+    File { file: File, path: PathBuf, len: u64 },
+    Stdin(io::StdinLock<'a>),
+}
+
+impl ByteStream<'_> {
+    fn open(source: &ValueSource) -> Result<Self, CommandError> {
+        match source {
+            ValueSource::File(path) => {
+                let file = match File::open(path) {
+                    Ok(file) => file,
+                    Err(_) if cfg!(windows) && path.is_dir() => {
+                        return Err(SourceError::File(FileError::Unsupported {
+                            path: path.clone(),
+                            reason: Unsupported::Directory,
+                        })
+                        .into());
+                    }
+                    Err(error) => {
+                        return Err(SourceError::File(FileError::Io {
+                            action: "open",
+                            path: path.clone(),
+                            source: error,
+                        })
+                        .into());
+                    }
+                };
+                let meta = file.metadata().map_err(|error| {
+                    SourceError::File(FileError::Io {
+                        action: "inspect",
+                        path: path.clone(),
+                        source: error,
+                    })
+                })?;
+                if meta.is_dir() {
+                    return Err(SourceError::File(FileError::Unsupported {
+                        path: path.clone(),
+                        reason: Unsupported::Directory,
+                    })
+                    .into());
+                }
+                if !meta.is_file() {
+                    return Err(SourceError::File(FileError::Unsupported {
+                        path: path.clone(),
+                        reason: Unsupported::SpecialFile,
+                    })
+                    .into());
+                }
+                Ok(Self::File {
+                    file,
+                    path: path.clone(),
+                    len: meta.len(),
+                })
+            }
+            ValueSource::Stdin => Ok(Self::Stdin(io::stdin().lock())),
+            _ => Err(SourceError::Unreadable {
+                action: "read",
+                origin: source.describe(),
+                source: io::Error::new(io::ErrorKind::Unsupported, "expected a file or stdin"),
+            }
+            .into()),
+        }
+    }
+
+    fn file_len(&self) -> Option<u64> {
+        match self {
+            Self::File { len, .. } => Some(*len),
+            Self::Stdin(_) => None,
+        }
+    }
+
+    fn too_large(&self, max_bytes: u64) -> CommandError {
+        match self {
+            Self::File { path, .. } => SourceError::File(FileError::TooLarge {
+                path: path.clone(),
+                max_bytes,
+            })
+            .into(),
+            Self::Stdin(_) => SourceError::TooLarge {
+                origin: "stdin".to_owned(),
+                max_bytes,
+            }
+            .into(),
+        }
+    }
+
+    fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, CommandError> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let read = match self {
+                Self::File { file, path, .. } => {
+                    file.read(&mut buf[filled..]).map_err(|error| {
+                        SourceError::File(FileError::Io {
+                            action: "read",
+                            path: path.clone(),
+                            source: error,
+                        })
+                    })?
+                }
+                Self::Stdin(stdin) => {
+                    stdin
+                        .read(&mut buf[filled..])
+                        .map_err(|error| SourceError::Unreadable {
+                            action: "read",
+                            origin: "stdin".to_owned(),
+                            source: error,
+                        })?
+                }
+            };
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        Ok(filled)
+    }
+}
+
+fn compare_bytes(
+    left_source: &ValueSource,
+    right_source: &ValueSource,
+    max_bytes: Option<u64>,
+) -> Result<bool, CommandError> {
+    let mut left = ByteStream::open(left_source)?;
+    let mut right = ByteStream::open(right_source)?;
+    if max_bytes.is_none()
+        && let (Some(left_len), Some(right_len)) = (left.file_len(), right.file_len())
+        && left_len != right_len
+    {
+        return Ok(false);
+    }
+    const CHUNK: usize = 65536;
+    let mut left_buf = vec![0u8; CHUNK];
+    let mut right_buf = vec![0u8; CHUNK];
+    let mut remaining = max_bytes;
+    loop {
+        let left_cap = match remaining {
+            Some(rem) => CHUNK.min(rem.saturating_add(1) as usize),
+            None => CHUNK,
+        };
+        let n_left = left.read_chunk(&mut left_buf[..left_cap])?;
+        if let Some(ref mut rem) = remaining {
+            if n_left as u64 > *rem {
+                return Err(left.too_large(max_bytes.unwrap_or(0)));
+            }
+            *rem -= n_left as u64;
+        }
+        let right_cap = match remaining {
+            Some(rem) => CHUNK.min(rem.saturating_add(1) as usize),
+            None => CHUNK,
+        };
+        let n_right = right.read_chunk(&mut right_buf[..right_cap])?;
+        if let Some(ref mut rem) = remaining {
+            if n_right as u64 > *rem {
+                return Err(right.too_large(max_bytes.unwrap_or(0)));
+            }
+            *rem -= n_right as u64;
+        }
+        if n_left != n_right || left_buf[..n_left] != right_buf[..n_right] {
+            return Ok(false);
+        }
+        if n_left == 0 {
+            return Ok(true);
+        }
     }
 }

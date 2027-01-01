@@ -2,15 +2,23 @@
 use super::{Budget, Path, PathBuf, ResultOf, count, failure, file, invalid, json};
 use crate::{
     document::edit::stage_set,
-    input::{named_input, open_options},
+    file::hash::{FileDigest, digest_file},
+    input::open_options,
 };
 use agent_first_data::{
     document::DocumentFile,
-    file::{CheckedPath, ExistingTarget, Guard},
+    file::{CheckedPath, ExistingTarget, FileError, Guard},
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use std::{collections::BTreeSet, fs};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::Read as _,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static BACKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,8 +128,9 @@ fn edit_steps(doc: &mut DocumentFile, steps: Vec<EditStep>, budget: &mut Budget)
 enum Change {
     Remove {
         file: CheckedPath,
-        before: Vec<u8>,
-        permissions: fs::Permissions,
+        digest: FileDigest,
+        before: Option<Vec<u8>>,
+        backup: Option<CheckedPath>,
     },
     Text {
         file: CheckedPath,
@@ -135,11 +144,12 @@ enum Change {
     Transfer {
         source: CheckedPath,
         target: CheckedPath,
-        bytes: Vec<u8>,
+        digest: FileDigest,
         rename: bool,
         options: file::CopyOptions,
         times: Option<fs::FileTimes>,
-        previous: Option<Vec<u8>>,
+        previous: Option<FileDigest>,
+        backup: Option<CheckedPath>,
     },
 }
 
@@ -151,14 +161,86 @@ fn regular(path: &Path) -> ResultOf<fs::Metadata> {
     Ok(meta)
 }
 
-fn verify(path: &Path, bytes: &[u8]) -> ResultOf<()> {
-    regular(path)?;
-    if named_input(path).read_bytes_capped(bytes.len() as u64)? != bytes {
+fn verify_bytes(path: &Path, expected: &[u8]) -> ResultOf<()> {
+    let meta = regular(path)?;
+    if meta.len() != expected.len() as u64 {
+        return Err(
+            invalid("File differs from staged bytes").field("file", path.display().to_string())
+        );
+    }
+    let mut file = fs::File::open(path).map_err(failure)?;
+    let mut buf = [0u8; 65536];
+    let mut offset = 0usize;
+    loop {
+        let n = file.read(&mut buf).map_err(failure)?;
+        if n == 0 {
+            break;
+        }
+        if expected.get(offset..offset + n) != Some(&buf[..n]) {
+            return Err(
+                invalid("File differs from staged bytes").field("file", path.display().to_string())
+            );
+        }
+        offset += n;
+    }
+    if offset != expected.len() {
         return Err(
             invalid("File differs from staged bytes").field("file", path.display().to_string())
         );
     }
     Ok(())
+}
+
+fn verify_digest(path: &Path, expected: FileDigest) -> ResultOf<()> {
+    let meta = regular(path)?;
+    if meta.len() != expected.size_bytes {
+        return Err(
+            invalid("File differs from staged bytes").field("file", path.display().to_string())
+        );
+    }
+    if digest_file(path).map_err(failure)? != expected {
+        return Err(
+            invalid("File differs from staged bytes").field("file", path.display().to_string())
+        );
+    }
+    Ok(())
+}
+
+fn next_backup_path(target: &Path) -> ResultOf<CheckedPath> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| invalid("Missing destination parent"))?;
+    let seq = BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let candidate = parent.join(format!(".afdata-stage-backup.{}.{seq}", std::process::id()));
+    Guard::new().check(&candidate).map_err(failure)
+}
+
+fn backup_for_replace(target: &Path) -> ResultOf<CheckedPath> {
+    let options = file::CopyOptions {
+        preserve_times: true,
+        ..file::CopyOptions::default()
+    };
+    for _ in 0..128 {
+        let backup = next_backup_path(target)?;
+        match options.copy(target, &backup, ExistingTarget::Refuse) {
+            Ok(_) => return Ok(backup),
+            Err(FileError::TargetExists { .. }) => continue,
+            Err(error) => return Err(failure(error)),
+        }
+    }
+    Err(invalid("Unable to allocate rollback backup"))
+}
+
+fn backup_for_remove(target: &CheckedPath) -> ResultOf<CheckedPath> {
+    for _ in 0..128 {
+        let backup = next_backup_path(target.as_path())?;
+        match file::rename(target, &backup, ExistingTarget::Refuse) {
+            Ok(_) => return Ok(backup),
+            Err(FileError::TargetExists { .. }) => continue,
+            Err(error) => return Err(failure(error)),
+        }
+    }
+    Err(invalid("Unable to allocate rollback backup"))
 }
 
 impl Change {
@@ -169,50 +251,59 @@ impl Change {
             _ => true,
         }
     }
-    fn apply(&self) -> ResultOf<()> {
+    fn apply(&mut self) -> ResultOf<()> {
+        let changed = self.changed();
         match self {
-            Self::Remove { file, before, .. } => {
-                verify(file.as_path(), before)?;
-                fs::remove_file(file.as_path()).map_err(failure)?;
+            Self::Remove {
+                file,
+                digest,
+                backup,
+                ..
+            } => {
+                verify_digest(file.as_path(), *digest)?;
+                *backup = Some(backup_for_remove(file)?);
             }
             Self::Text {
                 file,
                 before,
                 after,
             } => {
-                verify(file.as_path(), before.as_bytes())?;
-                if self.changed() {
+                verify_bytes(file.as_path(), before.as_bytes())?;
+                if changed {
                     file::write_atomic(file.as_path(), after.as_bytes()).map_err(failure)?;
                 }
             }
             Self::Edit { doc, before } => {
-                verify(doc.path(), before.as_bytes())?;
-                if self.changed() {
+                verify_bytes(doc.path(), before.as_bytes())?;
+                if changed {
                     doc.save()?;
                 }
             }
             Self::Transfer {
                 source,
                 target,
-                bytes,
+                digest,
                 rename,
                 options,
                 previous,
+                backup,
                 ..
             } => {
-                verify(source.as_path(), bytes)?;
+                verify_digest(source.as_path(), *digest)?;
                 if *rename {
-                    file::rename(source, target, ExistingTarget::Refuse)
+                    file::rename(source, target, ExistingTarget::Refuse).map_err(failure)?;
                 } else {
-                    let policy = if let Some(old) = previous {
-                        verify(target.as_path(), old)?;
+                    let policy = if let Some(old_digest) = previous {
+                        verify_digest(target.as_path(), *old_digest)?;
+                        *backup = Some(backup_for_replace(target.as_path())?);
                         ExistingTarget::Replace
                     } else {
                         ExistingTarget::Refuse
                     };
-                    options.copy(source.as_path(), target, policy)
+                    options
+                        .copy(source.as_path(), target, policy)
+                        .map_err(failure)?;
                 }
-                .map_err(failure)?;
             }
         }
         Ok(())
@@ -223,35 +314,37 @@ impl Change {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 _ => Err(invalid("Removal verification failed")),
             },
-            Self::Text { file, after, .. } => verify(file.as_path(), after.as_bytes()),
-            Self::Edit { doc, .. } => verify(doc.path(), doc.source().as_bytes()),
-            Self::Transfer { target, bytes, .. } => verify(target.as_path(), bytes),
+            Self::Text { file, after, .. } => verify_bytes(file.as_path(), after.as_bytes()),
+            Self::Edit { doc, .. } => verify_bytes(doc.path(), doc.source().as_bytes()),
+            Self::Transfer { target, digest, .. } => verify_digest(target.as_path(), *digest),
         }
     }
-    fn undo(&self) -> ResultOf<()> {
+    fn undo(&mut self) -> ResultOf<()> {
         self.verify()?;
+        let changed = self.changed();
         match self {
             Self::Remove {
                 file,
-                before,
-                permissions,
+                digest,
+                backup,
+                ..
             } => {
-                file::AtomicWrite::new(before)
-                    .existing_target(ExistingTarget::Refuse)
-                    .write(file.as_path())
-                    .map_err(failure)?;
-                fs::set_permissions(file.as_path(), permissions.clone()).map_err(failure)?;
-                verify(file.as_path(), before)?;
+                let Some(backup_path) = backup.as_ref() else {
+                    return Err(invalid("Missing rollback backup"));
+                };
+                file::rename(backup_path, file, ExistingTarget::Refuse).map_err(failure)?;
+                *backup = None;
+                verify_digest(file.as_path(), *digest)?;
             }
             Self::Text { file, before, .. } => {
-                if self.changed() {
+                if changed {
                     file::write_atomic(file.as_path(), before.as_bytes()).map_err(failure)?;
                 }
             }
             Self::Edit { doc, before } => {
-                if self.changed() {
+                if changed {
                     file::write_atomic(doc.path(), before.as_bytes()).map_err(failure)?;
-                    verify(doc.path(), before.as_bytes())?;
+                    verify_bytes(doc.path(), before.as_bytes())?;
                 }
             }
             Self::Transfer {
@@ -259,21 +352,34 @@ impl Change {
                 target,
                 rename,
                 previous,
+                backup,
                 ..
             } => {
                 if *rename {
                     file::rename(target, source, ExistingTarget::Refuse).map_err(failure)?;
+                } else if let Some(old_digest) = previous {
+                    let Some(backup_path) = backup.as_ref() else {
+                        return Err(invalid("Missing rollback backup"));
+                    };
+                    file::rename(backup_path, target, ExistingTarget::Replace).map_err(failure)?;
+                    *backup = None;
+                    verify_digest(target.as_path(), *old_digest)?;
                 } else {
-                    if let Some(old) = previous {
-                        file::write_atomic(target.as_path(), old).map_err(failure)?;
-                        verify(target.as_path(), old)?;
-                    } else {
-                        fs::remove_file(target.as_path()).map_err(failure)?;
-                    }
+                    fs::remove_file(target.as_path()).map_err(failure)?;
                 }
             }
         }
         Ok(())
+    }
+    fn cleanup(&mut self) {
+        match self {
+            Self::Remove { backup, .. } | Self::Transfer { backup, .. } => {
+                if let Some(backup_path) = backup.take() {
+                    let _ = fs::remove_file(backup_path.as_path());
+                }
+            }
+            Self::Text { .. } | Self::Edit { .. } => {}
+        }
     }
 }
 
@@ -358,15 +464,8 @@ impl Staging {
         }
         Ok(())
     }
-    fn transfer(
-        &mut self,
-        source: CheckedPath,
-        target: CheckedPath,
-        rename: bool,
-        snapshot: Option<(Vec<u8>, fs::Metadata)>,
-        budget: &mut Budget,
-    ) -> ResultOf<()> {
-        let original = regular(source.as_path())?;
+    fn transfer(&mut self, source: CheckedPath, target: CheckedPath, rename: bool) -> ResultOf<()> {
+        let meta = regular(source.as_path())?;
         self.claim(source.as_path())?;
         self.claim(target.as_path())?;
         if !self.allow_parents && !target.as_path().parent().is_some_and(Path::is_dir) {
@@ -375,7 +474,7 @@ impl Staging {
         let previous = match fs::symlink_metadata(target.as_path()) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Ok(meta) if self.replace && meta.is_file() && !crate::file::list::is_link(&meta) => {
-                Some(super::read_bytes(target.as_path(), budget)?)
+                Some(digest_file(target.as_path()).map_err(failure)?)
             }
             _ => {
                 return Err(
@@ -384,11 +483,7 @@ impl Staging {
                 );
             }
         };
-        // Take both from before the first read, including a conditional read.
-        let (bytes, meta) = match snapshot {
-            Some(pair) => pair,
-            None => (super::read_bytes(source.as_path(), budget)?, original),
-        };
+        let digest = digest_file(source.as_path()).map_err(failure)?;
         let times = if self.copy_options.preserve_times {
             Some(
                 fs::FileTimes::new()
@@ -404,12 +499,13 @@ impl Staging {
             times,
             source,
             target,
-            bytes,
+            digest,
             rename,
+            backup: None,
         });
         Ok(())
     }
-    pub(super) fn finish(self, apply: bool, matched: usize) -> ResultOf<Value> {
+    pub(super) fn finish(mut self, apply: bool, matched: usize) -> ResultOf<Value> {
         for change in &self.changes {
             if let Change::Edit { doc, .. } = change {
                 doc.validate_round_trip()?;
@@ -420,7 +516,7 @@ impl Staging {
             if let Some(path) = &self.recovery {
                 let records = self.changes.iter().map(|change| match change {
                     Change::Text{file,before,after}=>json!({"operation":"text_replace","file":file.as_path(),"before":before,"after":after}),
-                    Change::Remove{file,before,..}=>json!({"operation":"remove","file":file.as_path(),"before":before}),
+                    Change::Remove{file,before,..}=>json!({"operation":"remove","file":file.as_path(),"before":before.as_deref().unwrap_or_default()}),
                     Change::Edit { doc, before } => json!({"operation":"set","file":doc.path(),"before":before,"after":doc.source()}),
                     Change::Transfer { source, target, rename, .. } => json!({"operation":if *rename{"rename"}else{"copy"},"source":source.as_path(),"destination":target.as_path()})
                 }).collect::<Vec<_>>();
@@ -443,31 +539,37 @@ impl Staging {
           "failed_count": 0,
         }))
     }
-    fn commit(&self, mut apply: impl FnMut(&Change) -> ResultOf<()>) -> ResultOf<()> {
+    fn commit(&mut self, mut apply: impl FnMut(&mut Change) -> ResultOf<()>) -> ResultOf<()> {
         let mut done = 0;
-        for (index, change) in self.changes.iter().enumerate() {
-            if let Err(e) = apply(change).and_then(|()| {
-                done += 1;
-                change.verify()?;
-                // Reading back the installed bytes can advance the access time.
-                if let Change::Transfer {
-                    target,
-                    times: Some(times),
-                    ..
-                } = change
-                {
-                    fs::OpenOptions::new()
-                        .read(true)
-                        .write(cfg!(windows))
-                        .open(target.as_path())
-                        .and_then(|file| file.set_times(*times))
-                        .map_err(failure)?;
-                }
-                Ok(())
-            }) {
+        let len = self.changes.len();
+        for index in 0..len {
+            let step = {
+                let change = &mut self.changes[index];
+                apply(change).and_then(|()| {
+                    done += 1;
+                    change.verify()?;
+                    // Reading back the installed bytes can advance the access time.
+                    if let Change::Transfer {
+                        target,
+                        times: Some(times),
+                        ..
+                    } = change
+                    {
+                        fs::OpenOptions::new()
+                            .read(true)
+                            .write(cfg!(windows))
+                            .open(target.as_path())
+                            .and_then(|file| file.set_times(*times))
+                            .map_err(failure)?;
+                    }
+                    Ok(())
+                })
+            };
+            if let Err(e) = step {
                 let mut failed = Vec::new();
                 // A parent-directory sync may fail after publication.
                 // Count a visible change even if the install returned an error.
+                let change = &mut self.changes[index];
                 if done == index && change.changed() && change.verify().is_ok() {
                     if !matches!(change, Change::Transfer { .. }) {
                         done += 1;
@@ -475,14 +577,19 @@ impl Staging {
                         // An external writer could have created the target.
                         failed.push(index);
                     }
+                } else if done == index {
+                    change.cleanup();
                 }
-                for (i, previous) in self.changes[..done].iter().enumerate().rev() {
-                    if previous.undo().is_err() {
+                for i in (0..done).rev() {
+                    if self.changes[i].undo().is_err() {
                         failed.push(i);
                     }
                 }
                 return Err(e.batch_failure(index, failed));
             }
+        }
+        for change in &mut self.changes {
+            change.cleanup();
         }
         Ok(())
     }
@@ -495,7 +602,6 @@ pub(super) fn copy(
     root: Option<&Path>,
     (guard, replace): (&Guard, bool),
     required: Option<usize>,
-    budget: &mut Budget,
 ) -> ResultOf<Value> {
     if !dir.is_dir() || crate::file::list::is_link(&fs::symlink_metadata(&dir).map_err(failure)?) {
         return Err(invalid("Destination directory does not exist"));
@@ -544,8 +650,6 @@ pub(super) fn copy(
                 .check(dir.join(name))
                 .map_err(failure)?,
             false,
-            None,
-            budget,
         )?;
     }
     count(required, n)?;
@@ -664,12 +768,18 @@ pub(super) fn plan(
             Operation::Remove { file } => {
                 let file = checked(&file)?;
                 stage.claim(file.as_path())?;
-                let permissions = regular(file.as_path())?.permissions();
-                let before = super::read_bytes(file.as_path(), budget)?;
+                regular(file.as_path())?;
+                let digest = digest_file(file.as_path()).map_err(failure)?;
+                let before = if stage.recovery.is_some() {
+                    Some(super::read_bytes(file.as_path(), budget)?)
+                } else {
+                    None
+                };
                 stage.changes.push(Change::Remove {
                     file,
+                    digest,
                     before,
-                    permissions,
+                    backup: None,
                 });
             }
             Operation::TextReplace {
@@ -705,23 +815,11 @@ pub(super) fn plan(
             Operation::Copy {
                 source,
                 destination,
-            } => stage.transfer(
-                checked(&source)?,
-                checked(&destination)?,
-                false,
-                None,
-                budget,
-            )?,
+            } => stage.transfer(checked(&source)?, checked(&destination)?, false)?,
             Operation::Rename {
                 source,
                 destination,
-            } => stage.transfer(
-                checked(&source)?,
-                checked(&destination)?,
-                true,
-                None,
-                budget,
-            )?,
+            } => stage.transfer(checked(&source)?, checked(&destination)?, true)?,
         }
     }
     stage.finish(apply, n)
@@ -738,11 +836,10 @@ mod tests {
         let dir = tmp.path();
         let checked = |name: &str| Guard::new().under(dir).check(dir.join(name)).unwrap();
         let mut stage = Staging::default();
-        let mut budget = Budget::new(1024);
         for (from, to) in [("one", "a"), ("two", "b"), ("three", "c")] {
             fs::write(dir.join(from), from).unwrap();
             stage
-                .transfer(checked(from), checked(to), false, None, &mut budget)
+                .transfer(checked(from), checked(to), false)
                 .map_err(|error| error.event(None).0.into_value())
                 .unwrap();
         }
@@ -792,7 +889,6 @@ mod tests {
         let dir = tmp.path();
         let checked = |name: &str| Guard::new().under(dir).check(dir.join(name)).unwrap();
         let mut stage = Staging::default();
-        let mut budget = Budget::new(1024);
         for (from, to, rename) in [
             ("one", "a", false),
             ("two", "b", true),
@@ -800,7 +896,7 @@ mod tests {
         ] {
             fs::write(dir.join(from), from).unwrap();
             stage
-                .transfer(checked(from), checked(to), rename, None, &mut budget)
+                .transfer(checked(from), checked(to), rename)
                 .map_err(|error| error.event(None).0.into_value())
                 .unwrap();
         }
@@ -818,5 +914,63 @@ mod tests {
         assert_eq!(fs::read(dir.join("two")).unwrap(), b"two");
         assert!(!dir.join("a").exists());
         assert!(!dir.join("b").exists());
+    }
+
+    #[test]
+    fn replace_and_remove_rollbacks_restore_originals_without_stray_backups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let checked = |name: &str| Guard::new().under(dir).check(dir.join(name)).unwrap();
+        fs::write(dir.join("src_a"), "new-a").unwrap();
+        fs::write(dir.join("src_b"), "new-b").unwrap();
+        fs::write(dir.join("dst_a"), "old-a").unwrap();
+        fs::write(dir.join("dst_b"), "old-b").unwrap();
+        fs::write(dir.join("gone"), "keep-me").unwrap();
+
+        let mut stage = Staging {
+            replace: true,
+            ..Staging::default()
+        };
+        stage
+            .transfer(checked("src_a"), checked("dst_a"), false)
+            .map_err(|error| error.event(None).0.into_value())
+            .unwrap();
+        let gone_path = checked("gone");
+        let gone_digest = digest_file(gone_path.as_path()).unwrap();
+        stage.changes.push(Change::Remove {
+            file: gone_path,
+            digest: gone_digest,
+            before: None,
+            backup: None,
+        });
+        stage
+            .transfer(checked("src_b"), checked("dst_b"), false)
+            .map_err(|error| error.event(None).0.into_value())
+            .unwrap();
+
+        // Concurrent modification of dst_b forces rollback of dst_a and gone.
+        fs::write(dir.join("dst_b"), "concurrent").unwrap();
+        let error = stage
+            .finish(true, 3)
+            .unwrap_err()
+            .event(None)
+            .0
+            .into_value();
+        assert_eq!(error["error"]["rollback"], "complete");
+        assert_eq!(error["error"]["change_index"], 2);
+        assert_eq!(fs::read(dir.join("dst_a")).unwrap(), b"old-a");
+        assert_eq!(fs::read(dir.join("dst_b")).unwrap(), b"concurrent");
+        assert_eq!(fs::read(dir.join("gone")).unwrap(), b"keep-me");
+        let leftover: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".afdata-stage-backup.")
+            })
+            .collect();
+        assert!(leftover.is_empty(), "leftover backups: {leftover:?}");
     }
 }

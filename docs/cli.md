@@ -338,8 +338,6 @@ Require that two inputs contain identical bytes
 afdata assert same-bytes <FILE> <OTHER> [--not] [--max-input-bytes <BYTES>]
 ```
 
-If omitted, `--max-input-bytes` = `16777216`.
-
 | Argument | Meaning |
 |---|---|
 | `FILE` | First input |
@@ -621,10 +619,6 @@ Output: raw bytes on success; rejects `--output` and `--output-to`; redirect wit
 ```
 [--not] [--max-input-bytes <BYTES>]
 ```
-
-#### Shared defaults
-
-If omitted, `--max-input-bytes` = `16777216`.
 
 Arguments across every shape above:
 

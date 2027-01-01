@@ -904,7 +904,6 @@ impl Batch {
                     preserve_tree.then_some(root.as_path()),
                     (&guard, replace),
                     self.required,
-                    &mut budget,
                 )
                 .map(Output::Report)
             }

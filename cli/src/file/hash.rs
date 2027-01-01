@@ -145,23 +145,44 @@ impl HashCommand {
     }
 }
 
-fn hash_reader<R: Read>(reader: &mut R, algorithm: Algorithm) -> io::Result<(String, u64)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileDigest {
+    pub(crate) sha256: [u8; 32],
+    pub(crate) size_bytes: u64,
+}
+
+pub(crate) fn digest_file(path: &Path) -> io::Result<FileDigest> {
+    let mut file = File::open(path)?;
+    digest_reader(&mut file)
+}
+
+fn digest_reader<R: Read>(reader: &mut R) -> io::Result<FileDigest> {
     let mut buf = [0u8; 65536];
     let mut total = 0u64;
+    let mut hasher = Sha256::new();
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    Ok(FileDigest {
+        sha256: hasher.finalize(),
+        size_bytes: total,
+    })
+}
+
+fn hash_reader<R: Read>(reader: &mut R, algorithm: Algorithm) -> io::Result<(String, u64)> {
     match algorithm {
         Algorithm::Sha256 => {
-            let mut hasher = Sha256::new();
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                total = total.saturating_add(n as u64);
-                hasher.update(&buf[..n]);
-            }
-            Ok((to_hex(&hasher.finalize()), total))
+            let digest = digest_reader(reader)?;
+            Ok((to_hex(&digest.sha256), digest.size_bytes))
         }
         Algorithm::Sha512 => {
+            let mut buf = [0u8; 65536];
+            let mut total = 0u64;
             let mut hasher = Sha512::new();
             loop {
                 let n = reader.read(&mut buf)?;

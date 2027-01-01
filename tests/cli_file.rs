@@ -3883,3 +3883,98 @@ fn predicates_address_the_result_payload() {
         assert_eq!(response["matched"], expected);
     }
 }
+
+#[test]
+fn file_stage_replace_repeats_without_charging_file_bytes_to_input_budget() {
+    let d = Dir::new();
+    let payload = vec![b'x'; 10 * 1024 * 1024];
+    fs::create_dir(d.at("src")).unwrap();
+    fs::create_dir(d.at("dst")).unwrap();
+    fs::write(d.at("src/blob.bin"), &payload).unwrap();
+
+    let args = [
+        "file",
+        "stage",
+        "--directory",
+        "src",
+        "--destination",
+        "dst",
+        "--replace",
+    ];
+    assert_eq!(d.ok(&args)["changed_count"], 1);
+    // Repeating the same --replace command on a 10 MiB file used to fail
+    // because source + existing destination exceeded the 16 MiB default budget.
+    assert_eq!(d.ok(&args)["changed_count"], 1);
+    assert_eq!(
+        fs::metadata(d.at("dst/blob.bin")).unwrap().len(),
+        payload.len() as u64
+    );
+
+    // Explicitly passing a tiny --max-input-bytes still succeeds because file
+    // payloads are streamed rather than charged to the input budget.
+    assert_eq!(
+        d.ok(&[
+            "file",
+            "stage",
+            "--directory",
+            "src",
+            "--destination",
+            "dst",
+            "--replace",
+            "--max-input-bytes",
+            "64",
+        ])["changed_count"],
+        1
+    );
+    let entries: Vec<_> = fs::read_dir(d.at("dst"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["blob.bin"]);
+}
+
+#[test]
+fn plan_copy_rename_and_remove_stream_without_charging_file_bytes_to_budget() {
+    let d = Dir::new();
+    let payload = vec![b'z'; 256 * 1024];
+    fs::create_dir(d.at("root")).unwrap();
+    for name in ["src.bin", "move.bin", "delete.bin"] {
+        fs::write(d.at(&format!("root/{name}")), &payload).unwrap();
+    }
+    let plan = json!({
+        "operations": [
+            {"operation": "copy", "source": "src.bin", "destination": "copied.bin"},
+            {"operation": "rename", "source": "move.bin", "destination": "moved.bin"},
+            {"operation": "remove", "file": "delete.bin"}
+        ]
+    });
+    d.write("plan.json", &plan.to_string());
+    // Budget covers only the plan JSON, far smaller than any single 256 KiB file.
+    d.ok(&[
+        "plan",
+        "apply",
+        "plan.json",
+        "--root",
+        "root",
+        "--under",
+        "root",
+        "--max-input-bytes",
+        "2048",
+    ]);
+    assert_eq!(
+        fs::metadata(d.at("root/copied.bin")).unwrap().len(),
+        payload.len() as u64
+    );
+    assert_eq!(
+        fs::metadata(d.at("root/moved.bin")).unwrap().len(),
+        payload.len() as u64
+    );
+    assert!(!d.at("root/move.bin").exists());
+    assert!(!d.at("root/delete.bin").exists());
+    let mut entries: Vec<_> = fs::read_dir(d.at("root"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["copied.bin", "moved.bin", "src.bin"]);
+}

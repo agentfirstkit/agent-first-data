@@ -4,7 +4,7 @@
   "id": "agent-first-data",
   "domain": "agentfirstkit.com",
   "name": "Agent-First Data",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "synopsis": "Unix coreutils were built for humans. afdata is the cross-platform data and file toolset built for AI agents — one static binary for Linux, macOS, and Windows that replaces brittle shell glue with typed, atomic, comment-preserving primitives, cutting agent LLM cost by 39% and generated code by 70% with zero silent corruption.",
   "intent": [
     "Replace brittle cross-platform shell glue (jq, yq, sed, awk, cut, find, cp, rm) across Linux Bash, macOS Zsh, and Windows PowerShell with one static binary offering typed, atomic, comment-preserving data and file operations",
@@ -14,9 +14,8 @@
   ],
   "license": "MIT",
   "mutations": [
-    "Unified binary exit contract (0/1) with afdata bool, assert, guarded edit, query, summarize, and plan-v1",
-    "Added first-class Bash, Zsh, and PowerShell 5.1 shell helpers under AFDATA_SHELL_API_VERSION=1 and afdata shell check",
-    "Upgraded closed-world CLI contracts to cli-spec-v3 and cli-help-v4 with a compact offline Agent Skill",
-    "Added native RFC CSV/TSV support, pinned Rust MSRV 1.89, and verified across 41 cross-OS tasks (39% lower LLM cost, 70% less code, zero silent corruption)"
+    "Stream file digests and rollback backups in file stage and plan operations without charging file payloads to --max-input-bytes",
+    "Stream bool and assert same-bytes comparisons across arbitrary-size files and stdin while honoring explicit --max-input-bytes",
+    "Improve Windows Git Bash path handling in shellcheck, skill bundle verification, and immutable release asset uploads"
   ]
 }
