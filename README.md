@@ -63,6 +63,10 @@ Every trial ran a real coding agent (`Pi 1.12.0`) inside isolated OS VMs —
 11,255 reconciled provider billing receipts ($2.29 OpenRouter actual charges for
 DeepSeek; $6.77 BYOK upstream estimates for Claude Haiku and GPT-6 Luna).
 
+> **Version tested:** a pre-release build of `afdata` v1.0.0 (results committed
+> 2027-01-01, before the release). Three sessions were re-run on a later build
+> with fixes. v1.0.0 and later releases have not been re-measured.
+
 ### Cross-platform × model results (all 41 tasks, 678 sessions = 339 pairs)
 
 | Model | Platform (Real VM) | Strict Pass (Native → `afdata`) | Corruptions | Paired Cost Change | Output / Thinking Tokens | Script Lines (Mean) | Wall-Clock Time |
